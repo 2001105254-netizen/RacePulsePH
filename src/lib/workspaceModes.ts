@@ -3,6 +3,7 @@ import {
   PERSONAL_CAPABILITY_KEYS,
   type ExploreRacesFilter,
   type ExploreSection,
+  type RunnerTab,
   type YouSection,
 } from './runnerShell';
 import type { TelemetryWorkspace } from './telemetry/types';
@@ -11,12 +12,15 @@ export type WorkspaceMode = 'operations' | 'personal' | 'socials';
 
 export const WORKSPACE_MODE_ORDER: readonly WorkspaceMode[] = ['operations', 'personal', 'socials'];
 
-export type PersonalNavigationIntent =
-  | { tab: 'home' }
-  | { tab: 'record' }
-  | { tab: 'inbox'; peerUid?: string }
-  | { tab: 'explore'; raceId?: string; section?: ExploreSection; filter?: ExploreRacesFilter }
-  | { tab: 'you'; section?: YouSection };
+export interface PersonalNavigationIntent {
+  nonce: number;
+  tab: RunnerTab;
+  exploreSection?: ExploreSection;
+  exploreRacesFilter?: ExploreRacesFilter;
+  raceId?: string;
+  youSection?: YouSection;
+  dmTargetUid?: string;
+}
 
 export function hasNonSocialPersonalCapability(can: (action: string) => boolean): boolean {
   return PERSONAL_CAPABILITY_KEYS.some((key) => key !== 'personal.social' && can(key));
