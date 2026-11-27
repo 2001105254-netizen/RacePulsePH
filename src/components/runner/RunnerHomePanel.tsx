@@ -9,13 +9,12 @@ import {
   Compass,
   Flag,
   Navigation,
-  Plus,
+  Newspaper,
   QrCode,
   Users2,
   X,
 } from 'lucide-react';
 import { db } from '../../firebase';
-import type { BadgeDefinition, UserBadgeAward } from '../../lib/badges/types';
 import {
   computeRunnerPortfolioCounts,
   computeStarterTrailProgress,
@@ -28,13 +27,9 @@ import {
 } from '../../lib/runnerShell';
 import { formatDuration, formatPace } from '../../lib/runs/runLiveHelpers';
 import type { RecordedRunSummary } from '../../lib/runs/types';
-import type { SocialPostRecord } from '../../lib/social/types';
 import { isRaceRegistrationOpen } from '../../lib/raceRegistration';
 import type { Race, RunnerProfile, UserProfile } from '../../types';
-import PublicRunnerProfileDialog from './PublicRunnerProfileDialog';
 import { RunnerQueueSkeleton } from './RunnerMobilePrimitives';
-import RunnerSocialFeedPanel from './RunnerSocialFeedPanel';
-import SocialPostComposerDialog from './SocialPostComposerDialog';
 import { formatFeeRangePH, philippineTodayStr, sortedRaceDistances } from './runnerUtils';
 
 export interface RunnerHomePanelProps {
@@ -46,9 +41,7 @@ export interface RunnerHomePanelProps {
   friendFeed: HomeFriendFeedItem[];
   recordedRuns?: RecordedRunSummary[];
   canSocial?: boolean;
-  userBadges?: UserBadgeAward[];
-  badgeCatalog?: BadgeDefinition[];
-  onStartDm?: (targetUid: string) => void;
+  onOpenSocials?: () => void;
   onOpenPass?: (raceId: string) => void;
   onOpenExplore?: (section?: ExploreSection, filter?: ExploreRacesFilter, raceId?: string) => void;
   onOpenRecord?: () => void;
@@ -76,9 +69,7 @@ export default function RunnerHomePanel({
   friendFeed,
   recordedRuns = [],
   canSocial = false,
-  userBadges = [],
-  badgeCatalog = [],
-  onStartDm,
+  onOpenSocials,
   onOpenPass,
   onOpenExplore,
   onOpenRecord,
@@ -89,10 +80,6 @@ export default function RunnerHomePanel({
   const todayStr = philippineTodayStr();
   const [feedTab, setFeedTab] = useState<FeedTab>('discover');
   const [trailDismissed, setTrailDismissed] = useState<boolean>(() => readStarterTrailDismissed(profile.uid));
-  const [composerOpen, setComposerOpen] = useState(false);
-  const [latestCreatedPost, setLatestCreatedPost] = useState<SocialPostRecord | null>(null);
-  const [profileTargetUid, setProfileTargetUid] = useState<string | null>(null);
-  const [blockedUids, setBlockedUids] = useState<Set<string>>(() => new Set());
   const feedTabRefs = useRef<Record<FeedTab, HTMLButtonElement | null>>({
     discover: null,
     following: null,
@@ -471,14 +458,14 @@ export default function RunnerHomePanel({
             })}
           </div>
 
-          {canSocial && (
+          {canSocial && onOpenSocials && (
             <button
               type="button"
-              onClick={() => setComposerOpen(true)}
+              onClick={onOpenSocials}
               className="min-h-11 px-3.5 rounded-xl bg-red-700 hover:bg-red-600 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
             >
-              <Plus className="w-4 h-4 shrink-0" aria-hidden="true" />
-              <span>New Post</span>
+              <Newspaper className="w-4 h-4 shrink-0" aria-hidden="true" />
+              <span>Open Socials</span>
             </button>
           )}
         </div>
@@ -490,23 +477,6 @@ export default function RunnerHomePanel({
         >
           {feedTab === 'discover' ? (
             <>
-              <RunnerSocialFeedPanel
-                mode="discover"
-                profile={profile}
-                canSocial={canSocial}
-                races={races}
-                badgeCatalog={badgeCatalog}
-                incomingNewPost={latestCreatedPost}
-                blockedAuthorUids={blockedUids}
-                onOpenAuthorProfile={setProfileTargetUid}
-                onOpenExploreRace={
-                  onOpenExplore ? (raceId) => onOpenExplore('races', 'open', raceId) : undefined
-                }
-                onBlockedUser={(blockedUid) =>
-                  setBlockedUids((prev) => new Set([...prev, blockedUid]))
-                }
-              />
-
               {onOpenRecord && (
                 <div className="rounded-2xl border border-[var(--border-default)] bg-[var(--surface-card)] p-3 sm:p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
                   <div className="flex items-start gap-3 min-w-0">
@@ -632,25 +602,8 @@ export default function RunnerHomePanel({
             </>
           ) : (
             <div className="space-y-3">
-              <RunnerSocialFeedPanel
-                mode="following"
-                profile={profile}
-                canSocial={canSocial}
-                races={races}
-                badgeCatalog={badgeCatalog}
-                incomingNewPost={latestCreatedPost}
-                blockedAuthorUids={blockedUids}
-                onOpenAuthorProfile={setProfileTargetUid}
-                onOpenExploreRace={
-                  onOpenExplore ? (raceId) => onOpenExplore('races', 'open', raceId) : undefined
-                }
-                onBlockedUser={(blockedUid) =>
-                  setBlockedUids((prev) => new Set([...prev, blockedUid]))
-                }
-              />
-
               {friendFeed.length === 0 ? (
-                friendsCount === 0 && (
+                friendsCount === 0 ? (
                   <div className="rounded-2xl border border-[var(--border-default)] bg-[var(--surface-card)] p-6 text-center space-y-3">
                     <Users2 className="w-7 h-7 text-[var(--text-secondary)] mx-auto" aria-hidden="true" />
                     <h3 className="font-display font-semibold text-base text-[var(--text-primary)]">
@@ -667,6 +620,26 @@ export default function RunnerHomePanel({
                       >
                         <Users2 className="w-4 h-4 shrink-0" aria-hidden="true" />
                         <span>Find Runner Friends</span>
+                      </button>
+                    )}
+                  </div>
+                ) : (
+                  <div className="rounded-2xl border border-[var(--border-default)] bg-[var(--surface-card)] p-6 text-center space-y-3">
+                    <Users2 className="w-7 h-7 text-[var(--text-secondary)] mx-auto" aria-hidden="true" />
+                    <h3 className="font-display font-semibold text-base text-[var(--text-primary)]">
+                      No friend race finishes yet
+                    </h3>
+                    <p className="text-xs font-normal text-[var(--text-secondary)] max-w-md mx-auto">
+                      Friend updates, run photos, and route snaps live in the dedicated Socials stream.
+                    </p>
+                    {canSocial && onOpenSocials && (
+                      <button
+                        type="button"
+                        onClick={onOpenSocials}
+                        className="min-h-11 px-4 rounded-xl bg-red-700 hover:bg-red-600 text-white text-xs font-semibold inline-flex items-center justify-center gap-2 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
+                      >
+                        <Newspaper className="w-4 h-4 shrink-0" aria-hidden="true" />
+                        <span>Open Socials</span>
                       </button>
                     )}
                   </div>
@@ -741,32 +714,6 @@ export default function RunnerHomePanel({
           )}
         </div>
       </section>
-
-      <SocialPostComposerDialog
-        open={composerOpen}
-        profile={profile}
-        recordedRuns={recordedRuns}
-        userBadges={userBadges}
-        badgeCatalog={badgeCatalog}
-        races={races}
-        onClose={() => setComposerOpen(false)}
-        onPostCreated={(post) => {
-          setLatestCreatedPost(post);
-          if (post.visibility !== 'public') {
-            setFeedTab('following');
-          }
-        }}
-      />
-
-      <PublicRunnerProfileDialog
-        targetUid={profileTargetUid}
-        viewerUid={profile.uid}
-        onClose={() => setProfileTargetUid(null)}
-        onStartDm={onStartDm}
-        onBlockedUser={(blockedUid) =>
-          setBlockedUids((prev) => new Set([...prev, blockedUid]))
-        }
-      />
     </div>
   );
 }

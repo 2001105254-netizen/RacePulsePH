@@ -10,8 +10,8 @@ import { EMIL_EASE } from './ui/MotionPrimitives';
 
 export interface WorkspaceSwitchProps {
   current: WorkspaceMode;
-  available?: readonly WorkspaceMode[];
-  onSelect(next: WorkspaceMode): void;
+  available: readonly WorkspaceMode[];
+  onSelect: (next: WorkspaceMode) => void;
 }
 
 export const WORKSPACE_SWITCH_META: Record<

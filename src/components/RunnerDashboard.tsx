@@ -68,6 +68,7 @@ import { slugifyFilename } from '../lib/runs/runLiveHelpers';
 import { buildRunGpxXml } from '../lib/runs/runRecorderEngine';
 import type { RecordedRunPrivacy, RecordedRunSummary } from '../lib/runs/types';
 import { useWorkspaceHeader } from '../lib/workspaceHeader';
+import type { PersonalNavigationIntent } from '../lib/workspaceModes';
 import { FriendActivity, FriendProfile, PublicLiveResults, Race, RunnerProfile, UserProfile } from '../types';
 import AccountPrivacyModal from './AccountPrivacyModal';
 import type { WorkspaceNavItem } from './BottomNav';
@@ -112,6 +113,10 @@ interface RunnerDashboardProps {
   profile: UserProfile;
   initialRaceId?: string | null;
   onInitialRaceHandled?: () => void;
+  initialPersonalIntent?: PersonalNavigationIntent | null;
+  onPersonalIntentHandled?: () => void;
+  onOpenSocials?: () => void;
+  registerBeforeSwitchGuard?: (guard: (() => Promise<boolean>) | null) => void;
   workspaceSwitch?: WorkspaceSwitchProps;
   pendingApprovalNotice?: boolean;
 }
@@ -149,6 +154,10 @@ export default function RunnerDashboard({
   profile,
   initialRaceId,
   onInitialRaceHandled,
+  initialPersonalIntent,
+  onPersonalIntentHandled,
+  onOpenSocials,
+  registerBeforeSwitchGuard,
   workspaceSwitch,
   pendingApprovalNotice,
 }: RunnerDashboardProps) {
@@ -383,6 +392,25 @@ export default function RunnerDashboard({
     },
     [confirm],
   );
+
+  useEffect(() => {
+    if (!registerBeforeSwitchGuard) return undefined;
+    registerBeforeSwitchGuard(async () => {
+      if (isRecordingRunRef.current && tabRef.current === 'record') {
+        return confirm({
+          title: 'Leave active run?',
+          message:
+            'Leaving Record stops live GPS tracking. Your latest saved snapshot stays recoverable when you return to Record.',
+          confirmLabel: 'Leave Record',
+          cancelLabel: 'Stay on Record',
+        });
+      }
+      return true;
+    });
+    return () => {
+      registerBeforeSwitchGuard(null);
+    };
+  }, [registerBeforeSwitchGuard, confirm]);
 
   const switchTabThen = useCallback(
     (nextTab: RunnerTab, afterSwitch?: () => void, explicitDirection?: NavDirection) => {
@@ -789,6 +817,31 @@ export default function RunnerDashboard({
     }
     onInitialRaceHandled?.();
   }, [initialRaceId, allowedTabs, onInitialRaceHandled, selectTab]);
+
+  useEffect(() => {
+    if (!initialPersonalIntent) return;
+    if (initialPersonalIntent.dmTargetUid && allowedTabs.includes('inbox')) {
+      handleStartDm(initialPersonalIntent.dmTargetUid);
+      onPersonalIntentHandled?.();
+      return;
+    }
+    if (initialPersonalIntent.exploreSection) {
+      setExploreSection(initialPersonalIntent.exploreSection);
+    }
+    if (initialPersonalIntent.exploreRacesFilter) {
+      setExploreRacesFilter(initialPersonalIntent.exploreRacesFilter);
+    }
+    if (initialPersonalIntent.raceId) {
+      setPendingDeepLinkRaceId(initialPersonalIntent.raceId);
+    }
+    if (initialPersonalIntent.youSection) {
+      setYouSection(initialPersonalIntent.youSection);
+    }
+    if (allowedTabs.includes(initialPersonalIntent.tab)) {
+      void selectTab(initialPersonalIntent.tab);
+    }
+    onPersonalIntentHandled?.();
+  }, [initialPersonalIntent, allowedTabs, handleStartDm, onPersonalIntentHandled, selectTab]);
 
   useEffect(() => {
     if (!canAnyRunnerData) {
@@ -1742,6 +1795,7 @@ export default function RunnerDashboard({
       items={navItems}
       profile={profile}
       workspaceSwitch={workspaceSwitch}
+      hideWorkspaceSwitch={isCompact && (mobileCanvasActive || eventsInFormFlow || imeOpen || isRecordingRun)}
       pendingApprovalNotice={pendingApprovalNotice}
       maxWidthClass="max-w-[1800px]"
       desktopLocked={isLocked}
@@ -1980,9 +2034,7 @@ export default function RunnerDashboard({
               friendFeed={friendFeed}
               recordedRuns={recordedRuns}
               canSocial={canSocial}
-              userBadges={userBadges}
-              badgeCatalog={badgeCatalog}
-              onStartDm={allowedTabs.includes('inbox') ? handleStartDm : undefined}
+              onOpenSocials={onOpenSocials}
               onOpenPass={
                 allowedTabs.includes('you')
                   ? (raceId) => {
