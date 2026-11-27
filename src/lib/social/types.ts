@@ -25,6 +25,32 @@ export interface LinkedCourseSnapRef {
   distanceM: number;
 }
 
+export interface AttachedRunSummary {
+  runId: string;
+  title: string;
+  distanceM: number;
+  movingTimeMs: number;
+  avgPaceSecPerKm: number | null;
+  elevationGainM: number;
+  activityKind?: string;
+  startedAt?: string;
+}
+
+export interface RepostPreview {
+  postId: string;
+  uid?: string;
+  authorDisplayName?: string;
+  authorUsername?: string;
+  authorPhotoURL?: string;
+  text?: string;
+  createdAt?: string;
+  mediaType?: SocialMediaType;
+  firstMediaThumbnailPath?: string;
+  firstMediaThumbnailUrl?: string;
+  attachedRunSummary?: AttachedRunSummary | null;
+  unavailable?: boolean;
+}
+
 export interface SocialPostRecord {
   postId: string;
   uid: string;
@@ -36,9 +62,11 @@ export interface SocialPostRecord {
   attachedClubId: string | null;
   attachedRaceId: string | null;
   attachedRunId: string | null;
+  attachedRunSummary?: AttachedRunSummary | null;
   location: SocialLocationPin | null;
   linkedCourse?: LinkedCourseSnapRef | null;
   repostOfPostId: string | null;
+  repostPreview?: RepostPreview | null;
   authorDisplayName?: string;
   authorUsername?: string;
   authorPhotoURL?: string;

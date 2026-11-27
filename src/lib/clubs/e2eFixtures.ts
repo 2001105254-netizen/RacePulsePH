@@ -26,10 +26,12 @@ import type {
   ClubStatus,
 } from './types';
 import type {
+  AttachedRunSummary,
   ContentReportReason,
   ContentReportRecord,
   ContentReportTargetType,
   PublicRunnerProfile,
+  RepostPreview,
   RouteSnapPin,
   SocialCommentRecord,
   SocialLocationPin,
@@ -323,7 +325,17 @@ export function buildDevStarterSocialPosts(
       attachedBadgeId: null,
       attachedClubId: 'manila_sunrise_pacers',
       attachedRaceId: null,
-      attachedRunId: null,
+      attachedRunId: 'e2e_run_pub_1',
+      attachedRunSummary: {
+        runId: 'e2e_run_pub_1',
+        title: 'Burnham Park Morning Tempo',
+        distanceM: 10_050,
+        movingTimeMs: 2_820_000,
+        avgPaceSecPerKm: 280.6,
+        elevationGainM: 48,
+        activityKind: 'free',
+        startedAt: nowIso,
+      },
       location: { lat: 16.412, lon: 120.593, label: 'Burnham Lake Drive' },
       repostOfPostId: null,
       authorDisplayName: 'Maya Santos',
@@ -506,12 +518,45 @@ export function createDevSocialPostFixture(
     attachedClubId?: string | null;
     attachedRaceId?: string | null;
     attachedRunId?: string | null;
+    attachedRunSummary?: AttachedRunSummary | null;
     location?: SocialLocationPin | null;
     repostOfPostId?: string | null;
+    repostPreview?: RepostPreview | null;
     nowIso?: string;
   },
 ): SocialPostRecord[] {
   const nowIso = input.nowIso || new Date().toISOString();
+  const sourcePost = input.repostOfPostId
+    ? existingPosts.find((p) => p.postId === input.repostOfPostId) || null
+    : null;
+  const derivedPreview: RepostPreview | null =
+    input.repostPreview !== undefined
+      ? input.repostPreview
+      : sourcePost && !sourcePost.deletedAt && !sourcePost.hiddenByModeration
+        ? {
+            postId: sourcePost.postId,
+            uid: sourcePost.uid,
+            authorDisplayName: sourcePost.authorDisplayName || 'Runner',
+            ...(sourcePost.authorUsername ? { authorUsername: sourcePost.authorUsername } : {}),
+            ...(sourcePost.authorPhotoURL ? { authorPhotoURL: sourcePost.authorPhotoURL } : {}),
+            text: (sourcePost.text || '').slice(0, 280),
+            createdAt: sourcePost.createdAt,
+            mediaType: sourcePost.mediaType,
+            ...(sourcePost.mediaType === 'images' && sourcePost.mediaItems[0]?.storagePath
+              ? {
+                  firstMediaThumbnailPath: sourcePost.mediaItems[0].storagePath,
+                  firstMediaThumbnailUrl:
+                    sourcePost.visibility === 'public' ? sourcePost.mediaItems[0].url : '',
+                }
+              : {}),
+            ...(sourcePost.attachedRunSummary
+              ? { attachedRunSummary: sourcePost.attachedRunSummary }
+              : {}),
+          }
+        : input.repostOfPostId
+          ? { postId: input.repostOfPostId, unavailable: true }
+          : null;
+
   const post: SocialPostRecord = {
     postId: input.postId,
     uid: input.uid,
@@ -523,8 +568,10 @@ export function createDevSocialPostFixture(
     attachedClubId: input.attachedClubId ?? null,
     attachedRaceId: input.attachedRaceId ?? null,
     attachedRunId: input.attachedRunId ?? null,
+    ...(input.attachedRunSummary ? { attachedRunSummary: input.attachedRunSummary } : {}),
     location: input.location ?? null,
     repostOfPostId: input.repostOfPostId ?? null,
+    ...(derivedPreview ? { repostPreview: derivedPreview } : {}),
     authorDisplayName: input.displayName,
     ...(input.username ? { authorUsername: input.username } : {}),
     kudosCount: 0,

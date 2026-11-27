@@ -780,3 +780,185 @@ test('communityApi read routes use separate read limiter without draining 30/15m
   });
   assert.equal(postRes.statusCode, 200);
 });
+
+test('attached GPS runs verify ownership without leaking tracks and repost previews redact unavailable sources', async () => {
+  const store = createMockDb({
+    ...makeSeedDocs(),
+    'recordedRuns/run_u_a_priv': {
+      runId: 'run_u_a_priv',
+      uid: 'u_a',
+      mode: 'free',
+      privacy: 'private',
+      title: 'BGC Morning Tempo',
+      startedAt: '2026-11-25T05:15:00.000Z',
+      movingTimeMs: 2_820_000,
+      distanceM: 10_050,
+      elevationGainM: 64.4,
+      avgPaceSecPerKm: 280.6,
+      trackStoragePath: 'run-tracks/u_a/run_u_a_priv.json',
+      previewPolyline: [[121.05, 14.55], [121.06, 14.56]],
+    },
+    'recordedRuns/run_u_friend_other': {
+      runId: 'run_u_friend_other',
+      uid: 'u_friend',
+      mode: 'free',
+      privacy: 'public',
+      title: 'Ben Tempo',
+      startedAt: '2026-11-25T05:20:00.000Z',
+      movingTimeMs: 1_500_000,
+      distanceM: 5_000,
+      elevationGainM: 12,
+      avgPaceSecPerKm: 300,
+    },
+    'recordedRuns/run_u_a_legacy': {
+      runId: 'run_u_a_legacy',
+      uid: 'u_a',
+      mode: 'course',
+      privacy: 'public',
+      title: 'Legacy Race Recon',
+      startedAt: '2026-11-24T06:00:00.000Z',
+      movingTimeMs: 3_600_000,
+      distanceM: 12_000,
+      elevationGainM: 120,
+      avgPaceSecPerKm: 300,
+    },
+    'socialPosts/post_legacy_run': {
+      postId: 'post_legacy_run',
+      uid: 'u_a',
+      visibility: 'public',
+      text: 'Legacy attached run post',
+      mediaType: 'none',
+      mediaItems: [],
+      attachedBadgeId: null,
+      attachedClubId: null,
+      attachedRaceId: null,
+      attachedRunId: 'run_u_a_legacy',
+      location: null,
+      repostOfPostId: null,
+      authorDisplayName: 'Alice',
+      kudosCount: 0,
+      commentsCount: 0,
+      repostsCount: 0,
+      createdAt: '2026-11-25T08:00:00.000Z',
+      updatedAt: '2026-11-25T08:00:00.000Z',
+      deletedAt: null,
+      hiddenByModeration: false,
+    },
+  });
+  let clock = 0;
+  const service = createCommunityService(store.db, createMockStorage(), {
+    now: () => new Date(Date.parse('2026-11-25T10:00:00.000Z') + clock++ * 1000).toISOString(),
+  });
+
+  // 1) Cross-user attachedRunId (IDOR) -> 403; missing attachedRunId -> 404
+  await assert.rejects(
+    service.execute('u_a', '/social/post/create', {
+      requestId: 'req-run-idor-00001',
+      postId: 'post_run_idor',
+      visibility: 'public',
+      text: 'Not my run',
+      mediaType: 'none',
+      attachedRunId: 'run_u_friend_other',
+    }),
+    (err) => err.status === 403,
+  );
+  await assert.rejects(
+    service.execute('u_a', '/social/post/create', {
+      requestId: 'req-run-miss-00001',
+      postId: 'post_run_missing',
+      visibility: 'public',
+      text: 'Missing run',
+      mediaType: 'none',
+      attachedRunId: 'run_nonexistent',
+    }),
+    (err) => err.status === 404,
+  );
+
+  // 2) Owned private run stores scalar-only attachedRunSummary with ZERO coordinates or trackStoragePath
+  const runPostRes = await service.execute('u_a', '/social/post/create', {
+    requestId: 'req-run-own-000001',
+    postId: 'post_with_run',
+    visibility: 'public',
+    text: 'Morning 10K effort!',
+    mediaType: 'images',
+    mediaItems: [
+      {
+        storagePath: 'social-media/u_a/post_with_run/shot.webp',
+        mimeType: 'image/webp',
+        sizeBytes: 85_000,
+        url: 'https://firebasestorage.googleapis.com/v0/b/racepulseph.firebasestorage.app/o/social-media%2Fu_a%2Fpost_with_run%2Fshot.webp?alt=media',
+      },
+    ],
+    attachedRunId: 'run_u_a_priv',
+  });
+  assert.deepEqual(runPostRes.post.attachedRunSummary, {
+    runId: 'run_u_a_priv',
+    title: 'BGC Morning Tempo',
+    distanceM: 10_050,
+    movingTimeMs: 2_820_000,
+    avgPaceSecPerKm: 280.6,
+    elevationGainM: 64.4,
+    activityKind: 'free',
+    startedAt: '2026-11-25T05:15:00.000Z',
+  });
+  assert.equal(runPostRes.post.attachedRunSummary.trackStoragePath, undefined);
+  assert.equal(runPostRes.post.attachedRunSummary.previewPolyline, undefined);
+  assert.equal(runPostRes.post.attachedRunSummary.trackPoints, undefined);
+
+  // 3) Repost stores repostPreview including nested attachedRunSummary
+  const repRes = await service.execute('u_friend', '/social/post/repost', {
+    requestId: 'req-repost-with-run-1',
+    postId: 'post_repost_run',
+    sourcePostId: 'post_with_run',
+    text: 'Respect the splits!',
+    visibility: 'public',
+  });
+  assert.equal(repRes.post.repostPreview.postId, 'post_with_run');
+  assert.equal(repRes.post.repostPreview.uid, 'u_a');
+  assert.equal(repRes.post.repostPreview.authorDisplayName, 'Alice');
+  assert.equal(repRes.post.repostPreview.text, 'Morning 10K effort!');
+  assert.equal(repRes.post.repostPreview.firstMediaThumbnailPath, 'social-media/u_a/post_with_run/shot.webp');
+  assert.equal(repRes.post.repostPreview.attachedRunSummary.runId, 'run_u_a_priv');
+
+  // 4) Feed hydrates legacy attachedRunSummary + live repostPreview
+  const feedBefore = await service.execute('u_stranger_open', '/social/feed', { mode: 'discover', limit: 10 });
+  const legacyCard = feedBefore.posts.find((p) => p.postId === 'post_legacy_run');
+  assert.equal(legacyCard.attachedRunSummary.runId, 'run_u_a_legacy');
+  assert.equal(legacyCard.attachedRunSummary.distanceM, 12_000);
+  const repostCard = feedBefore.posts.find((p) => p.postId === 'post_repost_run');
+  assert.equal(repostCard.repostPreview.unavailable, undefined);
+  assert.equal(repostCard.repostPreview.text, 'Morning 10K effort!');
+
+  // 5) Deleting source post redacts repostPreview on subsequent /social/feed reads
+  await service.execute('u_a', '/social/post/delete', {
+    requestId: 'req-del-src-run-0001',
+    postId: 'post_with_run',
+  });
+  const feedAfterDelete = await service.execute('u_stranger_open', '/social/feed', { mode: 'discover', limit: 10 });
+  const deletedRepostCard = feedAfterDelete.posts.find((p) => p.postId === 'post_repost_run');
+  assert.deepEqual(deletedRepostCard.repostPreview, { postId: 'post_with_run', unavailable: true });
+
+  // 6) Moderation hiding or user blocking source author also redacts repostPreview
+  await service.execute('u_a', '/social/post/create', {
+    requestId: 'req-src-block-00001',
+    postId: 'post_src_block',
+    visibility: 'public',
+    text: 'Secret taper before block',
+    mediaType: 'none',
+  });
+  await service.execute('u_friend', '/social/post/repost', {
+    requestId: 'req-repost-block-001',
+    postId: 'post_repost_block',
+    sourcePostId: 'post_src_block',
+    text: 'Check this',
+    visibility: 'public',
+  });
+  await service.execute('u_a', '/social/block/toggle', {
+    requestId: 'req-block-stranger-1',
+    targetUid: 'u_stranger_open',
+    blocked: true,
+  });
+  const feedBlockedViewer = await service.execute('u_stranger_open', '/social/feed', { mode: 'discover', limit: 10 });
+  const blockedRepostCard = feedBlockedViewer.posts.find((p) => p.postId === 'post_repost_block');
+  assert.deepEqual(blockedRepostCard.repostPreview, { postId: 'post_src_block', unavailable: true });
+});

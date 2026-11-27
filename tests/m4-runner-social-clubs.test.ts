@@ -231,6 +231,50 @@ test('social feed helpers enforce public-only reposts, unsigned private media co
     socialHelpers.applyBlockedUserToPosts([pubPost, friendsPost, cfHidden], 'u_blocked').map((p) => p.postId),
     ['post_1', 'post_fr'],
   );
+
+  // formatSocialPostTimestamp handles relative intervals, short dates, and invalid inputs
+  const nowMs = Date.parse('2026-11-26T12:00:00.000Z');
+  assert.equal(socialHelpers.formatSocialPostTimestamp('2026-11-26T11:59:35.000Z', nowMs), 'Just now');
+  assert.equal(socialHelpers.formatSocialPostTimestamp('2026-11-26T11:46:00.000Z', nowMs), '14m');
+  assert.equal(socialHelpers.formatSocialPostTimestamp('2026-11-26T09:00:00.000Z', nowMs), '3h');
+  assert.equal(socialHelpers.formatSocialPostTimestamp('2026-11-24T12:00:00.000Z', nowMs), '2d');
+  assert.equal(socialHelpers.formatSocialPostTimestamp('2026-10-05T08:00:00.000Z', nowMs), 'Oct 5');
+  assert.equal(socialHelpers.formatSocialPostTimestamp('2025-12-31T08:00:00.000Z', nowMs), 'Dec 31, 2025');
+  assert.equal(socialHelpers.formatSocialPostTimestamp('invalid-date', nowMs), '');
+
+  // collectUnsignedMediaPaths includes unsigned available repost thumbnails and skips unavailable/already-signed ones
+  const repostUnsigned = makePost({
+    postId: 'post_rep_unsigned',
+    mediaType: 'none',
+    mediaItems: [],
+    repostOfPostId: 'orig_1',
+    repostPreview: {
+      postId: 'orig_1',
+      uid: 'u_other',
+      authorDisplayName: 'Maya',
+      text: 'Trail snap',
+      createdAt: '2026-11-26T10:00:00.000Z',
+      mediaType: 'images',
+      firstMediaThumbnailPath: 'social-media/u_other/orig_1/thumb.webp',
+      firstMediaThumbnailUrl: '',
+    },
+  });
+  const repostUnavailable = makePost({
+    postId: 'post_rep_unavail',
+    mediaType: 'none',
+    mediaItems: [],
+    repostOfPostId: 'orig_deleted',
+    repostPreview: {
+      postId: 'orig_deleted',
+      firstMediaThumbnailPath: 'social-media/u_other/orig_deleted/secret.webp',
+      firstMediaThumbnailUrl: '',
+      unavailable: true,
+    },
+  });
+  assert.deepEqual(
+    socialHelpers.collectUnsignedMediaPaths([repostUnsigned, repostUnavailable], []).sort(),
+    ['social-media/u_other/orig_1/thumb.webp'],
+  );
 });
 
 test('M4 DEV fixtures support runner club joins, club requests, social posts, kudos, comments, close friends, and blocks', () => {

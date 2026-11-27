@@ -55,6 +55,80 @@ function checkIdempotentReplay(idempSnap, reqDigest) {
   return idempSnap.data().response;
 }
 
+async function getDocsByRefs(db, refs) {
+  if (!Array.isArray(refs) || refs.length === 0) return [];
+  if (db && typeof db.getAll === 'function') {
+    return db.getAll(...refs);
+  }
+  return Promise.all(refs.map((ref) => ref.get()));
+}
+
+function buildSafeRunSummary(run) {
+  if (!run || typeof run !== 'object' || !run.runId) return null;
+  const distanceM = Number(run.distanceM);
+  const movingTimeMs = Number(run.movingTimeMs);
+  const elevationGainM = Number(run.elevationGainM);
+  const rawPace = run.avgPaceSecPerKm;
+  const avgPaceSecPerKm =
+    rawPace === null || rawPace === undefined
+      ? null
+      : Number.isFinite(Number(rawPace))
+        ? Number(rawPace)
+        : null;
+  const activityKind =
+    typeof run.activityKind === 'string' && run.activityKind.trim()
+      ? run.activityKind.trim().slice(0, 32)
+      : typeof run.mode === 'string' && run.mode.trim()
+        ? run.mode.trim().slice(0, 32)
+        : undefined;
+  const startedAt =
+    typeof run.startedAt === 'string' && run.startedAt.trim()
+      ? run.startedAt.trim().slice(0, 64)
+      : undefined;
+
+  return {
+    runId: String(run.runId),
+    title: String(run.title || 'Recorded Run').slice(0, 120),
+    distanceM: Number.isFinite(distanceM) ? distanceM : 0,
+    movingTimeMs: Number.isFinite(movingTimeMs) ? movingTimeMs : 0,
+    avgPaceSecPerKm,
+    elevationGainM: Number.isFinite(elevationGainM) ? elevationGainM : 0,
+    ...(activityKind ? { activityKind } : {}),
+    ...(startedAt ? { startedAt } : {}),
+  };
+}
+
+function buildSafeRepostPreview(sourcePost) {
+  if (!sourcePost || typeof sourcePost !== 'object' || !sourcePost.postId) return null;
+  const firstImage =
+    sourcePost.mediaType === 'images' &&
+    Array.isArray(sourcePost.mediaItems) &&
+    sourcePost.mediaItems[0]?.storagePath
+      ? sourcePost.mediaItems[0]
+      : null;
+
+  return {
+    postId: String(sourcePost.postId),
+    uid: String(sourcePost.uid || ''),
+    authorDisplayName: String(sourcePost.authorDisplayName || 'Runner').slice(0, 100),
+    ...(sourcePost.authorUsername ? { authorUsername: String(sourcePost.authorUsername) } : {}),
+    ...(sourcePost.authorPhotoURL ? { authorPhotoURL: String(sourcePost.authorPhotoURL) } : {}),
+    text: String(sourcePost.text || '').slice(0, 280),
+    createdAt: String(sourcePost.createdAt || ''),
+    mediaType: String(sourcePost.mediaType || 'none'),
+    ...(firstImage ? { firstMediaThumbnailPath: String(firstImage.storagePath) } : {}),
+    ...(firstImage
+      ? {
+          firstMediaThumbnailUrl:
+            sourcePost.visibility === 'public' ? String(firstImage.url || '') : '',
+        }
+      : {}),
+    ...(sourcePost.attachedRunSummary
+      ? { attachedRunSummary: buildSafeRunSummary(sourcePost.attachedRunSummary) }
+      : {}),
+  };
+}
+
 async function queryCollectionDocs(db, collectionPath, buildQuery = (c) => c) {
   if (!db || typeof db.collection !== 'function') return [];
   const col = db.collection(collectionPath);
@@ -341,6 +415,9 @@ function createSocialService(db, storage = null, options = {}) {
     const sourcePostRef = validated.repostOfPostId
       ? db.doc(`socialPosts/${validated.repostOfPostId}`)
       : null;
+    const attachedRunRef = validated.attachedRunId
+      ? db.doc(`recordedRuns/${validated.attachedRunId}`)
+      : null;
 
     return db.runTransaction(async (tx) => {
       const blockRefs =
@@ -359,6 +436,7 @@ function createSocialService(db, storage = null, options = {}) {
         publicSnap,
         clubSnap,
         sourceSnap,
+        attachedRunSnap,
         ...blockSnaps
       ] = await Promise.all([
         tx.get(idempRef),
@@ -367,6 +445,7 @@ function createSocialService(db, storage = null, options = {}) {
         tx.get(publicProfileRef(actorUid)),
         clubRef ? tx.get(clubRef) : Promise.resolve(null),
         sourcePostRef ? tx.get(sourcePostRef) : Promise.resolve(null),
+        attachedRunRef ? tx.get(attachedRunRef) : Promise.resolve(null),
         ...blockRefs.map((r) => tx.get(r)),
       ]);
 
@@ -377,8 +456,21 @@ function createSocialService(db, storage = null, options = {}) {
         fail('Your app account is unavailable.', 403);
       }
 
+      let attachedRunSummary = null;
+      if (attachedRunRef) {
+        if (!attachedRunSnap || !attachedRunSnap.exists || attachedRunSnap.data()?.deletedAt) {
+          fail('Attached run was not found.', 404);
+        }
+        const runData = attachedRunSnap.data();
+        if (runData.uid !== actorUid) {
+          fail('You can only attach your own recorded runs.', 403);
+        }
+        attachedRunSummary = buildSafeRunSummary(runData);
+      }
+
       const userData = userSnap.data();
       let sourcePost = null;
+      let repostPreview = null;
       if (sourcePostRef) {
         if (!sourceSnap || !sourceSnap.exists) {
           fail('Source post is unavailable for reposting.', 404);
@@ -391,6 +483,7 @@ function createSocialService(db, storage = null, options = {}) {
         if (blockSnaps.some((s) => s.exists)) {
           fail('Cannot repost content from a blocked account.', 403);
         }
+        repostPreview = buildSafeRepostPreview(sourcePost);
         tx.update(sourcePostRef, {
           repostsCount: (Number(sourcePost.repostsCount) || 0) + 1,
           updatedAt: now,
@@ -426,6 +519,8 @@ function createSocialService(db, storage = null, options = {}) {
 
       const storedPost = {
         ...validated,
+        ...(attachedRunSummary ? { attachedRunSummary } : {}),
+        ...(repostPreview ? { repostPreview } : {}),
         authorDisplayName: publicProfile.displayName,
         ...(publicProfile.username ? { authorUsername: publicProfile.username } : {}),
         ...(publicProfile.photoURL ? { authorPhotoURL: publicProfile.photoURL } : {}),
@@ -858,7 +953,89 @@ function createSocialService(db, storage = null, options = {}) {
           ? encodeCursor({ createdAt: last.createdAt, postId: last.postId })
           : null;
 
-      return { posts: page, nextCursor };
+      const repostIds = [...new Set(page.map((p) => p.repostOfPostId).filter(Boolean))];
+      const liveSourceMap = new Map();
+      if (repostIds.length > 0) {
+        const sourceSnaps = await getDocsByRefs(
+          db,
+          repostIds.map((id) => db.doc(`socialPosts/${id}`)),
+        );
+        for (const snap of sourceSnaps) {
+          if (snap?.exists) {
+            const data = snap.data();
+            if (data?.postId) liveSourceMap.set(data.postId, data);
+          }
+        }
+      }
+
+      const runIdsToHydrate = new Set();
+      for (const p of page) {
+        if (p.attachedRunId && !p.attachedRunSummary) {
+          runIdsToHydrate.add(p.attachedRunId);
+        }
+        if (p.repostOfPostId) {
+          const src = liveSourceMap.get(p.repostOfPostId);
+          if (
+            src &&
+            src.attachedRunId &&
+            !src.attachedRunSummary &&
+            canViewerReadPost(src, actorUid, graph)
+          ) {
+            runIdsToHydrate.add(src.attachedRunId);
+          }
+        }
+      }
+      const liveRunMap = new Map();
+      if (runIdsToHydrate.size > 0) {
+        const runSnaps = await getDocsByRefs(
+          db,
+          Array.from(runIdsToHydrate).map((id) => db.doc(`recordedRuns/${id}`)),
+        );
+        for (const snap of runSnaps) {
+          if (snap?.exists) {
+            const data = snap.data();
+            if (data?.runId) liveRunMap.set(data.runId, data);
+          }
+        }
+      }
+
+      const resolveHydratedRunSummary = (post) => {
+        if (post.attachedRunSummary) return post.attachedRunSummary;
+        if (!post.attachedRunId) return null;
+        const liveRun = liveRunMap.get(post.attachedRunId);
+        if (!liveRun || liveRun.deletedAt || liveRun.uid !== post.uid) return null;
+        return buildSafeRunSummary(liveRun);
+      };
+
+      const hydratedPage = page.map((p) => {
+        let next = p;
+        const resolvedRunSummary = resolveHydratedRunSummary(p);
+        if (resolvedRunSummary && !next.attachedRunSummary) {
+          next = { ...next, attachedRunSummary: resolvedRunSummary };
+        }
+        if (next.repostOfPostId) {
+          const liveSrc = liveSourceMap.get(next.repostOfPostId);
+          if (!liveSrc || !canViewerReadPost(liveSrc, actorUid, graph)) {
+            next = {
+              ...next,
+              repostPreview: { postId: next.repostOfPostId, unavailable: true },
+            };
+          } else {
+            const srcRun = resolveHydratedRunSummary(liveSrc);
+            const srcWithRun =
+              srcRun && !liveSrc.attachedRunSummary
+                ? { ...liveSrc, attachedRunSummary: srcRun }
+                : liveSrc;
+            next = {
+              ...next,
+              repostPreview: buildSafeRepostPreview(srcWithRun),
+            };
+          }
+        }
+        return next;
+      });
+
+      return { posts: hydratedPage, nextCursor };
     }
 
     if (path === '/social/snaps') {
