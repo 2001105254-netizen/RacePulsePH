@@ -68,7 +68,7 @@ function parseUtcCalendarDateMs(raw: string, allowIsoTimeSuffix = false): number
 
 export function resolveAllowedRunnerTabs(can: (action: string) => boolean): RunnerTab[] {
   const checks: Record<RunnerTab, () => boolean> = {
-    home: () => can('personal.social'),
+    home: () => can('personal.register') || can('personal.results'),
     explore: () => can('personal.register') || can('personal.results') || can('personal.clubs'),
     record: () => can('personal.record'),
     inbox: () => can('personal.inbox'),

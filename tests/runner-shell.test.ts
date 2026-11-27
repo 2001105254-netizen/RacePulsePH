@@ -102,7 +102,10 @@ test('resolveAllowedRunnerTabs gates each tab cleanly and falls back to you when
   const withoutSocialInbox = runnerShell.resolveAllowedRunnerTabs(
     makeCan(ALL_PERSONAL_ACTIONS.filter((a) => a !== 'personal.social' && a !== 'personal.inbox')),
   );
-  assert.deepEqual(withoutSocialInbox, ['explore', 'record', 'you']);
+  assert.deepEqual(withoutSocialInbox, ['home', 'explore', 'record', 'you']);
+
+  const socialOnlyFallback = runnerShell.resolveAllowedRunnerTabs(makeCan(['personal.social']));
+  assert.deepEqual(socialOnlyFallback, ['you']);
 
   const clubsOnly = runnerShell.resolveAllowedRunnerTabs(makeCan(['personal.clubs']));
   assert.deepEqual(clubsOnly, ['explore']);
@@ -125,11 +128,11 @@ test('resolveDefaultRunnerTab respects payment return, preference order, and per
   assert.equal(runnerShell.resolveDefaultRunnerTab(fullCan, false), 'home');
   assert.equal(runnerShell.resolveDefaultRunnerTab(fullCan, true), 'explore');
 
-  // Review Focus: personal.social = false and personal.inbox = false lands on explore while keeping you
+  // Review Focus: personal.social = false and personal.inbox = false still lands on home while keeping you
   const noSocialNoInbox = makeCan(
     ALL_PERSONAL_ACTIONS.filter((a) => a !== 'personal.social' && a !== 'personal.inbox'),
   );
-  assert.equal(runnerShell.resolveDefaultRunnerTab(noSocialNoInbox, false), 'explore');
+  assert.equal(runnerShell.resolveDefaultRunnerTab(noSocialNoInbox, false), 'home');
   assert.equal(runnerShell.resolveAllowedRunnerTabs(noSocialNoInbox).includes('you'), true);
 
   // When register/results/clubs are also false, lands cleanly on you and keeps you
@@ -138,8 +141,7 @@ test('resolveDefaultRunnerTab respects payment return, preference order, and per
   assert.equal(runnerShell.resolveAllowedRunnerTabs(noSocialInboxExplore).includes('you'), true);
 
   // Payment param ignored if explore is disallowed
-  const socialOnly = makeCan(['personal.social']);
-  assert.equal(runnerShell.resolveDefaultRunnerTab(socialOnly, true), 'home');
+  assert.equal(runnerShell.resolveDefaultRunnerTab(makeCan(['personal.record']), true), 'record');
 
   // Record and inbox fallback order
   assert.equal(runnerShell.resolveDefaultRunnerTab(makeCan(['personal.record', 'personal.inbox']), false), 'record');
