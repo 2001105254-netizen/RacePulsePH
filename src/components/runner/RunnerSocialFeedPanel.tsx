@@ -895,9 +895,9 @@ export default function RunnerSocialFeedPanel({
                   onClick={() => void handleToggleComments(post.postId)}
                   className="hover:underline cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400 rounded px-1"
                 >
-                  {post.commentsCount || 0} Comments
+                  {post.commentsCount || 0} {(post.commentsCount || 0) === 1 ? 'Comment' : 'Comments'}
                 </button>
-                <span>{post.repostsCount || 0} Reposts</span>
+                <span>{post.repostsCount || 0} {(post.repostsCount || 0) === 1 ? 'Repost' : 'Reposts'}</span>
               </div>
             </div>
 

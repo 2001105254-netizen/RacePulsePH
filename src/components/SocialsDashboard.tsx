@@ -355,27 +355,33 @@ export default function SocialsDashboard({
               <div className="pt-2 border-t border-[var(--border-subtle)] grid grid-cols-3 gap-1.5">
                 <button
                   type="button"
+                  aria-label="Photo or video"
                   onClick={() => openComposer('media')}
-                  className="min-h-11 px-2 rounded-xl text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--surface-hover)] inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
+                  className="min-h-11 px-1.5 sm:px-2 rounded-xl text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--surface-hover)] inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
                 >
                   <ImagePlus className="w-4 h-4 text-red-700 dark:text-red-400 shrink-0" aria-hidden="true" />
-                  <span className="truncate">Photo / Video</span>
+                  <span className="sm:hidden">Media</span>
+                  <span className="hidden sm:inline truncate">Photo / Video</span>
                 </button>
                 <button
                   type="button"
+                  aria-label="Attach recorded run"
                   onClick={() => openComposer('run')}
-                  className="min-h-11 px-2 rounded-xl text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--surface-hover)] inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
+                  className="min-h-11 px-1.5 sm:px-2 rounded-xl text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--surface-hover)] inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
                 >
                   <Activity className="w-4 h-4 text-red-700 dark:text-red-400 shrink-0" aria-hidden="true" />
-                  <span className="truncate">Attach Run</span>
+                  <span className="sm:hidden">Run</span>
+                  <span className="hidden sm:inline truncate">Attach Run</span>
                 </button>
                 <button
                   type="button"
+                  aria-label="Location pin"
                   onClick={() => openComposer('location')}
-                  className="min-h-11 px-2 rounded-xl text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--surface-hover)] inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
+                  className="min-h-11 px-1.5 sm:px-2 rounded-xl text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--surface-hover)] inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
                 >
                   <MapPin className="w-4 h-4 text-red-700 dark:text-red-400 shrink-0" aria-hidden="true" />
-                  <span className="truncate">Location Pin</span>
+                  <span className="sm:hidden">Location</span>
+                  <span className="hidden sm:inline truncate">Location Pin</span>
                 </button>
               </div>
             </section>
