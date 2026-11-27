@@ -1,8 +1,11 @@
 import React from 'react';
-import { SlidersHorizontal, User } from 'lucide-react';
 import { UserProfile } from '../types';
 import BottomNav, { getWorkspaceNavBadge, WorkspaceNavItem } from './BottomNav';
-import DesktopSidebar, { WorkspaceSwitchProps } from './DesktopSidebar';
+import DesktopSidebar, {
+  WORKSPACE_SWITCH_META,
+  resolveWorkspaceSwitchModes,
+  type WorkspaceSwitchProps,
+} from './DesktopSidebar';
 
 interface WorkspaceShellProps {
   spaceTitle: string;
@@ -10,6 +13,7 @@ interface WorkspaceShellProps {
   items: WorkspaceNavItem[];
   profile: UserProfile;
   workspaceSwitch?: WorkspaceSwitchProps;
+  hideWorkspaceSwitch?: boolean;
   pendingApprovalNotice?: boolean;
   maxWidthClass?: string;
   desktopLocked?: boolean;
@@ -30,6 +34,7 @@ export default function WorkspaceShell({
   items,
   profile,
   workspaceSwitch,
+  hideWorkspaceSwitch = false,
   pendingApprovalNotice = false,
   maxWidthClass = 'max-w-7xl',
   desktopLocked = false,
@@ -43,6 +48,8 @@ export default function WorkspaceShell({
 }: WorkspaceShellProps) {
   const showMediumRail = mobileBreakpoint === 'md600';
   const avatarInitial = (profile.nickname || profile.displayName || 'R').trim().charAt(0).toUpperCase() || 'R';
+  const switchModes = workspaceSwitch ? resolveWorkspaceSwitchModes(workspaceSwitch.available) : [];
+  const showWorkspaceSwitch = Boolean(workspaceSwitch) && !hideWorkspaceSwitch && switchModes.length > 1;
 
   const outerLockClass = splitLocked
     ? 'flex-1 min-h-0 overflow-hidden'
@@ -102,40 +109,35 @@ export default function WorkspaceShell({
           data-workspace-nav="rail"
           className="hidden min-[600px]:flex lg:hidden flex-col w-16 shrink-0 border-r border-[var(--border-default)] bg-[var(--surface-card)] py-2 pl-[var(--rp-safe-left)] items-center justify-between gap-2 z-30 min-h-0"
         >
-          {workspaceSwitch && (
+          {showWorkspaceSwitch && workspaceSwitch && (
             <div
               role="group"
               aria-label="Workspace mode"
               className="flex flex-col gap-1 px-1 w-full shrink-0 border-b border-[var(--border-subtle)] pb-2"
             >
-              <button
-                type="button"
-                onClick={() => workspaceSwitch.onSelect('operations')}
-                aria-pressed={workspaceSwitch.current === 'operations'}
-                aria-label="Operations workspace"
-                className={`min-h-[44px] w-full rounded-lg flex flex-col items-center justify-center gap-0.5 text-xs font-semibold transition-colors ${
-                  workspaceSwitch.current === 'operations'
-                    ? 'bg-red-700 text-white'
-                    : 'text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]'
-                }`}
-              >
-                <SlidersHorizontal className="w-3.5 h-3.5" aria-hidden="true" />
-                <span>Ops</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => workspaceSwitch.onSelect('personal')}
-                aria-pressed={workspaceSwitch.current === 'personal'}
-                aria-label="My participation workspace"
-                className={`min-h-[44px] w-full rounded-lg flex flex-col items-center justify-center gap-0.5 text-xs font-semibold transition-colors ${
-                  workspaceSwitch.current === 'personal'
-                    ? 'bg-red-700 text-white'
-                    : 'text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]'
-                }`}
-              >
-                <User className="w-3.5 h-3.5" aria-hidden="true" />
-                <span>Run</span>
-              </button>
+              {switchModes.map((mode) => {
+                const meta = WORKSPACE_SWITCH_META[mode];
+                const Icon = meta.icon;
+                const active = workspaceSwitch.current === mode;
+                return (
+                  <button
+                    key={mode}
+                    type="button"
+                    onClick={() => workspaceSwitch.onSelect(mode)}
+                    aria-pressed={active}
+                    aria-label={meta.ariaLabel}
+                    title={meta.label}
+                    className={`min-h-[44px] w-full rounded-lg flex flex-col items-center justify-center gap-0.5 text-xs font-semibold transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400 ${
+                      active
+                        ? 'bg-red-700 text-white'
+                        : 'text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    <Icon className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                    <span className="truncate max-w-full px-0.5">{meta.railLabel}</span>
+                  </button>
+                );
+              })}
             </div>
           )}
 
@@ -230,7 +232,7 @@ export default function WorkspaceShell({
           showMediumRail ? 'min-[600px]:pl-0' : 'lg:pl-0'
         } focus:outline-none ${mainLockClass}`}
       >
-        {workspaceSwitch && (
+        {showWorkspaceSwitch && workspaceSwitch && (
           <div
             className={`${showMediumRail ? 'min-[600px]:hidden' : 'lg:hidden'} ${
               compactGutters ? 'px-3 pt-2' : 'px-4 pt-4'
@@ -241,38 +243,42 @@ export default function WorkspaceShell({
               aria-label="Workspace mode"
               className={`${
                 compactGutters
-                  ? 'w-full p-0.5 rounded-xl bg-[var(--surface-card)] border border-[var(--border-default)] grid grid-cols-2 gap-1'
-                  : 'max-w-md mx-auto p-1 rounded-2xl bg-[var(--surface-card)] border border-[var(--border-default)] grid grid-cols-2 gap-1 shadow-sm'
-              }`}
+                  ? 'w-full p-0.5 rounded-xl bg-[var(--surface-card)] border border-[var(--border-default)]'
+                  : 'max-w-md mx-auto p-1 rounded-2xl bg-[var(--surface-card)] border border-[var(--border-default)] shadow-sm'
+              } grid ${switchModes.length >= 3 ? 'grid-cols-3' : 'grid-cols-2'} gap-1`}
             >
-              <button
-                type="button"
-                onClick={() => workspaceSwitch.onSelect('operations')}
-                aria-pressed={workspaceSwitch.current === 'operations'}
-                className={`relative ${
-                  compactGutters ? 'min-h-11 px-2 py-1 rounded-lg text-xs' : 'min-h-11 px-3 py-2 rounded-xl text-sm'
-                } font-semibold transition-colors duration-150 motion-safe:active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400 ${
-                  workspaceSwitch.current === 'operations'
-                    ? 'bg-red-700 text-white'
-                    : 'text-zinc-700 dark:text-zinc-300 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]'
-                }`}
-              >
-                Operations
-              </button>
-              <button
-                type="button"
-                onClick={() => workspaceSwitch.onSelect('personal')}
-                aria-pressed={workspaceSwitch.current === 'personal'}
-                className={`relative ${
-                  compactGutters ? 'min-h-11 px-2 py-1 rounded-lg text-xs' : 'min-h-11 px-3 py-2 rounded-xl text-sm'
-                } font-semibold transition-colors duration-150 motion-safe:active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400 ${
-                  workspaceSwitch.current === 'personal'
-                    ? 'bg-red-700 text-white'
-                    : 'text-zinc-700 dark:text-zinc-300 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]'
-                }`}
-              >
-                My participation
-              </button>
+              {switchModes.map((mode) => {
+                const meta = WORKSPACE_SWITCH_META[mode];
+                const active = workspaceSwitch.current === mode;
+                const buttonPaddingText = compactGutters
+                  ? 'min-h-11 px-1.5 py-1 rounded-lg text-xs'
+                  : switchModes.length >= 3
+                    ? 'min-h-11 px-1.5 sm:px-3 py-2 rounded-xl text-xs sm:text-sm'
+                    : 'min-h-11 px-3 py-2 rounded-xl text-sm';
+                return (
+                  <button
+                    key={mode}
+                    type="button"
+                    onClick={() => workspaceSwitch.onSelect(mode)}
+                    aria-pressed={active}
+                    aria-label={meta.ariaLabel}
+                    className={`relative min-w-0 truncate ${buttonPaddingText} font-semibold transition-colors duration-150 motion-safe:active:scale-[0.98] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400 ${
+                      active
+                        ? 'bg-red-700 text-white'
+                        : 'text-zinc-700 dark:text-zinc-300 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    {meta.mobileShortLabel !== meta.label ? (
+                      <>
+                        <span className="min-[400px]:hidden">{meta.mobileShortLabel}</span>
+                        <span className="hidden min-[400px]:inline">{meta.label}</span>
+                      </>
+                    ) : (
+                      meta.label
+                    )}
+                  </button>
+                );
+              })}
             </div>
           </div>
         )}

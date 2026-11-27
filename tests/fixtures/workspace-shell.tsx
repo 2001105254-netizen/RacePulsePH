@@ -3,9 +3,10 @@ import { createRoot } from 'react-dom/client';
 import '../../src/index.css';
 import WorkspaceShell from '../../src/components/WorkspaceShell';
 import type { WorkspaceNavItem } from '../../src/components/BottomNav';
+import type { WorkspaceMode } from '../../src/lib/workspaceModes';
 import type { UserProfile } from '../../src/types';
 import {
-  ArrowLeft, Award, ClipboardList, Flag, Moon, Printer, Radio, ShieldCheck, Sun, Trophy, Users, Users2,
+  ArrowLeft, Award, ClipboardList, Compass, Flag, Moon, Printer, Radio, ShieldCheck, Sun, Trophy, Users, Users2,
 } from 'lucide-react';
 
 const syntheticProfile: UserProfile = {
@@ -20,9 +21,10 @@ const syntheticProfile: UserProfile = {
 
 function WorkspaceFixture() {
   const [dark, setDark] = useState(() => !new URLSearchParams(location.search).get('theme')?.includes('light'));
-  const [space, setSpace] = useState<'operations' | 'personal'>('operations');
+  const [space, setSpace] = useState<WorkspaceMode>('operations');
   const [adminTab, setAdminTab] = useState('engraving');
   const [runnerTab, setRunnerTab] = useState('events');
+  const [socialTab, setSocialTab] = useState<'discover' | 'following'>('discover');
   const [profileOpenCount, setProfileOpenCount] = useState(0);
 
   const toggleTheme = () => {
@@ -57,7 +59,12 @@ function WorkspaceFixture() {
     { key: 'engraving', icon: <Award className="w-4 h-4" />, label: 'Engraving', active: runnerTab === 'engraving', onClick: () => setRunnerTab('engraving') },
   ];
 
-  const activeItems = space === 'operations' ? opsItems : runnerItems;
+  const socialItems: WorkspaceNavItem[] = [
+    { key: 'discover', icon: <Compass className="w-4 h-4" />, label: 'Discover', active: socialTab === 'discover', onClick: () => setSocialTab('discover') },
+    { key: 'following', icon: <Users className="w-4 h-4" />, label: 'Following', active: socialTab === 'following', onClick: () => setSocialTab('following') },
+  ];
+
+  const activeItems = space === 'operations' ? opsItems : space === 'socials' ? socialItems : runnerItems;
   const activeTabLabel = activeItems.find((item) => item.active)?.label || '';
 
   return (
@@ -95,13 +102,13 @@ function WorkspaceFixture() {
       </nav>
 
       <WorkspaceShell
-        spaceTitle={space === 'operations' ? 'Super Admin Console' : 'Runner Portal'}
-        navLabel={space === 'operations' ? 'Operations navigation' : 'Runner navigation'}
+        spaceTitle={space === 'operations' ? 'Super Admin Console' : space === 'socials' ? 'Socials' : 'Runner Portal'}
+        navLabel={space === 'operations' ? 'Operations navigation' : space === 'socials' ? 'Socials navigation' : 'Runner navigation'}
         items={activeItems}
         profile={syntheticProfile}
-        workspaceSwitch={{ current: space, onSelect: setSpace }}
+        workspaceSwitch={{ current: space, available: ['operations', 'personal', 'socials'], onSelect: setSpace }}
         maxWidthClass={space === 'operations' ? 'max-w-[1800px]' : 'max-w-7xl'}
-        onOpenProfile={space === 'personal' ? () => setProfileOpenCount((c) => c + 1) : undefined}
+        onOpenProfile={space !== 'operations' ? () => setProfileOpenCount((c) => c + 1) : undefined}
       >
         <div className="glass-panel hero-glow px-4 sm:px-6 py-5 space-y-2">
           <h1 className="heading-float text-2xl font-semibold tracking-tight font-display text-[var(--text-primary)] uppercase">

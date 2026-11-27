@@ -1,15 +1,62 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { AnimatePresence, m } from 'motion/react';
-import { LogOut, PanelLeftClose, PanelLeftOpen, SlidersHorizontal, User } from 'lucide-react';
+import { LogOut, Newspaper, PanelLeftClose, PanelLeftOpen, SlidersHorizontal, User } from 'lucide-react';
 import { signOutUser } from '../firebase';
+import { WORKSPACE_MODE_ORDER, type WorkspaceMode } from '../lib/workspaceModes';
 import { UserProfile } from '../types';
 import { getWorkspaceNavBadge, type WorkspaceNavItem } from './BottomNav';
 import { EMIL_EASE } from './ui/MotionPrimitives';
 
 export interface WorkspaceSwitchProps {
-  current: 'operations' | 'personal';
-  onSelect: (next: 'operations' | 'personal') => void;
+  current: WorkspaceMode;
+  available?: readonly WorkspaceMode[];
+  onSelect(next: WorkspaceMode): void;
+}
+
+export const WORKSPACE_SWITCH_META: Record<
+  WorkspaceMode,
+  {
+    label: string;
+    mobileShortLabel: string;
+    collapsedLabel: string;
+    railLabel: string;
+    ariaLabel: string;
+    icon: typeof SlidersHorizontal;
+  }
+> = {
+  operations: {
+    label: 'Operations',
+    mobileShortLabel: 'Operations',
+    collapsedLabel: 'Ops',
+    railLabel: 'Ops',
+    ariaLabel: 'Operations workspace',
+    icon: SlidersHorizontal,
+  },
+  personal: {
+    label: 'My participation',
+    mobileShortLabel: 'Participation',
+    collapsedLabel: 'Runner',
+    railLabel: 'Run',
+    ariaLabel: 'My participation workspace',
+    icon: User,
+  },
+  socials: {
+    label: 'Socials',
+    mobileShortLabel: 'Socials',
+    collapsedLabel: 'Socials',
+    railLabel: 'Socials',
+    ariaLabel: 'Socials workspace',
+    icon: Newspaper,
+  },
+};
+
+export function resolveWorkspaceSwitchModes(available?: readonly WorkspaceMode[]): WorkspaceMode[] {
+  if (!available || available.length === 0) {
+    return ['operations', 'personal'];
+  }
+  const set = new Set(available);
+  return WORKSPACE_MODE_ORDER.filter((mode) => set.has(mode));
 }
 
 interface DesktopSidebarProps {
@@ -63,6 +110,7 @@ export default function DesktopSidebar({
   const identityWrapRef = useRef<HTMLDivElement>(null);
 
   const showIdentityTooltip = identityPinned || identityHovered;
+  const switchModes = workspaceSwitch ? resolveWorkspaceSwitchModes(workspaceSwitch.available) : [];
 
   useLayoutEffect(() => {
     if (!showIdentityTooltip) {
@@ -178,46 +226,37 @@ export default function DesktopSidebar({
           </button>
         </div>
 
-        {workspaceSwitch && (
+        {workspaceSwitch && switchModes.length > 1 && (
             <div
               role="group"
               aria-label="Workspace mode"
               className="p-1 rounded-xl bg-[var(--surface-inset)] border border-[var(--border-default)] flex flex-col gap-1"
             >
-              <button
-                type="button"
-                onClick={() => workspaceSwitch.onSelect('operations')}
-                aria-pressed={workspaceSwitch.current === 'operations'}
-                aria-label="Operations workspace"
-                title={collapsed ? 'Operations' : undefined}
-                className={`relative min-h-11 rounded-lg flex items-center cursor-pointer transition-colors duration-150 motion-safe:active:scale-[0.98] ${focusRing} ${
-                  collapsed ? 'w-full py-2 px-1 flex-col justify-center gap-1 text-xs font-semibold' : 'w-full px-3 py-2 gap-2 text-left text-sm font-semibold'
-                } ${
-                  workspaceSwitch.current === 'operations'
-                    ? 'bg-red-700 text-white'
-                    : 'text-zinc-700 dark:text-zinc-300 hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)]'
-                }`}
-              >
-                <SlidersHorizontal className="w-4 h-4 shrink-0" aria-hidden="true" />
-                <span className="truncate max-w-full">{collapsed ? 'Ops' : 'Operations'}</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => workspaceSwitch.onSelect('personal')}
-                aria-pressed={workspaceSwitch.current === 'personal'}
-                aria-label="My participation workspace"
-                title={collapsed ? 'My participation' : undefined}
-                className={`relative min-h-11 rounded-lg flex items-center cursor-pointer transition-colors duration-150 motion-safe:active:scale-[0.98] ${focusRing} ${
-                  collapsed ? 'w-full py-2 px-1 flex-col justify-center gap-1 text-xs font-semibold' : 'w-full px-3 py-2 gap-2 text-left text-sm font-semibold'
-                } ${
-                  workspaceSwitch.current === 'personal'
-                    ? 'bg-red-700 text-white'
-                    : 'text-zinc-700 dark:text-zinc-300 hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)]'
-                }`}
-              >
-                <User className="w-4 h-4 shrink-0" aria-hidden="true" />
-                <span className="truncate max-w-full">{collapsed ? 'Runner' : 'My participation'}</span>
-              </button>
+              {switchModes.map((mode) => {
+                const meta = WORKSPACE_SWITCH_META[mode];
+                const Icon = meta.icon;
+                const active = workspaceSwitch.current === mode;
+                return (
+                  <button
+                    key={mode}
+                    type="button"
+                    onClick={() => workspaceSwitch.onSelect(mode)}
+                    aria-pressed={active}
+                    aria-label={meta.ariaLabel}
+                    title={collapsed ? meta.label : undefined}
+                    className={`relative min-h-11 rounded-lg flex items-center cursor-pointer transition-colors duration-150 motion-safe:active:scale-[0.98] ${focusRing} ${
+                      collapsed ? 'w-full py-2 px-1 flex-col justify-center gap-1 text-xs font-semibold' : 'w-full px-3 py-2 gap-2 text-left text-sm font-semibold'
+                    } ${
+                      active
+                        ? 'bg-red-700 text-white'
+                        : 'text-zinc-700 dark:text-zinc-300 hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)]'
+                    }`}
+                  >
+                    <Icon className="w-4 h-4 shrink-0" aria-hidden="true" />
+                    <span className="truncate max-w-full">{collapsed ? meta.collapsedLabel : meta.label}</span>
+                  </button>
+                );
+              })}
             </div>
         )}
       </div>
