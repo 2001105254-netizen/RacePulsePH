@@ -159,7 +159,7 @@ service firebase.storage {
       allow delete: if request.auth != null && (isPlatformOwner() || profile().role == 'superadmin');
     }
     function canPersonalWithRole(action, role) {
-      let fallback = role in ['runner', 'organizer', 'superadmin'];
+      let fallback = role in ['runner', 'organizer', 'admin', 'superadmin'];
       return access().status == 'active'
         && (role == 'superadmin' || hasStoredPermission(action, fallback));
     }

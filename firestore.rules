@@ -16,7 +16,7 @@ service cloud.firestore {
       return accessForCaller(callerDoc().data);
     }
     function presetForRole(role, action) {
-      return role == 'superadmin' || (role == 'admin' && !action.matches('personal[.].*') && action != 'highlights.playlist' && action != 'bibs.studio')
+      return role == 'superadmin' || (role == 'admin' && action != 'highlights.playlist' && action != 'bibs.studio')
         || (role == 'organizer' && !action.matches('engraving[.].*') && !action.matches('highlights[.].*') && !action.matches('badges[.].*') && !action.matches('clubs[.].*') && !action.matches('moderation[.].*') && action != 'users.view' && action != 'timing.correct' && action != 'bibs.studio')
         || (role == 'runner' && action.matches('personal[.].*'));
     }
@@ -24,7 +24,7 @@ service cloud.firestore {
       return presetForRole(callerDoc().data.role, action);
     }
     function directAction(p, o, role, action) {
-      return (action in p ? p[action] : (action in o ? o[action] : presetForRole(role, action))) == true;
+      return (action in o ? o[action] : (action in p ? p[action] : presetForRole(role, action))) == true;
     }
     function permBase(action, role, approved, p, o) {
       return (role != 'organizer' || approved || action == 'personal.register')
@@ -37,7 +37,10 @@ service cloud.firestore {
         && (action != 'routes.publish' || (directAction(p, o, role, 'routes.view') && directAction(p, o, role, 'routes.edit')))
         && (action != 'routes.assign' || (directAction(p, o, role, 'routes.view') && directAction(p, o, role, 'race.view')))
         && (action in ['badges.manage','badges.grant'] ? directAction(p, o, role, 'badges.view') : true)
-        && (action != 'clubs.manage' || directAction(p, o, role, 'clubs.view'));
+        && (action != 'clubs.manage' || directAction(p, o, role, 'clubs.view'))
+        && (action != 'personal.checkout' || directAction(p, o, role, 'personal.register'))
+        && (action != 'personal.certificates' || directAction(p, o, role, 'personal.results'))
+        && (action != 'personal.invites' || directAction(p, o, role, 'personal.friends'));
     }
     function callerHasAction(acc, role, action) {
       return directAction(acc.get('permissions', {}), acc.get('overrides', {}), role, action);
@@ -50,10 +53,11 @@ service cloud.firestore {
       let p = acc.get('permissions', {});
       let o = acc.get('overrides', {});
       return acc.status == 'active'
+        && caller.get('accessRemoved', false) != true
         && (role != 'organizer' || caller.get('approved', false) == true || action.matches('personal[.].*'))
         && (role == 'superadmin'
           || (directAction(p, o, role, action)
-            && (!(action in ['highlights.manage','highlights.settings','highlights.playlist','routes.create','routes.edit','routes.media','routes.publish','routes.assign','routes.archive','badges.manage','badges.grant','clubs.manage'])
+            && (!(action in ['highlights.manage','highlights.settings','highlights.playlist','routes.create','routes.edit','routes.media','routes.publish','routes.assign','routes.archive','badges.manage','badges.grant','clubs.manage','personal.checkout','personal.certificates','personal.invites'])
               || actionDepsOk(p, o, role, action))));
     }
     function permission(action) {
@@ -107,7 +111,7 @@ service cloud.firestore {
 
 
 
-    function isSuperAdmin() { return request.auth != null && exists(/databases/$(database)/documents/users/$(request.auth.uid)) && callerDoc().data.role == 'superadmin' && access().status == 'active'; }
+    function isSuperAdmin() { return request.auth != null && exists(/databases/$(database)/documents/users/$(request.auth.uid)) && callerDoc().data.role == 'superadmin' && callerDoc().data.get('accessRemoved', false) != true && access().status == 'active'; }
 
     // Admins retain operational access; irreversible and account-management
     // actions are reserved for the Super Admin account alone.
@@ -181,7 +185,8 @@ service cloud.firestore {
     function isValidUserCreate(data) {
       return data.keys().hasAll(['uid', 'email', 'displayName', 'role', 'approved', 'createdAt'])
         && data.keys().hasOnly([
-          'uid', 'email', 'displayName', 'role', 'approved', 'createdAt',
+          'uid', 'email', 'displayName', 'firstName', 'middleInitial', 'lastName',
+          'role', 'approved', 'createdAt',
           'username', 'over13Confirmed', 'termsAcceptedAt', 'marketingOptIn', 'marketingUpdatedAt',
           'nickname', 'photoURL', 'coverURL', 'coverPreset', 'bio', 'location', 'runClub',
           'favoriteDistance', 'socialLink', 'emergencyContactName', 'emergencyContactPhone',
@@ -246,7 +251,10 @@ service cloud.firestore {
     }
 
     function hasSafeProfileDetails(data) {
-      return (data.get('nickname', null) == null || (data.nickname is string && data.nickname.size() <= 30))
+      return (data.get('firstName', null) == null || (data.firstName is string && data.firstName.size() <= 50))
+        && (data.get('middleInitial', null) == null || (data.middleInitial is string && data.middleInitial.size() <= 4))
+        && (data.get('lastName', null) == null || (data.lastName is string && data.lastName.size() <= 50))
+        && (data.get('nickname', null) == null || (data.nickname is string && data.nickname.size() <= 30))
         && (data.get('photoURL', null) == null || isSafeProfileImageUrl(data.photoURL, 100000))
         && (data.get('coverURL', null) == null || isSafeProfileImageUrl(data.coverURL, 150000))
         && (data.get('coverPreset', null) == null || (data.coverPreset is string && data.coverPreset.size() <= 40))
@@ -278,7 +286,7 @@ service cloud.firestore {
       allow update: if request.auth != null && request.auth.uid == uid
         && !isRemovedAccount(uid)
         && (!exists(/databases/$(database)/documents/userAccess/$(uid)) || get(/databases/$(database)/documents/userAccess/$(uid)).data.get('status', 'active') == 'active')
-        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['displayName','nickname','photoURL','coverURL','coverPreset','bio','location','runClub','favoriteDistance','socialLink','emergencyContactName','emergencyContactPhone','shirtSize','medicalNotes','username','marketingOptIn','marketingUpdatedAt','weightKg','heightCm','onboardingSteps','primaryClubId','allowMessageRequests'])
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['displayName','firstName','middleInitial','lastName','nickname','photoURL','coverURL','coverPreset','bio','location','runClub','favoriteDistance','socialLink','emergencyContactName','emergencyContactPhone','shirtSize','medicalNotes','username','marketingOptIn','marketingUpdatedAt','weightKg','heightCm','onboardingSteps','primaryClubId','allowMessageRequests'])
         && request.resource.data.displayName is string && request.resource.data.displayName.size() >= 1 && request.resource.data.displayName.size() <= 100
         && hasSafeProfileDetails(request.resource.data)
         && (!changed(['username']) || (resource.data.get('username', '') in [null, ''] && hasValidUsernameBinding(uid, request.resource.data)));
@@ -458,7 +466,7 @@ service cloud.firestore {
       let o = acc.get('overrides', {});
       let fields = request.resource.data.diff(resource.data).affectedKeys();
       let scoped = true;
-      return acc.status == 'active' && raceScopeForCaller(raceId, caller, acc) && request.resource.data.createdBy == resource.data.createdBy && request.resource.data.createdAt == resource.data.createdAt
+      return acc.status == 'active' && caller.get('accessRemoved', false) != true && raceScopeForCaller(raceId, caller, acc) && request.resource.data.createdBy == resource.data.createdBy && request.resource.data.createdAt == resource.data.createdAt
         && (!fields.hasAny(['livestreamUrl']) || request.resource.data.get('livestreamUrl', '') == '' || isSafeHttpUrl(request.resource.data.livestreamUrl))
         && (!fields.hasAny(['routeMapUrl']) || request.resource.data.get('routeMapUrl', '') == '' || isSafeHttpUrl(request.resource.data.routeMapUrl))
         && (!fields.hasAny(['routeGpxUrl']) || request.resource.data.get('routeGpxUrl', '') == '' || isSafeStorageOrHttpsUrl(request.resource.data.routeGpxUrl))
@@ -709,6 +717,9 @@ service cloud.firestore {
             && data.fullName.size() <= 500
           )
         )
+        && (!data.keys().hasAny(['firstName']) || (data.firstName is string && data.firstName.size() <= 50))
+        && (!data.keys().hasAny(['middleInitial']) || (data.middleInitial is string && data.middleInitial.size() <= 4))
+        && (!data.keys().hasAny(['lastName']) || (data.lastName is string && data.lastName.size() <= 50))
         && data.bibNumber is string && data.bibNumber.size() >= 1 && data.bibNumber.size() <= 20
         && data.distance is string
         && data.gender is string && (data.gender == 'male' || data.gender == 'female')
@@ -745,19 +756,19 @@ service cloud.firestore {
       let o = acc.get('overrides', {});
       let fields = request.resource.data.diff(resource.data).affectedKeys();
       let scoped = raceScopeForCaller(resource.data.raceId, caller, acc);
-      return acc.status == 'active' && isValidRunnerProfile(request.resource.data) && hasValidRegistrationId(regId, request.resource.data)
+      return acc.status == 'active' && caller.get('accessRemoved', false) != true && isValidRunnerProfile(request.resource.data) && hasValidRegistrationId(regId, request.resource.data)
         && request.resource.data.uid == resource.data.uid && request.resource.data.raceId == resource.data.raceId && request.resource.data.createdAt == resource.data.createdAt
         && (organizerConfirmsManualPaymentWithPerm((permBase('payment.confirm', role, approved, p, o) && scoped)) || (paymentMetadataUnchanged()
-          && fields.hasOnly(['fullName','gender','age','ageNotProvided','shirtSize','emergencyContactName','emergencyContactPhone','entryCategory','teamName','teamMembers','distance','bibNumber','chipId','startsAfterBib','kitClaimedAt'])
+          && fields.hasOnly(['fullName','firstName','middleInitial','lastName','gender','age','ageNotProvided','shirtSize','emergencyContactName','emergencyContactPhone','entryCategory','teamName','teamMembers','distance','bibNumber','chipId','startsAfterBib','kitClaimedAt'])
           && (!fields.hasAny(['chipId']) || (permBase('roster.chips', role, approved, p, o) && scoped))
           && (!fields.hasAny(['bibNumber']) || (permBase('roster.bibs', role, approved, p, o) && scoped))
           && (!fields.hasAny(['startsAfterBib']) || (permBase('roster.edit', role, approved, p, o) && scoped))
           && (!fields.hasAny(['kitClaimedAt']) || (permBase('roster.kits', role, approved, p, o) && scoped))
-          && (!fields.hasAny(['fullName','gender','age','ageNotProvided','shirtSize','emergencyContactName','emergencyContactPhone','entryCategory','teamName','teamMembers','distance'])
+          && (!fields.hasAny(['fullName','firstName','middleInitial','lastName','gender','age','ageNotProvided','shirtSize','emergencyContactName','emergencyContactPhone','entryCategory','teamName','teamMembers','distance'])
             || (permBase('roster.edit', role, approved, p, o) && scoped)
             || (permBase('personal.register', role, approved, p, o) && resource.data.uid == request.auth.uid
               && (!fields.hasAny(['distance','entryCategory']) || resource.data.get('paymentStatus', '') == '')
-              && (!fields.hasAny(['fullName','gender','age','ageNotProvided','distance','entryCategory','teamName','teamMembers'])
+              && (!fields.hasAny(['fullName','firstName','middleInitial','lastName','gender','age','ageNotProvided','distance','entryCategory','teamName','teamMembers'])
                 || (!resource.data.keys().hasAny(['kitClaimedAt', 'chipId']) && !raceTimingLocked(resource.data.raceId)))))));
     }
     function runnerCreateAllowed(regId) {
@@ -772,7 +783,7 @@ service cloud.firestore {
       let approved = caller.get('approved', false) == true;
       let p = acc.get('permissions', {});
       let o = acc.get('overrides', {});
-      return acc.status == 'active' && ((permBase('personal.register', role, approved, p, o) && request.resource.data.uid == request.auth.uid && !request.resource.data.get('isFreeSlot', false) && selfRegistrationAllowed(request.resource.data))
+      return acc.status == 'active' && caller.get('accessRemoved', false) != true && ((permBase('personal.register', role, approved, p, o) && request.resource.data.uid == request.auth.uid && !request.resource.data.get('isFreeSlot', false) && selfRegistrationAllowed(request.resource.data))
           || (((permBase('roster.add', role, approved, p, o) && raceScopeForCaller(request.resource.data.raceId, caller, acc)) || (permBase('roster.import', role, approved, p, o) && raceScopeForCaller(request.resource.data.raceId, caller, acc)) || (request.resource.data.get('isFreeSlot', false) && (permBase('roster.slots', role, approved, p, o) && raceScopeForCaller(request.resource.data.raceId, caller, acc)))) && (hasNoPaymentMetadata(request.resource.data) || createsManualPaymentReservation(request.resource.data))));
     }
     match /runners/{regId} {
@@ -814,6 +825,7 @@ service cloud.firestore {
         && raceScopeForCaller(raceId, caller, acc);
       let runnerRegPath = /databases/$(database)/documents/runners/$(request.auth.uid + '_' + raceId);
       return acc.status == 'active'
+        && caller.get('accessRemoved', false) != true
         && (
           (isBulkStaff && nextCount <= prevCount + 5000)
           || (!isBulkStaff
@@ -983,7 +995,7 @@ service cloud.firestore {
     }
 
     function canAccessPresetDataWithCaller(presetData, caller, acc) {
-      return (caller.role == 'superadmin' && acc.status == 'active')
+      return (caller.role == 'superadmin' && acc.status == 'active' && caller.get('accessRemoved', false) != true)
         || (acc.scope == 'all' && permissionForCaller('routes.view', caller, acc))
         || presetData.ownerUid == request.auth.uid
         || request.auth.uid in presetData.get('editorIds', []);
@@ -1011,6 +1023,7 @@ service cloud.firestore {
     function canReadPrivateRoutePublicationWithCaller(raceId, caller) {
       let acc = accessForCaller(caller);
       return acc.status == 'active'
+        && caller.get('accessRemoved', false) != true
         && (caller.role == 'superadmin'
           || (permissionForCaller('routes.view', caller, acc)
             && isValidId(raceId)
@@ -1043,6 +1056,7 @@ service cloud.firestore {
       let raceId = data.get('raceId', '');
       let presetId = data.get('presetId', '');
       return acc.status == 'active'
+        && caller.get('accessRemoved', false) != true
         && (caller.role == 'superadmin'
           || (permissionForCaller('routes.view', caller, acc)
             && (data.get('ownerUid', '') == request.auth.uid
@@ -1277,6 +1291,7 @@ service cloud.firestore {
       let callerSnap = get(/databases/$(database)/documents/users/$(request.auth.uid));
       return callerSnap != null
         && callerSnap.data.role == 'superadmin'
+        && callerSnap.data.get('accessRemoved', false) != true
         && m4AccessForCaller(callerSnap.data).status == 'active';
     }
 

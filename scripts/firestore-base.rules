@@ -120,7 +120,8 @@ service cloud.firestore {
     function isValidUserCreate(data) {
       return data.keys().hasAll(['uid', 'email', 'displayName', 'role', 'approved', 'createdAt'])
         && data.keys().hasOnly([
-          'uid', 'email', 'displayName', 'role', 'approved', 'createdAt',
+          'uid', 'email', 'displayName', 'firstName', 'middleInitial', 'lastName',
+          'role', 'approved', 'createdAt',
           'username', 'over13Confirmed', 'termsAcceptedAt', 'marketingOptIn', 'marketingUpdatedAt',
           'nickname', 'photoURL', 'coverURL', 'coverPreset', 'bio', 'location', 'runClub',
           'favoriteDistance', 'socialLink', 'emergencyContactName', 'emergencyContactPhone',
@@ -185,7 +186,10 @@ service cloud.firestore {
     }
 
     function hasSafeProfileDetails(data) {
-      return (data.get('nickname', null) == null || (data.nickname is string && data.nickname.size() <= 30))
+      return (data.get('firstName', null) == null || (data.firstName is string && data.firstName.size() <= 50))
+        && (data.get('middleInitial', null) == null || (data.middleInitial is string && data.middleInitial.size() <= 4))
+        && (data.get('lastName', null) == null || (data.lastName is string && data.lastName.size() <= 50))
+        && (data.get('nickname', null) == null || (data.nickname is string && data.nickname.size() <= 30))
         && (data.get('photoURL', null) == null || isSafeProfileImageUrl(data.photoURL, 100000))
         && (data.get('coverURL', null) == null || isSafeProfileImageUrl(data.coverURL, 150000))
         && (data.get('coverPreset', null) == null || (data.coverPreset is string && data.coverPreset.size() <= 40))
@@ -642,6 +646,9 @@ service cloud.firestore {
             && data.fullName.size() <= 500
           )
         )
+        && (!data.keys().hasAny(['firstName']) || (data.firstName is string && data.firstName.size() <= 50))
+        && (!data.keys().hasAny(['middleInitial']) || (data.middleInitial is string && data.middleInitial.size() <= 4))
+        && (!data.keys().hasAny(['lastName']) || (data.lastName is string && data.lastName.size() <= 50))
         && data.bibNumber is string && data.bibNumber.size() >= 1 && data.bibNumber.size() <= 20
         && data.distance is string
         && data.gender is string && (data.gender == 'male' || data.gender == 'female')
@@ -1032,6 +1039,7 @@ service cloud.firestore {
       let callerSnap = get(/databases/$(database)/documents/users/$(request.auth.uid));
       return callerSnap != null
         && callerSnap.data.role == 'superadmin'
+        && callerSnap.data.get('accessRemoved', false) != true
         && m4AccessForCaller(callerSnap.data).status == 'active';
     }
 

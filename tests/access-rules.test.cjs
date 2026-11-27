@@ -592,7 +592,7 @@ test('compiled firestore.rules helpers enforce organizer exclusions and badge/cl
         status: 'active',
         scope: 'all',
         raceIds: [],
-        overrides: { 'badges.view': false, 'clubs.view': false },
+        overrides: { 'badges.view': false, 'clubs.view': false, 'personal.social': false },
         permissions: { 'race.view': true },
       });
     });
@@ -612,13 +612,15 @@ test('compiled firestore.rules helpers enforce organizer exclusions and badge/cl
 
     await assertSucceeds(getDoc(doc(probeDb('org_badges_ok'), '_rbacProbe', 'badges.manage')));
 
-    for (const adminAllowed of ['badges.view', 'badges.manage', 'badges.grant', 'clubs.view', 'clubs.manage', 'moderation.manage']) {
+    for (const adminAllowed of ['badges.view', 'badges.manage', 'badges.grant', 'clubs.view', 'clubs.manage', 'moderation.manage', 'personal.record', 'personal.social', 'personal.clubs', 'personal.inbox']) {
       await assertSucceeds(getDoc(doc(probeDb('admin_legacy'), '_rbacProbe', adminAllowed)));
     }
 
     await assertFails(getDoc(doc(probeDb('admin_view_off'), '_rbacProbe', 'badges.manage')));
     await assertFails(getDoc(doc(probeDb('admin_view_off'), '_rbacProbe', 'badges.grant')));
     await assertFails(getDoc(doc(probeDb('admin_view_off'), '_rbacProbe', 'clubs.manage')));
+    await assertFails(getDoc(doc(probeDb('admin_view_off'), '_rbacProbe', 'personal.social')));
+    await assertSucceeds(getDoc(doc(probeDb('admin_view_off'), '_rbacProbe', 'personal.record')));
   } finally {
     await probeEnv.cleanup();
   }
@@ -1944,5 +1946,175 @@ test('activePresence is completely locked from clients and systemTelemetry is ac
   await assertFails(getDoc(doc(db('m5_sa_removed'), 'systemTelemetry', 'storageSummary')));
   await assertFails(getDocs(collection(db('m5_sa_removed'), 'systemTelemetry')));
 });
+
+test('users/{uid} and runners/{regId} support optional split name fields with bounds, timing locks, and backward compatibility', async () => {
+  await env.withSecurityRulesDisabled(async (ctx) => {
+    const root = ctx.firestore();
+    await setDoc(doc(root, 'races', 'race_split_open'), {
+      id: 'race_split_open',
+      createdBy: 'organizer',
+      createdAt: '2026-01-01',
+      name: 'Split Name Open Race',
+      date: '2026-12-01',
+      registrationOpen: true,
+      checkpoints: [],
+      distances: [{ id: '5K', label: '5K', km: 5, price: 0 }],
+    });
+    await setDoc(doc(root, 'races', 'race_split_locked'), {
+      id: 'race_split_locked',
+      createdBy: 'organizer',
+      createdAt: '2026-01-01',
+      name: 'Split Name Locked Race',
+      date: '2026-12-01',
+      registrationOpen: true,
+      gunStartTime: '2026-12-01T05:00:00Z',
+      checkpoints: [],
+      distances: [{ id: '5K', label: '5K', km: 5, price: 0 }],
+    });
+    await setDoc(doc(root, 'users', 'legacy_split_user'), {
+      uid: 'legacy_split_user',
+      role: 'runner',
+      approved: true,
+      email: 'legacy_split@example.com',
+      displayName: 'Legacy Runner',
+      createdAt: '2026-01-01',
+    });
+    await setDoc(doc(root, 'runners', 'legacy_split_user_race_split_open'), {
+      uid: 'legacy_split_user',
+      raceId: 'race_split_open',
+      fullName: 'Legacy Runner',
+      bibNumber: '5-100',
+      distance: '5K',
+      gender: 'male',
+      age: 30,
+      createdAt: '2026-01-01',
+    });
+  });
+
+  // Backward compatibility: existing user and runner docs without split name fields remain valid on update
+  const legacyDb = env.authenticatedContext('legacy_split_user', { email: 'legacy_split@example.com', email_verified: true }).firestore();
+  await assertSucceeds(updateDoc(doc(legacyDb, 'users', 'legacy_split_user'), {
+    displayName: 'Legacy Runner Updated',
+    nickname: 'Leg',
+  }));
+  await assertSucceeds(updateDoc(doc(legacyDb, 'runners', 'legacy_split_user_race_split_open'), {
+    fullName: 'Legacy Runner Updated',
+    shirtSize: 'M',
+  }));
+
+  // Creating users/{uid} without split name fields remains valid
+  const noSplitDb = env.authenticatedContext('no_split_user', { email: 'nosplit@example.com', email_verified: true }).firestore();
+  await assertSucceeds(setDoc(doc(noSplitDb, 'users', 'no_split_user'), {
+    uid: 'no_split_user',
+    email: 'nosplit@example.com',
+    displayName: 'No Split User',
+    role: 'runner',
+    approved: true,
+    createdAt: '2026-11-27',
+  }));
+
+  // Creating and updating users/{uid} with valid split name fields succeeds
+  const splitDb = env.authenticatedContext('split_user', { email: 'split@example.com', email_verified: true }).firestore();
+  await assertSucceeds(setDoc(doc(splitDb, 'users', 'split_user'), {
+    uid: 'split_user',
+    email: 'split@example.com',
+    displayName: 'Juan A. Dela Cruz',
+    firstName: 'Juan',
+    middleInitial: 'A.',
+    lastName: 'Dela Cruz',
+    role: 'runner',
+    approved: true,
+    createdAt: '2026-11-27',
+  }));
+  await assertSucceeds(updateDoc(doc(splitDb, 'users', 'split_user'), {
+    firstName: 'Maria',
+    middleInitial: 'MA.',
+    lastName: 'Santos',
+  }));
+  await assertSucceeds(updateDoc(doc(splitDb, 'users', 'split_user'), {
+    middleInitial: '',
+  }));
+
+  // Oversized or non-string split name fields on users/{uid} create and update fail
+  const badCreateDb = env.authenticatedContext('split_bad_user', { email: 'splitbad@example.com', email_verified: true }).firestore();
+  await assertFails(setDoc(doc(badCreateDb, 'users', 'split_bad_user'), {
+    uid: 'split_bad_user',
+    email: 'splitbad@example.com',
+    displayName: 'Bad First',
+    firstName: 'A'.repeat(51),
+    role: 'runner',
+    approved: true,
+    createdAt: '2026-11-27',
+  }));
+  await assertFails(setDoc(doc(badCreateDb, 'users', 'split_bad_user'), {
+    uid: 'split_bad_user',
+    email: 'splitbad@example.com',
+    displayName: 'Bad MI',
+    middleInitial: 'ABCDE',
+    role: 'runner',
+    approved: true,
+    createdAt: '2026-11-27',
+  }));
+  await assertFails(setDoc(doc(badCreateDb, 'users', 'split_bad_user'), {
+    uid: 'split_bad_user',
+    email: 'splitbad@example.com',
+    displayName: 'Bad Last',
+    lastName: 'Z'.repeat(51),
+    role: 'runner',
+    approved: true,
+    createdAt: '2026-11-27',
+  }));
+  await assertFails(updateDoc(doc(splitDb, 'users', 'split_user'), { firstName: 'A'.repeat(51) }));
+  await assertFails(updateDoc(doc(splitDb, 'users', 'split_user'), { middleInitial: '12345' }));
+  await assertFails(updateDoc(doc(splitDb, 'users', 'split_user'), { lastName: 'Z'.repeat(51) }));
+  await assertFails(updateDoc(doc(splitDb, 'users', 'split_user'), { firstName: 123 }));
+
+  // Creating and updating runners/{regId} with split name fields succeeds
+  await assertSucceeds(setDoc(doc(splitDb, 'runners', 'split_user_race_split_open'), {
+    uid: 'split_user',
+    raceId: 'race_split_open',
+    fullName: 'Maria MA. Santos',
+    firstName: 'Maria',
+    middleInitial: 'MA.',
+    lastName: 'Santos',
+    bibNumber: '5-201',
+    distance: '5K',
+    gender: 'female',
+    age: 28,
+    createdAt: '2026-11-27',
+  }));
+  await assertSucceeds(updateDoc(doc(splitDb, 'runners', 'split_user_race_split_open'), {
+    firstName: 'Ana',
+    middleInitial: '',
+    lastName: 'Reyes',
+  }));
+  await assertFails(updateDoc(doc(splitDb, 'runners', 'split_user_race_split_open'), { firstName: 'A'.repeat(51) }));
+  await assertFails(updateDoc(doc(splitDb, 'runners', 'split_user_race_split_open'), { middleInitial: 'ABCDE' }));
+  await assertFails(updateDoc(doc(splitDb, 'runners', 'split_user_race_split_open'), { lastName: 'Z'.repeat(51) }));
+
+  // Timing-locked registration denies runner edits to firstName/middleInitial/lastName, while organizer with roster.edit can update them
+  await assertSucceeds(setDoc(doc(splitDb, 'runners', 'split_user_race_split_locked'), {
+    uid: 'split_user',
+    raceId: 'race_split_locked',
+    fullName: 'Maria Santos',
+    firstName: 'Maria',
+    middleInitial: 'M.',
+    lastName: 'Santos',
+    bibNumber: '5-202',
+    distance: '5K',
+    gender: 'female',
+    age: 28,
+    createdAt: '2026-11-27',
+  }));
+  await assertFails(updateDoc(doc(splitDb, 'runners', 'split_user_race_split_locked'), { firstName: 'Edited' }));
+  await assertFails(updateDoc(doc(splitDb, 'runners', 'split_user_race_split_locked'), { middleInitial: 'X.' }));
+  await assertFails(updateDoc(doc(splitDb, 'runners', 'split_user_race_split_locked'), { lastName: 'Edited' }));
+  await assertSucceeds(updateDoc(doc(db('organizer'), 'runners', 'split_user_race_split_locked'), {
+    firstName: 'Maria Luisa',
+    middleInitial: 'C.',
+    lastName: 'Santos-Cruz',
+  }));
+});
+
 
 

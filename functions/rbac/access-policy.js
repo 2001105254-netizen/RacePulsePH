@@ -18,7 +18,7 @@ const keys = Object.values(groups).flat();
 const standaloneKeys = new Set(['race.create', 'users.view', 'bibs.studio', 'moderation.manage']);
 function defaults(role) {
   return Object.fromEntries(keys.map(key => [key,
-    role === 'superadmin' || (role === 'admin' && !key.startsWith('personal.') && key !== 'highlights.playlist' && key !== 'bibs.studio') ||
+    role === 'superadmin' || (role === 'admin' && key !== 'highlights.playlist' && key !== 'bibs.studio') ||
     (role === 'organizer' && !key.startsWith('engraving.') && !key.startsWith('highlights.') && !key.startsWith('badges.') && !key.startsWith('clubs.') && !key.startsWith('moderation.') && key !== 'users.view' && key !== 'timing.correct' && key !== 'bibs.studio') ||
     (role === 'runner' && key.startsWith('personal.'))]));
 }

@@ -77,6 +77,8 @@ test('run-tracks enforces owner JSON < 5MB, personal.record permission, and bloc
   await setDoc(doc(root,'users','track_other'),{uid:'track_other',role:'runner',approved:true});
   await setDoc(doc(root,'users','track_unapproved_org'),{uid:'track_unapproved_org',role:'organizer',approved:false});
   await setDoc(doc(root,'users','track_admin'),{uid:'track_admin',role:'admin',approved:true});
+  await setDoc(doc(root,'users','track_admin_denied'),{uid:'track_admin_denied',role:'admin',approved:true});
+  await setDoc(doc(root,'userAccess','track_admin_denied'),{status:'active',scope:'all',raceIds:[],overrides:{'personal.record':false}});
  });
  const jsonBytes=new Uint8Array(Buffer.from(JSON.stringify([{lat:14.55,lon:121.05,timestampMs:1764000000000}])));
  const svgBytes=new Uint8Array(Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'));
@@ -85,7 +87,8 @@ test('run-tracks enforces owner JSON < 5MB, personal.record permission, and bloc
  await assertSucceeds(uploadBytes(ref(env.authenticatedContext('track_runner').storage(),'run-tracks/track_runner/run_1.json'),jsonBytes,{contentType:'application/json'}));
  await assertSucceeds(getBytes(ref(env.authenticatedContext('track_runner').storage(),'run-tracks/track_runner/run_1.json')));
  await assertSucceeds(uploadBytes(ref(env.authenticatedContext('track_unapproved_org').storage(),'run-tracks/track_unapproved_org/run_org_1.json'),jsonBytes,{contentType:'application/json'}));
- await assertFails(uploadBytes(ref(env.authenticatedContext('track_admin').storage(),'run-tracks/track_admin/run_admin_1.json'),jsonBytes,{contentType:'application/json'}));
+ await assertSucceeds(uploadBytes(ref(env.authenticatedContext('track_admin').storage(),'run-tracks/track_admin/run_admin_1.json'),jsonBytes,{contentType:'application/json'}));
+ await assertFails(uploadBytes(ref(env.authenticatedContext('track_admin_denied').storage(),'run-tracks/track_admin_denied/run_admin_denied.json'),jsonBytes,{contentType:'application/json'}));
  await assertFails(uploadBytes(ref(env.authenticatedContext('track_runner').storage(),'run-tracks/track_runner/xss.svg'),svgBytes,{contentType:'image/svg+xml'}));
  await assertFails(uploadBytes(ref(env.authenticatedContext('track_runner').storage(),'run-tracks/track_runner/evil.html'),htmlBytes,{contentType:'text/html'}));
  await assertFails(uploadBytes(ref(env.authenticatedContext('track_runner').storage(),'run-tracks/track_runner/run_bad_ct.json'),htmlBytes,{contentType:'text/html'}));
@@ -173,6 +176,8 @@ test('social-media restricts direct Storage reads to owner/superadmin and enforc
   await setDoc(doc(root,'users','social_owner'),{uid:'social_owner',role:'runner',approved:true});
   await setDoc(doc(root,'users','social_peer'),{uid:'social_peer',role:'runner',approved:true});
   await setDoc(doc(root,'users','social_admin'),{uid:'social_admin',role:'admin',approved:true});
+  await setDoc(doc(root,'users','social_admin_denied'),{uid:'social_admin_denied',role:'admin',approved:true});
+  await setDoc(doc(root,'userAccess','social_admin_denied'),{status:'active',scope:'all',raceIds:[],overrides:{'personal.social':false}});
   await setDoc(doc(root,'users','social_denied'),{uid:'social_denied',role:'runner',approved:true});
   await setDoc(doc(root,'userAccess','social_denied'),{status:'active',scope:'owned-assigned',raceIds:[],overrides:{'personal.social':false}});
  });
@@ -184,7 +189,9 @@ test('social-media restricts direct Storage reads to owner/superadmin and enforc
  await assertSucceeds(getBytes(ref(env.authenticatedContext('storage_superadmin').storage(),'social-media/social_owner/post_1/photo.png')));
  await assertFails(getBytes(ref(env.unauthenticatedContext().storage(),'social-media/social_owner/post_1/photo.png')));
  await assertFails(getBytes(ref(env.authenticatedContext('social_peer').storage(),'social-media/social_owner/post_1/photo.png')));
- await assertFails(uploadBytes(ref(env.authenticatedContext('social_admin').storage(),'social-media/social_admin/post_1/photo.png'),image,{contentType:'image/png'}));
+ await assertFails(getBytes(ref(env.authenticatedContext('social_admin').storage(),'social-media/social_owner/post_1/photo.png')));
+ await assertSucceeds(uploadBytes(ref(env.authenticatedContext('social_admin').storage(),'social-media/social_admin/post_1/photo.png'),image,{contentType:'image/png'}));
+ await assertFails(uploadBytes(ref(env.authenticatedContext('social_admin_denied').storage(),'social-media/social_admin_denied/post_1/photo.png'),image,{contentType:'image/png'}));
  await assertFails(uploadBytes(ref(env.authenticatedContext('social_denied').storage(),'social-media/social_denied/post_1/photo.png'),image,{contentType:'image/png'}));
  await assertFails(uploadBytes(ref(env.authenticatedContext('social_owner').storage(),'social-media/social_owner/post_1/xss.svg'),svgBytes,{contentType:'image/svg+xml'}));
  await assertFails(uploadBytes(ref(env.authenticatedContext('social_owner').storage(),'social-media/social_owner/post_1/big.png'),new Uint8Array(8*1024*1024),{contentType:'image/png'}));

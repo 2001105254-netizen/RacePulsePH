@@ -25,7 +25,7 @@ const helpers = `${markerStart}
       return accessForCaller(callerDoc().data);
     }
     function presetForRole(role, action) {
-      return role == 'superadmin' || (role == 'admin' && !action.matches('personal[.].*') && action != 'highlights.playlist' && action != 'bibs.studio')
+      return role == 'superadmin' || (role == 'admin' && action != 'highlights.playlist' && action != 'bibs.studio')
         || (role == 'organizer' && !action.matches('engraving[.].*') && !action.matches('highlights[.].*') && !action.matches('badges[.].*') && !action.matches('clubs[.].*') && !action.matches('moderation[.].*') && action != 'users.view' && action != 'timing.correct' && action != 'bibs.studio')
         || (role == 'runner' && action.matches('personal[.].*'));
     }
@@ -33,7 +33,7 @@ const helpers = `${markerStart}
       return presetForRole(callerDoc().data.role, action);
     }
     function directAction(p, o, role, action) {
-      return (action in p ? p[action] : (action in o ? o[action] : presetForRole(role, action))) == true;
+      return (action in o ? o[action] : (action in p ? p[action] : presetForRole(role, action))) == true;
     }
     function permBase(action, role, approved, p, o) {
       return (role != 'organizer' || approved || action == 'personal.register')
@@ -46,7 +46,10 @@ const helpers = `${markerStart}
         && (action != 'routes.publish' || (directAction(p, o, role, 'routes.view') && directAction(p, o, role, 'routes.edit')))
         && (action != 'routes.assign' || (directAction(p, o, role, 'routes.view') && directAction(p, o, role, 'race.view')))
         && (action in ['badges.manage','badges.grant'] ? directAction(p, o, role, 'badges.view') : true)
-        && (action != 'clubs.manage' || directAction(p, o, role, 'clubs.view'));
+        && (action != 'clubs.manage' || directAction(p, o, role, 'clubs.view'))
+        && (action != 'personal.checkout' || directAction(p, o, role, 'personal.register'))
+        && (action != 'personal.certificates' || directAction(p, o, role, 'personal.results'))
+        && (action != 'personal.invites' || directAction(p, o, role, 'personal.friends'));
     }
     function callerHasAction(acc, role, action) {
       return directAction(acc.get('permissions', {}), acc.get('overrides', {}), role, action);
@@ -59,10 +62,11 @@ const helpers = `${markerStart}
       let p = acc.get('permissions', {});
       let o = acc.get('overrides', {});
       return acc.status == 'active'
+        && caller.get('accessRemoved', false) != true
         && (role != 'organizer' || caller.get('approved', false) == true || action.matches('personal[.].*'))
         && (role == 'superadmin'
           || (directAction(p, o, role, action)
-            && (!(action in ['highlights.manage','highlights.settings','highlights.playlist','routes.create','routes.edit','routes.media','routes.publish','routes.assign','routes.archive','badges.manage','badges.grant','clubs.manage'])
+            && (!(action in ['highlights.manage','highlights.settings','highlights.playlist','routes.create','routes.edit','routes.media','routes.publish','routes.assign','routes.archive','badges.manage','badges.grant','clubs.manage','personal.checkout','personal.certificates','personal.invites'])
               || actionDepsOk(p, o, role, action))));
     }
     function permission(action) {
@@ -90,7 +94,7 @@ const helpers = `${markerStart}
     }
 ${markerEnd}`;
 source=source.replace('    function isValidId(id)',helpers+'\n\n    function isValidId(id)');
-block('function isSuperAdmin()',`function isSuperAdmin() { return request.auth != null && exists(/databases/$(database)/documents/users/$(request.auth.uid)) && callerDoc().data.role == 'superadmin' && access().status == 'active'; }`);
+block('function isSuperAdmin()',`function isSuperAdmin() { return request.auth != null && exists(/databases/$(database)/documents/users/$(request.auth.uid)) && callerDoc().data.role == 'superadmin' && callerDoc().data.get('accessRemoved', false) != true && access().status == 'active'; }`);
 block('function managesRace(raceId)',`function managesRace(raceId) { return racePermission('race.view', raceId); }`);
 block('function ownsRecordedSplit(raceId, bibNumber)',`function ownsRecordedSplit(raceId, bibNumber) {
       let directRegistration = exists(/databases/$(database)/documents/runners/$(request.auth.uid + '_' + raceId))
@@ -111,7 +115,7 @@ block('match /users/{uid}',`match /users/{uid} {
       allow update: if request.auth != null && request.auth.uid == uid
         && !isRemovedAccount(uid)
         && (!exists(/databases/$(database)/documents/userAccess/$(uid)) || get(/databases/$(database)/documents/userAccess/$(uid)).data.get('status', 'active') == 'active')
-        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['displayName','nickname','photoURL','coverURL','coverPreset','bio','location','runClub','favoriteDistance','socialLink','emergencyContactName','emergencyContactPhone','shirtSize','medicalNotes','username','marketingOptIn','marketingUpdatedAt','weightKg','heightCm','onboardingSteps','primaryClubId','allowMessageRequests'])
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['displayName','firstName','middleInitial','lastName','nickname','photoURL','coverURL','coverPreset','bio','location','runClub','favoriteDistance','socialLink','emergencyContactName','emergencyContactPhone','shirtSize','medicalNotes','username','marketingOptIn','marketingUpdatedAt','weightKg','heightCm','onboardingSteps','primaryClubId','allowMessageRequests'])
         && request.resource.data.displayName is string && request.resource.data.displayName.size() >= 1 && request.resource.data.displayName.size() <= 100
         && hasSafeProfileDetails(request.resource.data)
         && (!changed(['username']) || (resource.data.get('username', '') in [null, ''] && hasValidUsernameBinding(uid, request.resource.data)));
@@ -162,16 +166,16 @@ block('match /runners/{regId}',`match /runners/{regId} {
       allow update: if isValidRunnerProfile(request.resource.data) && hasValidRegistrationId(regId, request.resource.data)
         && request.resource.data.uid == resource.data.uid && request.resource.data.raceId == resource.data.raceId && request.resource.data.createdAt == resource.data.createdAt
         && (organizerConfirmsManualPaymentWithPerm(racePermission('payment.confirm', resource.data.raceId)) || (paymentMetadataUnchanged()
-          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['fullName','gender','age','ageNotProvided','shirtSize','emergencyContactName','emergencyContactPhone','entryCategory','teamName','teamMembers','distance','bibNumber','chipId','startsAfterBib','kitClaimedAt'])
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['fullName','firstName','middleInitial','lastName','gender','age','ageNotProvided','shirtSize','emergencyContactName','emergencyContactPhone','entryCategory','teamName','teamMembers','distance','bibNumber','chipId','startsAfterBib','kitClaimedAt'])
           && (!changed(['chipId']) || racePermission('roster.chips', resource.data.raceId))
           && (!changed(['bibNumber']) || racePermission('roster.bibs', resource.data.raceId))
           && (!changed(['startsAfterBib']) || racePermission('roster.edit', resource.data.raceId))
           && (!changed(['kitClaimedAt']) || racePermission('roster.kits', resource.data.raceId))
-          && (!changed(['fullName','gender','age','ageNotProvided','shirtSize','emergencyContactName','emergencyContactPhone','entryCategory','teamName','teamMembers','distance'])
+          && (!changed(['fullName','firstName','middleInitial','lastName','gender','age','ageNotProvided','shirtSize','emergencyContactName','emergencyContactPhone','entryCategory','teamName','teamMembers','distance'])
             || racePermission('roster.edit', resource.data.raceId)
             || (permission('personal.register') && resource.data.uid == request.auth.uid
               && (!changed(['distance','entryCategory']) || resource.data.get('paymentStatus', '') == '')
-              && (!changed(['fullName','gender','age','ageNotProvided','distance','entryCategory','teamName','teamMembers'])
+              && (!changed(['fullName','firstName','middleInitial','lastName','gender','age','ageNotProvided','distance','entryCategory','teamName','teamMembers'])
                 || (!resource.data.keys().hasAny(['kitClaimedAt', 'chipId']) && !raceTimingLocked(resource.data.raceId)))))));
       allow delete: if (isSuperAdmin() && raceScope(resource.data.raceId)) || racePermission('roster.remove', resource.data.raceId) || (permission('personal.register') && resource.data.uid == request.auth.uid && resource.data.get('paymentStatus', '') != 'paid' && !resource.data.keys().hasAny(['chipId','kitClaimedAt']));
     }`);
@@ -204,6 +208,7 @@ source=source.replace('    match /bibCounters/{counterId} {',`    // A server-si
         && raceScopeForCaller(raceId, caller, acc);
       let runnerRegPath = /databases/$(database)/documents/runners/$(request.auth.uid + '_' + raceId);
       return acc.status == 'active'
+        && caller.get('accessRemoved', false) != true
         && (
           (isBulkStaff && nextCount <= prevCount + 5000)
           || (!isBulkStaff
@@ -259,7 +264,7 @@ block('match /system/highlightsConfig',`match /system/highlightsConfig {
     }
 
     function canAccessPresetDataWithCaller(presetData, caller, acc) {
-      return (caller.role == 'superadmin' && acc.status == 'active')
+      return (caller.role == 'superadmin' && acc.status == 'active' && caller.get('accessRemoved', false) != true)
         || (acc.scope == 'all' && permissionForCaller('routes.view', caller, acc))
         || presetData.ownerUid == request.auth.uid
         || request.auth.uid in presetData.get('editorIds', []);
@@ -287,6 +292,7 @@ block('match /system/highlightsConfig',`match /system/highlightsConfig {
     function canReadPrivateRoutePublicationWithCaller(raceId, caller) {
       let acc = accessForCaller(caller);
       return acc.status == 'active'
+        && caller.get('accessRemoved', false) != true
         && (caller.role == 'superadmin'
           || (permissionForCaller('routes.view', caller, acc)
             && isValidId(raceId)
@@ -319,6 +325,7 @@ block('match /system/highlightsConfig',`match /system/highlightsConfig {
       let raceId = data.get('raceId', '');
       let presetId = data.get('presetId', '');
       return acc.status == 'active'
+        && caller.get('accessRemoved', false) != true
         && (caller.role == 'superadmin'
           || (permissionForCaller('routes.view', caller, acc)
             && (data.get('ownerUid', '') == request.auth.uid
@@ -421,7 +428,7 @@ for (const [path,name] of [['races','raceUpdateAllowed'],['runners','runnerUpdat
       let o = acc.get('overrides', {});
       let fields = request.resource.data.diff(resource.data).affectedKeys();
       let scoped = ${path==='runners'?'raceScopeForCaller(resource.data.raceId, caller, acc)':'true'};
-      return acc.status == 'active' && ${expression};
+      return acc.status == 'active' && caller.get('accessRemoved', false) != true && ${expression};
     }
     `;
  source=source.slice(0,allow)+`allow update: if ${name}(${parameter})`+source.slice(end);
@@ -446,7 +453,7 @@ for (const [path,name] of [['races','raceUpdateAllowed'],['runners','runnerUpdat
       let approved = caller.get('approved', false) == true;
       let p = acc.get('permissions', {});
       let o = acc.get('overrides', {});
-      return acc.status == 'active' && ${expression};
+      return acc.status == 'active' && caller.get('accessRemoved', false) != true && ${expression};
     }
     `;
  source=source.slice(0,allow)+'allow create: if runnerCreateAllowed(regId)'+source.slice(end);

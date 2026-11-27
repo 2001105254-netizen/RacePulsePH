@@ -104,12 +104,28 @@ test('badges, clubs, moderation, and extended personal permissions enforce defau
     assert.equal(defaults('runner')[key], false, `runner should default ${key} to false`);
   }
 
-  for (const key of ['personal.record', 'personal.social', 'personal.clubs', 'personal.inbox']) {
+  for (const key of ['personal.register', 'personal.record', 'personal.social', 'personal.clubs', 'personal.inbox']) {
     assert.equal(defaults('superadmin')[key], true, `superadmin should default ${key} to true`);
-    assert.equal(defaults('admin')[key], false, `admin should default ${key} to false`);
+    assert.equal(defaults('admin')[key], true, `admin should default ${key} to true`);
     assert.equal(defaults('organizer')[key], true, `organizer should default ${key} to true`);
     assert.equal(defaults('runner')[key], true, `runner should default ${key} to true`);
   }
+  assert.equal(
+    can(
+      { uid: 'admin_no_social', role: 'admin', approved: true },
+      { status: 'active', scope: 'all', raceIds: [], overrides: { 'personal.social': false } },
+      'personal.social',
+    ),
+    false,
+  );
+  assert.equal(
+    can(
+      { uid: 'admin_suspended', role: 'admin', approved: true },
+      { status: 'suspended', scope: 'all', raceIds: [], overrides: {} },
+      'personal.social',
+    ),
+    false,
+  );
 
   const orgUser = { uid: 'org1', role: 'organizer', approved: true };
   const orgState = { status: 'active', scope: 'owned-assigned', raceIds: [], overrides: {} };

@@ -785,9 +785,11 @@ test('communityApi enforces method, 2.5MB JSON cap, auth checkRevoked, rate limi
   assert.ok(Number(throttledRes.headers['retry-after']) > 0);
 });
 
-test('communityService handles admin personal.record override, storage delete failure resilience, and invalid run inputs', async () => {
+test('communityService allows default admin personal.record, enforces overrides, handles storage delete failure resilience, and invalid run inputs', async () => {
   const store = createMockDb({
     'users/u_admin_default': { uid: 'u_admin_default', role: 'admin', approved: true },
+    'users/u_admin_denied': { uid: 'u_admin_denied', role: 'admin', approved: true },
+    'userAccess/u_admin_denied': { status: 'active', scope: 'all', raceIds: [], overrides: { 'personal.record': false } },
     'users/u_admin_granted': { uid: 'u_admin_granted', role: 'admin', approved: true },
     'userAccess/u_admin_granted': { status: 'active', scope: 'all', raceIds: [], overrides: { 'personal.record': true } },
   });
@@ -802,9 +804,29 @@ test('communityService handles admin personal.record override, storage delete fa
   };
   const service = createCommunityService(store.db, failingStorage);
 
-  // Admin without override denied 403
+  // Admin without overrides allowed personal.record by default
+  const defaultAdminRes = await service.execute(
+    'u_admin_default',
+    '/runs/complete',
+    buildRunPayload({
+      requestId: 'req-admin-default-1234',
+      runId: 'run_admin_1',
+      trackStoragePath: 'run-tracks/u_admin_default/run_admin_1.json',
+    }),
+  );
+  assert.equal(defaultAdminRes.run.uid, 'u_admin_default');
+
+  // Admin with explicit personal.record false override denied 403
   await assert.rejects(
-    service.execute('u_admin_default', '/runs/complete', buildRunPayload({ requestId: 'req-admin-deny-123456', runId: 'run_admin_1' })),
+    service.execute(
+      'u_admin_denied',
+      '/runs/complete',
+      buildRunPayload({
+        requestId: 'req-admin-deny-123456',
+        runId: 'run_admin_denied_1',
+        trackStoragePath: 'run-tracks/u_admin_denied/run_admin_denied_1.json',
+      }),
+    ),
     (err) => err.status === 403,
   );
 
