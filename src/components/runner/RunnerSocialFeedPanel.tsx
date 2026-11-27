@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
+  Activity,
   Award,
   Flag,
   Heart,
   MapPin,
   MessageCircle,
+  MoreHorizontal,
   Repeat2,
   Send,
   ShieldBan,
@@ -26,6 +28,7 @@ import {
   writeDevSessionJson,
 } from '../../lib/clubs/e2eFixtures';
 import { createCommunityRequestId } from '../../lib/runs/communityRunsClient';
+import { formatDuration, formatPace } from '../../lib/runs/runLiveHelpers';
 import {
   createPostComment,
   deleteSocialPost,
@@ -41,6 +44,7 @@ import {
   applyBlockedUserToPosts,
   canRepostSocialPost,
   collectUnsignedMediaPaths,
+  formatSocialPostTimestamp,
 } from '../../lib/social/feedHelpers';
 import { MAX_COMMENT_TEXT_CHARS, SOCIAL_VISIBILITY_META } from '../../lib/social/mediaValidation';
 import type { SocialCommentRecord, SocialPostRecord } from '../../lib/social/types';
@@ -56,6 +60,7 @@ export interface RunnerSocialFeedPanelProps {
   canSocial: boolean;
   races: Race[];
   badgeCatalog: BadgeDefinition[];
+  refreshNonce?: number;
   incomingNewPost?: SocialPostRecord | null;
   blockedAuthorUids?: ReadonlySet<string>;
   onOpenAuthorProfile: (uid: string) => void;
@@ -69,6 +74,7 @@ export default function RunnerSocialFeedPanel({
   canSocial,
   races,
   badgeCatalog,
+  refreshNonce = 0,
   incomingNewPost,
   blockedAuthorUids,
   onOpenAuthorProfile,
@@ -78,6 +84,8 @@ export default function RunnerSocialFeedPanel({
   const { confirm, notify } = useFeedback();
   const baseId = useId();
   const mountedRef = useRef(true);
+  const menuContainerRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const commentInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
   const isE2e = import.meta.env.DEV && profile.uid.startsWith('e2e-');
 
   const [posts, setPosts] = useState<SocialPostRecord[]>([]);
@@ -89,6 +97,7 @@ export default function RunnerSocialFeedPanel({
   const [likedPostIds, setLikedPostIds] = useState<Set<string>>(() => new Set());
   const [signedUrls, setSignedUrls] = useState<Record<string, string>>({});
 
+  const [openMenuPostId, setOpenMenuPostId] = useState<string | null>(null);
   const [expandedPostIds, setExpandedPostIds] = useState<Set<string>>(() => new Set());
   const [commentsByPost, setCommentsByPost] = useState<Record<string, SocialCommentRecord[]>>({});
   const [commentsLoading, setCommentsLoading] = useState<Record<string, boolean>>({});
@@ -112,6 +121,29 @@ export default function RunnerSocialFeedPanel({
       mountedRef.current = false;
     };
   }, []);
+
+  useEffect(() => {
+    if (!openMenuPostId) return;
+    const handlePointerDown = (event: PointerEvent) => {
+      const container = menuContainerRefs.current[openMenuPostId];
+      if (!container || !container.contains(event.target as Node)) {
+        setOpenMenuPostId(null);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        const trigger = menuContainerRefs.current[openMenuPostId]?.querySelector('button');
+        setOpenMenuPostId(null);
+        trigger?.focus();
+      }
+    };
+    document.addEventListener('pointerdown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [openMenuPostId]);
 
   const raceById = useMemo(() => new Map(races.map((r) => [r.id, r])), [races]);
   const badgeById = useMemo(
@@ -184,7 +216,7 @@ export default function RunnerSocialFeedPanel({
       cancelled = true;
       unsubKudos();
     };
-  }, [mode, profile.uid, canSocial, isE2e, resolvePrivateMedia]);
+  }, [mode, profile.uid, canSocial, isE2e, resolvePrivateMedia, refreshNonce]);
 
   useEffect(() => {
     if (!incomingNewPost) return;
@@ -288,7 +320,7 @@ export default function RunnerSocialFeedPanel({
     }
   };
 
-  const handleToggleComments = async (postId: string) => {
+  const handleToggleComments = async (postId: string, focusReply = false) => {
     const isExpanded = expandedPostIds.has(postId);
     setExpandedPostIds((prev) => {
       const next = new Set(prev);
@@ -297,6 +329,12 @@ export default function RunnerSocialFeedPanel({
       return next;
     });
     if (isExpanded) return;
+
+    if (focusReply) {
+      window.requestAnimationFrame(() => {
+        commentInputRefs.current[postId]?.focus();
+      });
+    }
 
     if (isE2e) {
       const stored = readDevSessionJson<SocialCommentRecord>(E2E_SOCIAL_COMMENTS_KEY) ?? [];
@@ -381,7 +419,11 @@ export default function RunnerSocialFeedPanel({
       const newPostId = `rep_${createCommunityRequestId().replace(/-/g, '').slice(0, 20)}`;
       let created: SocialPostRecord;
       if (isE2e) {
-        const existing = readDevSessionJson<SocialPostRecord>(E2E_SOCIAL_POSTS_KEY) ?? posts;
+        const stored = readDevSessionJson<SocialPostRecord>(E2E_SOCIAL_POSTS_KEY);
+        const existing =
+          stored && stored.some((p) => p.postId === repostSource.postId)
+            ? stored
+            : [repostSource, ...(stored ?? posts).filter((p) => p.postId !== repostSource.postId)];
         const updated = createDevSocialPostFixture(existing, {
           postId: newPostId,
           uid: profile.uid,
@@ -509,6 +551,8 @@ export default function RunnerSocialFeedPanel({
     );
   }
 
+  const viewerInitial = (profile.nickname || profile.displayName || 'R').trim().charAt(0).toUpperCase() || 'R';
+
   return (
     <div className="space-y-3">
       {posts.map((post) => {
@@ -517,14 +561,18 @@ export default function RunnerSocialFeedPanel({
         const liked = likedPostIds.has(post.postId);
         const allowRepost = canRepostSocialPost(post);
         const expanded = expandedPostIds.has(post.postId);
+        const menuOpen = openMenuPostId === post.postId;
         const postComments = commentsByPost[post.postId] || [];
         const linkedRace = post.attachedRaceId ? raceById.get(post.attachedRaceId) : undefined;
         const linkedBadge = post.attachedBadgeId ? badgeById.get(post.attachedBadgeId) : undefined;
+        const timeLabel = formatSocialPostTimestamp(post.createdAt) || post.createdAt.slice(0, 10);
+        const visibilityLabel = SOCIAL_VISIBILITY_META[post.visibility].label;
+        const runSummary = post.attachedRunSummary;
 
         return (
           <article
             key={post.postId}
-            style={{ contentVisibility: 'auto', containIntrinsicSize: 'auto 180px' }}
+            style={{ contentVisibility: 'auto', containIntrinsicSize: 'auto 220px' }}
             className="rounded-2xl border border-[var(--border-default)] bg-[var(--surface-card)] p-3 sm:p-4 space-y-3"
           >
             {/* Post Author Header */}
@@ -545,25 +593,92 @@ export default function RunnerSocialFeedPanel({
                   <span className="block font-display font-semibold text-sm text-[var(--text-primary)] truncate">
                     {authorName}
                   </span>
-                  <span className="block font-mono text-xs font-normal text-[var(--text-secondary)] truncate">
-                    {post.authorUsername ? `@${post.authorUsername} · ` : ''}
-                    {post.createdAt.slice(0, 10)}
+                  <span className="block text-xs font-normal text-[var(--text-secondary)] truncate">
+                    {timeLabel} &bull; {visibilityLabel}
+                    {post.authorUsername ? ` · @${post.authorUsername}` : ''}
                   </span>
                 </span>
               </button>
 
-              <div className="flex flex-wrap items-center justify-end gap-1.5 shrink-0">
-                {post.visibility !== 'public' && (
-                  <span className="px-2 py-0.5 rounded-md border border-[var(--border-default)] bg-[var(--surface-inset)] text-xs font-semibold text-[var(--text-primary)]">
-                    {SOCIAL_VISIBILITY_META[post.visibility].label}
-                  </span>
-                )}
+              <div className="flex items-center gap-1.5 shrink-0">
                 {post.repostOfPostId && (
-                  <span className="px-2 py-0.5 rounded-md border border-[var(--border-default)] bg-[var(--surface-inset)] text-xs font-semibold text-[var(--text-secondary)] inline-flex items-center gap-1">
+                  <span className="px-2 py-1 rounded-md border border-[var(--border-default)] bg-[var(--surface-inset)] text-xs font-semibold text-[var(--text-secondary)] inline-flex items-center gap-1">
                     <Repeat2 className="w-3 h-3" aria-hidden="true" />
                     <span>Repost</span>
                   </span>
                 )}
+                <div
+                  ref={(el) => {
+                    menuContainerRefs.current[post.postId] = el;
+                  }}
+                  className="relative"
+                >
+                  <button
+                    type="button"
+                    aria-haspopup="menu"
+                    aria-expanded={menuOpen}
+                    aria-label={`More options for post by ${authorName}`}
+                    onClick={() => setOpenMenuPostId((prev) => (prev === post.postId ? null : post.postId))}
+                    className="min-h-11 min-w-11 flex items-center justify-center rounded-xl text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
+                  >
+                    <MoreHorizontal className="w-5 h-5" aria-hidden="true" />
+                  </button>
+
+                  {menuOpen && (
+                    <div
+                      role="menu"
+                      aria-label={`Post actions for ${authorName}`}
+                      className="absolute right-0 top-full mt-1 z-30 min-w-[180px] rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] shadow-lg p-1.5 space-y-0.5"
+                    >
+                      {isSelf ? (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setOpenMenuPostId(null);
+                            void handleDeletePost(post);
+                          }}
+                          className="w-full min-h-11 px-3 rounded-lg text-left text-xs font-semibold text-red-700 dark:text-red-300 hover:bg-red-500/10 flex items-center gap-2 cursor-pointer"
+                        >
+                          <Trash2 className="w-4 h-4 shrink-0" aria-hidden="true" />
+                          <span>Delete Post</span>
+                        </button>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              setOpenMenuPostId(null);
+                              setReportTarget({
+                                targetType: 'post',
+                                targetId: post.postId,
+                                targetUid: post.uid,
+                                label: `Post by ${authorName}`,
+                              });
+                            }}
+                            className="w-full min-h-11 px-3 rounded-lg text-left text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--surface-hover)] flex items-center gap-2 cursor-pointer"
+                          >
+                            <Flag className="w-4 h-4 shrink-0" aria-hidden="true" />
+                            <span>Report Post</span>
+                          </button>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              setOpenMenuPostId(null);
+                              void handleBlockAuthor(post.uid, authorName);
+                            }}
+                            className="w-full min-h-11 px-3 rounded-lg text-left text-xs font-semibold text-red-700 dark:text-red-300 hover:bg-red-500/10 flex items-center gap-2 cursor-pointer"
+                          >
+                            <ShieldBan className="w-4 h-4 shrink-0" aria-hidden="true" />
+                            <span>Block Runner</span>
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  )}
+                </div>
               </div>
             </div>
 
@@ -573,6 +688,7 @@ export default function RunnerSocialFeedPanel({
               </p>
             )}
 
+            {/* Metadata Tags */}
             {(post.location || post.linkedCourse || linkedRace || linkedBadge) && (
               <div className="flex flex-wrap items-center gap-1.5 text-xs">
                 {post.location && (
@@ -605,10 +721,57 @@ export default function RunnerSocialFeedPanel({
               </div>
             )}
 
+            {/* Embedded GPS Run Summary Card */}
+            {runSummary && (
+              <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-inset)] p-3 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="min-w-0 flex items-center gap-2">
+                    <Activity className="w-4 h-4 text-red-700 dark:text-red-400 shrink-0" aria-hidden="true" />
+                    <span className="font-display font-semibold text-xs sm:text-sm text-[var(--text-primary)] truncate">
+                      {runSummary.title || 'Recorded Run'}
+                    </span>
+                  </div>
+                  {runSummary.activityKind && (
+                    <span className="text-[11px] font-semibold uppercase tracking-wide text-[var(--text-secondary)] shrink-0">
+                      {runSummary.activityKind.replace(/_/g, ' ')}
+                    </span>
+                  )}
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1.5 border-t border-[var(--border-subtle)]">
+                  <div>
+                    <span className="block text-[11px] text-[var(--text-secondary)]">Distance</span>
+                    <span className="font-mono text-sm font-semibold tabular-nums text-[var(--text-primary)]">
+                      {(runSummary.distanceM / 1000).toFixed(2)} km
+                    </span>
+                  </div>
+                  <div>
+                    <span className="block text-[11px] text-[var(--text-secondary)]">Moving Time</span>
+                    <span className="font-mono text-sm font-semibold tabular-nums text-[var(--text-primary)]">
+                      {formatDuration(runSummary.movingTimeMs)}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="block text-[11px] text-[var(--text-secondary)]">Avg Pace</span>
+                    <span className="font-mono text-sm font-semibold tabular-nums text-[var(--text-primary)]">
+                      {formatPace(runSummary.avgPaceSecPerKm)}
+                    </span>
+                  </div>
+                  {runSummary.elevationGainM > 0 && (
+                    <div>
+                      <span className="block text-[11px] text-[var(--text-secondary)]">Elevation</span>
+                      <span className="font-mono text-sm font-semibold tabular-nums text-[var(--text-primary)]">
+                        +{Math.round(runSummary.elevationGainM)} m
+                      </span>
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
             {/* Media Gallery */}
             {post.mediaItems.length > 0 && (
               <div
-                className={`grid gap-2 ${
+                className={`grid gap-1.5 ${
                   post.mediaType === 'video' || post.mediaItems.length === 1
                     ? 'grid-cols-1'
                     : 'grid-cols-2'
@@ -620,7 +783,7 @@ export default function RunnerSocialFeedPanel({
                     return (
                       <div
                         key={`${post.postId}_${idx}`}
-                        className="h-40 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-inset)] flex items-center justify-center text-xs font-mono text-[var(--text-secondary)]"
+                        className="h-44 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-inset)] flex items-center justify-center text-xs font-mono text-[var(--text-secondary)]"
                       >
                         Signed media unavailable
                       </div>
@@ -634,111 +797,158 @@ export default function RunnerSocialFeedPanel({
                         controls
                         playsInline
                         preload="metadata"
-                        className="w-full max-h-80 rounded-xl border border-[var(--border-default)] bg-black"
+                        className="w-full max-h-[420px] rounded-xl border border-[var(--border-default)] bg-black"
                       />
                     );
                   }
+                  const photoAspectClass =
+                    post.mediaItems.length === 1
+                      ? 'aspect-[16/10] max-h-[460px]'
+                      : post.mediaItems.length === 3 && idx === 0
+                        ? 'col-span-2 aspect-[16/9]'
+                        : post.mediaItems.length >= 4
+                          ? 'aspect-[4/3]'
+                          : 'aspect-square';
                   return (
                     <img
                       key={`${post.postId}_${idx}`}
                       src={resolvedUrl}
                       alt={`Post photo ${idx + 1} by ${authorName}`}
                       loading="lazy"
-                      className="w-full max-h-72 object-cover rounded-xl border border-[var(--border-default)]"
+                      className={`w-full ${photoAspectClass} object-cover rounded-xl border border-[var(--border-default)]`}
                     />
                   );
                 })}
               </div>
             )}
 
-            {/* Interactive Social Action Bar */}
-            <div className="pt-2 border-t border-[var(--border-subtle)] flex flex-wrap items-center justify-between gap-1.5">
-              <div className="flex flex-wrap items-center gap-1.5">
-                <button
-                  type="button"
-                  aria-pressed={liked}
-                  onClick={() => void handleToggleKudos(post)}
-                  className={`min-h-11 px-3 rounded-xl border text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer ${
-                    liked
-                      ? 'border-red-600 bg-red-700 text-white'
-                      : 'border-[var(--border-default)] bg-[var(--surface-inset)] text-[var(--text-primary)] hover:bg-[var(--surface-hover)]'
-                  }`}
-                >
-                  <Heart className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                  <span className="font-mono tabular-nums">{post.kudosCount || 0}</span>
-                </button>
+            {/* Nested Quoted Repost Card */}
+            {post.repostOfPostId && (
+              post.repostPreview && !post.repostPreview.unavailable ? (
+                (() => {
+                  const preview = post.repostPreview;
+                  const previewAuthor = preview.authorDisplayName || 'Runner';
+                  const previewTime = preview.createdAt ? formatSocialPostTimestamp(preview.createdAt) : '';
+                  const previewThumb =
+                    preview.firstMediaThumbnailUrl ||
+                    (preview.firstMediaThumbnailPath ? signedUrls[preview.firstMediaThumbnailPath] : '') ||
+                    '';
+                  const previewRun = preview.attachedRunSummary;
 
+                  return (
+                    <div className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] p-3 space-y-2">
+                      <div className="flex items-center justify-between gap-2 text-xs">
+                        {preview.uid ? (
+                          <button
+                            type="button"
+                            onClick={() => onOpenAuthorProfile(preview.uid as string)}
+                            className="font-display font-semibold text-[var(--text-primary)] hover:underline text-left truncate cursor-pointer"
+                          >
+                            {previewAuthor}
+                          </button>
+                        ) : (
+                          <span className="font-display font-semibold text-[var(--text-primary)] truncate">
+                            {previewAuthor}
+                          </span>
+                        )}
+                        {previewTime && (
+                          <span className="text-[var(--text-secondary)] shrink-0">{previewTime}</span>
+                        )}
+                      </div>
+                      {preview.text && (
+                        <p className="text-xs font-normal text-[var(--text-primary)] leading-relaxed line-clamp-4 whitespace-pre-wrap">
+                          {preview.text}
+                        </p>
+                      )}
+                      {previewRun && (
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs font-mono tabular-nums text-[var(--text-secondary)]">
+                          <span className="font-sans font-semibold text-[var(--text-primary)]">{previewRun.title}</span>
+                          <span>{(previewRun.distanceM / 1000).toFixed(2)} km</span>
+                          <span>{formatDuration(previewRun.movingTimeMs)}</span>
+                          <span>{formatPace(previewRun.avgPaceSecPerKm)}</span>
+                        </div>
+                      )}
+                      {previewThumb && (
+                        <img
+                          src={previewThumb}
+                          alt={`Shared post media by ${previewAuthor}`}
+                          loading="lazy"
+                          className="w-full max-h-48 aspect-[16/9] object-cover rounded-lg border border-[var(--border-subtle)]"
+                        />
+                      )}
+                    </div>
+                  );
+                })()
+              ) : (
+                <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-inset)] px-3 py-2.5 text-xs text-[var(--text-secondary)]">
+                  Original post is no longer available.
+                </div>
+              )
+            )}
+
+            {/* Engagement Summary Row */}
+            <div className="flex items-center justify-between gap-2 pt-1 text-xs text-[var(--text-secondary)]">
+              <span className="font-mono tabular-nums">{post.kudosCount || 0} Kudos</span>
+              <div className="flex items-center gap-3 font-mono tabular-nums">
                 <button
                   type="button"
-                  aria-expanded={expanded}
                   onClick={() => void handleToggleComments(post.postId)}
-                  className="min-h-11 px-3 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-primary)] inline-flex items-center gap-1.5 cursor-pointer"
+                  className="hover:underline cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400 rounded px-1"
                 >
-                  <MessageCircle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                  <span className="font-mono tabular-nums">{post.commentsCount || 0}</span>
+                  {post.commentsCount || 0} Comments
                 </button>
-
-                {allowRepost && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setRepostSource(post);
-                      setRepostNote('');
-                    }}
-                    className="min-h-11 px-3 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-primary)] inline-flex items-center gap-1.5 cursor-pointer"
-                  >
-                    <Repeat2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                    <span className="font-mono tabular-nums">{post.repostsCount || 0}</span>
-                  </button>
-                )}
-              </div>
-
-              <div className="flex items-center gap-1.5">
-                {isSelf ? (
-                  <button
-                    type="button"
-                    onClick={() => void handleDeletePost(post)}
-                    aria-label="Delete post"
-                    className="min-h-11 min-w-11 px-3 rounded-xl border border-red-600/30 bg-red-500/10 text-xs font-semibold text-red-700 dark:text-red-300 inline-flex items-center justify-center gap-1.5 cursor-pointer"
-                  >
-                    <Trash2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                    <span>Delete</span>
-                  </button>
-                ) : (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setReportTarget({
-                          targetType: 'post',
-                          targetId: post.postId,
-                          targetUid: post.uid,
-                          label: `Post by ${authorName}`,
-                        })
-                      }
-                      aria-label={`Report post by ${authorName}`}
-                      className="min-h-11 px-3 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center gap-1 cursor-pointer"
-                    >
-                      <Flag className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                      <span>Report</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void handleBlockAuthor(post.uid, authorName)}
-                      aria-label={`Block ${authorName}`}
-                      className="min-h-11 px-3 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] hover:bg-red-500/10 text-xs font-semibold text-[var(--text-secondary)] hover:text-red-700 dark:hover:text-red-300 inline-flex items-center gap-1 cursor-pointer"
-                    >
-                      <ShieldBan className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                      <span>Block</span>
-                    </button>
-                  </>
-                )}
+                <span>{post.repostsCount || 0} Reposts</span>
               </div>
             </div>
 
-            {/* Comments Drawer */}
+            {/* Facebook-style Evenly Split Action Bar */}
+            <div className={`pt-1.5 border-t border-[var(--border-subtle)] grid ${allowRepost ? 'grid-cols-3' : 'grid-cols-2'} gap-1.5`}>
+              <button
+                type="button"
+                aria-pressed={liked}
+                onClick={() => void handleToggleKudos(post)}
+                className={`min-h-11 px-2 rounded-xl text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400 ${
+                  liked
+                    ? 'bg-red-700 text-white'
+                    : 'text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                <Heart className="w-4 h-4 shrink-0" aria-hidden="true" />
+                <span>Kudos</span>
+              </button>
+
+              <button
+                type="button"
+                aria-expanded={expanded}
+                onClick={() => void handleToggleComments(post.postId, true)}
+                className={`min-h-11 px-2 rounded-xl text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400 ${
+                  expanded
+                    ? 'bg-[var(--surface-inset)] text-[var(--text-primary)]'
+                    : 'text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                <MessageCircle className="w-4 h-4 shrink-0" aria-hidden="true" />
+                <span>Comment</span>
+              </button>
+
+              {allowRepost && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRepostSource(post);
+                    setRepostNote('');
+                  }}
+                  className="min-h-11 px-2 rounded-xl text-xs font-semibold text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
+                >
+                  <Repeat2 className="w-4 h-4 shrink-0" aria-hidden="true" />
+                  <span>Repost</span>
+                </button>
+              )}
+            </div>
+
+            {/* Facebook-style Comments Drawer */}
             {expanded && (
-              <div className="pt-2 border-t border-[var(--border-subtle)] space-y-2.5">
+              <div className="pt-2.5 border-t border-[var(--border-subtle)] space-y-2.5">
                 {commentsLoading[post.postId] ? (
                   <p role="status" className="text-xs text-[var(--text-secondary)]">
                     Loading comments...
@@ -748,53 +958,73 @@ export default function RunnerSocialFeedPanel({
                     No comments yet. Be the first to reply.
                   </p>
                 ) : (
-                  <ul className="space-y-1.5">
-                    {postComments.map((cmt) => (
-                      <li key={cmt.commentId} className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-inset)] px-3 py-2 flex items-start justify-between gap-2 text-xs">
-                        <div className="min-w-0 space-y-0.5">
-                          <span className="font-semibold text-[var(--text-primary)]">
-                            {cmt.authorDisplayName || 'Runner'}
+                  <ul className="space-y-2">
+                    {postComments.map((cmt) => {
+                      const cmtAuthor = cmt.authorDisplayName || 'Runner';
+                      const cmtTime = formatSocialPostTimestamp(cmt.createdAt);
+                      return (
+                        <li key={cmt.commentId} className="flex items-start gap-2 text-xs">
+                          <span className="w-8 h-8 rounded-full bg-red-700/10 text-red-700 dark:bg-red-500/15 dark:text-red-300 border border-red-600/20 flex items-center justify-center text-xs font-semibold shrink-0 mt-0.5">
+                            {cmtAuthor.charAt(0).toUpperCase()}
                           </span>
-                          <p className="text-[var(--text-secondary)] whitespace-pre-wrap">{cmt.text}</p>
-                        </div>
-                        {cmt.uid !== profile.uid && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setReportTarget({
-                                targetType: 'comment',
-                                targetId: cmt.commentId,
-                                targetUid: cmt.uid,
-                                label: `Comment by ${cmt.authorDisplayName || cmt.uid}`,
-                              })
-                            }
-                            aria-label="Report comment"
-                            className="min-h-9 px-2 rounded-lg text-xs font-semibold text-[var(--text-secondary)] hover:text-red-700 dark:hover:text-red-300 shrink-0 cursor-pointer"
-                          >
-                            Report
-                          </button>
-                        )}
-                      </li>
-                    ))}
+                          <div className="min-w-0 flex-1 space-y-1">
+                            <div className="rounded-2xl bg-[var(--surface-inset)] border border-[var(--border-subtle)] px-3 py-2 inline-block max-w-full">
+                              <span className="block font-semibold text-[var(--text-primary)]">
+                                {cmtAuthor}
+                              </span>
+                              <p className="text-[var(--text-primary)] whitespace-pre-wrap break-words">
+                                {cmt.text}
+                              </p>
+                            </div>
+                            <div className="flex items-center gap-3 px-2 text-[11px] text-[var(--text-secondary)]">
+                              {cmtTime && <span>{cmtTime}</span>}
+                              {cmt.uid !== profile.uid && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setReportTarget({
+                                      targetType: 'comment',
+                                      targetId: cmt.commentId,
+                                      targetUid: cmt.uid,
+                                      label: `Comment by ${cmt.authorDisplayName || cmt.uid}`,
+                                    })
+                                  }
+                                  aria-label="Report comment"
+                                  className="font-semibold text-[var(--text-secondary)] hover:text-red-700 dark:hover:text-red-300 cursor-pointer"
+                                >
+                                  Report
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        </li>
+                      );
+                    })}
                   </ul>
                 )}
 
                 {canSocial && (
-                  <form onSubmit={(e) => void handleSubmitComment(e, post)} className="flex items-center gap-2">
+                  <form onSubmit={(e) => void handleSubmitComment(e, post)} className="flex items-center gap-2 pt-0.5">
+                    <span className="w-8 h-8 rounded-full bg-red-700/10 text-red-700 dark:bg-red-500/15 dark:text-red-300 border border-red-600/20 flex items-center justify-center text-xs font-semibold shrink-0">
+                      {viewerInitial}
+                    </span>
                     <input
+                      ref={(el) => {
+                        commentInputRefs.current[post.postId] = el;
+                      }}
                       aria-label="Write a comment"
                       maxLength={MAX_COMMENT_TEXT_CHARS}
                       value={commentDrafts[post.postId] || ''}
                       onChange={(e) =>
                         setCommentDrafts((prev) => ({ ...prev, [post.postId]: e.target.value }))
                       }
-                      placeholder="Add a comment..."
-                      className="flex-1 min-h-11 rounded-xl border border-[var(--border-control)] bg-[var(--surface-inset)] px-3 text-xs text-[var(--text-primary)]"
+                      placeholder="Write a comment..."
+                      className="flex-1 min-h-11 rounded-full border border-[var(--border-control)] bg-[var(--surface-inset)] px-4 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-secondary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
                     />
                     <button
                       type="submit"
                       disabled={commentBusyPostId === post.postId || !(commentDrafts[post.postId] || '').trim()}
-                      className="min-h-11 px-3.5 rounded-xl bg-red-700 hover:bg-red-600 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                      className="min-h-11 px-4 rounded-full bg-red-700 hover:bg-red-600 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                     >
                       <Send className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
                       <span>Reply</span>

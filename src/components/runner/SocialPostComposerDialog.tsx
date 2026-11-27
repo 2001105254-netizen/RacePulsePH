@@ -31,6 +31,7 @@ import { Select, type SelectOption } from '../ui/Select';
 
 export interface SocialPostComposerDialogProps {
   open: boolean;
+  initialAction?: 'default' | 'media' | 'run' | 'location';
   profile: UserProfile;
   recordedRuns: RecordedRunSummary[];
   userBadges: UserBadgeAward[];
@@ -68,6 +69,7 @@ function readVideoDurationSeconds(file: File): Promise<number> {
 
 export default function SocialPostComposerDialog({
   open,
+  initialAction = 'default',
   profile,
   recordedRuns,
   userBadges,
@@ -80,6 +82,8 @@ export default function SocialPostComposerDialog({
   const baseId = useId();
   const mountedRef = useRef(true);
   const textInputRef = useRef<HTMLTextAreaElement>(null);
+  const mediaSectionRef = useRef<HTMLDivElement>(null);
+  const runSectionRef = useRef<HTMLDivElement>(null);
 
   const [text, setText] = useState('');
   const [visibility, setVisibility] = useState<SocialVisibility>('public');
@@ -124,7 +128,24 @@ export default function SocialPostComposerDialog({
     if (!open) return;
     setFormError('');
     setSubmitStatus('');
-  }, [open]);
+    if (initialAction === 'location') {
+      setPinLocation(true);
+    }
+    let frameId = 0;
+    if (initialAction === 'media') {
+      frameId = window.requestAnimationFrame(() => {
+        mediaSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      });
+    } else if (initialAction === 'run' && recordedRuns.length > 0) {
+      frameId = window.requestAnimationFrame(() => {
+        runSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        runSectionRef.current?.querySelector('button')?.focus();
+      });
+    }
+    return () => {
+      if (frameId) window.cancelAnimationFrame(frameId);
+    };
+  }, [open, initialAction, recordedRuns.length]);
 
   if (!open) return null;
 
@@ -338,6 +359,21 @@ export default function SocialPostComposerDialog({
       if (isE2e) {
         const existing =
           readDevSessionJson<SocialPostRecord>(E2E_SOCIAL_POSTS_KEY) ?? buildDevStarterSocialPosts();
+        const selectedRun = attachedRunId
+          ? recordedRuns.find((run) => run.runId === attachedRunId)
+          : undefined;
+        const attachedRunSummary = selectedRun
+          ? {
+              runId: selectedRun.runId,
+              title: selectedRun.title,
+              distanceM: selectedRun.distanceM,
+              movingTimeMs: selectedRun.movingTimeMs,
+              avgPaceSecPerKm: selectedRun.avgPaceSecPerKm,
+              elevationGainM: selectedRun.elevationGainM,
+              activityKind: selectedRun.mode,
+              startedAt: selectedRun.startedAt,
+            }
+          : null;
         const nextList = createDevSocialPostFixture(existing, {
           postId,
           uid: profile.uid,
@@ -351,6 +387,7 @@ export default function SocialPostComposerDialog({
           attachedClubId: resolvedClubId,
           attachedRaceId: attachedRaceId || null,
           attachedRunId: attachedRunId || null,
+          attachedRunSummary,
           location: parsedLocation,
         });
         createdPost = nextList[0];
@@ -479,7 +516,7 @@ export default function SocialPostComposerDialog({
         </div>
 
         {/* Media Attachments: <= 4 photos OR 1 <= 60s video */}
-        <div className="space-y-2">
+        <div ref={mediaSectionRef} className="space-y-2">
           <span className="block text-xs font-semibold text-[var(--text-primary)]">
             Media (up to 4 photos under 8 MB or 1 video under 30 MB / 60s)
           </span>
@@ -535,7 +572,7 @@ export default function SocialPostComposerDialog({
 
         {/* Optional Run / Badge / Race / Club links */}
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-          <div className="space-y-1">
+          <div ref={runSectionRef} className="space-y-1">
             <label htmlFor={`${baseId}-run`} className="block text-xs font-semibold text-[var(--text-secondary)]">
               Attach Run
             </label>
