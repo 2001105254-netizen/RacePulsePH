@@ -519,3 +519,63 @@ export function computeRunnerPortfolioCounts(
     openRaces,
   };
 }
+
+export interface FriendDirectoryFingerprintInput {
+  uid: string;
+  username: string;
+  displayName: string;
+  nickname?: string;
+  photoURL?: string;
+  runClub?: string;
+  role?: string;
+}
+
+/** Deterministic fingerprint of public friend-card identity fields (excludes timestamps). */
+export function buildFriendDirectorySyncFingerprint(input: FriendDirectoryFingerprintInput): string {
+  return JSON.stringify([
+    input.uid.trim(),
+    input.username.trim().toLowerCase(),
+    input.displayName.trim(),
+    (input.nickname || '').trim(),
+    (input.photoURL || '').trim(),
+    (input.runClub || '').trim(),
+    (input.role || '').trim(),
+  ]);
+}
+
+export interface FriendActivityFingerprintInput {
+  uid: string;
+  displayName?: string;
+  nickname?: string;
+  photoURL?: string;
+  recentRaces: ReadonlyArray<{
+    raceId: string;
+    raceName: string;
+    date?: string;
+    raceDate?: string;
+    distance: string;
+    bibNumber?: string;
+  }>;
+}
+
+/** Deterministic fingerprint of semantic recent-race activity (order-invariant, excludes updatedAt). */
+export function buildFriendActivitySyncFingerprint(input: FriendActivityFingerprintInput): string {
+  const normalizedRaces = input.recentRaces
+    .map((entry) => [
+      entry.raceId.trim(),
+      entry.raceName.trim(),
+      (entry.date || entry.raceDate || '').trim(),
+      entry.distance.trim(),
+      (entry.bibNumber || '').trim(),
+    ])
+    .sort((a, b) => a[0].localeCompare(b[0]) || a[2].localeCompare(b[2]) || a[3].localeCompare(b[3]));
+
+  return JSON.stringify({
+    uid: input.uid.trim(),
+    displayName: (input.displayName || '').trim(),
+    nickname: (input.nickname || '').trim(),
+    photoURL: (input.photoURL || '').trim(),
+    recentRaces: normalizedRaces,
+  });
+}
+

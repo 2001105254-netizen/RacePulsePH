@@ -99,9 +99,9 @@ export function RunnerTelemetryStrip({
               type="button"
               onClick={item.onClick}
               aria-pressed={item.active}
-              className={`min-h-[48px] min-w-0 px-1.5 py-1 flex flex-col items-center justify-center gap-0.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-red-600 dark:focus-visible:ring-red-400 ${
+              className={`min-h-[48px] min-w-0 px-1.5 py-1 flex flex-col items-center justify-center gap-0.5 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-red-600 dark:focus-visible:ring-red-400 ${
                 item.active
-                  ? 'bg-red-600/10 border-b-2 border-b-red-600'
+                  ? 'bg-[var(--surface-inset)] border-b-2 border-b-red-600 text-[var(--text-primary)]'
                   : 'hover:bg-[var(--surface-hover)]/65'
               }`}
             >
@@ -174,7 +174,7 @@ export function RunnerFilterRail<T extends string>({
         <div
           role="group"
           aria-label={ariaLabel}
-          className="flex-1 min-w-0 flex items-center gap-1 overflow-x-auto racepulse-horizontal-scroll touch-pan-x"
+          className="flex-1 min-w-0 flex items-center gap-1 rp-filter-scroll touch-pan-x"
         >
           {options.map((opt) => {
             const active = opt.key === value;
@@ -275,6 +275,7 @@ const STATUS_TONE_CLASSES: Record<QueueStatusTone, string> = {
 
 export function RunnerQueueRow({
   selected = false,
+  deferred = false,
   idTag,
   title,
   meta,
@@ -285,6 +286,7 @@ export function RunnerQueueRow({
   onClick,
 }: {
   selected?: boolean;
+  deferred?: boolean;
   idTag?: string;
   title: string;
   meta: string;
@@ -306,7 +308,9 @@ export function RunnerQueueRow({
       type="button"
       onClick={onClick}
       aria-pressed={selected}
-      className={`w-full min-h-[64px] px-3 py-2.5 flex items-center justify-between gap-3 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-red-600 dark:focus-visible:ring-red-400 ${
+      className={`w-full min-h-[64px] px-3 py-2.5 flex items-center justify-between gap-3 text-left transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-red-600 dark:focus-visible:ring-red-400 ${
+        deferred ? 'rp-deferred-row ' : ''
+      }${
         selected
           ? 'bg-red-500/[0.08] border-l-[3px] border-l-red-600'
           : 'hover:bg-[var(--surface-hover)]/65 border-l-[3px] border-l-transparent'
@@ -588,7 +592,7 @@ export function RunnerThumbActionBar({
   if (hidden) return null;
   return (
     <div
-      style={{ bottom: 'calc(56px + var(--rp-safe-bottom))' }}
+      style={{ bottom: 'calc(64px + var(--rp-safe-bottom))' }}
       className="min-[600px]:hidden fixed inset-x-0 z-30 border-t border-[var(--border-default)] bg-[var(--surface-card)] px-3 py-1.5 flex items-center gap-2"
     >
       {children}

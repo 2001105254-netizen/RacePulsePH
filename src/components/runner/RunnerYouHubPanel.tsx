@@ -1,7 +1,8 @@
-import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Award,
+  ChevronRight,
   ClipboardList,
   Download,
   HelpCircle,
@@ -17,19 +18,28 @@ import {
   User,
   Users2,
 } from 'lucide-react';
-import { computeLevelXpWindow } from '../../lib/badges/presets';
+import { buildAwardFallbackBadge, computeLevelXpWindow } from '../../lib/badges/presets';
 import type { AthleteProgression, BadgeDefinition, UserBadgeAward } from '../../lib/badges/types';
 import { computeRunnerPortfolioCounts, type YouSection } from '../../lib/runnerShell';
 import { formatDuration, formatPace, PRIVACY_OPTIONS } from '../../lib/runs/runLiveHelpers';
 import type { RecordedRunPrivacy, RecordedRunSummary } from '../../lib/runs/types';
-import type { Race, RunnerProfile, UserProfile } from '../../types';
+import type { FriendActivity, FriendProfile, Race, RunnerProfile, UserProfile } from '../../types';
 import BadgeArtwork from '../badges/BadgeArtwork';
+import {
+  OdometerNumber,
+  PulseDivider,
+  TimingChipDot,
+  TopographicContoursSvg,
+} from '../ui/KineticTelemetry';
 import Select from '../ui/Select';
-import RunnerBadgesPanel, { buildAwardFallbackBadge } from './RunnerBadgesPanel';
-import RunnerFriendsPanel from './RunnerFriendsPanel';
+import type { InboxFriendRequestItem, InboxRaceInviteItem } from './RunnerInboxPreviewPanel';
 import { RunnerQueueSkeleton } from './RunnerMobilePrimitives';
-import RunnerMyRacesPanel, { type MyPassesFilter } from './RunnerMyRacesPanel';
+import type { MyPassesFilter } from './RunnerMyRacesPanel';
 import { philippineTodayStr } from './runnerUtils';
+
+const RunnerBadgesPanel = lazy(() => import('./RunnerBadgesPanel'));
+const RunnerFriendsPanel = lazy(() => import('./RunnerFriendsPanel'));
+const RunnerMyRacesPanel = lazy(() => import('./RunnerMyRacesPanel'));
 
 const manilaRunDateFormatter = new Intl.DateTimeFormat('en-PH', {
   timeZone: 'Asia/Manila',
@@ -94,6 +104,11 @@ export interface RunnerYouHubPanelProps {
   desktopSearchRef?: React.RefObject<HTMLInputElement | null>;
   onReplayAndroidGuide?: () => void;
   engravingNode?: React.ReactNode;
+  sharedFriends?: FriendProfile[];
+  sharedFriendsLoaded?: boolean;
+  sharedActivities?: Record<string, FriendActivity>;
+  sharedIncomingRequests?: InboxFriendRequestItem[];
+  sharedRaceInvites?: InboxRaceInviteItem[];
 }
 
 export default function RunnerYouHubPanel({
@@ -141,6 +156,11 @@ export default function RunnerYouHubPanel({
   desktopSearchRef,
   onReplayAndroidGuide,
   engravingNode,
+  sharedFriends,
+  sharedFriendsLoaded,
+  sharedActivities,
+  sharedIncomingRequests,
+  sharedRaceInvites,
 }: RunnerYouHubPanelProps) {
   const baseId = useId();
   const [mobileCanvasActive, setMobileCanvasActive] = useState(false);
@@ -194,7 +214,7 @@ export default function RunnerYouHubPanel({
       label: 'Badges',
       count: userBadgesLoaded ? userBadges.length : undefined,
     });
-    items.push({ key: 'passes', label: 'My Passes', count: runnerProfiles.length });
+    items.push({ key: 'passes', label: 'My Races', count: runnerProfiles.length });
     if (canFriends) {
       items.push({ key: 'friends', label: 'Friends', count: friendsCount });
     }
@@ -267,6 +287,13 @@ export default function RunnerYouHubPanel({
 
   const effectiveSection: YouSection =
     sections.some((item) => item.key === section) ? section : 'overview';
+  const prevSectionRef = useRef<YouSection>(effectiveSection);
+
+  useEffect(() => {
+    if (prevSectionRef.current === effectiveSection) return;
+    prevSectionRef.current = effectiveSection;
+    tabRefs.current[effectiveSection]?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }, [effectiveSection]);
 
   useEffect(() => {
     if (effectiveSection !== 'passes') {
@@ -309,6 +336,15 @@ export default function RunnerYouHubPanel({
     () => computeRunnerPortfolioCounts(runnerProfiles, races, todayStr),
     [runnerProfiles, races, todayStr],
   );
+  const nextUpcomingPass = useMemo(() => {
+    if (runnerProfiles.length === 0) return null;
+    const raceById = new Map(races.map((r) => [r.id, r]));
+    const upcoming = runnerProfiles
+      .map((rp) => ({ profile: rp, race: raceById.get(rp.raceId) }))
+      .filter((item) => item.race && !item.race.completedAt && item.race.date >= todayStr)
+      .sort((a, b) => (a.race?.date || '').localeCompare(b.race?.date || ''));
+    return upcoming[0] || { profile: runnerProfiles[0], race: raceById.get(runnerProfiles[0].raceId) };
+  }, [runnerProfiles, races, todayStr]);
 
   const isLockedSection = effectiveSection === 'passes' || effectiveSection === 'friends';
   const hideTopSwitcher = isCompact && mobileCanvasActive && effectiveSection === 'passes';
@@ -320,22 +356,24 @@ export default function RunnerYouHubPanel({
   return (
     <div
       className={`flex-1 min-h-0 flex flex-col ${
-        isLockedSection ? 'overflow-hidden bg-[var(--surface-page)]' : ''
+        isLockedSection
+          ? 'overflow-hidden bg-[var(--surface-page)]'
+          : 'overflow-y-auto overscroll-y-contain rp-runner-scroll px-3 sm:px-4 py-2 sm:py-3'
       }`}
     >
       {!hideTopSwitcher && (
         <div
           className={`shrink-0 bg-[var(--surface-card)] ${
             isLockedSection
-              ? 'border-b border-[var(--border-default)] px-3 py-2'
-              : 'rounded-2xl border border-[var(--border-default)] p-2 mb-3'
+              ? 'border-b border-[var(--border-default)] px-3 pt-1'
+              : 'rounded-2xl border border-[var(--border-default)] px-3 pt-1 mb-3'
           }`}
         >
           <div
             role="tablist"
             aria-label="You hub sections"
             onKeyDown={handleSectionKeyDown}
-            className="rp-tablist-scroll items-center gap-1 min-w-0"
+            className="rp-anchor-tablist rp-tablist-scroll items-center gap-1 min-w-0"
           >
             {sections.map((item) => {
               const active = effectiveSection === item.key;
@@ -351,15 +389,19 @@ export default function RunnerYouHubPanel({
                   aria-selected={active}
                   tabIndex={active ? 0 : -1}
                   onClick={() => onSectionChange(item.key)}
-                  className={`relative min-h-11 px-3 sm:px-4 rounded-xl border text-xs font-semibold inline-flex items-center justify-center gap-2 whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400 ${
+                  className={`min-h-11 px-3 sm:px-4 text-xs font-semibold inline-flex items-center justify-center gap-2 whitespace-nowrap shrink-0 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-red-600 dark:focus-visible:ring-red-400 ${
                     active
-                      ? 'border-red-600 bg-red-700 text-white after:content-[""] after:absolute after:inset-x-2.5 after:bottom-1 after:border-b-2 after:border-white'
-                      : 'border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)]'
+                      ? 'text-[var(--text-primary)]'
+                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
                   }`}
                 >
                   <span>{item.label}</span>
                   {item.count !== undefined && (
-                    <span className={`font-mono text-xs tabular-nums ${active ? 'text-white/95' : 'text-[var(--text-secondary)]'}`}>
+                    <span
+                      className={`font-mono text-xs tabular-nums ${
+                        active ? 'text-red-700 dark:text-red-400' : 'text-[var(--text-secondary)]'
+                      }`}
+                    >
                       {item.count}
                     </span>
                   )}
@@ -381,278 +423,376 @@ export default function RunnerYouHubPanel({
         className={`flex-1 min-h-0 flex flex-col ${isLockedSection ? 'overflow-hidden' : ''}`}
       >
         {effectiveSection === 'overview' && (
-          <div className="w-full max-w-5xl mx-auto space-y-4 pb-2">
+          <div className="w-full max-w-5xl mx-auto space-y-4 pb-4">
+            {/* Athlete Dossier Header */}
             <section
               aria-labelledby={`${baseId}-athlete-heading`}
-              className="rounded-2xl border border-[var(--border-default)] bg-[var(--surface-card)] p-4 space-y-4"
+              className="rp-cq-surface rp-athlete-stage"
             >
-              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-                <div className="flex items-center gap-3 min-w-0">
-                  <span className="w-12 h-12 rounded-full overflow-hidden bg-red-700/10 text-red-700 dark:bg-red-500/15 dark:text-red-300 border border-red-600/25 flex items-center justify-center text-base font-semibold shrink-0">
-                    {profile.photoURL ? (
-                      <img src={profile.photoURL} alt="" width={48} height={48} className="w-full h-full object-cover" />
-                    ) : (
-                      avatarInitial
-                    )}
-                  </span>
+              <TopographicContoursSvg variant="hero" />
 
-                  <div className="min-w-0 space-y-0.5">
-                    <h2
-                      id={`${baseId}-athlete-heading`}
-                      className="font-display font-semibold text-lg sm:text-xl text-[var(--text-primary)] truncate"
-                    >
-                      {displayName}
-                    </h2>
-                    <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-xs text-[var(--text-secondary)]">
-                      <span className="font-mono truncate">
-                        {profile.username ? `@${profile.username}` : 'No @username set'}
-                      </span>
-                      {trimmedRunClub && (
-                        <span className="truncate font-semibold text-[var(--text-primary)]">
-                          {trimmedRunClub}
-                        </span>
+              <div className="relative z-10 p-4 sm:p-5 space-y-4">
+                <div className="rp-dossier-grid">
+                  <div className="flex items-center gap-3.5 min-w-0">
+                    <span className="w-14 h-14 rounded-2xl overflow-hidden bg-red-700/10 text-red-700 dark:bg-red-500/15 dark:text-red-300 border border-red-600/25 flex items-center justify-center text-lg font-semibold shrink-0">
+                      {profile.photoURL ? (
+                        <img src={profile.photoURL} alt="" width={56} height={56} className="w-full h-full object-cover" />
+                      ) : (
+                        avatarInitial
                       )}
+                    </span>
+
+                    <div className="min-w-0 space-y-1">
+                      <h2
+                        id={`${baseId}-athlete-heading`}
+                        className="font-display font-semibold text-lg sm:text-xl text-[var(--text-primary)] truncate"
+                      >
+                        {displayName}
+                      </h2>
+                      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-xs text-[var(--text-secondary)]">
+                        <span className="font-mono truncate">
+                          {profile.username ? `@${profile.username}` : 'No @username set'}
+                        </span>
+                        {trimmedRunClub && (
+                          <span className="truncate font-semibold text-[var(--text-primary)]">
+                            {trimmedRunClub}
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-xs font-mono tabular-nums text-[var(--text-secondary)]">
+                        Lv {athleteProgression.level} {athleteProgression.rankTitle} ·{' '}
+                        {xpWindow.xpIntoLevel.toLocaleString('en-US')} /{' '}
+                        {xpWindow.xpForNextLevel.toLocaleString('en-US')} XP
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-col sm:items-end gap-2.5 min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      {onReplayAndroidGuide && (
+                        <button
+                          type="button"
+                          onClick={onReplayAndroidGuide}
+                          className="min-h-11 px-3 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-primary)] inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
+                        >
+                          <HelpCircle className="w-3.5 h-3.5 text-red-700 dark:text-red-400 shrink-0" aria-hidden="true" />
+                          <span>Guide</span>
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={onOpenProfile}
+                        className="min-h-11 px-3 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-primary)] inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
+                      >
+                        <Scale className="w-3.5 h-3.5 text-red-700 dark:text-red-400 shrink-0" aria-hidden="true" />
+                        <span className="tabular-nums">
+                          {hasWeight ? `${profile.weightKg} kg` : 'Set Weight'}
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={onOpenProfile}
+                        className="min-h-11 px-3.5 rounded-xl bg-red-700 hover:bg-red-600 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
+                      >
+                        <Settings className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                        <span>Profile &amp; Settings</span>
+                      </button>
+                    </div>
+
+                    <div className="w-full sm:max-w-xs space-y-1">
+                      <div
+                        role="progressbar"
+                        aria-label="Level XP progress"
+                        aria-valuenow={xpWindow.percent}
+                        aria-valuemin={0}
+                        aria-valuemax={100}
+                        className="h-1.5 w-full rounded-full bg-[var(--surface-inset)] overflow-hidden"
+                      >
+                        <div
+                          className="h-full rounded-full bg-red-700 dark:bg-red-500 transition-all duration-200"
+                          style={{ width: `${xpWindow.percent}%` }}
+                        />
+                      </div>
                     </div>
                   </div>
                 </div>
 
-                <div className="flex flex-wrap items-center gap-2 shrink-0">
-                  {onReplayAndroidGuide && (
+                {/* Clickable Hairline Telemetry Strip */}
+                <dl className="grid grid-cols-2 sm:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-[var(--border-subtle)] rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)]/80">
+                  <div className="min-w-0">
                     <button
                       type="button"
-                      onClick={onReplayAndroidGuide}
-                      className="min-h-11 px-3 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-primary)] inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
+                      onClick={() => onSectionChange('passes')}
+                      className="w-full min-h-11 px-3 py-2.5 flex flex-col items-start gap-0.5 text-left hover:bg-[var(--surface-hover)]/65 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
                     >
-                      <HelpCircle className="w-3.5 h-3.5 text-red-700 dark:text-red-400 shrink-0" aria-hidden="true" />
-                      <span>Race Guide</span>
+                      <dt className="text-xs font-normal text-[var(--text-secondary)]">Passes</dt>
+                      <dd className="font-mono text-base font-semibold tabular-nums text-[var(--text-primary)]">
+                        <OdometerNumber value={portfolioCounts.totalPasses} />
+                      </dd>
                     </button>
-                  )}
-
-                  <button
-                    type="button"
-                    onClick={onOpenProfile}
-                    className="min-h-11 px-3 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-primary)] inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
-                  >
-                    <Scale className="w-3.5 h-3.5 text-red-700 dark:text-red-400 shrink-0" aria-hidden="true" />
-                    <span className="tabular-nums">
-                      {hasWeight ? `${profile.weightKg} kg` : 'Set Weight for Calories'}
-                    </span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={onOpenProfile}
-                    className="min-h-11 px-3.5 rounded-xl bg-red-700 hover:bg-red-600 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
-                  >
-                    <Settings className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                    <span>Profile &amp; Settings</span>
-                  </button>
-                </div>
+                  </div>
+                  <div className="min-w-0">
+                    <button
+                      type="button"
+                      onClick={() => onSectionChange('passes')}
+                      className="w-full min-h-11 px-3 py-2.5 flex flex-col items-start gap-0.5 text-left hover:bg-[var(--surface-hover)]/65 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
+                    >
+                      <dt className="text-xs font-normal text-[var(--text-secondary)]">Upcoming</dt>
+                      <dd className="font-mono text-base font-semibold tabular-nums text-emerald-700 dark:text-emerald-400">
+                        <OdometerNumber value={portfolioCounts.upcomingPasses} />
+                      </dd>
+                    </button>
+                  </div>
+                  <div className="min-w-0">
+                    <button
+                      type="button"
+                      onClick={() => onSectionChange('passes')}
+                      className="w-full min-h-11 px-3 py-2.5 flex flex-col items-start gap-0.5 text-left hover:bg-[var(--surface-hover)]/65 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
+                    >
+                      <dt className="text-xs font-normal text-[var(--text-secondary)]">Completed</dt>
+                      <dd className="font-mono text-base font-semibold tabular-nums text-[var(--text-primary)]">
+                        <OdometerNumber value={portfolioCounts.completedPasses} />
+                      </dd>
+                    </button>
+                  </div>
+                  <div className="min-w-0">
+                    <button
+                      type="button"
+                      onClick={() => (canFriends ? onSectionChange('friends') : onSectionChange('badges'))}
+                      className="w-full min-h-11 px-3 py-2.5 flex flex-col items-start gap-0.5 text-left hover:bg-[var(--surface-hover)]/65 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
+                    >
+                      <dt className="text-xs font-normal text-[var(--text-secondary)]">
+                        {canFriends ? 'Friends' : 'Badges'}
+                      </dt>
+                      <dd className="font-mono text-base font-semibold tabular-nums text-[var(--text-primary)]">
+                        <OdometerNumber value={canFriends ? friendsCount : userBadges.length} />
+                      </dd>
+                    </button>
+                  </div>
+                </dl>
               </div>
 
-              <dl className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-inset)] px-3 py-2.5 flex flex-col gap-0.5">
-                  <dt className="text-xs font-normal text-[var(--text-secondary)]">Passes</dt>
-                  <dd className="font-mono text-base font-semibold tabular-nums text-[var(--text-primary)]">
-                    {portfolioCounts.totalPasses}
-                  </dd>
-                </div>
-                <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-inset)] px-3 py-2.5 flex flex-col gap-0.5">
-                  <dt className="text-xs font-normal text-[var(--text-secondary)]">Upcoming</dt>
-                  <dd className="font-mono text-base font-semibold tabular-nums text-emerald-700 dark:text-emerald-400">
-                    {portfolioCounts.upcomingPasses}
-                  </dd>
-                </div>
-                <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-inset)] px-3 py-2.5 flex flex-col gap-0.5">
-                  <dt className="text-xs font-normal text-[var(--text-secondary)]">Completed</dt>
-                  <dd className="font-mono text-base font-semibold tabular-nums text-[var(--text-primary)]">
-                    {portfolioCounts.completedPasses}
-                  </dd>
-                </div>
-                <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-inset)] px-3 py-2.5 flex flex-col gap-0.5">
-                  <dt className="text-xs font-normal text-[var(--text-secondary)]">Friends</dt>
-                  <dd className="font-mono text-base font-semibold tabular-nums text-[var(--text-primary)]">
-                    {friendsCount}
-                  </dd>
-                </div>
-              </dl>
+              <PulseDivider surface="section" className="relative z-10" />
             </section>
 
-            <div className="grid grid-cols-1 md:grid-cols-[repeat(auto-fit,minmax(240px,1fr))] gap-3">
-              <article className="rounded-2xl border border-[var(--border-default)] bg-[var(--surface-card)] p-4 flex flex-col justify-between gap-3">
-                <div className="space-y-1.5">
-                  <div className="w-9 h-9 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] flex items-center justify-center text-red-700 dark:text-red-400">
-                    <ClipboardList className="w-4 h-4" aria-hidden="true" />
+            {/* Live Pass Highlight (when registered passes exist) */}
+            {nextUpcomingPass && (
+              <section
+                aria-label="Featured race pass"
+                className="rounded-2xl border border-[var(--border-default)] bg-[var(--surface-card)] p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3"
+              >
+                <div className="min-w-0 space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border border-red-600/25 bg-red-600/10 font-mono text-xs font-semibold tabular-nums text-red-700 dark:text-red-300">
+                      <TimingChipDot />
+                      <span>Bib #{nextUpcomingPass.profile.bibNumber}</span>
+                    </span>
+                    <span className="font-mono text-xs font-normal text-[var(--text-secondary)]">
+                      {nextUpcomingPass.profile.distance}
+                      {nextUpcomingPass.race?.date ? ` · ${nextUpcomingPass.race.date}` : ''}
+                    </span>
                   </div>
-                  <h3 className="font-display font-semibold text-base text-[var(--text-primary)]">
-                    My Race Passes
+                  <h3 className="font-display font-semibold text-base text-[var(--text-primary)] truncate">
+                    {nextUpcomingPass.race?.name || 'Registered Race Pass'}
                   </h3>
-                  <p className="text-xs font-normal text-[var(--text-secondary)] leading-relaxed">
-                    Open your digital race bibs, live splits, finisher certificates, and QR check-in passes.
-                  </p>
                 </div>
 
-                <div className="flex flex-wrap items-center gap-2 pt-1">
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
                   <button
                     type="button"
                     onClick={() => onSectionChange('passes')}
-                    className="min-h-11 flex-1 px-3 rounded-xl bg-red-700 hover:bg-red-600 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
+                    className="min-h-11 px-3.5 rounded-xl border border-[var(--border-button)] bg-[var(--surface-inset)] hover:border-red-600/50 hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-primary)] inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
                   >
-                    <User className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                    <span>Open Passes</span>
+                    <QrCode className="w-3.5 h-3.5 text-red-700 dark:text-red-400 shrink-0" aria-hidden="true" />
+                    <span>Open Pass</span>
                   </button>
                   <button
                     type="button"
                     onClick={onScanQr}
-                    className="min-h-11 px-3 rounded-xl border border-[var(--border-button)] bg-[var(--surface-inset)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-primary)] inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
+                    className="min-h-11 px-3.5 rounded-xl border border-[var(--border-default)] bg-[var(--surface-page)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
+                  >
+                    <span>Claim Bib</span>
+                  </button>
+                </div>
+              </section>
+            )}
+
+            {/* Clean Architectural Directory Rows (replaces copy-paste 3-card wall) */}
+            <nav
+              aria-label="Athlete workspace directory"
+              className="rounded-2xl border border-[var(--border-default)] bg-[var(--surface-card)] divide-y divide-[var(--border-subtle)] overflow-hidden"
+            >
+              <div className="px-4 py-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+                <div className="flex items-start sm:items-center gap-3 min-w-0 flex-1">
+                  <span className="w-10 h-10 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] flex items-center justify-center text-red-700 dark:text-red-400 shrink-0">
+                    <ClipboardList className="w-4 h-4" aria-hidden="true" />
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <h3 className="font-display font-semibold text-sm sm:text-base text-[var(--text-primary)]">
+                      My Races &amp; QR Passes
+                    </h3>
+                    <p className="text-xs font-normal text-[var(--text-secondary)] tabular-nums">
+                      {runnerProfiles.length > 0
+                        ? `${runnerProfiles.length} registered ${runnerProfiles.length === 1 ? 'pass' : 'passes'} · digital bibs, live splits & E-Certificates`
+                        : 'Open digital bibs, live checkpoint splits, and QR check-in passes.'}
+                    </p>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 shrink-0 pl-13 sm:pl-0">
+                  <button
+                    type="button"
+                    onClick={onScanQr}
+                    className="min-h-11 px-3 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-primary)] inline-flex items-center gap-1.5 cursor-pointer transition-colors"
                   >
                     <QrCode className="w-3.5 h-3.5 text-red-700 dark:text-red-400 shrink-0" aria-hidden="true" />
                     <span>Claim Bib</span>
                   </button>
+                  <button
+                    type="button"
+                    onClick={() => onSectionChange('passes')}
+                    className="min-h-11 px-3 rounded-xl border border-[var(--border-button)] bg-[var(--surface-card)] hover:border-red-600/50 hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-primary)] inline-flex items-center gap-1 cursor-pointer transition-colors"
+                  >
+                    <span>Open</span>
+                    <ChevronRight className="w-3.5 h-3.5 text-[var(--text-secondary)] shrink-0" aria-hidden="true" />
+                  </button>
                 </div>
-              </article>
+              </div>
 
               {(showRunsSection || onOpenRecord) && (
-                <article className="rounded-2xl border border-[var(--border-default)] bg-[var(--surface-card)] p-4 flex flex-col justify-between gap-3">
-                  <div className="space-y-1.5">
-                    <div className="w-9 h-9 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] flex items-center justify-center text-red-700 dark:text-red-400">
+                <div className="px-4 py-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+                  <div className="flex items-start sm:items-center gap-3 min-w-0 flex-1">
+                    <span className="w-10 h-10 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] flex items-center justify-center text-red-700 dark:text-red-400 shrink-0">
                       <Navigation className="w-4 h-4" aria-hidden="true" />
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <h3 className="font-display font-semibold text-sm sm:text-base text-[var(--text-primary)]">
+                        Recorded Runs &amp; GPS
+                      </h3>
+                      <p className="text-xs font-normal text-[var(--text-secondary)] tabular-nums">
+                        {!recordedRunsLoaded
+                          ? 'Loading your recorded GPS activities...'
+                          : recordedRuns.length > 0
+                            ? `${recordedRuns.length} ${recordedRuns.length === 1 ? 'saved run' : 'saved runs'} · Latest: ${recordedRuns[0].title} (${(recordedRuns[0].distanceM / 1000).toFixed(2)} km)`
+                            : 'Save Free Runs or course tracks with 200 m home privacy trim.'}
+                      </p>
                     </div>
-                    <h3 className="font-display font-semibold text-base text-[var(--text-primary)]">
-                      Recorded Runs &amp; GPS
-                    </h3>
-                    {!recordedRunsLoaded ? (
-                      <p className="text-xs font-normal text-[var(--text-secondary)] leading-relaxed">
-                        Loading your recorded runs and live GPS activity.
-                      </p>
-                    ) : recordedRuns.length > 0 ? (
-                      <p className="text-xs font-normal text-[var(--text-secondary)] leading-relaxed tabular-nums">
-                        {recordedRuns.length} {recordedRuns.length === 1 ? 'saved run' : 'saved runs'}. Latest:{' '}
-                        <strong className="font-semibold text-[var(--text-primary)]">
-                          {recordedRuns[0].title}
-                        </strong>{' '}
-                        ({(recordedRuns[0].distanceM / 1000).toFixed(2)} km,{' '}
-                        {(Number.isFinite(recordedRuns[0].caloriesKcal) ? recordedRuns[0].caloriesKcal : 0).toFixed(1)} kcal).
-                      </p>
-                    ) : (
-                      <p className="text-xs font-normal text-[var(--text-secondary)] leading-relaxed">
-                        No saved GPS runs yet. Start a Free Run or follow a published Philippine course with 200 m home privacy trim.
-                      </p>
-                    )}
                   </div>
-
-                  <div className="flex flex-wrap items-center gap-2 pt-1">
-                    {showRunsSection && (
-                      <button
-                        type="button"
-                        onClick={() => onSectionChange('runs')}
-                        className="min-h-11 flex-1 px-3 rounded-xl border border-[var(--border-button)] bg-[var(--surface-inset)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-primary)] inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
-                      >
-                        <ClipboardList className="w-3.5 h-3.5 text-red-700 dark:text-red-400 shrink-0" aria-hidden="true" />
-                        <span>View Runs</span>
-                      </button>
-                    )}
+                  <div className="flex flex-wrap items-center gap-2 shrink-0 pl-13 sm:pl-0">
                     {onOpenRecord && (
                       <button
                         type="button"
                         onClick={onOpenRecord}
-                        className="min-h-11 flex-1 px-3 rounded-xl bg-red-700 hover:bg-red-600 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
+                        className="min-h-11 px-3 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-primary)] inline-flex items-center gap-1.5 cursor-pointer transition-colors"
                       >
-                        <Navigation className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                        <Navigation className="w-3.5 h-3.5 text-red-700 dark:text-red-400 shrink-0" aria-hidden="true" />
                         <span>Record Run</span>
                       </button>
                     )}
+                    {showRunsSection && (
+                      <button
+                        type="button"
+                        onClick={() => onSectionChange('runs')}
+                        className="min-h-11 px-3 rounded-xl border border-[var(--border-button)] bg-[var(--surface-card)] hover:border-red-600/50 hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-primary)] inline-flex items-center gap-1 cursor-pointer transition-colors"
+                      >
+                        <span>View Runs</span>
+                        <ChevronRight className="w-3.5 h-3.5 text-[var(--text-secondary)] shrink-0" aria-hidden="true" />
+                      </button>
+                    )}
                   </div>
-                </article>
+                </div>
               )}
 
-              <article className="rounded-2xl border border-[var(--border-default)] bg-[var(--surface-card)] p-4 flex flex-col justify-between gap-3">
-                <div className="space-y-2.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 min-w-0">
-                      <div className="w-9 h-9 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] flex items-center justify-center text-amber-700 dark:text-amber-300 shrink-0">
-                        <Trophy className="w-4 h-4" aria-hidden="true" />
-                      </div>
-                      <h3 className="font-display font-semibold text-base text-[var(--text-primary)] truncate">
-                        Badges &amp; Level
-                      </h3>
-                    </div>
-                    <span className="px-2.5 py-1 rounded-full border border-[var(--border-default)] bg-[var(--surface-inset)] text-xs font-semibold text-[var(--text-primary)] whitespace-nowrap tabular-nums">
-                      Lv {athleteProgression.level} {athleteProgression.rankTitle}
-                    </span>
-                  </div>
-
-                  <div className="space-y-1">
-                    <div
-                      role="progressbar"
-                      aria-label="Level XP progress"
-                      aria-valuenow={xpWindow.percent}
-                      aria-valuemin={0}
-                      aria-valuemax={100}
-                      className="h-2 w-full rounded-full border border-[var(--border-default)] bg-[var(--surface-inset)] overflow-hidden"
-                    >
-                      <div
-                        className="h-full rounded-full bg-red-600 dark:bg-red-500 transition-all duration-200"
-                        style={{ width: `${xpWindow.percent}%` }}
-                      />
-                    </div>
+              <div className="px-4 py-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+                <div className="flex items-start sm:items-center gap-3 min-w-0 flex-1">
+                  <span className="w-10 h-10 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] flex items-center justify-center text-amber-700 dark:text-amber-300 shrink-0">
+                    <Trophy className="w-4 h-4" aria-hidden="true" />
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <h3 className="font-display font-semibold text-sm sm:text-base text-[var(--text-primary)]">
+                      Trophy Case &amp; Badges
+                    </h3>
                     <p className="text-xs font-normal text-[var(--text-secondary)] tabular-nums">
-                      {xpWindow.xpIntoLevel.toLocaleString('en-US')} /{' '}
-                      {xpWindow.xpForNextLevel.toLocaleString('en-US')} XP ({userBadges.length}{' '}
-                      {userBadges.length === 1 ? 'badge' : 'badges'} earned)
+                      {userBadges.length} {userBadges.length === 1 ? 'badge' : 'badges'} earned · Lv {athleteProgression.level} {athleteProgression.rankTitle}
                     </p>
                   </div>
-
-                  {recentEarnedBadges.length > 0 ? (
-                    <div className="flex items-center gap-2.5 pt-0.5">
+                </div>
+                <div className="flex flex-wrap items-center gap-2 shrink-0 pl-13 sm:pl-0">
+                  {recentEarnedBadges.length > 0 && (
+                    <div className="hidden sm:flex items-center gap-1.5 pr-1">
                       {recentEarnedBadges.map((badgeItem) => (
                         <BadgeArtwork key={badgeItem.badgeId} badge={badgeItem} size="sm" />
                       ))}
                     </div>
-                  ) : (
-                    <p className="text-xs font-normal text-[var(--text-secondary)] leading-relaxed">
-                      Log verified runs or finish official events to unlock badges and climb ranks.
-                    </p>
                   )}
-                </div>
-
-                <div className="space-y-2 pt-1">
                   <button
                     type="button"
                     onClick={() => onSectionChange('badges')}
-                    className="min-h-11 w-full px-3 rounded-xl bg-red-700 hover:bg-red-600 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
+                    className="min-h-11 px-3 rounded-xl border border-[var(--border-button)] bg-[var(--surface-card)] hover:border-red-600/50 hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-primary)] inline-flex items-center gap-1 cursor-pointer transition-colors"
                   >
-                    <Trophy className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                    <span>Open Trophy Case</span>
+                    <span>Trophy Case</span>
+                    <ChevronRight className="w-3.5 h-3.5 text-[var(--text-secondary)] shrink-0" aria-hidden="true" />
                   </button>
-
-                  {(canFriends || canEngraving) && (
-                    <div className="flex flex-wrap items-center gap-2">
-                      {canFriends && (
-                        <button
-                          type="button"
-                          onClick={() => onSectionChange('friends')}
-                          className="min-h-11 flex-1 px-3 rounded-xl border border-[var(--border-button)] bg-[var(--surface-inset)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-primary)] inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
-                        >
-                          <Users2 className="w-3.5 h-3.5 text-red-700 dark:text-red-400 shrink-0" aria-hidden="true" />
-                          <span>Friends</span>
-                        </button>
-                      )}
-                      {canEngraving && (
-                        <button
-                          type="button"
-                          onClick={() => onSectionChange('engraving')}
-                          className="min-h-11 flex-1 px-3 rounded-xl border border-[var(--border-button)] bg-[var(--surface-inset)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-primary)] inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
-                        >
-                          <Award className="w-3.5 h-3.5 text-red-700 dark:text-red-400 shrink-0" aria-hidden="true" />
-                          <span>Engraving</span>
-                        </button>
-                      )}
-                    </div>
-                  )}
                 </div>
-              </article>
-            </div>
+              </div>
+
+              {canFriends && (
+                <div className="px-4 py-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+                  <div className="flex items-start sm:items-center gap-3 min-w-0 flex-1">
+                    <span className="w-10 h-10 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] flex items-center justify-center text-red-700 dark:text-red-400 shrink-0">
+                      <Users2 className="w-4 h-4" aria-hidden="true" />
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <h3 className="font-display font-semibold text-sm sm:text-base text-[var(--text-primary)]">
+                        Friends &amp; Race Invites
+                      </h3>
+                      <p className="text-xs font-normal text-[var(--text-secondary)] tabular-nums">
+                        {friendsCount} connected {friendsCount === 1 ? 'friend' : 'friends'} on RacePulsePH.
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0 pl-13 sm:pl-0">
+                    <button
+                      type="button"
+                      onClick={() => onSectionChange('friends')}
+                      className="min-h-11 px-3 rounded-xl border border-[var(--border-button)] bg-[var(--surface-card)] hover:border-red-600/50 hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-primary)] inline-flex items-center gap-1 shrink-0 cursor-pointer transition-colors"
+                    >
+                      <span>Manage Crew</span>
+                      <ChevronRight className="w-3.5 h-3.5 text-[var(--text-secondary)] shrink-0" aria-hidden="true" />
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {canEngraving && (
+                <div className="px-4 py-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+                  <div className="flex items-start sm:items-center gap-3 min-w-0 flex-1">
+                    <span className="w-10 h-10 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] flex items-center justify-center text-red-700 dark:text-red-400 shrink-0">
+                      <Award className="w-4 h-4" aria-hidden="true" />
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <h3 className="font-display font-semibold text-sm sm:text-base text-[var(--text-primary)]">
+                        Finisher Medal Engraving
+                      </h3>
+                      <p className="text-xs font-normal text-[var(--text-secondary)]">
+                        Auto-fill your finish time, bib number, and rank onto race medal plates.
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0 pl-13 sm:pl-0">
+                    <button
+                      type="button"
+                      onClick={() => onSectionChange('engraving')}
+                      className="min-h-11 px-3 rounded-xl border border-[var(--border-button)] bg-[var(--surface-card)] hover:border-red-600/50 hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-primary)] inline-flex items-center gap-1 shrink-0 cursor-pointer transition-colors"
+                    >
+                      <span>Engrave Medal</span>
+                      <ChevronRight className="w-3.5 h-3.5 text-[var(--text-secondary)] shrink-0" aria-hidden="true" />
+                    </button>
+                  </div>
+                </div>
+              )}
+            </nav>
           </div>
         )}
 
@@ -672,14 +812,16 @@ export default function RunnerYouHubPanel({
                 Verified distance, streak, and official race milestones on your RacePulsePH profile.
               </p>
             </div>
-            <RunnerBadgesPanel
-              badges={badgeCatalog}
-              badgesLoaded={badgesLoaded}
-              badgesError={badgesError}
-              userBadges={userBadges}
-              userBadgesLoaded={userBadgesLoaded}
-              athleteProgression={athleteProgression}
-            />
+            <Suspense fallback={<RunnerQueueSkeleton rows={4} label="Loading badges" />}>
+              <RunnerBadgesPanel
+                badges={badgeCatalog}
+                badgesLoaded={badgesLoaded}
+                badgesError={badgesError}
+                userBadges={userBadges}
+                userBadgesLoaded={userBadgesLoaded}
+                athleteProgression={athleteProgression}
+              />
+            </Suspense>
           </section>
         )}
 
@@ -750,7 +892,7 @@ export default function RunnerYouHubPanel({
               </div>
             ) : (
               <div className="space-y-3">
-                {recordedRuns.map((run) => {
+                {recordedRuns.map((run, runIdx) => {
                   const busyAction = busyByRunId[run.runId];
                   const isBusy = Boolean(busyAction);
                   const isFlagged = run.verificationStatus === 'flagged';
@@ -763,7 +905,9 @@ export default function RunnerYouHubPanel({
                   return (
                     <article
                       key={run.runId}
-                      className="rounded-2xl border border-[var(--border-default)] bg-[var(--surface-card)] p-3 sm:p-4 space-y-3"
+                      className={`rounded-2xl border border-[var(--border-default)] bg-[var(--surface-card)] p-3 sm:p-4 space-y-3 ${
+                        runIdx >= 2 ? 'rp-deferred-card' : ''
+                      }`}
                     >
                       <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-2">
                         <div className="min-w-0 space-y-1">
@@ -906,42 +1050,51 @@ export default function RunnerYouHubPanel({
 
         {effectiveSection === 'passes' && (
           <div className="flex-1 min-h-0 flex flex-col">
-            <RunnerMyRacesPanel
-              runnerProfiles={runnerProfiles}
-              races={races}
-              racesLoaded={racesLoaded}
-              onBrowseEvents={onBrowseEvents}
-              onScanQr={onScanQr}
-              onOpenEngraving={canEngraving ? () => onSectionChange('engraving') : undefined}
-              requestedRaceId={requestedPassRaceId}
-              onRequestedRaceHandled={onRequestedPassHandled}
-              isDesktop={isDesktop}
-              isSplitPane={isSplitPane}
-              isCompact={isCompact}
-              onCanvasModeChange={handleCanvasModeChange}
-              searchQuery={myPassesSearch}
-              onSearchQueryChange={onMyPassesSearchChange}
-              statusFilter={myPassesFilter}
-              onStatusFilterChange={onMyPassesFilterChange}
-              onMetricsChange={onMyPassesMetricsChange}
-              desktopSearchRef={desktopSearchRef}
-            />
+            <Suspense fallback={<RunnerQueueSkeleton rows={5} label="Loading race passes" />}>
+              <RunnerMyRacesPanel
+                runnerProfiles={runnerProfiles}
+                races={races}
+                racesLoaded={racesLoaded}
+                onBrowseEvents={onBrowseEvents}
+                onScanQr={onScanQr}
+                onOpenEngraving={canEngraving ? () => onSectionChange('engraving') : undefined}
+                requestedRaceId={requestedPassRaceId}
+                onRequestedRaceHandled={onRequestedPassHandled}
+                isDesktop={isDesktop}
+                isSplitPane={isSplitPane}
+                isCompact={isCompact}
+                onCanvasModeChange={handleCanvasModeChange}
+                searchQuery={myPassesSearch}
+                onSearchQueryChange={onMyPassesSearchChange}
+                statusFilter={myPassesFilter}
+                onStatusFilterChange={onMyPassesFilterChange}
+                onMetricsChange={onMyPassesMetricsChange}
+                desktopSearchRef={desktopSearchRef}
+              />
+            </Suspense>
           </div>
         )}
 
         {effectiveSection === 'friends' && canFriends && (
           <div className="flex-1 min-h-0 flex flex-col">
-            <RunnerFriendsPanel
-              profile={profile}
-              onOpenRace={onOpenExploreRace}
-              onOpenProfile={onOpenProfile}
-              onStartDm={onStartDm}
-              searchQuery={friendsSearch}
-              onSearchQueryChange={onFriendsSearchChange}
-              isDesktop={isDesktop}
-              isSplitPane={isSplitPane}
-              desktopSearchRef={desktopSearchRef}
-            />
+            <Suspense fallback={<RunnerQueueSkeleton rows={4} label="Loading friends" />}>
+              <RunnerFriendsPanel
+                profile={profile}
+                onOpenRace={onOpenExploreRace}
+                onOpenProfile={onOpenProfile}
+                onStartDm={onStartDm}
+                searchQuery={friendsSearch}
+                onSearchQueryChange={onFriendsSearchChange}
+                isDesktop={isDesktop}
+                isSplitPane={isSplitPane}
+                desktopSearchRef={desktopSearchRef}
+                sharedFriends={sharedFriends}
+                sharedFriendsLoaded={sharedFriendsLoaded}
+                sharedActivities={sharedActivities}
+                sharedIncomingRequests={sharedIncomingRequests}
+                sharedRaceInvites={sharedRaceInvites}
+              />
+            </Suspense>
           </div>
         )}
 

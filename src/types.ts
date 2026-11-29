@@ -30,6 +30,9 @@ export interface UserProfile {
   uid: string;
   email: string;
   displayName: string;
+  firstName?: string;
+  middleInitial?: string;
+  lastName?: string;
   role: UserRole;
   approved: boolean; // superadmin, admin & runner: true. organizer needs Super Admin approval.
   createdAt: string;
@@ -435,6 +438,9 @@ export interface RunnerProfile {
   uid: string;
   raceId: string;
   fullName: string;
+  firstName?: string;
+  middleInitial?: string;
+  lastName?: string;
   bibNumber: string;
   chipId?: string; // RFID tag UID, once real hardware is assigned
   // Set by the race-kit desk only after the runner has physically received

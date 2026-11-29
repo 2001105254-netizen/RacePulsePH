@@ -67,7 +67,20 @@ function registrationFromRequest(input) {
   if (gender !== 'male' && gender !== 'female') {
     throw new HttpError(400, 'Choose a valid gender.');
   }
-  const fullName = safeText(input?.fullName, 100, 'Full name').toUpperCase();
+  const firstName = safeText(input?.firstName, 50, 'First name', false).replace(/\s+/g, ' ').toUpperCase();
+  const lastName = safeText(input?.lastName, 50, 'Last name', false).replace(/\s+/g, ' ').toUpperCase();
+  const rawMiddle = typeof input?.middleInitial === 'string' ? input.middleInitial.trim() : '';
+  let middleInitial = '';
+  if (rawMiddle) {
+    const letters = rawMiddle.replace(/\.+$/, '');
+    if (!/^\p{L}{1,2}$/u.test(letters)) {
+      throw new HttpError(400, 'Enter 1 or 2 letters for middle initial, or leave blank.');
+    }
+    middleInitial = `${letters.toUpperCase()}.`;
+  }
+  const composedSoloName = firstName && lastName ? [firstName, middleInitial, lastName].filter(Boolean).join(' ') : '';
+  const rawFullName = typeof input?.fullName === 'string' && input.fullName.trim() ? input.fullName : entryCategory === 'solo' ? composedSoloName : '';
+  const fullName = safeText(rawFullName, 100, 'Full name').toUpperCase();
   const teamName = safeText(input?.teamName, 100, 'Team name', entryCategory !== 'solo').toUpperCase();
   const teamMembers = Array.isArray(input?.teamMembers)
     ? input.teamMembers.map((member) => safeText(member, 100, 'Team member').toUpperCase())
@@ -82,6 +95,9 @@ function registrationFromRequest(input) {
     distance: safeText(input?.distance, 40, 'Distance'),
     entryCategory,
     fullName,
+    ...(firstName ? { firstName } : {}),
+    ...(middleInitial ? { middleInitial } : {}),
+    ...(lastName ? { lastName } : {}),
     gender,
     age,
     emergencyContactName: safeText(input?.emergencyContactName, 100, 'Emergency contact').toUpperCase(),
@@ -524,6 +540,9 @@ function createPaymentsApp({
             uid: payment.uid,
             raceId: payment.raceId,
             fullName: registration.fullName,
+            ...(registration.firstName ? { firstName: registration.firstName } : {}),
+            ...(registration.middleInitial ? { middleInitial: registration.middleInitial } : {}),
+            ...(registration.lastName ? { lastName: registration.lastName } : {}),
             bibNumber,
             distance: registration.distance,
             entryCategory: registration.entryCategory,

@@ -1,8 +1,9 @@
-import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useDeferredValue, useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   Compass,
   ExternalLink,
   Flag,
+  HelpCircle,
   MapPin,
   Mountain,
   Play,
@@ -31,12 +32,14 @@ import {
   type ExploreSection,
   type FilterExploreRoutesOptions,
 } from '../../lib/runnerShell';
-import type { Race, RunnerProfile, UserProfile } from '../../types';
-import RunnerAllRacesPanel, { type CatalogStatusFilter } from './RunnerAllRacesPanel';
-import RunnerClubsPanel from './RunnerClubsPanel';
+import type { FriendProfile, Race, RunnerProfile, UserProfile } from '../../types';
+import type { CatalogStatusFilter } from './RunnerAllRacesPanel';
 import RunnerEventsPanel, { type OpenEventsFilter } from './RunnerEventsPanel';
 import { RunnerQueueSkeleton } from './RunnerMobilePrimitives';
 import { philippineTodayStr } from './runnerUtils';
+
+const RunnerAllRacesPanel = lazy(() => import('./RunnerAllRacesPanel'));
+const RunnerClubsPanel = lazy(() => import('./RunnerClubsPanel'));
 
 export {
   buildClubRequestMailtoHref,
@@ -75,14 +78,18 @@ export interface RunnerExplorePanelProps {
   uid: string;
   profile: UserProfile;
   friendIdentity?: { username?: string; displayName: string };
+  sharedFriends?: FriendProfile[];
   runnerProfiles: RunnerProfile[];
   registeredRaceIds: Set<string>;
   initialShirtSize?: string;
   profileRunClub?: string;
   badgeCatalog?: BadgeDefinition[];
   requestedRaceId?: string | null;
+  requestedRaceAction?: 'inspect' | 'register';
   onRequestedRaceHandled?: () => void;
   onScanQr?: () => void;
+  onOpenGuide?: () => void;
+  onOpenEngraving?: () => void;
   onSaved: () => void;
   onOpenProfile?: () => void;
   onStartCourseRun?: (course: ExploreCourseRunTarget) => void;
@@ -141,14 +148,18 @@ export default function RunnerExplorePanel({
   uid,
   profile,
   friendIdentity,
+  sharedFriends,
   runnerProfiles,
   registeredRaceIds,
   initialShirtSize,
   profileRunClub,
   badgeCatalog = [],
   requestedRaceId,
+  requestedRaceAction = 'inspect',
   onRequestedRaceHandled,
   onScanQr,
+  onOpenGuide,
+  onOpenEngraving,
   onSaved,
   onOpenProfile,
   onStartCourseRun,
@@ -168,12 +179,15 @@ export default function RunnerExplorePanel({
   const resolvedSplitPane = isSplitPane ?? isDesktop;
   const resolvedCompact = isCompact ?? !resolvedSplitPane;
   const baseId = useId();
-  const routesSearchId = `${baseId}-routes-search`;
+  const mobileSearchId = `${baseId}-mobile-search`;
+  const mobileSearchPanelId = `${baseId}-mobile-search-panel`;
+  const mobileSearchInputRef = useRef<HTMLInputElement>(null);
 
   const [mobileCanvasActive, setMobileCanvasActive] = useState(false);
   const [eventsInFormFlow, setEventsInFormFlow] = useState(false);
-  const [eventsSubFilter, setEventsSubFilter] = useState<'all' | 'unjoined'>('all');
+  const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
   const [catalogRegisterRaceId, setCatalogRegisterRaceId] = useState<string | null>(null);
+  const [catalogRegisterAction, setCatalogRegisterAction] = useState<'inspect' | 'register'>('inspect');
 
   const [eventsLiveMetrics, setEventsLiveMetrics] = useState<{
     total: number;
@@ -198,6 +212,13 @@ export default function RunnerExplorePanel({
     routes: null,
     clubs: null,
   });
+  const prevSectionRef = useRef<ExploreSection>(section);
+
+  useEffect(() => {
+    if (prevSectionRef.current === section) return;
+    prevSectionRef.current = section;
+    tabButtonRefs.current[section]?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }, [section]);
   const lastEmittedMetricsRef = useRef<ExploreMetrics | null>(null);
 
   useEffect(() => {
@@ -221,16 +242,35 @@ export default function RunnerExplorePanel({
       return;
     }
     lastRequestedRaceIdRef.current = requestedRaceId;
-    setEventsSubFilter('all');
     onSectionChange('races');
-    onRacesFilterChange('open');
-  }, [requestedRaceId, onSectionChange, onRacesFilterChange]);
+    if (requestedRaceAction === 'register' || mapExploreRacesMode(racesFilter).mode !== 'catalog') {
+      onRacesFilterChange('open');
+    }
+  }, [requestedRaceId, requestedRaceAction, racesFilter, onSectionChange, onRacesFilterChange]);
+
+  const supportsMobileSearch = !isDesktop && (section === 'races' || section === 'routes');
+  const showMobileSearchBar = supportsMobileSearch && (mobileSearchOpen || Boolean(searchQuery));
 
   useEffect(() => {
-    if (racesFilter !== 'open') {
-      setEventsSubFilter('all');
+    if (isDesktop || section === 'clubs') {
+      setMobileSearchOpen(false);
     }
-  }, [racesFilter]);
+  }, [isDesktop, section]);
+
+  const handleToggleMobileSearch = useCallback(() => {
+    if (showMobileSearchBar) {
+      onSearchQueryChange('');
+      setMobileSearchOpen(false);
+    } else {
+      setMobileSearchOpen(true);
+      window.requestAnimationFrame(() => mobileSearchInputRef.current?.focus());
+    }
+  }, [showMobileSearchBar, onSearchQueryChange]);
+
+  const handleFocusMobileSearch = useCallback(() => {
+    setMobileSearchOpen(true);
+    window.requestAnimationFrame(() => mobileSearchInputRef.current?.focus());
+  }, []);
 
   const mode = mapExploreRacesMode(racesFilter);
 
@@ -266,6 +306,7 @@ export default function RunnerExplorePanel({
 
   const handleRequestedRaceHandled = useCallback(() => {
     setCatalogRegisterRaceId(null);
+    setCatalogRegisterAction('inspect');
     onRequestedRaceHandled?.();
   }, [onRequestedRaceHandled]);
 
@@ -276,11 +317,9 @@ export default function RunnerExplorePanel({
   const handleEventsStatusFilterChange = useCallback(
     (next: OpenEventsFilter) => {
       if (next === 'registered') {
-        setEventsSubFilter('all');
         onRacesFilterChange('joined');
         return;
       }
-      setEventsSubFilter(next);
       onRacesFilterChange('open');
     },
     [onRacesFilterChange],
@@ -296,7 +335,7 @@ export default function RunnerExplorePanel({
   const handleCatalogRegister = useCallback(
     (raceId: string) => {
       setCatalogRegisterRaceId(raceId);
-      setEventsSubFilter('all');
+      setCatalogRegisterAction('register');
       onSectionChange('races');
       onRacesFilterChange('open');
     },
@@ -362,9 +401,10 @@ export default function RunnerExplorePanel({
     };
   }, [races, registeredRaceIds]);
 
+  const deferredSearchQuery = useDeferredValue(searchQuery);
   const filteredRoutes = useMemo(
-    () => filterPublishedExploreRoutes(publishedRoutes, { islandGroup, searchQuery }),
-    [publishedRoutes, islandGroup, searchQuery],
+    () => filterPublishedExploreRoutes(publishedRoutes, { islandGroup, searchQuery: deferredSearchQuery }),
+    [publishedRoutes, islandGroup, deferredSearchQuery],
   );
 
   const islandCounts = useMemo(() => {
@@ -390,11 +430,7 @@ export default function RunnerExplorePanel({
       section === 'races'
         ? mode.mode === 'events'
           ? (eventsLiveMetrics?.showing ??
-            (racesFilter === 'joined'
-              ? baselineCounts.registered
-              : eventsSubFilter === 'unjoined'
-                ? baselineCounts.unjoined
-                : baselineCounts.total))
+            (racesFilter === 'joined' ? baselineCounts.registered : baselineCounts.total))
           : (catalogLiveMetrics?.showing ?? baselineCounts.catalogAll)
         : section === 'routes'
           ? filteredRoutes.length
@@ -416,7 +452,6 @@ export default function RunnerExplorePanel({
     section,
     mode.mode,
     racesFilter,
-    eventsSubFilter,
     eventsLiveMetrics?.showing,
     catalogLiveMetrics?.showing,
     baselineCounts,
@@ -490,12 +525,12 @@ export default function RunnerExplorePanel({
     >
       {!hideTopSwitcher && (
         <div className="shrink-0 border-b border-[var(--border-default)] bg-[var(--surface-card)]">
-          <div className="px-3 py-2 flex items-center justify-between gap-2">
+          <div className="px-3 pt-1 flex items-center justify-between gap-2">
             <div
               role="tablist"
               aria-label="Explore sections"
               onKeyDown={handleSectionTabKeyDown}
-              className="rp-tablist-scroll items-center gap-1 min-w-0 flex-1"
+              className="rp-anchor-tablist rp-tablist-scroll items-center gap-1 min-w-0 flex-1"
             >
               {EXPLORE_SECTIONS.map((item) => {
                 const active = section === item.key;
@@ -522,17 +557,17 @@ export default function RunnerExplorePanel({
                     aria-selected={active}
                     tabIndex={active ? 0 : -1}
                     onClick={() => onSectionChange(item.key)}
-                    className={`relative min-h-11 px-3 sm:px-4 rounded-lg border text-xs font-semibold inline-flex items-center justify-center gap-2 whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400 ${
+                    className={`min-h-11 px-3 sm:px-4 text-xs font-semibold inline-flex items-center justify-center gap-2 whitespace-nowrap shrink-0 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-red-600 dark:focus-visible:ring-red-400 ${
                       active
-                        ? 'border-red-600 bg-red-700 text-white after:content-[""] after:absolute after:inset-x-2 after:bottom-1 after:border-b-2 after:border-white'
-                        : 'border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)]'
+                        ? 'text-[var(--text-primary)]'
+                        : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
                     }`}
                   >
                     <span>{item.label}</span>
                     {count !== undefined && (
                       <span
                         className={`font-mono text-xs tabular-nums ${
-                          active ? 'text-white/95' : 'text-[var(--text-secondary)]'
+                          active ? 'text-red-700 dark:text-red-400' : 'text-[var(--text-secondary)]'
                         }`}
                       >
                         {count}
@@ -542,14 +577,93 @@ export default function RunnerExplorePanel({
                 );
               })}
             </div>
+
+            {(supportsMobileSearch || (section === 'races' && Boolean(onOpenGuide))) && (
+              <div className="flex items-center gap-1 shrink-0 pb-1">
+                {supportsMobileSearch && (
+                  <button
+                    type="button"
+                    onClick={handleToggleMobileSearch}
+                    aria-expanded={showMobileSearchBar}
+                    aria-controls={mobileSearchPanelId}
+                    aria-label={showMobileSearchBar ? 'Close search' : 'Search'}
+                    className={`min-h-11 min-w-11 px-2.5 rounded-lg inline-flex items-center justify-center gap-1.5 text-xs font-semibold transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400 ${
+                      showMobileSearchBar
+                        ? 'bg-red-600/15 text-red-700 dark:text-red-400'
+                        : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)]'
+                    }`}
+                  >
+                    {showMobileSearchBar ? (
+                      <X className="w-4 h-4 shrink-0" aria-hidden="true" />
+                    ) : (
+                      <Search className="w-4 h-4 shrink-0" aria-hidden="true" />
+                    )}
+                    <span className="sr-only sm:not-sr-only sm:inline">Search</span>
+                  </button>
+                )}
+
+                {section === 'races' && onOpenGuide && (
+                  <button
+                    type="button"
+                    onClick={onOpenGuide}
+                    className="min-h-11 lg:min-h-8 px-2.5 rounded-lg inline-flex items-center justify-center gap-1.5 text-xs font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)] cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
+                  >
+                    <HelpCircle className="w-4 h-4 text-red-700 dark:text-red-400 shrink-0" aria-hidden="true" />
+                    <span>Guide</span>
+                  </button>
+                )}
+              </div>
+            )}
           </div>
 
-          {section === 'races' && (
-            <div className="px-3 py-2 border-t border-[var(--border-subtle)] bg-[var(--surface-inset)]/60">
+          {showMobileSearchBar && (
+            <div
+              id={mobileSearchPanelId}
+              className="px-3 py-2 border-t border-[var(--border-subtle)] bg-[var(--surface-inset)]/60"
+            >
+              <div className="relative">
+                <Search
+                  className="w-4 h-4 text-[var(--text-secondary)] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                  aria-hidden="true"
+                />
+                <label htmlFor={mobileSearchId} className="sr-only">
+                  {section === 'routes'
+                    ? 'Search published Philippine courses by race, region, or distance'
+                    : 'Search races by name, date, or distance'}
+                </label>
+                <input
+                  ref={mobileSearchInputRef}
+                  id={mobileSearchId}
+                  type="search"
+                  value={searchQuery}
+                  onChange={(e) => onSearchQueryChange(e.target.value)}
+                  placeholder={
+                    section === 'routes'
+                      ? 'Search race, province, or distance...'
+                      : 'Search race, date, or distance...'
+                  }
+                  className="w-full min-h-11 rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] pl-9 pr-11 text-sm font-normal text-[var(--text-primary)] placeholder-[var(--text-secondary)] focus:outline-none focus:ring-2 focus:ring-red-600 dark:focus:ring-red-400"
+                />
+                {searchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => onSearchQueryChange('')}
+                    aria-label="Clear search"
+                    className="absolute right-1 top-1/2 -translate-y-1/2 min-w-11 min-h-11 flex items-center justify-center rounded-lg text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                  >
+                    <X className="w-4 h-4" aria-hidden="true" />
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          {section === 'races' && !isDesktop && (
+            <div className="px-3 py-1 border-t border-[var(--border-subtle)] bg-[var(--surface-page)]">
               <div
                 role="group"
                 aria-label="Explore race filter"
-                className="flex items-center gap-2 overflow-x-auto racepulse-horizontal-scroll touch-pan-x"
+                className="flex items-center gap-1 rp-filter-scroll touch-pan-x"
               >
                 {RACE_FILTER_OPTIONS.map((opt) => {
                   const active = racesFilter === opt.key;
@@ -561,17 +675,17 @@ export default function RunnerExplorePanel({
                       data-tour-target={opt.key === 'open' ? 'explore-open-filter' : undefined}
                       onClick={() => onRacesFilterChange(opt.key)}
                       aria-pressed={active}
-                      className={`min-h-11 lg:min-h-9 min-w-11 lg:min-w-0 px-3 rounded-lg border text-xs font-semibold inline-flex items-center justify-center gap-2 whitespace-nowrap shrink-0 cursor-pointer transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400 ${
+                      className={`min-h-11 min-w-11 px-3 rounded-lg text-xs font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400 ${
                         active
-                          ? 'border-red-600 bg-red-700 text-white'
-                          : 'border-[var(--border-default)] bg-[var(--surface-card)] text-[var(--text-primary)] hover:border-red-600/60 hover:bg-[var(--surface-hover)]'
+                          ? 'bg-red-700 text-white'
+                          : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)]'
                       }`}
                     >
                       <span>{opt.label}</span>
                       {count !== undefined && (
                         <span
                           className={`font-mono text-xs tabular-nums ${
-                            active ? 'text-white/95' : 'text-[var(--text-secondary)]'
+                            active ? 'text-white/95' : 'text-[var(--text-muted)]'
                           }`}
                         >
                           {count}
@@ -598,14 +712,24 @@ export default function RunnerExplorePanel({
           (mode.mode === 'events' ? (
             <RunnerEventsPanel
               uid={uid}
+              accountName={{
+                firstName: profile.firstName,
+                middleInitial: profile.middleInitial,
+                lastName: profile.lastName,
+                displayName: profile.displayName,
+              }}
               friendIdentity={friendIdentity}
+              sharedFriends={sharedFriends}
               runnerProfiles={runnerProfiles}
               registeredRaceIds={registeredRaceIds}
               initialShirtSize={initialShirtSize}
               requestedRaceId={requestedRaceId || catalogRegisterRaceId}
+              requestedRaceAction={catalogRegisterRaceId ? catalogRegisterAction : requestedRaceAction}
               onRequestedRaceHandled={handleRequestedRaceHandled}
               onBrowseAllRaces={handleBrowseAllRaces}
               onScanQr={onScanQr}
+              onOpenGuide={onOpenGuide}
+              onOpenEngraving={onOpenEngraving}
               onSaved={onSaved}
               races={races}
               racesLoaded={racesLoaded}
@@ -617,70 +741,49 @@ export default function RunnerExplorePanel({
               onCanvasModeChange={handleCanvasModeChange}
               searchQuery={searchQuery}
               onSearchQueryChange={onSearchQueryChange}
-              statusFilter={racesFilter === 'open' ? eventsSubFilter : mode.eventsFilter}
+              statusFilter={mode.eventsFilter}
               onStatusFilterChange={handleEventsStatusFilterChange}
               onMetricsChange={handleEventsMetricsChange}
               onFormViewChange={handleFormViewChange}
               desktopSearchRef={desktopSearchRef}
+              hideStatusFilterRail
+              hideGuideButton
+              onFocusMobileSearch={handleFocusMobileSearch}
             />
           ) : (
-            <RunnerAllRacesPanel
-              races={races}
-              racesLoaded={racesLoaded}
-              racesError={racesError}
-              registeredRaceIds={registeredRaceIds}
-              onRegister={handleCatalogRegister}
-              isDesktop={isDesktop}
-              isSplitPane={resolvedSplitPane}
-              isCompact={resolvedCompact}
-              onCanvasModeChange={handleCanvasModeChange}
-              searchQuery={searchQuery}
-              onSearchQueryChange={onSearchQueryChange}
-              statusFilter={mode.catalogFilter}
-              onStatusFilterChange={handleCatalogStatusFilterChange}
-              onMetricsChange={handleCatalogMetricsChange}
-              desktopSearchRef={desktopSearchRef}
-            />
+            <Suspense fallback={<RunnerQueueSkeleton rows={5} label="Loading race directory" />}>
+              <RunnerAllRacesPanel
+                races={races}
+                racesLoaded={racesLoaded}
+                racesError={racesError}
+                registeredRaceIds={registeredRaceIds}
+                requestedRaceId={requestedRaceId}
+                onRequestedRaceHandled={handleRequestedRaceHandled}
+                onRegister={handleCatalogRegister}
+                isDesktop={isDesktop}
+                isSplitPane={resolvedSplitPane}
+                isCompact={resolvedCompact}
+                onCanvasModeChange={handleCanvasModeChange}
+                searchQuery={searchQuery}
+                onSearchQueryChange={onSearchQueryChange}
+                statusFilter={mode.catalogFilter}
+                onStatusFilterChange={handleCatalogStatusFilterChange}
+                onMetricsChange={handleCatalogMetricsChange}
+                desktopSearchRef={desktopSearchRef}
+                hideStatusFilterRail
+                onFocusMobileSearch={handleFocusMobileSearch}
+              />
+            </Suspense>
           ))}
 
         {section === 'routes' && (
           <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
-            <div className="shrink-0 border-b border-[var(--border-default)] bg-[var(--surface-card)] px-3 py-2 space-y-2">
-              {!isDesktop && (
-                <div className="relative">
-                  <Search
-                    className="w-4 h-4 text-[var(--text-secondary)] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
-                    aria-hidden="true"
-                  />
-                  <label htmlFor={routesSearchId} className="sr-only">
-                    Search published Philippine courses by race, region, or distance
-                  </label>
-                  <input
-                    id={routesSearchId}
-                    type="search"
-                    value={searchQuery}
-                    onChange={(e) => onSearchQueryChange(e.target.value)}
-                    placeholder="Search race, province, or distance..."
-                    className="w-full min-h-11 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] pl-9 pr-11 text-sm font-normal text-[var(--text-primary)] placeholder-[var(--text-secondary)] focus:outline-none focus:ring-2 focus:ring-red-600 dark:focus:ring-red-400"
-                  />
-                  {searchQuery && (
-                    <button
-                      type="button"
-                      onClick={() => onSearchQueryChange('')}
-                      aria-label="Clear route search"
-                      className="absolute right-1 top-1/2 -translate-y-1/2 min-w-11 min-h-11 flex items-center justify-center rounded-lg text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
-                    >
-                      <X className="w-4 h-4" aria-hidden="true" />
-                    </button>
-                  )}
-                </div>
-              )}
-
+            <div className="shrink-0 border-b border-[var(--border-default)] bg-[var(--surface-card)] px-3 py-1.5">
               <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
                 <div
                   role="group"
                   aria-label="Filter routes by Philippine island group"
-                  className="flex items-center gap-2 overflow-x-auto racepulse-horizontal-scroll touch-pan-x min-w-0"
+                  className="flex items-center gap-1 rp-filter-scroll touch-pan-x min-w-0"
                 >
                   {ISLAND_GROUP_OPTIONS.map((opt) => {
                     const active = islandGroup === opt.key;
@@ -690,17 +793,17 @@ export default function RunnerExplorePanel({
                         type="button"
                         onClick={() => setIslandGroup(opt.key)}
                         aria-pressed={active}
-                        className={`min-h-11 lg:min-h-9 min-w-11 lg:min-w-0 px-3 rounded-lg border text-xs font-semibold inline-flex items-center justify-center gap-2 whitespace-nowrap shrink-0 cursor-pointer transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400 ${
+                        className={`min-h-11 lg:min-h-9 min-w-11 lg:min-w-0 px-3 rounded-lg text-xs font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400 ${
                           active
-                            ? 'border-red-600 bg-red-700 text-white'
-                            : 'border-[var(--border-default)] bg-[var(--surface-inset)] text-[var(--text-primary)] hover:border-red-600/60 hover:bg-[var(--surface-hover)]'
+                            ? 'bg-red-700 text-white'
+                            : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)]'
                         }`}
                       >
                         <span>{opt.label}</span>
                         {routesLoaded && (
                           <span
                             className={`font-mono text-xs tabular-nums ${
-                              active ? 'text-white/95' : 'text-[var(--text-secondary)]'
+                              active ? 'text-white/95' : 'text-[var(--text-muted)]'
                             }`}
                           >
                             {islandCounts[opt.key]}
@@ -777,7 +880,7 @@ export default function RunnerExplorePanel({
               ) : (
                 <div className="@container">
                   <div className="grid grid-cols-1 @xl:grid-cols-2 @4xl:grid-cols-3 gap-3">
-                    {filteredRoutes.map((entry) => {
+                    {filteredRoutes.map((entry, routeIndex) => {
                       const coursePath = buildRaceCoursePath(
                         entry.raceId,
                         entry.distanceId,
@@ -789,8 +892,9 @@ export default function RunnerExplorePanel({
                       return (
                         <article
                           key={entry.id}
-                          style={{ contentVisibility: 'auto', containIntrinsicSize: 'auto 220px' }}
-                          className="rounded-2xl border border-[var(--border-default)] bg-[var(--surface-card)] p-4 flex flex-col justify-between gap-3"
+                          className={`rounded-2xl border border-[var(--border-default)] bg-[var(--surface-card)] p-4 flex flex-col justify-between gap-3 ${
+                            routeIndex >= 2 ? 'rp-deferred-card' : ''
+                          }`}
                         >
                           <div className="space-y-2">
                             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -889,21 +993,23 @@ export default function RunnerExplorePanel({
         )}
 
         {section === 'clubs' && (
-          <RunnerClubsPanel
-            uid={uid}
-            profile={profile}
-            searchQuery={searchQuery}
-            onSearchQueryChange={onSearchQueryChange}
-            races={races}
-            publishedRoutes={publishedRoutes}
-            badgeCatalog={badgeCatalog}
-            onOpenProfile={onOpenProfile}
-            onStartCourseRun={onStartCourseRun}
-            onOpenClubChat={onOpenClubChat}
-            onOpenExploreRace={handleCatalogRegister}
-            isDesktop={isDesktop}
-            isSplitPane={resolvedSplitPane}
-          />
+          <Suspense fallback={<RunnerQueueSkeleton rows={4} label="Loading clubs" />}>
+            <RunnerClubsPanel
+              uid={uid}
+              profile={profile}
+              searchQuery={deferredSearchQuery}
+              onSearchQueryChange={onSearchQueryChange}
+              races={races}
+              publishedRoutes={publishedRoutes}
+              badgeCatalog={badgeCatalog}
+              onOpenProfile={onOpenProfile}
+              onStartCourseRun={onStartCourseRun}
+              onOpenClubChat={onOpenClubChat}
+              onOpenExploreRace={handleCatalogRegister}
+              isDesktop={isDesktop}
+              isSplitPane={resolvedSplitPane}
+            />
+          </Suspense>
         )}
       </div>
     </div>

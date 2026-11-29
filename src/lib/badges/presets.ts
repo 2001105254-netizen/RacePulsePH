@@ -892,3 +892,35 @@ export function formatAchievementToastAnnouncement(
   const safeXp = Number.isFinite(xpAwarded) && xpAwarded > 0 ? Math.floor(xpAwarded) : 0;
   return `${name} unlocked. +${safeXp} XP.${hasAction ? ' Actions available.' : ''}`;
 }
+
+export function buildAwardFallbackBadge(award: UserBadgeAward): BadgeDefinition {
+  const safeTier: BadgeTier =
+    award.tier && BADGE_TIER_META[award.tier] ? award.tier : 'common';
+  const safeCategory: BadgeCategory =
+    award.category && BADGE_CATEGORY_META[award.category] ? award.category : 'special';
+  const tierDefaults = BADGE_TIER_META[safeTier];
+  return {
+    badgeId: award.badgeId,
+    name: award.badgeName?.trim() || award.badgeId,
+    description: 'Earned milestone preserved on your RacePulsePH athlete record.',
+    tier: safeTier,
+    category: safeCategory,
+    artworkType: 'emblem',
+    emblemId: 'trophy-crest',
+    artworkUrl: '',
+    borderStyle: 'solid-ring',
+    primaryColor: tierDefaults.defaultPrimary,
+    secondaryColor: tierDefaults.defaultSecondary,
+    animationEffect: 'none',
+    xpReward: award.xpAwarded,
+    rule: { type: 'manual_grant' },
+    hiddenUntilEarned: false,
+    status: 'archived',
+    sortOrder: 9999,
+    createdAt: award.earnedAt,
+    createdBy: award.grantedBy || 'system',
+    updatedAt: award.earnedAt,
+    updatedBy: award.grantedBy || 'system',
+  };
+}
+

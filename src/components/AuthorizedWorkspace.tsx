@@ -1,7 +1,9 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState, useTransition } from 'react';
+import { LayoutGroup } from 'motion/react';
 import { signOutUser } from '../firebase';
 import { useAccess } from '../lib/access';
 import { usePresenceHeartbeat } from '../lib/telemetry/client';
+import { useWorkspaceHeader } from '../lib/workspaceHeader';
 import {
   resolveAvailableWorkspaceModes,
   resolveDefaultWorkspaceMode,
@@ -13,11 +15,31 @@ import {
 } from '../lib/workspaceModes';
 import { UserProfile } from '../types';
 import type { WorkspaceSwitchProps } from './DesktopSidebar';
-import { AnimatedTabView, ViewLoadingSkeleton, type NavDirection } from './ui/MotionPrimitives';
+import { ViewLoadingSkeleton, type NavDirection } from './ui/MotionPrimitives';
 
-const AdminDashboard = lazy(() => import('./AdminDashboard'));
-const RunnerDashboard = lazy(() => import('./RunnerDashboard'));
-const SocialsDashboard = lazy(() => import('./SocialsDashboard'));
+const loadAdminDashboard = () => import('./AdminDashboard');
+const loadRunnerDashboard = () => import('./RunnerDashboard');
+const loadSocialsDashboard = () => import('./SocialsDashboard');
+
+const AdminDashboard = lazy(loadAdminDashboard);
+const RunnerDashboard = lazy(loadRunnerDashboard);
+const SocialsDashboard = lazy(loadSocialsDashboard);
+
+const prefetchedModes = new Set<WorkspaceMode>();
+
+function prefetchWorkspaceMode(mode: WorkspaceMode) {
+  if (prefetchedModes.has(mode)) return;
+  prefetchedModes.add(mode);
+  const loader =
+    mode === 'operations'
+      ? loadAdminDashboard
+      : mode === 'socials'
+        ? loadSocialsDashboard
+        : loadRunnerDashboard;
+  void loader().catch(() => {
+    prefetchedModes.delete(mode);
+  });
+}
 
 const OPERATION_ACTIONS = [
   'race.view',
@@ -60,18 +82,68 @@ export default function AuthorizedWorkspace({
   const [selected, setSelected] = useState<WorkspaceMode>(() => defaultMode ?? 'personal');
   const [workspaceDirection, setWorkspaceDirection] = useState<NavDirection>('forward');
   const [personalIntent, setPersonalIntent] = useState<PersonalNavigationIntent | null>(null);
+  const [pendingMode, setPendingMode] = useState<WorkspaceMode | null>(null);
+  const [transitionSeq, setTransitionSeq] = useState(0);
+  const [isSwitchingWorkspace, startWorkspaceTransition] = useTransition();
   const intentSeqRef = useRef(0);
   const beforeSwitchGuardRef = useRef<(() => Promise<boolean>) | null>(null);
   const switchInFlightRef = useRef(false);
+  const headerCtx = useWorkspaceHeader();
+  const setDesktopLocked = headerCtx?.setDesktopLocked;
+  const setSplitViewportLocked = headerCtx?.setSplitViewportLocked;
 
   const workspace = resolveEffectiveWorkspaceMode(selected, availableModes, defaultMode);
+  const availableKey = availableModes.join(',');
+
+  useEffect(() => {
+    if (!isSwitchingWorkspace) {
+      setPendingMode(null);
+    }
+  }, [isSwitchingWorkspace]);
+
+  useEffect(() => {
+    return () => {
+      setDesktopLocked?.(false);
+      setSplitViewportLocked?.(false);
+    };
+  }, [setDesktopLocked, setSplitViewportLocked]);
+
+  useEffect(() => {
+    if (availableModes.length < 2 || typeof window === 'undefined') return undefined;
+    const warmPeers = () => {
+      availableModes.forEach((mode) => {
+        if (mode !== workspace) {
+          prefetchWorkspaceMode(mode);
+        }
+      });
+    };
+    const ric = (window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (handle: number) => void;
+    }).requestIdleCallback;
+    const cancelRic = (window as Window & {
+      cancelIdleCallback?: (handle: number) => void;
+    }).cancelIdleCallback;
+
+    if (typeof ric === 'function') {
+      const handle = ric(warmPeers, { timeout: 900 });
+      return () => cancelRic?.(handle);
+    }
+    const timer = window.setTimeout(warmPeers, 500);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [availableKey, workspace]);
 
   useEffect(() => {
     if (!raceId || !availableModes.includes('personal') || workspace === 'personal') return;
-    if (workspace) {
-      setWorkspaceDirection(resolveWorkspaceDirection(workspace, 'personal'));
-    }
-    setSelected('personal');
+    prefetchWorkspaceMode('personal');
+    startWorkspaceTransition(() => {
+      if (workspace) {
+        setWorkspaceDirection(resolveWorkspaceDirection(workspace, 'personal'));
+      }
+      setTransitionSeq((prev) => prev + 1);
+      setSelected('personal');
+    });
   }, [raceId, availableModes, workspace]);
 
   const registerBeforeSwitchGuard = useCallback((guard: (() => Promise<boolean>) | null) => {
@@ -89,8 +161,13 @@ export default function AuthorizedWorkspace({
           const allowed = await beforeSwitchGuardRef.current();
           if (!allowed) return false;
         }
-        setWorkspaceDirection(resolveWorkspaceDirection(workspace, next));
-        setSelected(next);
+        prefetchWorkspaceMode(next);
+        setPendingMode(next);
+        startWorkspaceTransition(() => {
+          setWorkspaceDirection(resolveWorkspaceDirection(workspace, next));
+          setTransitionSeq((prev) => prev + 1);
+          setSelected(next);
+        });
         return true;
       } finally {
         switchInFlightRef.current = false;
@@ -137,16 +214,17 @@ export default function AuthorizedWorkspace({
           onSelect: (next) => {
             void selectWorkspace(next);
           },
+          onPreload: prefetchWorkspaceMode,
+          pendingMode: isSwitchingWorkspace ? pendingMode : null,
+          transitionKey: `${access.version}:${workspace}`,
+          direction: workspaceDirection,
+          animateContent: transitionSeq > 0,
         }
       : undefined;
   const pendingApprovalNotice = profile.role === 'organizer' && !profile.approved;
 
   return (
-    <AnimatedTabView
-      tabKey={`${access.version}:${workspace}`}
-      direction={workspaceDirection}
-      className="flex-grow flex flex-col min-h-0"
-    >
+    <LayoutGroup id="racepulse-workspace-shell">
       <Suspense fallback={<ViewLoadingSkeleton label="Loading workspace" />}>
         {workspace === 'operations' ? (
           <AdminDashboard
@@ -181,6 +259,6 @@ export default function AuthorizedWorkspace({
           />
         )}
       </Suspense>
-    </AnimatedTabView>
+    </LayoutGroup>
   );
 }

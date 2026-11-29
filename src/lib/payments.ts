@@ -8,6 +8,9 @@ export interface PendingRegistrationPayload {
   distance: string;
   entryCategory: RaceEntryCategory;
   fullName: string;
+  firstName?: string;
+  middleInitial?: string;
+  lastName?: string;
   gender: Gender;
   age: number;
   emergencyContactName: string;

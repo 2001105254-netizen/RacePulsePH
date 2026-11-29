@@ -38,6 +38,8 @@ import { ShimmerSweep } from '../ui/MotionPrimitives';
 import { usernamePattern } from './runnerUtils';
 import { RunnerQueueSkeleton } from './RunnerMobilePrimitives';
 
+import type { InboxFriendRequestItem, InboxRaceInviteItem } from './RunnerInboxPreviewPanel';
+
 interface FriendRequestRecord {
   fromUid: string;
   toUid: string;
@@ -76,6 +78,12 @@ export interface RunnerFriendsPanelProps {
   isDesktop: boolean;
   isSplitPane?: boolean;
   desktopSearchRef?: React.RefObject<HTMLInputElement | null>;
+  /** Shared live snapshots from RunnerDashboard to avoid duplicate Firestore listeners and N+1 getDocs. */
+  sharedFriends?: FriendProfile[];
+  sharedFriendsLoaded?: boolean;
+  sharedActivities?: Record<string, FriendActivity>;
+  sharedIncomingRequests?: InboxFriendRequestItem[];
+  sharedRaceInvites?: InboxRaceInviteItem[];
 }
 
 function matchScoreForFallback(candidate: FriendProfile, normalizedQuery: string, tokens: string[]): number {
@@ -107,6 +115,11 @@ export default function RunnerFriendsPanel({
   isDesktop,
   isSplitPane = isDesktop,
   desktopSearchRef,
+  sharedFriends,
+  sharedFriendsLoaded,
+  sharedActivities,
+  sharedIncomingRequests,
+  sharedRaceInvites,
 }: RunnerFriendsPanelProps) {
   const { can } = useAccess();
   const { confirm, notify } = useFeedback();
@@ -117,12 +130,12 @@ export default function RunnerFriendsPanel({
   const [searchResults, setSearchResults] = useState<FriendProfile[]>([]);
   const [hasSearched, setHasSearched] = useState(false);
   const [lastQuery, setLastQuery] = useState('');
-  const [friends, setFriends] = useState<FriendProfile[]>([]);
-  const [friendsLoaded, setFriendsLoaded] = useState(false);
-  const [activities, setActivities] = useState<Record<string, FriendActivity>>({});
-  const [incoming, setIncoming] = useState<FriendRequestRecord[]>([]);
+  const [localFriends, setLocalFriends] = useState<FriendProfile[]>([]);
+  const [localFriendsLoaded, setLocalFriendsLoaded] = useState(false);
+  const [localActivities, setLocalActivities] = useState<Record<string, FriendActivity>>({});
+  const [localIncoming, setLocalIncoming] = useState<FriendRequestRecord[]>([]);
   const [outgoing, setOutgoing] = useState<FriendRequestRecord[]>([]);
-  const [invites, setInvites] = useState<RaceInviteRecord[]>([]);
+  const [localInvites, setLocalInvites] = useState<RaceInviteRecord[]>([]);
   const [closeFriendUids, setCloseFriendUids] = useState<Set<string>>(() => new Set());
   const [blockedUsers, setBlockedUsers] = useState<UserBlockRecord[]>([]);
   const [safetyBusyUid, setSafetyBusyUid] = useState<string | null>(null);
@@ -138,28 +151,58 @@ export default function RunnerFriendsPanel({
   const searchCooldownUntilRef = useRef(0);
   const searchCacheRef = useRef<Map<string, { results: FriendProfile[]; expiresAt: number }>>(new Map());
 
-  useEffect(
-    () =>
-      onSnapshot(
-        query(collection(db, 'friendRequests'), where('toUid', '==', profile.uid)),
-        (snapshot) => {
-          const records: FriendRequestRecord[] = [];
-          snapshot.forEach((item) => records.push(item.data() as FriendRequestRecord));
-          setIncoming(
-            records
-              .filter((item) => item.status === 'pending')
-              .sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
-          );
-        },
-        (err) => console.warn('Friend requests listener failed:', err),
-      ),
-    [profile.uid],
+  const hasSharedIncoming = sharedIncomingRequests !== undefined;
+  const hasSharedInvites = sharedRaceInvites !== undefined;
+  const hasSharedFriends = sharedFriends !== undefined;
+
+  const incoming: FriendRequestRecord[] = useMemo(() => {
+    if (!hasSharedIncoming) return localIncoming;
+    return sharedIncomingRequests.map((item) => ({
+      ...item,
+      status: 'pending' as const,
+    }));
+  }, [hasSharedIncoming, localIncoming, sharedIncomingRequests]);
+
+  const invites: RaceInviteRecord[] = useMemo(() => {
+    if (!hasSharedInvites) return localInvites;
+    return sharedRaceInvites.map((item) => ({
+      ...item,
+      status: 'pending' as const,
+    }));
+  }, [hasSharedInvites, localInvites, sharedRaceInvites]);
+
+  const friends = useMemo(() => {
+    if (!hasSharedFriends) return localFriends;
+    return [...sharedFriends].sort((a, b) => a.displayName.localeCompare(b.displayName));
+  }, [hasSharedFriends, localFriends, sharedFriends]);
+
+  const friendsLoaded = hasSharedFriends ? (sharedFriendsLoaded ?? true) : localFriendsLoaded;
+  const activities = useMemo(
+    () => (sharedActivities !== undefined ? sharedActivities : localActivities),
+    [sharedActivities, localActivities],
   );
+
+  useEffect(() => {
+    if (hasSharedIncoming) return;
+    return onSnapshot(
+      query(collection(db, 'friendRequests'), where('toUid', '==', profile.uid), where('status', '==', 'pending')),
+      (snapshot) => {
+        const records: FriendRequestRecord[] = [];
+        snapshot.forEach((item) => records.push(item.data() as FriendRequestRecord));
+        setLocalIncoming(
+          records
+            .filter((item) => item.status === 'pending')
+            .sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
+        );
+      },
+      (err) => console.warn('Friend requests listener failed:', err),
+    );
+  }, [hasSharedIncoming, profile.uid]);
 
   useEffect(
     () =>
       onSnapshot(
-        query(collection(db, 'friendRequests'), where('fromUid', '==', profile.uid)),
+        query(collection(db, 'friendRequests'), where('fromUid', '==', profile.uid), where('status', '==', 'pending')),
         (snapshot) => {
           const records: FriendRequestRecord[] = [];
           snapshot.forEach((item) => records.push(item.data() as FriendRequestRecord));
@@ -172,15 +215,16 @@ export default function RunnerFriendsPanel({
 
   useEffect(() => {
     if (!canInvites) {
-      setInvites([]);
+      setLocalInvites([]);
       return;
     }
+    if (hasSharedInvites) return;
     return onSnapshot(
-      query(collection(db, 'raceInvites'), where('toUid', '==', profile.uid)),
+      query(collection(db, 'raceInvites'), where('toUid', '==', profile.uid), where('status', '==', 'pending')),
       (snapshot) => {
         const records: RaceInviteRecord[] = [];
         snapshot.forEach((item) => records.push(item.data() as RaceInviteRecord));
-        setInvites(
+        setLocalInvites(
           records
             .filter((item) => item.status === 'pending')
             .sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
@@ -188,55 +232,54 @@ export default function RunnerFriendsPanel({
       },
       (err) => console.warn('Race invites listener failed:', err),
     );
-  }, [canInvites, profile.uid]);
+  }, [canInvites, hasSharedInvites, profile.uid]);
 
-  useEffect(
-    () =>
-      onSnapshot(
-        query(collection(db, 'friendships'), where('members', 'array-contains', profile.uid)),
-        (snapshot) => {
-          const connections: FriendshipRecord[] = [];
-          snapshot.forEach((item) => connections.push(item.data() as FriendshipRecord));
-          void (async () => {
-            try {
-              const friendIds = connections.map((item) => (item.fromUid === profile.uid ? item.toUid : item.fromUid));
-              const loaded = await Promise.all(
-                friendIds.map(async (uid) => {
-                  const [friendProfile, activity] = await Promise.all([
-                    getDoc(doc(db, 'friendProfiles', uid)),
-                    getDoc(doc(db, 'friendActivities', uid)),
-                  ]);
-                  return {
-                    profile: friendProfile.exists() ? (friendProfile.data() as FriendProfile) : null,
-                    activity: activity.exists() ? (activity.data() as FriendActivity) : null,
-                  };
-                }),
-              );
-              setFriends(
-                loaded
-                  .map((item) => item.profile)
-                  .filter((item): item is FriendProfile => item !== null)
-                  .sort((a, b) => a.displayName.localeCompare(b.displayName)),
-              );
-              setActivities(
-                Object.fromEntries(
-                  loaded.filter((item) => item.profile && item.activity).map((item) => [item.profile!.uid, item.activity!]),
-                ),
-              );
-            } catch (err) {
-              console.warn('Failed to load friend cards:', err);
-            } finally {
-              setFriendsLoaded(true);
-            }
-          })();
-        },
-        (err) => {
-          console.warn('Friendships listener failed:', err);
-          setFriendsLoaded(true);
-        },
-      ),
-    [profile.uid],
-  );
+  useEffect(() => {
+    if (hasSharedFriends) return;
+    return onSnapshot(
+      query(collection(db, 'friendships'), where('members', 'array-contains', profile.uid)),
+      (snapshot) => {
+        const connections: FriendshipRecord[] = [];
+        snapshot.forEach((item) => connections.push(item.data() as FriendshipRecord));
+        void (async () => {
+          try {
+            const friendIds = connections.map((item) => (item.fromUid === profile.uid ? item.toUid : item.fromUid));
+            const loaded = await Promise.all(
+              friendIds.map(async (uid) => {
+                const [friendProfile, activity] = await Promise.all([
+                  getDoc(doc(db, 'friendProfiles', uid)),
+                  getDoc(doc(db, 'friendActivities', uid)),
+                ]);
+                return {
+                  profile: friendProfile.exists() ? (friendProfile.data() as FriendProfile) : null,
+                  activity: activity.exists() ? (activity.data() as FriendActivity) : null,
+                };
+              }),
+            );
+            setLocalFriends(
+              loaded
+                .map((item) => item.profile)
+                .filter((item): item is FriendProfile => item !== null)
+                .sort((a, b) => a.displayName.localeCompare(b.displayName)),
+            );
+            setLocalActivities(
+              Object.fromEntries(
+                loaded.filter((item) => item.profile && item.activity).map((item) => [item.profile!.uid, item.activity!]),
+              ),
+            );
+          } catch (err) {
+            console.warn('Failed to load friend cards:', err);
+          } finally {
+            setLocalFriendsLoaded(true);
+          }
+        })();
+      },
+      (err) => {
+        console.warn('Friendships listener failed:', err);
+        setLocalFriendsLoaded(true);
+      },
+    );
+  }, [hasSharedFriends, profile.uid]);
 
   useEffect(() => {
     if (isE2e) {

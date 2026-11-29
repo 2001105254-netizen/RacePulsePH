@@ -6,6 +6,13 @@ import { RedTribalPatternBackdrop } from './ui/KineticTelemetry';
 import { db, auth, signUpWithEmail, signInWithEmail, signInWithGoogle, signOutUser } from '../firebase';
 import { clearSignupDraft, getSignupDraft, resolveUsernameForLogin, saveSignupDraft } from '../lib/accountSecurity';
 import { isClientNavigationClick } from '../lib/appRouting';
+import {
+  formatFullName,
+  isValidMiddleInitialInput,
+  normalizeMiddleInitial,
+  splitLegacyFullName,
+  validatePersonNameParts,
+} from '../lib/personName';
 import { createActionCooldownStore } from '../lib/resilientFetch';
 import { PasswordResetFlow } from './AccountSecurity';
 import { isSuperAdminEmail } from '../lib/superAdmin';
@@ -27,10 +34,20 @@ import {
 
 type Mode = 'login' | 'signup';
 type SignupRole = 'runner' | 'organizer' | 'superadmin';
-type FieldKey = 'loginEmail' | 'loginPassword' | 'signupName' | 'signupUsername' | 'signupEmail' | 'signupPassword';
+type FieldKey =
+  | 'loginEmail'
+  | 'loginPassword'
+  | 'signupFirstName'
+  | 'signupMiddleInitial'
+  | 'signupLastName'
+  | 'signupUsername'
+  | 'signupEmail'
+  | 'signupPassword';
 
 interface PendingSignupFormDraft {
-  displayName: string;
+  firstName: string;
+  middleInitial: string;
+  lastName: string;
   username: string;
   email: string;
   signupRole: SignupRole;
@@ -41,7 +58,9 @@ interface PendingSignupFormDraft {
 
 interface PendingCompleteProfileDraft {
   uid: string;
-  displayName: string;
+  firstName: string;
+  middleInitial: string;
+  lastName: string;
   username: string;
   role: SignupRole;
   ageStatus: '' | '13_plus' | 'under_13';
@@ -139,7 +158,7 @@ function AuthStage({ children }: { children: React.ReactNode }) {
 async function createUserProfileForRole(
   user: User,
   role: SignupRole,
-  displayNameOverride: string | undefined,
+  nameParts: { firstName: string; middleInitial: string; lastName: string; fullName: string },
   usernameInput: string,
   consentMeta: { over13Confirmed: boolean; termsAcceptedAt: string; marketingOptIn: boolean }
 ): Promise<void> {
@@ -159,10 +178,15 @@ async function createUserProfileForRole(
   if (invalidUsername) throw new Error(invalidUsername);
   const normalizedEmail = (currentUser.email || user.email || '').trim().toLowerCase();
   const assignedRole: SignupRole = isSuperAdminEmail(normalizedEmail) ? 'superadmin' : role;
+  const displayName =
+    nameParts.fullName || formatFullName(nameParts) || currentUser.displayName || user.displayName || 'Runner';
   const profile: UserProfile = {
     uid: currentUser.uid,
     email: normalizedEmail,
-    displayName: displayNameOverride?.trim() || currentUser.displayName || user.displayName || 'Runner',
+    displayName,
+    ...(nameParts.firstName ? { firstName: nameParts.firstName } : {}),
+    ...(nameParts.middleInitial ? { middleInitial: nameParts.middleInitial } : {}),
+    ...(nameParts.lastName ? { lastName: nameParts.lastName } : {}),
     username,
     role: assignedRole,
     approved: assignedRole !== 'organizer',
@@ -232,7 +256,9 @@ export default function AuthGate({
   const initialDraft = initialMode === 'signup' ? pendingFormDraft : null;
   const [email, setEmail] = useState(() => initialDraft?.email ?? '');
   const [password, setPassword] = useState('');
-  const [displayName, setDisplayName] = useState(() => initialDraft?.displayName ?? '');
+  const [firstName, setFirstName] = useState(() => initialDraft?.firstName ?? '');
+  const [middleInitial, setMiddleInitial] = useState(() => initialDraft?.middleInitial ?? '');
+  const [lastName, setLastName] = useState(() => initialDraft?.lastName ?? '');
   const [username, setUsername] = useState(() => initialDraft?.username ?? '');
   const [signupRole, setSignupRole] = useState<SignupRole>(() => initialDraft?.signupRole ?? 'runner');
   const [ageStatus, setAgeStatus] = useState<'' | '13_plus' | 'under_13'>(() => initialDraft?.ageStatus ?? '');
@@ -253,7 +279,9 @@ export default function AuthGate({
   useEffect(() => {
     if (mode !== 'signup') return;
     pendingFormDraft = {
-      displayName,
+      firstName,
+      middleInitial,
+      lastName,
       username,
       email,
       signupRole,
@@ -261,7 +289,7 @@ export default function AuthGate({
       acceptedTerms,
       marketingOptIn,
     };
-  }, [mode, displayName, username, email, signupRole, ageStatus, acceptedTerms, marketingOptIn]);
+  }, [mode, firstName, middleInitial, lastName, username, email, signupRole, ageStatus, acceptedTerms, marketingOptIn]);
 
   useEffect(() => {
     if (cooldownSeconds <= 0) return;
@@ -298,7 +326,9 @@ export default function AuthGate({
   const handleOpenLegalDoc = (docKey: LegalDocKey) => {
     if (mode === 'signup') {
       pendingFormDraft = {
-        displayName,
+        firstName,
+        middleInitial,
+        lastName,
         username,
         email,
         signupRole,
@@ -323,7 +353,22 @@ export default function AuthGate({
         : null;
   const loginPasswordErr = touched.loginPassword && !password ? 'Enter your password.' : null;
 
-  const signupNameErr = touched.signupName && !displayName.trim() ? 'Enter your full name.' : null;
+  const signupFirstNameErr =
+    touched.signupFirstName && !firstName.trim()
+      ? 'Enter your first name.'
+      : touched.signupFirstName && firstName.trim().length > 50
+        ? '50 characters or fewer.'
+        : null;
+  const signupMiddleInitialErr =
+    touched.signupMiddleInitial && middleInitial.trim() && !isValidMiddleInitialInput(middleInitial)
+      ? '1 to 2 letters only.'
+      : null;
+  const signupLastNameErr =
+    touched.signupLastName && !lastName.trim()
+      ? 'Enter your last name.'
+      : touched.signupLastName && lastName.trim().length > 50
+        ? '50 characters or fewer.'
+        : null;
   const signupUsernameErr = touched.signupUsername ? usernameError(username) : null;
   const signupEmailErr =
     touched.signupEmail && !EMAIL_PATTERN.test(email.trim())
@@ -396,15 +441,18 @@ export default function AuthGate({
       return;
     }
     setTouched({
-      signupName: true,
+      signupFirstName: true,
+      signupMiddleInitial: true,
+      signupLastName: true,
       signupUsername: true,
       signupEmail: true,
       signupPassword: true,
     });
     setError('');
     setNotice('');
-    if (!displayName.trim()) {
-      triggerFormError('Please enter your full name.');
+    const validatedName = validatePersonNameParts({ firstName, middleInitial, lastName });
+    if (!validatedName.ok) {
+      triggerFormError(validatedName.error);
       return;
     }
     const invalidUsername = usernameError(username);
@@ -441,14 +489,17 @@ export default function AuthGate({
     setSubmitting(true);
     try {
       saveSignupDraft(normalizedEmail, {
-        displayName: displayName.trim(),
+        displayName: validatedName.fullName,
+        firstName: validatedName.firstName,
+        ...(validatedName.middleInitial ? { middleInitial: validatedName.middleInitial } : {}),
+        lastName: validatedName.lastName,
         username: normalizeUsername(username),
         role: signupRoleLocked ? 'runner' : signupRole,
         over13Confirmed: true,
         termsAcceptedAt,
         marketingOptIn,
       });
-      await signUpWithEmail(normalizedEmail, password, displayName);
+      await signUpWithEmail(normalizedEmail, password, validatedName.fullName);
       pendingFormDraft = null;
       authCooldown.clear('auth');
       setCooldownSeconds(0);
@@ -724,33 +775,99 @@ export default function AuthGate({
                 noValidate
                 className="space-y-4 [backface-visibility:hidden]"
               >
-                <div>
-                  <label htmlFor="signupName" className={labelClass}>
-                    Full name
-                  </label>
-                  <div className="relative">
-                    <UserIcon className={iconClass} aria-hidden="true" />
-                    <input
-                      id="signupName"
-                      type="text"
-                      autoComplete="name"
-                      required
-                      aria-invalid={!!signupNameErr}
-                      aria-describedby={signupNameErr ? 'signup-name-err' : undefined}
-                      value={displayName}
-                      onChange={(e) => setDisplayName(e.target.value)}
-                      onBlur={() => markTouched('signupName')}
-                      placeholder="Juan Dela Cruz"
-                      className={`${inputBaseClass} pl-10 pr-4 ${
-                        signupNameErr ? 'border-red-600 dark:border-red-400' : ''
-                      }`}
-                    />
+                <div className="space-y-4">
+                  <div className="grid grid-cols-12 gap-3">
+                    <div className="col-span-8">
+                      <label htmlFor="signupFirstName" className={labelClass}>
+                        First name
+                      </label>
+                      <div className="relative">
+                        <UserIcon className={iconClass} aria-hidden="true" />
+                        <input
+                          id="signupFirstName"
+                          type="text"
+                          autoComplete="given-name"
+                          required
+                          maxLength={50}
+                          aria-invalid={!!signupFirstNameErr}
+                          aria-describedby={signupFirstNameErr ? 'signup-firstname-err' : undefined}
+                          value={firstName}
+                          onChange={(e) => setFirstName(e.target.value)}
+                          onBlur={() => markTouched('signupFirstName')}
+                          placeholder="Juan"
+                          className={`${inputBaseClass} pl-10 pr-3 ${
+                            signupFirstNameErr ? 'border-red-600 dark:border-red-400' : ''
+                          }`}
+                        />
+                      </div>
+                      {signupFirstNameErr && (
+                        <p id="signup-firstname-err" className={errorHintClass}>
+                          {signupFirstNameErr}
+                        </p>
+                      )}
+                    </div>
+
+                    <div className="col-span-4">
+                      <label htmlFor="signupMiddleInitial" className={labelClass}>
+                        M.I. <span className="font-normal">(opt.)</span>
+                      </label>
+                      <input
+                        id="signupMiddleInitial"
+                        type="text"
+                        autoComplete="additional-name"
+                        maxLength={3}
+                        aria-invalid={!!signupMiddleInitialErr}
+                        aria-describedby={signupMiddleInitialErr ? 'signup-mi-err' : undefined}
+                        value={middleInitial}
+                        onChange={(e) => setMiddleInitial(e.target.value.toUpperCase())}
+                        onBlur={() => {
+                          if (isValidMiddleInitialInput(middleInitial)) {
+                            setMiddleInitial(normalizeMiddleInitial(middleInitial));
+                          }
+                          markTouched('signupMiddleInitial');
+                        }}
+                        placeholder="A."
+                        className={`${inputBaseClass} px-3 text-center uppercase ${
+                          signupMiddleInitialErr ? 'border-red-600 dark:border-red-400' : ''
+                        }`}
+                      />
+                      {signupMiddleInitialErr && (
+                        <p id="signup-mi-err" className={errorHintClass}>
+                          {signupMiddleInitialErr}
+                        </p>
+                      )}
+                    </div>
                   </div>
-                  {signupNameErr && (
-                    <p id="signup-name-err" className={errorHintClass}>
-                      {signupNameErr}
-                    </p>
-                  )}
+
+                  <div>
+                    <label htmlFor="signupLastName" className={labelClass}>
+                      Last name
+                    </label>
+                    <div className="relative">
+                      <UserIcon className={iconClass} aria-hidden="true" />
+                      <input
+                        id="signupLastName"
+                        type="text"
+                        autoComplete="family-name"
+                        required
+                        maxLength={50}
+                        aria-invalid={!!signupLastNameErr}
+                        aria-describedby={signupLastNameErr ? 'signup-lastname-err' : undefined}
+                        value={lastName}
+                        onChange={(e) => setLastName(e.target.value)}
+                        onBlur={() => markTouched('signupLastName')}
+                        placeholder="Dela Cruz"
+                        className={`${inputBaseClass} pl-10 pr-4 ${
+                          signupLastNameErr ? 'border-red-600 dark:border-red-400' : ''
+                        }`}
+                      />
+                    </div>
+                    {signupLastNameErr && (
+                      <p id="signup-lastname-err" className={errorHintClass}>
+                        {signupLastNameErr}
+                      </p>
+                    )}
+                  </div>
                 </div>
 
                 <div>
@@ -1081,8 +1198,15 @@ function CompleteProfileForm({
   const userEmail = (user.email || '').trim().toLowerCase();
   const [draft] = useState(() => getSignupDraft(userEmail));
   const restored = pendingCompleteProfileDraft?.uid === user.uid ? pendingCompleteProfileDraft : null;
+  const initialSplit = splitLegacyFullName(draft?.displayName ?? user.displayName ?? '', {
+    firstName: restored?.firstName ?? draft?.firstName,
+    middleInitial: restored?.middleInitial ?? draft?.middleInitial,
+    lastName: restored?.lastName ?? draft?.lastName,
+  });
   const [role, setRole] = useState<SignupRole>(signupRoleLocked ? 'runner' : restored?.role || draft?.role || 'runner');
-  const [displayName, setDisplayName] = useState(restored?.displayName ?? draft?.displayName ?? user.displayName ?? '');
+  const [firstName, setFirstName] = useState(restored?.firstName ?? initialSplit.firstName);
+  const [middleInitial, setMiddleInitial] = useState(restored?.middleInitial ?? initialSplit.middleInitial);
+  const [lastName, setLastName] = useState(restored?.lastName ?? initialSplit.lastName);
   const [username, setUsername] = useState(restored?.username ?? draft?.username ?? '');
   const [ageStatus, setAgeStatus] = useState<'' | '13_plus' | 'under_13'>(
     restored?.ageStatus ?? (draft?.over13Confirmed ? '13_plus' : '')
@@ -1095,19 +1219,23 @@ function CompleteProfileForm({
   useEffect(() => {
     pendingCompleteProfileDraft = {
       uid: user.uid,
-      displayName,
+      firstName,
+      middleInitial,
+      lastName,
       username,
       role,
       ageStatus,
       acceptedTerms,
       marketingOptIn,
     };
-  }, [user.uid, displayName, username, role, ageStatus, acceptedTerms, marketingOptIn]);
+  }, [user.uid, firstName, middleInitial, lastName, username, role, ageStatus, acceptedTerms, marketingOptIn]);
 
   const handleOpenLegalDoc = (docKey: LegalDocKey) => {
     pendingCompleteProfileDraft = {
       uid: user.uid,
-      displayName,
+      firstName,
+      middleInitial,
+      lastName,
       username,
       role,
       ageStatus,
@@ -1120,8 +1248,9 @@ function CompleteProfileForm({
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
-    if (!displayName.trim()) {
-      setError('Please enter your full name.');
+    const validatedName = validatePersonNameParts({ firstName, middleInitial, lastName });
+    if (!validatedName.ok) {
+      setError(validatedName.error);
       return;
     }
     const invalidUsername = usernameError(username);
@@ -1148,7 +1277,7 @@ function CompleteProfileForm({
       await createUserProfileForRole(
         user,
         signupRoleLocked ? 'runner' : role,
-        displayName,
+        validatedName,
         username,
         {
           over13Confirmed: true,
@@ -1168,6 +1297,7 @@ function CompleteProfileForm({
   const attemptedDraft = React.useRef(false);
   useEffect(() => {
     if (!draft || !draft.over13Confirmed || !draft.termsAcceptedAt || attemptedDraft.current) return;
+    if (!validatePersonNameParts({ firstName, middleInitial, lastName }).ok) return;
     attemptedDraft.current = true;
     void handleSubmit({ preventDefault() {} } as React.FormEvent);
   }, []);
@@ -1192,21 +1322,66 @@ function CompleteProfileForm({
         </div>
 
         <form onSubmit={handleSubmit} className="glass-panel p-6 text-left space-y-4">
-          <div>
-            <label htmlFor="completeName" className={labelClass}>
-              Full name
-            </label>
-            <div className="relative">
-              <UserIcon className={iconClass} aria-hidden="true" />
-              <input
-                id="completeName"
-                type="text"
-                autoComplete="name"
-                required
-                value={displayName}
-                onChange={(e) => setDisplayName(e.target.value)}
-                className={`${inputBaseClass} pl-10 pr-4`}
-              />
+          <div className="space-y-4">
+            <div className="grid grid-cols-12 gap-3">
+              <div className="col-span-8">
+                <label htmlFor="completeFirstName" className={labelClass}>
+                  First name
+                </label>
+                <div className="relative">
+                  <UserIcon className={iconClass} aria-hidden="true" />
+                  <input
+                    id="completeFirstName"
+                    type="text"
+                    autoComplete="given-name"
+                    required
+                    maxLength={50}
+                    value={firstName}
+                    onChange={(e) => setFirstName(e.target.value)}
+                    placeholder="Juan"
+                    className={`${inputBaseClass} pl-10 pr-3`}
+                  />
+                </div>
+              </div>
+              <div className="col-span-4">
+                <label htmlFor="completeMiddleInitial" className={labelClass}>
+                  M.I. <span className="font-normal">(opt.)</span>
+                </label>
+                <input
+                  id="completeMiddleInitial"
+                  type="text"
+                  autoComplete="additional-name"
+                  maxLength={3}
+                  value={middleInitial}
+                  onChange={(e) => setMiddleInitial(e.target.value.toUpperCase())}
+                  onBlur={() => {
+                    if (isValidMiddleInitialInput(middleInitial)) {
+                      setMiddleInitial(normalizeMiddleInitial(middleInitial));
+                    }
+                  }}
+                  placeholder="A."
+                  className={`${inputBaseClass} px-3 text-center uppercase`}
+                />
+              </div>
+            </div>
+            <div>
+              <label htmlFor="completeLastName" className={labelClass}>
+                Last name
+              </label>
+              <div className="relative">
+                <UserIcon className={iconClass} aria-hidden="true" />
+                <input
+                  id="completeLastName"
+                  type="text"
+                  autoComplete="family-name"
+                  required
+                  maxLength={50}
+                  value={lastName}
+                  onChange={(e) => setLastName(e.target.value)}
+                  placeholder="Dela Cruz"
+                  className={`${inputBaseClass} pl-10 pr-4`}
+                />
+              </div>
             </div>
           </div>
           <div>

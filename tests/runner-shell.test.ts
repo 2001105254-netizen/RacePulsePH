@@ -857,3 +857,70 @@ test('PERSONAL_CAPABILITY_KEYS and hasAnyPersonalCapability authorize milestone 
   assert.equal(runnerShell.hasAnyPersonalCapability(makeCan(['personal.inbox'])), true);
   assert.equal(runnerShell.hasAnyPersonalCapability(makeCan(['personal.register'])), true);
 });
+
+test('buildFriendDirectorySyncFingerprint is deterministic and ignores case/whitespace differences in username', () => {
+  const fpA = runnerShell.buildFriendDirectorySyncFingerprint({
+    uid: 'u1',
+    username: ' JuanRuns ',
+    displayName: 'Juan Dela Cruz',
+    nickname: 'Juan',
+    photoURL: 'https://example.com/a.jpg',
+    runClub: 'Manila Striders',
+    role: 'runner',
+  });
+  const fpSame = runnerShell.buildFriendDirectorySyncFingerprint({
+    uid: 'u1',
+    username: 'juanruns',
+    displayName: 'Juan Dela Cruz',
+    nickname: 'Juan',
+    photoURL: 'https://example.com/a.jpg',
+    runClub: 'Manila Striders',
+    role: 'runner',
+  });
+  const fpClubChanged = runnerShell.buildFriendDirectorySyncFingerprint({
+    uid: 'u1',
+    username: 'juanruns',
+    displayName: 'Juan Dela Cruz',
+    nickname: 'Juan',
+    photoURL: 'https://example.com/a.jpg',
+    runClub: 'BGC Track Club',
+    role: 'runner',
+  });
+
+  assert.equal(fpA, fpSame);
+  assert.notEqual(fpA, fpClubChanged);
+});
+
+test('buildFriendActivitySyncFingerprint tracks semantic race entries and ignores order noise', () => {
+  const fpA = runnerShell.buildFriendActivitySyncFingerprint({
+    uid: 'u1',
+    displayName: 'Juan Dela Cruz',
+    nickname: 'Juan',
+    recentRaces: [
+      { raceId: 'r2', raceName: 'Baguio 21K', date: '2026-12-13', distance: '21K' },
+      { raceId: 'r1', raceName: 'Cebu 10K', date: '2026-11-20', distance: '10K' },
+    ],
+  });
+  const fpReordered = runnerShell.buildFriendActivitySyncFingerprint({
+    uid: 'u1',
+    displayName: 'Juan Dela Cruz',
+    nickname: 'Juan',
+    recentRaces: [
+      { raceId: 'r1', raceName: 'Cebu 10K', date: '2026-11-20', distance: '10K' },
+      { raceId: 'r2', raceName: 'Baguio 21K', date: '2026-12-13', distance: '21K' },
+    ],
+  });
+  const fpDistanceChanged = runnerShell.buildFriendActivitySyncFingerprint({
+    uid: 'u1',
+    displayName: 'Juan Dela Cruz',
+    nickname: 'Juan',
+    recentRaces: [
+      { raceId: 'r1', raceName: 'Cebu 10K', date: '2026-11-20', distance: '10K' },
+      { raceId: 'r2', raceName: 'Baguio 21K', date: '2026-12-13', distance: '42K' },
+    ],
+  });
+
+  assert.equal(fpA, fpReordered);
+  assert.notEqual(fpA, fpDistanceChanged);
+});
+

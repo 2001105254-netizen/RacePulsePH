@@ -1,10 +1,12 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { collection, doc, getDoc, onSnapshot, query, runTransaction, setDoc, where } from 'firebase/firestore';
 import {
   AlertTriangle,
   ArrowLeft,
   ArrowRight,
+  Award,
   Calendar,
+  Check,
   CheckCircle2,
   CheckSquare,
   ChevronLeft,
@@ -14,6 +16,7 @@ import {
   Flag,
   Hash,
   HeartPulse,
+  HelpCircle,
   LayoutGrid,
   MapPin,
   Maximize2,
@@ -44,6 +47,14 @@ import { computeBackoffMs } from '../../lib/resilientFetch';
 import TurnstileChallenge from '../TurnstileChallenge';
 import { entryCategoryLabels, entryMemberCount, raceEntryCategories, runnerEntryCategory } from '../../lib/raceEntry';
 import { isRaceRegistrationOpen } from '../../lib/raceRegistration';
+import {
+  formatFullName,
+  isValidMiddleInitialInput,
+  normalizeMiddleInitial,
+  splitLegacyFullName,
+  validatePersonNameParts,
+  type PersonNameParts,
+} from '../../lib/personName';
 import { FriendProfile, Gender, Race, RaceEntryCategory, RunnerProfile } from '../../types';
 import { useAndroidBackHandler } from '../../lib/capacitorAndroid';
 import EventCourseRunnerPanel from '../routes/EventCourseRunnerPanel';
@@ -59,7 +70,15 @@ import {
   type QueueStatusTone,
   type SheetDetent,
 } from './RunnerMobilePrimitives';
-import { formatFeeRangePH, mostRecent, sortedRaceDistances, standardShirtSizes } from './runnerUtils';
+import {
+  computeRegistrationCountdown,
+  evaluateRegistrationReadiness,
+  summarizeRacePaymentMode,
+  validateRegistrationField,
+  type RegistrationGuideInput,
+  type RegistrationValidatedField,
+} from '../../lib/runnerRegistrationGuide';
+import { formatFeeRangePH, mostRecent, philippineTodayStr, sortedRaceDistances, standardShirtSizes } from './runnerUtils';
 
 export type OpenEventsFilter = 'all' | 'unjoined' | 'registered';
 type SortKey = 'date' | 'name' | 'distances' | 'fee';
@@ -87,14 +106,25 @@ const NAME_COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity:
 
 export interface RunnerEventsPanelProps {
   uid: string;
+  accountName?: {
+    firstName?: string;
+    middleInitial?: string;
+    lastName?: string;
+    displayName?: string;
+  };
   friendIdentity?: { username?: string; displayName: string };
+  /** Shared accepted friends list from RunnerDashboard to avoid duplicate listeners on invite drawer open. */
+  sharedFriends?: FriendProfile[];
   runnerProfiles: RunnerProfile[];
   registeredRaceIds: Set<string>;
   initialShirtSize?: string;
   requestedRaceId?: string | null;
+  requestedRaceAction?: 'inspect' | 'register';
   onRequestedRaceHandled?: () => void;
   onBrowseAllRaces: () => void;
   onScanQr?: () => void;
+  onOpenGuide?: () => void;
+  onOpenEngraving?: () => void;
   onSaved: () => void;
   races: Race[];
   racesLoaded: boolean;
@@ -111,6 +141,9 @@ export interface RunnerEventsPanelProps {
   onMetricsChange?: (metrics: { total: number; unjoined: number; registered: number; showing: number }) => void;
   onFormViewChange?: (inFormFlow: boolean) => void;
   desktopSearchRef?: React.RefObject<HTMLInputElement | null>;
+  hideStatusFilterRail?: boolean;
+  hideGuideButton?: boolean;
+  onFocusMobileSearch?: () => void;
 }
 
 function ShirtSizePicker({
@@ -250,12 +283,14 @@ function RegistrationConfirmation({
   updated,
   onViewMyRace,
   onRegisterAnother,
+  onOpenEngraving,
 }: {
   race?: Race;
   registration: RunnerProfile;
   updated: boolean;
   onViewMyRace: () => void;
   onRegisterAnother: () => void;
+  onOpenEngraving?: () => void;
 }) {
   return (
     <div className="max-w-xl mx-auto px-3 sm:px-4 py-3 space-y-4">
@@ -346,38 +381,69 @@ function RegistrationConfirmation({
             </span>
           )}
         </div>
-        <p className="text-xs text-[var(--text-secondary)]">
-          Your QR race pass and live race status appear under My Passes.
-        </p>
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+
+        <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-inset)] p-3 text-left space-y-2">
+          <p className="text-xs font-semibold uppercase tracking-wider text-[var(--text-primary)]">
+            Race-Day Next Steps
+          </p>
+          <ol className="space-y-1.5 text-xs text-[var(--text-secondary)]">
+            <li>1. Open <strong className="text-[var(--text-primary)]">My Races</strong> for your digital Bib #{registration.bibNumber} and check-in QR code.</li>
+            <li>2. Present your QR pass at the venue kit desk to claim your race bib and shirt.</li>
+            <li>3. After crossing the finish line, view splits or request custom <strong className="text-[var(--text-primary)]">Medal Engraving</strong>.</li>
+          </ol>
+        </div>
+
+        <div className={`grid grid-cols-1 ${onOpenEngraving && registration.paymentStatus !== 'pending' ? 'sm:grid-cols-3' : 'sm:grid-cols-2'} gap-2`}>
           <button
             type="button"
             onClick={onViewMyRace}
-            className="min-h-11 py-2.5 px-4 rounded-xl font-display font-semibold uppercase text-xs tracking-widest text-white bg-red-700 hover:bg-red-600 transition"
+            className="min-h-11 py-2.5 px-4 rounded-xl font-display font-semibold uppercase text-xs tracking-widest text-white bg-red-700 hover:bg-red-600 transition cursor-pointer"
           >
-            View My Race Pass
+            Open My Races
           </button>
           <button
             type="button"
             onClick={onRegisterAnother}
-            className="min-h-11 py-3 px-4 rounded-xl font-display font-semibold uppercase text-xs tracking-widest border border-[var(--border-default)] bg-[var(--surface-inset)] hover:bg-[var(--surface-hover)] text-[var(--text-primary)] transition"
+            className="min-h-11 py-3 px-4 rounded-xl font-display font-semibold uppercase text-xs tracking-widest border border-[var(--border-default)] bg-[var(--surface-inset)] hover:bg-[var(--surface-hover)] text-[var(--text-primary)] transition cursor-pointer"
           >
             Browse Open Events
           </button>
+          {onOpenEngraving && registration.paymentStatus !== 'pending' && (
+            <button
+              type="button"
+              onClick={onOpenEngraving}
+              className="min-h-11 py-2.5 px-4 rounded-xl font-display font-semibold uppercase text-xs tracking-widest border border-red-600/35 bg-red-600/10 hover:bg-red-700 hover:text-white text-red-700 dark:text-red-400 inline-flex items-center justify-center gap-1.5 transition cursor-pointer"
+            >
+              <Award className="w-4 h-4 shrink-0" aria-hidden="true" />
+              <span>Engraving</span>
+            </button>
+          )}
         </div>
       </div>
     </div>
   );
 }
 
-function InviteFriendsToRace({ uid, senderName, race }: { uid: string; senderName: string; race: Race }) {
+function InviteFriendsToRace({
+  uid,
+  senderName,
+  race,
+  sharedFriends,
+}: {
+  uid: string;
+  senderName: string;
+  race: Race;
+  sharedFriends?: FriendProfile[];
+}) {
   const [open, setOpen] = useState(false);
-  const [friends, setFriends] = useState<FriendProfile[]>([]);
+  const [localFriends, setLocalFriends] = useState<FriendProfile[]>([]);
   const [sendingTo, setSendingTo] = useState<string | null>(null);
   const [message, setMessage] = useState('');
+  const hasSharedFriends = sharedFriends !== undefined;
+  const friends = hasSharedFriends ? sharedFriends : localFriends;
 
   useEffect(() => {
-    if (!open) return;
+    if (!open || hasSharedFriends) return;
     return onSnapshot(
       query(collection(db, 'friendships'), where('members', 'array-contains', uid)),
       (snapshot) => {
@@ -392,7 +458,7 @@ function InviteFriendsToRace({ uid, senderName, race }: { uid: string; senderNam
                 return friend.exists() ? (friend.data() as FriendProfile) : null;
               }),
             );
-            setFriends(loaded.filter((item): item is FriendProfile => item !== null));
+            setLocalFriends(loaded.filter((item): item is FriendProfile => item !== null));
           } catch (err) {
             console.warn('Failed to load friends for race invite:', err);
           }
@@ -400,7 +466,7 @@ function InviteFriendsToRace({ uid, senderName, race }: { uid: string; senderNam
       },
       (err) => console.warn('Race invite friends listener failed:', err),
     );
-  }, [open, uid]);
+  }, [open, uid, hasSharedFriends]);
 
   const invite = async (friend: FriendProfile) => {
     setSendingTo(friend.uid);
@@ -499,6 +565,7 @@ function OpenEventDetailsSections({
   existingForRace,
   preferredDistance,
   friendIdentity,
+  sharedFriends,
   canInvite,
   onOpenLightbox,
   compactCourse = true,
@@ -509,6 +576,7 @@ function OpenEventDetailsSections({
   existingForRace: RunnerProfile | undefined;
   preferredDistance?: string;
   friendIdentity?: { username?: string; displayName: string };
+  sharedFriends?: FriendProfile[];
   canInvite: boolean;
   onOpenLightbox: (media: { title: string; subtitle: string; src: string; alt: string }) => void;
   compactCourse?: boolean;
@@ -612,7 +680,7 @@ function OpenEventDetailsSections({
 
       {friendIdentity?.username && canInvite && (
         <div className="py-3">
-          <InviteFriendsToRace uid={uid} senderName={friendIdentity.displayName} race={race} />
+          <InviteFriendsToRace uid={uid} senderName={friendIdentity.displayName} race={race} sharedFriends={sharedFriends} />
         </div>
       )}
     </div>
@@ -628,6 +696,7 @@ function OpenEventCanvasView({
   canRegister,
   canInvite,
   friendIdentity,
+  sharedFriends,
   onStartForm,
   onBrowseAllRaces,
   onOpenLightbox,
@@ -641,6 +710,7 @@ function OpenEventCanvasView({
   canRegister: boolean;
   canInvite: boolean;
   friendIdentity?: { username?: string; displayName: string };
+  sharedFriends?: FriendProfile[];
   onStartForm: () => void;
   onBrowseAllRaces: () => void;
   onOpenLightbox: (media: { title: string; subtitle: string; src: string; alt: string }) => void;
@@ -769,6 +839,7 @@ function OpenEventCanvasView({
           existingForRace={existingForRace}
           preferredDistance={preferredDistance}
           friendIdentity={friendIdentity}
+          sharedFriends={sharedFriends}
           canInvite={canInvite}
           onOpenLightbox={onOpenLightbox}
         />
@@ -777,16 +848,58 @@ function OpenEventCanvasView({
   );
 }
 
+function toUpperParts(parts: PersonNameParts): PersonNameParts {
+  return {
+    firstName: parts.firstName.toLocaleUpperCase(),
+    middleInitial: parts.middleInitial.toLocaleUpperCase(),
+    lastName: parts.lastName.toLocaleUpperCase(),
+  };
+}
+
+function resolveInitialNameParts(
+  existingForRace: RunnerProfile | undefined,
+  latest: RunnerProfile | undefined,
+  accountName?: RunnerEventsPanelProps['accountName'],
+): PersonNameParts {
+  if (existingForRace) {
+    if (existingForRace.firstName || existingForRace.lastName) {
+      return toUpperParts(splitLegacyFullName(existingForRace.fullName, existingForRace));
+    }
+    const category = runnerEntryCategory(existingForRace);
+    const sourceName =
+      category === 'solo'
+        ? existingForRace.fullName
+        : existingForRace.teamMembers?.[0] || accountName?.displayName || '';
+    return toUpperParts(splitLegacyFullName(sourceName));
+  }
+  if (latest && (latest.firstName || latest.lastName)) {
+    return toUpperParts(splitLegacyFullName(latest.fullName, latest));
+  }
+  if (accountName && (accountName.firstName || accountName.lastName)) {
+    return toUpperParts(splitLegacyFullName(accountName.displayName, accountName));
+  }
+  const fallbackSource =
+    (latest && runnerEntryCategory(latest) === 'solo' ? latest.fullName : latest?.teamMembers?.[0]) ||
+    accountName?.displayName ||
+    '';
+  return toUpperParts(splitLegacyFullName(fallbackSource));
+}
+
 export default function RunnerEventsPanel({
   uid,
+  accountName,
   friendIdentity,
+  sharedFriends,
   runnerProfiles,
   registeredRaceIds,
   initialShirtSize,
   requestedRaceId,
+  requestedRaceAction = 'inspect',
   onRequestedRaceHandled,
   onBrowseAllRaces,
   onScanQr,
+  onOpenGuide,
+  onOpenEngraving,
   onSaved,
   races,
   racesLoaded,
@@ -803,9 +916,13 @@ export default function RunnerEventsPanel({
   onMetricsChange,
   onFormViewChange,
   desktopSearchRef,
+  hideStatusFilterRail = false,
+  hideGuideButton = false,
+  onFocusMobileSearch,
 }: RunnerEventsPanelProps) {
   const { can } = useAccess();
   const latest = mostRecent(runnerProfiles);
+  const todayStr = philippineTodayStr();
 
   const [selectedRaceId, setSelectedRaceId] = useState('');
   const [mobileInspecting, setMobileInspecting] = useState(false);
@@ -815,7 +932,11 @@ export default function RunnerEventsPanel({
   const [sortDir, setSortDir] = useState<SortDir>('asc');
   const [deepLinkNotice, setDeepLinkNotice] = useState('');
 
-  const [fullName, setFullName] = useState(latest?.fullName || '');
+  const initialNameParts = resolveInitialNameParts(undefined, latest, accountName);
+  const [firstName, setFirstName] = useState(initialNameParts.firstName);
+  const [middleInitial, setMiddleInitial] = useState(initialNameParts.middleInitial);
+  const [lastName, setLastName] = useState(initialNameParts.lastName);
+  const composedFullName = formatFullName({ firstName, middleInitial, lastName }, { uppercase: true });
   const [distance, setDistance] = useState('Custom');
   const [customDistance, setCustomDistance] = useState('');
   const [entryCategory, setEntryCategory] = useState<RaceEntryCategory>('solo');
@@ -844,21 +965,49 @@ export default function RunnerEventsPanel({
   const [honeypot, setHoneypot] = useState('');
   const [turnstileToken, setTurnstileToken] = useState('');
   const [turnstileNonce, setTurnstileNonce] = useState(0);
+  const [touchedFields, setTouchedFields] = useState<Partial<Record<RegistrationValidatedField, boolean>>>({});
+  const [touchedTeamMembers, setTouchedTeamMembers] = useState<Record<number, boolean>>({});
+  const [submitAttempted, setSubmitAttempted] = useState(false);
+  const [liveAnnouncement, setLiveAnnouncement] = useState('');
 
   const mobileSearchRef = useRef<HTMLInputElement>(null);
-  const fullNameInputRef = useRef<HTMLInputElement>(null);
+  const formHeadingRef = useRef<HTMLHeadingElement>(null);
+  const firstNameInputRef = useRef<HTMLInputElement>(null);
+  const middleInitialInputRef = useRef<HTMLInputElement>(null);
+  const lastNameInputRef = useRef<HTMLInputElement>(null);
   const ageInputRef = useRef<HTMLInputElement>(null);
   const emergencyNameInputRef = useRef<HTMLInputElement>(null);
   const emergencyPhoneInputRef = useRef<HTMLInputElement>(null);
   const errorAlertRef = useRef<HTMLDivElement>(null);
+  const announceTimerRef = useRef<number | undefined>(undefined);
   const submitLockRef = useRef(false);
   const formOpenedAtRef = useRef(Date.now());
 
   useEffect(() => {
     if (showForm) {
       formOpenedAtRef.current = Date.now();
+      const rafId = window.requestAnimationFrame(() => {
+        formHeadingRef.current?.focus();
+      });
+      return () => window.cancelAnimationFrame(rafId);
+    } else {
+      setTouchedFields({});
+      setSubmitAttempted(false);
+      setLiveAnnouncement('');
+      if (announceTimerRef.current) {
+        window.clearTimeout(announceTimerRef.current);
+      }
     }
+    return undefined;
   }, [showForm]);
+
+  useEffect(() => {
+    return () => {
+      if (announceTimerRef.current) {
+        window.clearTimeout(announceTimerRef.current);
+      }
+    };
+  }, []);
 
   useAndroidBackHandler(Boolean(lightboxMedia), () => setLightboxMedia(null));
   useAndroidBackHandler(showForm && !saving, () => {
@@ -976,8 +1125,9 @@ export default function RunnerEventsPanel({
     };
   }, [openRaces, registeredRaceIds]);
 
+  const deferredSearchQuery = useDeferredValue(searchQuery);
   const filteredRaces = useMemo(() => {
-    const needle = searchQuery.trim().toLowerCase();
+    const needle = deferredSearchQuery.trim().toLowerCase();
     const list = openRaces.filter((race) => {
       const isJoined = registeredRaceIds.has(race.id);
       if (statusFilter === 'registered' && !isJoined) return false;
@@ -1011,7 +1161,7 @@ export default function RunnerEventsPanel({
       const dateCmp = a.date.localeCompare(b.date);
       return dateCmp !== 0 ? dateCmp * dir : NAME_COLLATOR.compare(a.name, b.name);
     });
-  }, [openRaces, registeredRaceIds, statusFilter, distanceFilter, searchQuery, sortKey, sortDir]);
+  }, [openRaces, registeredRaceIds, statusFilter, distanceFilter, deferredSearchQuery, sortKey, sortDir]);
 
   useEffect(() => {
     onMetricsChange?.({
@@ -1028,8 +1178,13 @@ export default function RunnerEventsPanel({
     const isOpenMatch = openRaces.some((r) => r.id === requestedRaceId);
     if (isOpenMatch) {
       setSelectedRaceId(requestedRaceId);
-      setShowForm(false);
-      setMobileInspecting(true);
+      if (requestedRaceAction === 'register') {
+        setShowForm(true);
+        setMobileInspecting(false);
+      } else {
+        setShowForm(false);
+        setMobileInspecting(true);
+      }
       setDeepLinkNotice('');
     } else {
       const closedMatch = races.find((r) => r.id === requestedRaceId);
@@ -1042,7 +1197,7 @@ export default function RunnerEventsPanel({
     }
     setError('');
     onRequestedRaceHandled?.();
-  }, [onRequestedRaceHandled, openRaces, races, racesLoaded, requestedRaceId]);
+  }, [onRequestedRaceHandled, openRaces, races, racesLoaded, requestedRaceAction, requestedRaceId]);
 
   useEffect(() => {
     if (filteredRaces.length === 0) return;
@@ -1062,8 +1217,11 @@ export default function RunnerEventsPanel({
 
   // Sync form fields whenever selectedRace changes
   useEffect(() => {
+    const resolvedName = resolveInitialNameParts(existingForRace, latest, accountName);
     if (existingForRace) {
-      setFullName(existingForRace.fullName);
+      setFirstName(resolvedName.firstName);
+      setMiddleInitial(resolvedName.middleInitial);
+      setLastName(resolvedName.lastName);
       setGender(existingForRace.gender);
       setAge(String(existingForRace.age));
       setEmergencyContactName(existingForRace.emergencyContactName || '');
@@ -1076,7 +1234,9 @@ export default function RunnerEventsPanel({
       setParentGuardianName(existingForRace.parentalGuardianName || '');
       setParentGuardianRelationship(existingForRace.parentalGuardianRelationship || '');
     } else {
-      setFullName((curr) => curr || latest?.fullName || '');
+      setFirstName((curr) => curr || resolvedName.firstName);
+      setMiddleInitial((curr) => curr || resolvedName.middleInitial);
+      setLastName((curr) => curr || resolvedName.lastName);
       setGender(latest?.gender || 'male');
       setAge(latest?.age ? String(latest.age) : '');
       setEmergencyContactName(latest?.emergencyContactName || '');
@@ -1085,7 +1245,17 @@ export default function RunnerEventsPanel({
       setEntryCategory('solo');
       setTeamName('');
       setTeamMembers(['', '']);
+      setParentalConsentConfirmed(Boolean(latest?.parentalConsentConfirmed));
+      setParentGuardianName(latest?.parentalGuardianName || '');
+      setParentGuardianRelationship(latest?.parentalGuardianRelationship || '');
     }
+    setCustomDistance('');
+    setAcceptedRegistrationTerms(false);
+    setMarketingOptIn(false);
+    setTouchedFields({});
+    setTouchedTeamMembers({});
+    setSubmitAttempted(false);
+    setLiveAnnouncement('');
     setPaymentReference('');
     setError('');
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1120,7 +1290,11 @@ export default function RunnerEventsPanel({
         target?.isContentEditable;
       if (event.key === '/' && !isFormField && !event.ctrlKey && !event.metaKey && !event.altKey) {
         event.preventDefault();
-        (isDesktop ? desktopSearchRef?.current : mobileSearchRef.current)?.focus();
+        if (!isDesktop && hideStatusFilterRail && onFocusMobileSearch) {
+          onFocusMobileSearch();
+        } else {
+          (isDesktop ? desktopSearchRef?.current : mobileSearchRef.current)?.focus();
+        }
         return;
       }
       if (!isFormField && filteredRaces.length > 1) {
@@ -1137,7 +1311,16 @@ export default function RunnerEventsPanel({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [inFormFlow, lightboxMedia, isDesktop, desktopSearchRef, filteredRaces, selectedIndex]);
+  }, [
+    inFormFlow,
+    lightboxMedia,
+    isDesktop,
+    desktopSearchRef,
+    hideStatusFilterRail,
+    onFocusMobileSearch,
+    filteredRaces,
+    selectedIndex,
+  ]);
 
   const stepSelectedRace = (delta: -1 | 1) => {
     if (filteredRaces.length === 0) return;
@@ -1171,37 +1354,147 @@ export default function RunnerEventsPanel({
     window.dispatchEvent(new CustomEvent('racepulse:open-legal', { detail: legalDoc }));
   };
 
-  const failValidation = (message: string, targetRef?: React.RefObject<HTMLInputElement | null>) => {
+  const failValidation = (
+    message: string,
+    targetRef?: React.RefObject<HTMLInputElement | null>,
+    targetFieldId?: string,
+  ) => {
     setError(message);
     window.requestAnimationFrame(() => {
       if (targetRef?.current) {
         targetRef.current.focus();
+      } else if (targetFieldId && typeof document !== 'undefined') {
+        const el = document.getElementById(targetFieldId);
+        if (el instanceof HTMLElement) {
+          el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+          const radioTarget =
+            targetFieldId === 'reg-distance'
+              ? el.querySelector<HTMLInputElement>('input[type="radio"]:checked') ??
+                el.querySelector<HTMLInputElement>('input[type="radio"]')
+              : null;
+          (radioTarget ?? el).focus({ preventScroll: true });
+        } else {
+          errorAlertRef.current?.focus();
+        }
       } else {
         errorAlertRef.current?.focus();
       }
     });
   };
 
+  const selectedDistancePreview = raceDistances.find((item) => item.label === distance);
+  const selectedEntryFeePreview = selectedDistancePreview?.price || 0;
+  const requiresManualPaymentRef =
+    !existingForRace &&
+    !selectedRace?.onlinePaymentEnabled &&
+    Boolean(selectedRace?.manualPaymentEnabled) &&
+    selectedEntryFeePreview > 0;
+
+  const guideInput: RegistrationGuideInput = {
+    firstName,
+    middleInitial,
+    lastName,
+    distance,
+    customDistance,
+    entryCategory,
+    teamName,
+    teamMembers,
+    age,
+    parentGuardianName,
+    parentGuardianRelationship,
+    parentalConsentConfirmed,
+    emergencyContactName,
+    emergencyContactPhone,
+    requiresManualPaymentRef,
+    paymentReference,
+    acceptedRegistrationTerms,
+  };
+
+  const getFieldError = (field: RegistrationValidatedField): string | null => {
+    if (!touchedFields[field] && !submitAttempted) return null;
+    return validateRegistrationField(field, guideInput);
+  };
+
+  const handleFieldBlur = (field: RegistrationValidatedField, label: string, overrideInput?: Partial<RegistrationGuideInput>) => {
+    setTouchedFields((prev) => ({ ...prev, [field]: true }));
+    const nextErr = validateRegistrationField(field, { ...guideInput, ...overrideInput });
+    if (announceTimerRef.current) {
+      window.clearTimeout(announceTimerRef.current);
+    }
+    if (nextErr) {
+      setLiveAnnouncement('');
+      announceTimerRef.current = window.setTimeout(() => {
+        setLiveAnnouncement(`${label}: ${nextErr}`);
+      }, 450);
+    } else {
+      setLiveAnnouncement('');
+    }
+  };
+
+  const jumpToField = (fieldId: string) => {
+    if (typeof document === 'undefined') return;
+    const el = document.getElementById(fieldId);
+    if (!el) return;
+    el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    if (el instanceof HTMLElement) {
+      const radioTarget =
+        fieldId === 'reg-distance'
+          ? el.querySelector<HTMLInputElement>('input[type="radio"]:checked') ??
+            el.querySelector<HTMLInputElement>('input[type="radio"]')
+          : null;
+      (radioTarget ?? el).focus({ preventScroll: true });
+    }
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (submitLockRef.current) return;
+    setSubmitAttempted(true);
     if (!can('personal.register')) return failValidation('Registration is disabled for your account.');
     setError('');
-    if (!fullName.trim()) return failValidation('Please enter your full name.', fullNameInputRef);
+    const validatedName = validatePersonNameParts({ firstName, middleInitial, lastName }, { uppercase: true });
+    if (!validatedName.ok) {
+      const targetRef =
+        validatedName.field === 'firstName'
+          ? firstNameInputRef
+          : validatedName.field === 'middleInitial'
+            ? middleInitialInputRef
+            : lastNameInputRef;
+      return failValidation(validatedName.error, targetRef);
+    }
     if (!selectedRace) return failValidation('Please select which race you are registering for.');
+    if (!existingForRace && distance === 'Custom' && !customDistance.trim()) {
+      return failValidation(
+        'Enter your custom distance label (for example, 15K Trail Run).',
+        undefined,
+        'reg-custom-distance',
+      );
+    }
     const parsedAge = parseInt(age, 10);
     if (!age || Number.isNaN(parsedAge) || parsedAge < 1 || parsedAge > 120) {
       return failValidation('Please enter a valid age between 1 and 120.', ageInputRef);
     }
     if (parsedAge < 13) {
       if (!parentGuardianName.trim()) {
-        return failValidation('Enter the parent or legal guardian full name for participants under 13.');
+        return failValidation(
+          'Enter the parent or legal guardian full name for participants under 13.',
+          undefined,
+          'reg-guardian-name',
+        );
       }
       if (!parentGuardianRelationship.trim()) {
-        return failValidation('Specify the guardian relationship (e.g., Mother, Father, Legal Guardian).');
+        return failValidation(
+          'Specify the guardian relationship (e.g., Mother, Father, Legal Guardian).',
+          undefined,
+          'reg-guardian-rel',
+        );
       }
       if (!parentalConsentConfirmed) {
-        return failValidation('Verifiable parental or legal guardian consent is required for participants under 13.');
+        return failValidation(
+          'Verifiable parental or legal guardian consent is required for participants under 13.',
+          undefined,
+          'reg-parental-consent',
+        );
       }
     }
     if (!emergencyContactName.trim()) {
@@ -1211,26 +1504,45 @@ export default function RunnerEventsPanel({
       return failValidation('Please enter a valid emergency contact number.', emergencyPhoneInputRef);
     }
     if (!acceptedRegistrationTerms) {
-      return failValidation('Please accept the Terms of Service, Privacy Policy, Refund Policy, and Cookie Policy before submitting.');
+      return failValidation(
+        'Please accept the Terms of Service, Privacy Policy, Refund Policy, and Cookie Policy before submitting.',
+        undefined,
+        'reg-terms-consent',
+      );
     }
 
     const termsAcceptedAt = existingForRace?.termsAcceptedAt || new Date().toISOString();
-    const finalDistance = distance === 'Custom' ? customDistance || 'Custom Run' : distance;
+    const finalDistance = distance === 'Custom' ? customDistance.trim() || 'Custom Run' : distance;
     const memberCount = entryMemberCount[entryCategory];
     const normalizedMembers =
       entryCategory === 'solo'
-        ? [fullName.trim()]
-        : [fullName.trim(), ...teamMembers.slice(1, memberCount).map((member) => member.trim())];
-    if (entryCategory !== 'solo' && !teamName.trim()) return failValidation('Please enter your team name.');
-    if (normalizedMembers.some((member) => !member)) {
-      return failValidation(`Enter all ${memberCount} ${entryCategoryLabels[entryCategory]} member names.`);
+        ? [validatedName.fullName]
+        : [validatedName.fullName, ...teamMembers.slice(1, memberCount).map((member) => member.trim())];
+    if (entryCategory !== 'solo' && !teamName.trim()) {
+      return failValidation('Please enter your team name.', undefined, 'reg-team-name');
+    }
+    const missingMemberOffset = normalizedMembers.findIndex((member) => !member);
+    if (missingMemberOffset !== -1) {
+      return failValidation(
+        `Enter all ${memberCount} ${entryCategoryLabels[entryCategory]} member names.`,
+        undefined,
+        `reg-team-member-${missingMemberOffset + 1}`,
+      );
     }
 
     const selectedDistance = raceDistances.find((item) => item.label === distance);
     const shouldPayOnline = !existingForRace && !!selectedRace.onlinePaymentEnabled && (selectedDistance?.price || 0) > 0;
-    const shouldUseManualPayment = !existingForRace && !!selectedRace.manualPaymentEnabled && (selectedDistance?.price || 0) > 0;
+    const shouldUseManualPayment =
+      !existingForRace &&
+      !selectedRace.onlinePaymentEnabled &&
+      !!selectedRace.manualPaymentEnabled &&
+      (selectedDistance?.price || 0) > 0;
     if (shouldUseManualPayment && paymentReference.trim().length < 4) {
-      return failValidation('Enter the payment reference number from your GCash or bank transaction.');
+      return failValidation(
+        'Enter the payment reference number from your GCash or bank transaction.',
+        undefined,
+        'reg-payment-ref',
+      );
     }
 
     submitLockRef.current = true;
@@ -1242,7 +1554,10 @@ export default function RunnerEventsPanel({
           raceId: selectedRace.id,
           distance: finalDistance,
           entryCategory,
-          fullName: entryCategory === 'solo' ? fullName.trim().toUpperCase() : teamName.trim().toUpperCase(),
+          fullName: entryCategory === 'solo' ? validatedName.fullName : teamName.trim().toUpperCase(),
+          firstName: validatedName.firstName,
+          ...(validatedName.middleInitial ? { middleInitial: validatedName.middleInitial } : {}),
+          lastName: validatedName.lastName,
           gender,
           age: parsedAge,
           emergencyContactName: emergencyContactName.trim().toUpperCase(),
@@ -1272,7 +1587,10 @@ export default function RunnerEventsPanel({
       const buildRecord = (bibNumber: string): RunnerProfile => ({
         uid,
         raceId: selectedRace.id,
-        fullName: entryCategory === 'solo' ? fullName.trim().toUpperCase() : teamName.trim().toUpperCase(),
+        fullName: entryCategory === 'solo' ? validatedName.fullName : teamName.trim().toUpperCase(),
+        firstName: validatedName.firstName,
+        ...(existingForRace || validatedName.middleInitial ? { middleInitial: validatedName.middleInitial } : {}),
+        lastName: validatedName.lastName,
         bibNumber,
         distance: finalDistance,
         entryCategory,
@@ -1353,6 +1671,7 @@ export default function RunnerEventsPanel({
         registration={confirmation.registration}
         updated={confirmation.wasUpdate}
         onViewMyRace={onSaved}
+        onOpenEngraving={onOpenEngraving}
         onRegisterAnother={() => {
           setConfirmation(null);
           setShowForm(false);
@@ -1379,16 +1698,28 @@ export default function RunnerEventsPanel({
               Payment verified
             </p>
             <p className="text-xs text-[var(--text-secondary)] mt-1.5">
-              Your PayMongo payment was confirmed securely. Your race pass is ready in My Passes.
+              Your PayMongo payment was confirmed securely. Your race pass is ready in My Races.
             </p>
           </div>
-          <button
-            type="button"
-            onClick={onSaved}
-            className="min-h-11 w-full py-2.5 rounded-xl font-display font-semibold uppercase text-xs tracking-widest text-white bg-red-700 hover:bg-red-600 transition"
-          >
-            View My Passes
-          </button>
+          <div className={`grid grid-cols-1 ${onOpenEngraving ? 'sm:grid-cols-2' : ''} gap-2`}>
+            <button
+              type="button"
+              onClick={onSaved}
+              className="min-h-11 w-full py-2.5 rounded-xl font-display font-semibold uppercase text-xs tracking-widest text-white bg-red-700 hover:bg-red-600 transition cursor-pointer"
+            >
+              Open My Races
+            </button>
+            {onOpenEngraving && (
+              <button
+                type="button"
+                onClick={onOpenEngraving}
+                className="min-h-11 w-full py-2.5 rounded-xl font-display font-semibold uppercase text-xs tracking-widest border border-red-600/35 bg-red-600/10 hover:bg-red-700 hover:text-white text-red-700 dark:text-red-400 inline-flex items-center justify-center gap-1.5 transition cursor-pointer"
+              >
+                <Award className="w-4 h-4 shrink-0" aria-hidden="true" />
+                <span>Engraving</span>
+              </button>
+            )}
+          </div>
         </div>
       </div>
     );
@@ -1398,567 +1729,987 @@ export default function RunnerEventsPanel({
     const selectedDistanceObj = raceDistances.find((item) => item.label === distance);
     const entryFee = selectedDistanceObj?.price || 0;
     const passedOnFee = selectedRace.onlinePaymentEnabled && selectedRace.paymentFeeMode === 'passed_on';
+    const readiness = evaluateRegistrationReadiness(guideInput);
+    const paymentSummary = summarizeRacePaymentMode(selectedRace, existingForRace ? 0 : entryFee);
+    const useRadioDistanceCards = !existingForRace && raceDistances.length >= 1 && raceDistances.length <= 5;
+
+    const firstNameError = getFieldError('firstName');
+    const middleInitialError = getFieldError('middleInitial');
+    const lastNameError = getFieldError('lastName');
+    const customDistanceError = getFieldError('customDistance');
+    const teamNameError = getFieldError('teamName');
+    const ageError = getFieldError('age');
+    const guardianNameError = getFieldError('parentGuardianName');
+    const guardianRelError = getFieldError('parentGuardianRelationship');
+    const parentalConsentError = getFieldError('parentalConsentConfirmed');
+    const emergencyNameError = getFieldError('emergencyContactName');
+    const emergencyPhoneError = getFieldError('emergencyContactPhone');
+    const paymentRefError = getFieldError('paymentReference');
+    const termsError = getFieldError('acceptedRegistrationTerms');
 
     return (
       <div className="max-w-6xl mx-auto px-3 sm:px-4 py-3 pb-32 min-[600px]:pb-6 space-y-4">
+        <div aria-live="polite" className="sr-only">
+          {liveAnnouncement}
+        </div>
+
         <RegistrationProgress currentStep={2} raceName={selectedRace.name} />
 
+        {/* Compact Mobile Readiness Checklist Bar */}
+        <div className="lg:hidden rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] p-3 space-y-2">
+          <div className="flex items-center justify-between gap-2 text-xs">
+            <span className="font-semibold text-[var(--text-primary)]">
+              Step 2 Checklist ({readiness.completedCount}/{readiness.totalCount} ready)
+            </span>
+            <span className="font-mono font-semibold tabular-nums text-red-700 dark:text-red-400">
+              {readiness.percent}%
+            </span>
+          </div>
+          <div
+            role="progressbar"
+            aria-label="Registration form readiness"
+            aria-valuenow={readiness.percent}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            className="h-1.5 w-full rounded-full bg-[var(--surface-inset)] overflow-hidden"
+          >
+            <div
+              className="h-full rounded-full bg-red-700 transition-all duration-200"
+              style={{ width: `${readiness.percent}%` }}
+            />
+          </div>
+          <div className="flex flex-wrap gap-1.5">
+            {readiness.items.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => jumpToField(item.targetFieldId)}
+                className={`min-h-11 px-2.5 py-1.5 rounded-md border text-xs font-semibold inline-flex items-center gap-1 cursor-pointer ${
+                  item.done
+                    ? 'border-emerald-600/30 bg-emerald-500/10 text-emerald-800 dark:text-emerald-300'
+                    : 'border-[var(--border-default)] bg-[var(--surface-inset)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                {item.done && <Check className="w-3 h-3 shrink-0" aria-hidden="true" />}
+                <span>{item.label}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
-          <div className="lg:col-span-7 rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] p-3 sm:p-5 space-y-4">
-            <button
-              type="button"
-              onClick={() => setShowForm(false)}
-              className="min-h-11 py-1 text-xs font-semibold text-[var(--text-secondary)] hover:text-red-700 dark:hover:text-red-400 inline-flex items-center gap-2 transition"
-            >
-              <ArrowLeft className="w-4 h-4" aria-hidden="true" /> Back to Event Details
-            </button>
+          <div className="lg:col-span-7 rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] p-3 sm:p-5 space-y-5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={() => setShowForm(false)}
+                className="min-h-11 py-1 text-xs font-semibold text-[var(--text-secondary)] hover:text-red-700 dark:hover:text-red-400 inline-flex items-center gap-2 transition cursor-pointer"
+              >
+                <ArrowLeft className="w-4 h-4" aria-hidden="true" /> Back to Event Details
+              </button>
+              {onOpenGuide && (
+                <button
+                  type="button"
+                  onClick={onOpenGuide}
+                  className="min-h-11 lg:min-h-9 px-3 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-primary)] inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+                >
+                  <HelpCircle className="w-3.5 h-3.5 text-red-700 dark:text-red-400 shrink-0" aria-hidden="true" />
+                  <span>Registration Guide</span>
+                </button>
+              )}
+            </div>
 
             <div>
-              <h2 className="text-base sm:text-lg font-semibold font-display uppercase tracking-tight text-[var(--text-primary)]">
+              <h2
+                ref={formHeadingRef}
+                id="runner-registration-heading"
+                tabIndex={-1}
+                className="text-base sm:text-lg font-semibold font-display uppercase tracking-tight text-[var(--text-primary)] focus:outline-none"
+              >
                 {existingForRace ? 'Update Registration for' : 'Register for'} {selectedRace.name}
               </h2>
               <p className="text-xs text-[var(--text-secondary)] mt-1">
-                Links your account to your race bib so organizers can record your checkpoint splits.
+                Complete the four guided sections below to link your account to an official race bib and QR pass.
               </p>
             </div>
 
-            <form id="runner-registration-form" onSubmit={handleSubmit} className="space-y-4" noValidate>
+            <form
+              id="runner-registration-form"
+              aria-labelledby="runner-registration-heading"
+              onSubmit={handleSubmit}
+              className="space-y-5"
+              noValidate
+            >
               <fieldset className="contents" disabled={!can('personal.register')}>
-                <div>
-                  <label
-                    htmlFor="reg-full-name"
-                    className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] mb-2"
-                  >
-                    Full Name <span className="text-red-700 dark:text-red-400">*</span>
-                  </label>
-                  <div className="relative">
-                    <User
-                      className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-[var(--text-secondary)] pointer-events-none"
-                      aria-hidden="true"
-                    />
-                    <input
-                      ref={fullNameInputRef}
-                      id="reg-full-name"
-                      type="text"
-                      required
-                      autoComplete="name"
-                      aria-invalid={Boolean(error && !fullName.trim())}
-                      value={fullName}
-                      onChange={(e) => setFullName(e.target.value.toUpperCase())}
-                      className="w-full min-h-11 glass-inset pl-10 pr-4 py-3 text-sm font-semibold text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-red-600 dark:focus:ring-red-400"
-                      placeholder="EX: JUAN DELA CRUZ"
-                    />
-                  </div>
-                </div>
+                <fieldset className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-inset)]/45 p-3.5 sm:p-4 space-y-4">
+                  <legend className="px-1.5 text-xs font-semibold uppercase tracking-wider text-red-700 dark:text-red-400">
+                    1. Athlete Identity
+                  </legend>
 
-                <div>
-                  <label
-                    htmlFor="reg-distance"
-                    className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] mb-2"
-                  >
-                    Race Distance
-                  </label>
-                  {existingForRace ? (
-                    <div className="glass-inset px-4 py-3 text-sm font-semibold text-[var(--text-primary)] flex items-center gap-2">
-                      <MapPin className="w-4 h-4 text-red-700 dark:text-red-400" aria-hidden="true" />
-                      <span>{existingForRace.distance}</span>
-                    </div>
-                  ) : (
-                    <Select
-                      id="reg-distance"
-                      value={distance}
-                      onChange={setDistance}
-                      leadingIcon={<MapPin className="w-4 h-4" aria-hidden="true" />}
-                      surface="inset"
-                      size="md"
-                      options={[
-                        ...raceDistances.map((d) => ({
-                          value: d.label,
-                          label: `${d.label}${d.price > 0 ? ` (PHP ${d.price.toFixed(0)})` : ''}`,
-                        })),
-                        { value: 'Custom', label: 'Custom Distance...' },
-                      ]}
-                    />
-                  )}
-                  {!existingForRace && raceDistances.length === 0 && (
-                    <p className="text-xs text-[var(--text-secondary)] mt-2 pl-1">
-                      This race has no preset distances yet. Enter your distance label below.
-                    </p>
-                  )}
-                </div>
-
-                {!existingForRace && distance === 'Custom' && (
-                  <div>
-                    <label
-                      htmlFor="reg-custom-distance"
-                      className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] mb-2"
-                    >
-                      Custom Distance Label
-                    </label>
-                    <input
-                      id="reg-custom-distance"
-                      type="text"
-                      required
-                      value={customDistance}
-                      onChange={(e) => setCustomDistance(e.target.value.toUpperCase())}
-                      className="w-full min-h-11 glass-inset px-4 py-3 text-sm font-semibold text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-red-600 dark:focus:ring-red-400"
-                      placeholder="EX: 15K TRAIL RUN"
-                    />
-                  </div>
-                )}
-
-                <div>
-                  <span className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] mb-2">
-                    Entry Category
-                  </span>
-                  {existingForRace ? (
-                    <div className="glass-inset px-4 py-3 text-sm font-semibold text-[var(--text-primary)] flex items-center gap-2">
-                      <Users2 className="w-4 h-4 text-red-700 dark:text-red-400" aria-hidden="true" />
-                      <span>{entryCategoryLabels[runnerEntryCategory(existingForRace)]}</span>
-                    </div>
-                  ) : (
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2" role="group" aria-label="Entry category">
-                      {availableEntryCategories.map((category) => (
-                        <button
-                          key={category}
-                          type="button"
-                          onClick={() => setEntryCategory(category)}
-                          aria-pressed={entryCategory === category}
-                          className={`min-h-11 rounded-xl border px-3 py-2 text-xs font-semibold uppercase tracking-wide transition ${
-                            entryCategory === category
-                              ? 'border-red-600 bg-red-600/10 text-red-700 dark:text-red-400'
-                              : 'border-[var(--border-default)] glass-inset text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                          }`}
-                        >
-                          {entryCategoryLabels[category]}
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                </div>
-
-                {entryCategory !== 'solo' && (
-                  <div className="glass-inset p-4 space-y-3">
-                    <div>
+                  <div className="grid grid-cols-12 gap-3">
+                    <div className="col-span-8 sm:col-span-5">
                       <label
-                        htmlFor="reg-team-name"
-                        className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] mb-2"
+                        htmlFor="reg-first-name"
+                        className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] mb-1.5"
                       >
-                        {entryCategoryLabels[entryCategory]} Team Name
+                        First Name <span className="text-red-700 dark:text-red-400">*</span>
+                      </label>
+                      <div className="relative">
+                        <User
+                          className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-[var(--text-secondary)] pointer-events-none"
+                          aria-hidden="true"
+                        />
+                        <input
+                          ref={firstNameInputRef}
+                          id="reg-first-name"
+                          name="firstName"
+                          type="text"
+                          required
+                          maxLength={50}
+                          autoComplete="given-name"
+                          enterKeyHint="next"
+                          aria-invalid={Boolean(firstNameError)}
+                          aria-describedby={firstNameError ? 'reg-first-name-error' : undefined}
+                          value={firstName}
+                          onChange={(e) => {
+                            const val = e.target.value.toUpperCase();
+                            setFirstName(val);
+                            if (liveAnnouncement) setLiveAnnouncement('');
+                          }}
+                          onBlur={() => handleFieldBlur('firstName', 'First Name')}
+                          className={`w-full min-h-11 glass-inset pl-10 pr-3 py-2.5 text-base sm:text-sm font-semibold text-[var(--text-primary)] focus:outline-none focus:ring-2 ${
+                            firstNameError
+                              ? 'border-red-600 focus:ring-red-600'
+                              : 'focus:ring-red-600 dark:focus:ring-red-400'
+                          }`}
+                          placeholder="EX: JUAN"
+                        />
+                      </div>
+                      {firstNameError && (
+                        <p id="reg-first-name-error" className="mt-1.5 text-xs font-semibold text-red-700 dark:text-red-400 flex items-center gap-1">
+                          <AlertTriangle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                          <span>{firstNameError}</span>
+                        </p>
+                      )}
+                    </div>
+
+                    <div className="col-span-4 sm:col-span-2">
+                      <label
+                        htmlFor="reg-middle-initial"
+                        className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] mb-1.5"
+                      >
+                        M.I.
                       </label>
                       <input
-                        id="reg-team-name"
+                        ref={middleInitialInputRef}
+                        id="reg-middle-initial"
+                        name="middleInitial"
+                        type="text"
+                        maxLength={3}
+                        autoComplete="additional-name"
+                        enterKeyHint="next"
+                        aria-invalid={Boolean(middleInitialError)}
+                        aria-describedby={middleInitialError ? 'reg-middle-initial-error' : undefined}
+                        value={middleInitial}
+                        onChange={(e) => setMiddleInitial(e.target.value.toUpperCase())}
+                        onBlur={() => {
+                          let normalized = middleInitial;
+                          if (isValidMiddleInitialInput(middleInitial)) {
+                            normalized = normalizeMiddleInitial(middleInitial);
+                            setMiddleInitial(normalized);
+                          }
+                          handleFieldBlur('middleInitial', 'Middle Initial', { middleInitial: normalized });
+                        }}
+                        className={`w-full min-h-11 glass-inset px-3 py-2.5 text-base sm:text-sm font-semibold text-center uppercase text-[var(--text-primary)] focus:outline-none focus:ring-2 ${
+                          middleInitialError
+                            ? 'border-red-600 focus:ring-red-600'
+                            : 'focus:ring-red-600 dark:focus:ring-red-400'
+                        }`}
+                        placeholder="A."
+                      />
+                      {middleInitialError && (
+                        <p id="reg-middle-initial-error" className="mt-1.5 text-xs font-semibold text-red-700 dark:text-red-400">
+                          {middleInitialError}
+                        </p>
+                      )}
+                    </div>
+
+                    <div className="col-span-12 sm:col-span-5">
+                      <label
+                        htmlFor="reg-last-name"
+                        className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] mb-1.5"
+                      >
+                        Last Name <span className="text-red-700 dark:text-red-400">*</span>
+                      </label>
+                      <input
+                        ref={lastNameInputRef}
+                        id="reg-last-name"
+                        name="lastName"
                         type="text"
                         required
-                        value={teamName}
-                        onChange={(e) => setTeamName(e.target.value.toUpperCase())}
-                        className="w-full min-h-11 glass-inset px-4 py-3 text-sm font-semibold text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-red-600 dark:focus:ring-red-400"
-                        placeholder="EX: TEAM RACEPULSE"
+                        maxLength={50}
+                        autoComplete="family-name"
+                        enterKeyHint="next"
+                        aria-invalid={Boolean(lastNameError)}
+                        aria-describedby={lastNameError ? 'reg-last-name-error' : undefined}
+                        value={lastName}
+                        onChange={(e) => setLastName(e.target.value.toUpperCase())}
+                        onBlur={() => handleFieldBlur('lastName', 'Last Name')}
+                        className={`w-full min-h-11 glass-inset px-4 py-2.5 text-base sm:text-sm font-semibold text-[var(--text-primary)] focus:outline-none focus:ring-2 ${
+                          lastNameError
+                            ? 'border-red-600 focus:ring-red-600'
+                            : 'focus:ring-red-600 dark:focus:ring-red-400'
+                        }`}
+                        placeholder="EX: DELA CRUZ"
+                      />
+                      {lastNameError && (
+                        <p id="reg-last-name-error" className="mt-1.5 text-xs font-semibold text-red-700 dark:text-red-400 flex items-center gap-1">
+                          <AlertTriangle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                          <span>{lastNameError}</span>
+                        </p>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label
+                        htmlFor="reg-gender"
+                        className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] mb-1.5"
+                      >
+                        Gender
+                      </label>
+                      <Select
+                        id="reg-gender"
+                        value={gender}
+                        onChange={(value) => setGender(value as Gender)}
+                        surface="inset"
+                        size="md"
+                        options={[
+                          { value: 'male', label: 'Male' },
+                          { value: 'female', label: 'Female' },
+                        ]}
                       />
                     </div>
-                    {Array.from({ length: entryMemberCount[entryCategory] }).map((_, index) => {
-                      const memberId = `reg-team-member-${index + 1}`;
-                      return (
-                        <div key={index}>
+                    <div>
+                      <label
+                        htmlFor="reg-age"
+                        className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] mb-1.5"
+                      >
+                        Age <span className="text-red-700 dark:text-red-400">*</span>
+                      </label>
+                      <input
+                        ref={ageInputRef}
+                        id="reg-age"
+                        name="age"
+                        type="text"
+                        inputMode="numeric"
+                        pattern="[0-9]*"
+                        required
+                        maxLength={3}
+                        enterKeyHint="next"
+                        aria-invalid={Boolean(ageError)}
+                        aria-describedby={ageError ? 'reg-age-help reg-age-error' : 'reg-age-help'}
+                        value={age}
+                        onChange={(e) => setAge(e.target.value.replace(/[^\d]/g, '').slice(0, 3))}
+                        onBlur={() => handleFieldBlur('age', 'Age')}
+                        className={`w-full min-h-11 glass-inset px-4 py-2.5 text-base sm:text-sm font-semibold tabular-nums text-[var(--text-primary)] focus:outline-none focus:ring-2 ${
+                          ageError
+                            ? 'border-red-600 focus:ring-red-600'
+                            : 'focus:ring-red-600 dark:focus:ring-red-400'
+                        }`}
+                        placeholder="EX: 27"
+                      />
+                      <p id="reg-age-help" className="text-xs text-[var(--text-secondary)] mt-1">
+                        Used to place you in the right age category on race reports.
+                      </p>
+                      {ageError && (
+                        <p id="reg-age-error" className="mt-1 text-xs font-semibold text-red-700 dark:text-red-400 flex items-center gap-1">
+                          <AlertTriangle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                          <span>{ageError}</span>
+                        </p>
+                      )}
+                    </div>
+                  </div>
+
+                  {age !== '' && !Number.isNaN(Number(age)) && Number(age) >= 1 && Number(age) < 13 && (
+                    <div className="rounded-xl border border-amber-600/40 bg-amber-500/10 p-3.5 space-y-3">
+                      <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-amber-900 dark:text-amber-300">
+                        <ShieldCheck className="w-4 h-4 shrink-0" aria-hidden="true" />
+                        Verifiable Parental Consent (Under 13 / COPPA &amp; GDPR-K)
+                      </div>
+                      <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
+                        This participant is under 13 years old. A parent or legal guardian aged 18 or older must authorize this
+                        race entry and the publication of event timing records.
+                      </p>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
                           <label
-                            htmlFor={memberId}
-                            className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] mb-2"
+                            htmlFor="reg-guardian-name"
+                            className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] mb-1.5"
                           >
-                            Member {index + 1}
-                            {index === 0 ? ' / Team Captain' : ''}
+                            Parent / Legal Guardian Name <span className="text-red-700 dark:text-red-400">*</span>
                           </label>
                           <input
-                            id={memberId}
+                            id="reg-guardian-name"
+                            name="parentGuardianName"
                             type="text"
                             required
-                            value={index === 0 ? fullName : teamMembers[index] || ''}
-                            onChange={(e) => {
-                              const value = e.target.value.toUpperCase();
-                              if (index === 0) setFullName(value);
-                              else
+                            maxLength={100}
+                            aria-invalid={Boolean(guardianNameError)}
+                            aria-describedby={guardianNameError ? 'reg-guardian-name-error' : undefined}
+                            value={parentGuardianName}
+                            onChange={(e) => setParentGuardianName(e.target.value)}
+                            onBlur={() => handleFieldBlur('parentGuardianName', 'Parent or Guardian Name')}
+                            placeholder="EX: MARIA DELA CRUZ"
+                            className="w-full min-h-11 glass-inset px-4 py-2 text-base sm:text-sm font-semibold text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-red-600 dark:focus:ring-red-400"
+                          />
+                          {guardianNameError && (
+                            <p id="reg-guardian-name-error" className="mt-1 text-xs font-semibold text-red-700 dark:text-red-400">
+                              {guardianNameError}
+                            </p>
+                          )}
+                        </div>
+                        <div>
+                          <label
+                            htmlFor="reg-guardian-rel"
+                            className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] mb-1.5"
+                          >
+                            Relationship <span className="text-red-700 dark:text-red-400">*</span>
+                          </label>
+                          <input
+                            id="reg-guardian-rel"
+                            name="parentGuardianRelationship"
+                            type="text"
+                            required
+                            maxLength={40}
+                            aria-invalid={Boolean(guardianRelError)}
+                            aria-describedby={guardianRelError ? 'reg-guardian-rel-error' : undefined}
+                            value={parentGuardianRelationship}
+                            onChange={(e) => setParentGuardianRelationship(e.target.value)}
+                            onBlur={() => handleFieldBlur('parentGuardianRelationship', 'Guardian Relationship')}
+                            placeholder="Mother, Father, Guardian"
+                            className="w-full min-h-11 glass-inset px-4 py-2 text-base sm:text-sm font-semibold text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-red-600 dark:focus:ring-red-400"
+                          />
+                          {guardianRelError && (
+                            <p id="reg-guardian-rel-error" className="mt-1 text-xs font-semibold text-red-700 dark:text-red-400">
+                              {guardianRelError}
+                            </p>
+                          )}
+                        </div>
+                      </div>
+                      <div className="flex items-start gap-2 pt-1">
+                        <input
+                          id="reg-parental-consent"
+                          type="checkbox"
+                          aria-invalid={Boolean(parentalConsentError)}
+                          aria-describedby={parentalConsentError ? 'reg-parental-consent-error' : undefined}
+                          checked={parentalConsentConfirmed}
+                          onChange={(e) => {
+                            const checked = e.target.checked;
+                            setParentalConsentConfirmed(checked);
+                            handleFieldBlur('parentalConsentConfirmed', 'Parental Consent', {
+                              parentalConsentConfirmed: checked,
+                            });
+                          }}
+                          className="rp-checkbox shrink-0"
+                        />
+                        <div className="pt-2 text-xs text-[var(--text-primary)] leading-relaxed flex-1 min-w-0 space-y-2">
+                          <label htmlFor="reg-parental-consent" className="cursor-pointer block">
+                            I certify that I am the parent or legal guardian (aged 18+) of this minor participant and grant
+                            verifiable parental consent for race participation, emergency contact use, and event timing under the
+                            Privacy Policy.
+                          </label>
+                          {parentalConsentError && (
+                            <p id="reg-parental-consent-error" className="text-xs font-semibold text-red-700 dark:text-red-400">
+                              {parentalConsentError}
+                            </p>
+                          )}
+                          <div>
+                            <a
+                              href="/privacy-policy"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                if (!isClientNavigationClick(e)) return;
+                                e.preventDefault();
+                                openLegalDoc('privacy');
+                              }}
+                              className="inline-flex items-center whitespace-nowrap min-h-11 lg:min-h-8 px-2.5 py-1 rounded-lg border border-[var(--border-default)] bg-[var(--surface-card)] text-xs font-semibold text-red-700 dark:text-red-400 underline underline-offset-2 hover:border-red-600/50 hover:bg-red-50 dark:hover:bg-red-950/30 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
+                            >
+                              Read Privacy Policy
+                            </a>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </fieldset>
+
+                <fieldset className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-inset)]/45 p-3.5 sm:p-4 space-y-4">
+                  <legend className="px-1.5 text-xs font-semibold uppercase tracking-wider text-red-700 dark:text-red-400">
+                    2. Race Distance &amp; Category
+                  </legend>
+
+                  <div>
+                    <span
+                      id="reg-distance-label"
+                      className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] mb-2"
+                    >
+                      Choose Distance
+                    </span>
+                    {existingForRace ? (
+                      <div className="glass-inset px-4 py-3 text-sm font-semibold text-[var(--text-primary)] flex items-center gap-2">
+                        <MapPin className="w-4 h-4 text-red-700 dark:text-red-400" aria-hidden="true" />
+                        <span>{existingForRace.distance}</span>
+                      </div>
+                    ) : useRadioDistanceCards ? (
+                      <div
+                        id="reg-distance"
+                        tabIndex={-1}
+                        role="radiogroup"
+                        aria-labelledby="reg-distance-label"
+                        className="grid grid-cols-2 sm:grid-cols-3 gap-2 focus:outline-none"
+                      >
+                        {raceDistances.map((d) => {
+                          const checked = distance === d.label;
+                          return (
+                            <label
+                              key={d.id}
+                              className={`min-h-11 rounded-xl border px-3 py-2.5 cursor-pointer flex items-center justify-between gap-2 transition-colors focus-within:ring-2 focus-within:ring-red-600 dark:focus-within:ring-red-400 ${
+                                checked
+                                  ? 'border-red-600 bg-red-600/10 text-[var(--text-primary)]'
+                                  : 'border-[var(--border-default)] bg-[var(--surface-card)] text-[var(--text-secondary)] hover:border-red-600/50 hover:text-[var(--text-primary)]'
+                              }`}
+                            >
+                              <input
+                                type="radio"
+                                name="reg-distance-choice"
+                                value={d.label}
+                                checked={checked}
+                                onChange={() => setDistance(d.label)}
+                                className="sr-only"
+                              />
+                              <span className="text-xs font-semibold text-[var(--text-primary)] truncate">
+                                {d.label}
+                              </span>
+                              <span className="font-mono text-xs font-semibold tabular-nums text-red-700 dark:text-red-400 shrink-0">
+                                {d.price > 0 ? `₱${d.price.toFixed(0)}` : 'Free'}
+                              </span>
+                            </label>
+                          );
+                        })}
+                        <label
+                          className={`min-h-11 rounded-xl border px-3 py-2.5 cursor-pointer flex items-center justify-between gap-2 transition-colors focus-within:ring-2 focus-within:ring-red-600 dark:focus-within:ring-red-400 ${
+                            distance === 'Custom'
+                              ? 'border-red-600 bg-red-600/10 text-[var(--text-primary)]'
+                              : 'border-[var(--border-default)] bg-[var(--surface-card)] text-[var(--text-secondary)] hover:border-red-600/50 hover:text-[var(--text-primary)]'
+                          }`}
+                        >
+                          <input
+                            type="radio"
+                            name="reg-distance-choice"
+                            value="Custom"
+                            checked={distance === 'Custom'}
+                            onChange={() => setDistance('Custom')}
+                            className="sr-only"
+                          />
+                          <span className="text-xs font-semibold text-[var(--text-primary)] truncate">Custom</span>
+                          <span className="font-mono text-xs text-[var(--text-secondary)] shrink-0">Open</span>
+                        </label>
+                      </div>
+                    ) : (
+                      <Select
+                        id="reg-distance"
+                        value={distance}
+                        onChange={setDistance}
+                        leadingIcon={<MapPin className="w-4 h-4" aria-hidden="true" />}
+                        surface="inset"
+                        size="md"
+                        options={[
+                          ...raceDistances.map((d) => ({
+                            value: d.label,
+                            label: `${d.label}${d.price > 0 ? ` (PHP ${d.price.toFixed(0)})` : ' (Free)'}`,
+                          })),
+                          { value: 'Custom', label: 'Custom Distance...' },
+                        ]}
+                      />
+                    )}
+                    {!existingForRace && raceDistances.length === 0 && (
+                      <p className="text-xs text-[var(--text-secondary)] mt-2 pl-1">
+                        This race has no preset distances yet. Enter your distance label below.
+                      </p>
+                    )}
+                  </div>
+
+                  {!existingForRace && distance === 'Custom' && (
+                    <div>
+                      <label
+                        htmlFor="reg-custom-distance"
+                        className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] mb-1.5"
+                      >
+                        Custom Distance Label <span className="text-red-700 dark:text-red-400">*</span>
+                      </label>
+                      <input
+                        id="reg-custom-distance"
+                        name="customDistance"
+                        type="text"
+                        required
+                        aria-invalid={Boolean(customDistanceError)}
+                        aria-describedby={customDistanceError ? 'reg-custom-distance-error' : undefined}
+                        value={customDistance}
+                        onChange={(e) => setCustomDistance(e.target.value.toUpperCase())}
+                        onBlur={() => handleFieldBlur('customDistance', 'Custom Distance')}
+                        className="w-full min-h-11 glass-inset px-4 py-2.5 text-base sm:text-sm font-semibold text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-red-600 dark:focus:ring-red-400"
+                        placeholder="EX: 15K TRAIL RUN"
+                      />
+                      {customDistanceError && (
+                        <p id="reg-custom-distance-error" className="mt-1 text-xs font-semibold text-red-700 dark:text-red-400">
+                          {customDistanceError}
+                        </p>
+                      )}
+                    </div>
+                  )}
+
+                  <div>
+                    <span className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] mb-2">
+                      Entry Category
+                    </span>
+                    {existingForRace ? (
+                      <div className="glass-inset px-4 py-3 text-sm font-semibold text-[var(--text-primary)] flex items-center gap-2">
+                        <Users2 className="w-4 h-4 text-red-700 dark:text-red-400" aria-hidden="true" />
+                        <span>{entryCategoryLabels[runnerEntryCategory(existingForRace)]}</span>
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2" role="group" aria-label="Entry category">
+                        {availableEntryCategories.map((category) => (
+                          <button
+                            key={category}
+                            type="button"
+                            onClick={() => setEntryCategory(category)}
+                            aria-pressed={entryCategory === category}
+                            className={`min-h-11 rounded-xl border px-3 py-2 text-xs font-semibold uppercase tracking-wide transition cursor-pointer ${
+                              entryCategory === category
+                                ? 'border-red-600 bg-red-600/10 text-red-700 dark:text-red-400'
+                                : 'border-[var(--border-default)] bg-[var(--surface-card)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                            }`}
+                          >
+                            {entryCategoryLabels[category]}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {entryCategory !== 'solo' && (
+                    <div className="glass-inset p-4 space-y-3">
+                      <div>
+                        <label
+                          htmlFor="reg-team-name"
+                          className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] mb-1.5"
+                        >
+                          {entryCategoryLabels[entryCategory]} Team Name <span className="text-red-700 dark:text-red-400">*</span>
+                        </label>
+                        <input
+                          id="reg-team-name"
+                          name="teamName"
+                          type="text"
+                          required
+                          aria-invalid={Boolean(teamNameError)}
+                          aria-describedby={teamNameError ? 'reg-team-name-error' : undefined}
+                          value={teamName}
+                          onChange={(e) => setTeamName(e.target.value.toUpperCase())}
+                          onBlur={() => handleFieldBlur('teamName', 'Team Name')}
+                          className="w-full min-h-11 glass-inset px-4 py-2.5 text-base sm:text-sm font-semibold text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-red-600 dark:focus:ring-red-400"
+                          placeholder="EX: TEAM RACEPULSE"
+                        />
+                        {teamNameError && (
+                          <p id="reg-team-name-error" className="mt-1 text-xs font-semibold text-red-700 dark:text-red-400">
+                            {teamNameError}
+                          </p>
+                        )}
+                      </div>
+                      {Array.from({ length: entryMemberCount[entryCategory] }).map((_, index) => {
+                        const memberId = `reg-team-member-${index + 1}`;
+                        const memberErrId = `${memberId}-error`;
+                        const memberVal = index === 0 ? composedFullName : teamMembers[index] || '';
+                        const memberErr =
+                          index > 0 && (submitAttempted || touchedTeamMembers[index]) && !memberVal.trim()
+                            ? `Enter Member ${index + 1}'s full name.`
+                            : null;
+                        return (
+                          <div key={index}>
+                            <label
+                              htmlFor={memberId}
+                              className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] mb-1.5"
+                            >
+                              Member {index + 1}
+                              {index === 0 ? ' / Team Captain' : ''}
+                            </label>
+                            <input
+                              id={memberId}
+                              type="text"
+                              required
+                              readOnly={index === 0}
+                              aria-invalid={Boolean(memberErr)}
+                              aria-describedby={memberErr ? memberErrId : undefined}
+                              value={memberVal}
+                              onChange={(e) => {
+                                if (index === 0) return;
+                                const value = e.target.value.toUpperCase();
                                 setTeamMembers((current) => {
                                   const next = [...current];
                                   next[index] = value;
                                   return next;
                                 });
-                            }}
-                            className="w-full min-h-11 glass-inset px-4 py-3 text-sm font-semibold text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-red-600 dark:focus:ring-red-400"
-                            placeholder={`FULL NAME OF MEMBER ${index + 1}`}
-                          />
-                        </div>
-                      );
-                    })}
-                    <p className="text-xs text-[var(--text-secondary)]">
-                      One shared bib and timing chip is assigned to this team. Your result is ranked against{' '}
-                      {entryCategoryLabels[entryCategory]} teams only.
-                    </p>
-                  </div>
-                )}
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                  <div>
-                    <label
-                      htmlFor="reg-gender"
-                      className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] mb-2"
-                    >
-                      Gender
-                    </label>
-                    <Select
-                      id="reg-gender"
-                      value={gender}
-                      onChange={(value) => setGender(value as Gender)}
-                      surface="inset"
-                      size="md"
-                      options={[
-                        { value: 'male', label: 'Male' },
-                        { value: 'female', label: 'Female' },
-                      ]}
-                    />
-                  </div>
-                  <div>
-                    <label
-                      htmlFor="reg-age"
-                      className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] mb-2"
-                    >
-                      Age <span className="text-red-700 dark:text-red-400">*</span>
-                    </label>
-                    <input
-                      ref={ageInputRef}
-                      id="reg-age"
-                      type="number"
-                      inputMode="numeric"
-                      required
-                      min={1}
-                      max={120}
-                      value={age}
-                      onChange={(e) => setAge(e.target.value)}
-                      className="w-full min-h-11 glass-inset px-4 py-3 text-sm font-semibold text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-red-600 dark:focus:ring-red-400"
-                      placeholder="EX: 27"
-                    />
-                  </div>
-                </div>
-                <p className="text-xs text-[var(--text-secondary)] mt-1.5 pb-1">
-                  Used to place the athlete in the correct age category on race reports.
-                </p>
-
-                {age !== '' && !Number.isNaN(Number(age)) && Number(age) < 13 && (
-                  <div className="rounded-xl border border-amber-600/40 bg-amber-500/10 p-4 space-y-3">
-                    <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-amber-900 dark:text-amber-300">
-                      <ShieldCheck className="w-4 h-4 shrink-0" aria-hidden="true" />
-                      Verifiable Parental Consent (Under 13 / COPPA &amp; GDPR-K)
+                              }}
+                              onBlur={() => {
+                                if (index === 0) return;
+                                setTouchedTeamMembers((prev) => ({ ...prev, [index]: true }));
+                                if (!(teamMembers[index] || '').trim()) {
+                                  setLiveAnnouncement(`Member ${index + 1}: Enter Member ${index + 1}'s full name.`);
+                                } else {
+                                  setLiveAnnouncement('');
+                                }
+                              }}
+                              className={`w-full min-h-11 glass-inset px-4 py-2.5 text-base sm:text-sm font-semibold text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-red-600 dark:focus:ring-red-400 ${
+                                index === 0 ? 'opacity-85 cursor-not-allowed' : ''
+                              }`}
+                              placeholder={`FULL NAME OF MEMBER ${index + 1}`}
+                            />
+                            {memberErr && (
+                              <p id={memberErrId} className="mt-1 text-xs font-semibold text-red-700 dark:text-red-400">
+                                {memberErr}
+                              </p>
+                            )}
+                            {index === 0 && (
+                              <p className="text-xs text-[var(--text-secondary)] mt-1">
+                                Synced from your registrant name above.
+                              </p>
+                            )}
+                          </div>
+                        );
+                      })}
+                      <p className="text-xs text-[var(--text-secondary)]">
+                        One shared bib and timing chip is assigned to this team. Your result is ranked against{' '}
+                        {entryCategoryLabels[entryCategory]} teams only.
+                      </p>
                     </div>
-                    <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
-                      This participant is under 13 years old. A parent or legal guardian aged 18 or older must authorize this
-                      race entry and the publication of event timing records.
-                    </p>
+                  )}
+                </fieldset>
+
+                <fieldset className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-inset)]/45 p-3.5 sm:p-4 space-y-4">
+                  <legend className="px-1.5 text-xs font-semibold uppercase tracking-wider text-red-700 dark:text-red-400">
+                    3. Emergency Contact &amp; Race Kit
+                  </legend>
+
+                  <div className="space-y-3">
+                    <div className="flex items-center gap-2 text-xs font-semibold text-[var(--text-primary)]">
+                      <HeartPulse className="w-4 h-4 text-red-700 dark:text-red-400" aria-hidden="true" />
+                      <span>Collected strictly for race-day medical emergency response by authorized organizers.</span>
+                    </div>
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                       <div>
                         <label
-                          htmlFor="reg-guardian-name"
-                          className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] mb-2"
+                          htmlFor="reg-emergency-name"
+                          className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] mb-1.5"
                         >
-                          Parent / Legal Guardian Name <span className="text-red-700 dark:text-red-400">required</span>
+                          Contact Person <span className="text-red-700 dark:text-red-400">*</span>
                         </label>
                         <input
-                          id="reg-guardian-name"
+                          ref={emergencyNameInputRef}
+                          id="reg-emergency-name"
+                          name="emergencyContactName"
                           type="text"
                           required
+                          enterKeyHint="next"
+                          aria-invalid={Boolean(emergencyNameError)}
+                          aria-describedby={emergencyNameError ? 'reg-emergency-name-error' : undefined}
+                          value={emergencyContactName}
+                          onChange={(e) => setEmergencyContactName(e.target.value.toUpperCase())}
+                          onBlur={() => handleFieldBlur('emergencyContactName', 'Emergency Contact Person')}
                           maxLength={100}
-                          value={parentGuardianName}
-                          onChange={(e) => setParentGuardianName(e.target.value)}
-                          placeholder="EX: MARIA DELA CRUZ"
-                          className="w-full min-h-11 glass-inset px-4 py-2 text-sm font-semibold text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-red-600 dark:focus:ring-red-400"
+                          className={`w-full min-h-11 glass-inset px-4 py-2.5 text-base sm:text-sm font-semibold text-[var(--text-primary)] focus:outline-none focus:ring-2 ${
+                            emergencyNameError
+                              ? 'border-red-600 focus:ring-red-600'
+                              : 'focus:ring-red-600 dark:focus:ring-red-400'
+                          }`}
+                          placeholder="EX: MARIA DELA CRUZ (MOTHER)"
                         />
+                        {emergencyNameError && (
+                          <p id="reg-emergency-name-error" className="mt-1.5 text-xs font-semibold text-red-700 dark:text-red-400 flex items-center gap-1">
+                            <AlertTriangle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                            <span>{emergencyNameError}</span>
+                          </p>
+                        )}
                       </div>
                       <div>
                         <label
-                          htmlFor="reg-guardian-rel"
-                          className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] mb-2"
+                          htmlFor="reg-emergency-phone"
+                          className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] mb-1.5"
                         >
-                          Relationship <span className="text-red-700 dark:text-red-400">required</span>
+                          Contact Number <span className="text-red-700 dark:text-red-400">*</span>
                         </label>
-                        <input
-                          id="reg-guardian-rel"
-                          type="text"
-                          required
-                          maxLength={40}
-                          value={parentGuardianRelationship}
-                          onChange={(e) => setParentGuardianRelationship(e.target.value)}
-                          placeholder="Mother, Father, Guardian"
-                          className="w-full min-h-11 glass-inset px-4 py-2 text-sm font-semibold text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-red-600 dark:focus:ring-red-400"
-                        />
+                        <div className="relative">
+                          <Phone
+                            className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-[var(--text-secondary)] pointer-events-none"
+                            aria-hidden="true"
+                          />
+                          <input
+                            ref={emergencyPhoneInputRef}
+                            id="reg-emergency-phone"
+                            name="emergencyContactPhone"
+                            type="tel"
+                            inputMode="tel"
+                            autoComplete="tel"
+                            enterKeyHint="done"
+                            required
+                            aria-invalid={Boolean(emergencyPhoneError)}
+                            aria-describedby={emergencyPhoneError ? 'reg-emergency-phone-error' : undefined}
+                            value={emergencyContactPhone}
+                            onChange={(e) => setEmergencyContactPhone(e.target.value)}
+                            onBlur={() => handleFieldBlur('emergencyContactPhone', 'Emergency Contact Number')}
+                            maxLength={30}
+                            className={`w-full min-h-11 glass-inset pl-10 pr-4 py-2.5 text-base sm:text-sm font-semibold text-[var(--text-primary)] focus:outline-none focus:ring-2 ${
+                              emergencyPhoneError
+                                ? 'border-red-600 focus:ring-red-600'
+                                : 'focus:ring-red-600 dark:focus:ring-red-400'
+                            }`}
+                            placeholder="EX: 0917 123 4567"
+                          />
+                        </div>
+                        {emergencyPhoneError && (
+                          <p id="reg-emergency-phone-error" className="mt-1.5 text-xs font-semibold text-red-700 dark:text-red-400 flex items-center gap-1">
+                            <AlertTriangle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                            <span>{emergencyPhoneError}</span>
+                          </p>
+                        )}
                       </div>
                     </div>
-                    <div className="flex items-start gap-2 pt-1">
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="reg-shirt-size"
+                      className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] mb-1.5"
+                    >
+                      Shirt Size{' '}
+                      <span className="normal-case font-normal text-[var(--text-secondary)]">
+                        (optional unless included with race kit)
+                      </span>
+                    </label>
+                    <ShirtSizePicker
+                      id="reg-shirt-size"
+                      key={`${selectedRace.id}_${existingForRace?.shirtSize || initialShirtSize || ''}`}
+                      value={shirtSize}
+                      onChange={setShirtSize}
+                      emptyLabel="Select shirt size"
+                    />
+                    <p className="text-xs text-[var(--text-secondary)] mt-1.5 pl-1">
+                      Shared only with the kit desk for size allocation.
+                    </p>
+                  </div>
+                </fieldset>
+
+                <fieldset className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-inset)]/45 p-3.5 sm:p-4 space-y-4">
+                  <legend className="px-1.5 text-xs font-semibold uppercase tracking-wider text-red-700 dark:text-red-400">
+                    4. Payment &amp; Policy Confirmation
+                  </legend>
+
+                  {!existingForRace && selectedRace.onlinePaymentEnabled && entryFee > 0 && (
+                    <div className="text-xs text-emerald-800 dark:text-emerald-300 border border-emerald-500/30 bg-emerald-500/10 rounded-xl px-3.5 py-2.5 flex items-start gap-2">
+                      <Coins className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+                      <span>
+                        <strong className="font-semibold">Online Checkout (PHP {entryFee.toFixed(2)}):</strong>{' '}
+                        Supports GCash, Maya, QRPh, and cards via PayMongo. Your bib is confirmed immediately after payment verification.
+                      </span>
+                    </div>
+                  )}
+
+                  {!existingForRace && !selectedRace.onlinePaymentEnabled && selectedRace.manualPaymentEnabled && entryFee > 0 && (
+                    <div className="text-xs text-amber-900 dark:text-amber-300 border border-amber-500/30 bg-amber-500/10 rounded-xl px-4 py-3 space-y-2.5">
+                      <p className="font-semibold">Manual transfer · PHP {entryFee.toFixed(2)}</p>
+                      <p className="text-[var(--text-secondary)] whitespace-pre-line">
+                        {selectedRace.manualPaymentInstructions ||
+                          'Transfer the entry fee using the organizer instructions below, then enter your transaction reference number to reserve your bib.'}
+                      </p>
+                      {selectedRace.manualPaymentQrImage && (
+                        <div className="pt-2 text-center">
+                          <p className="text-xs font-semibold uppercase tracking-widest text-amber-900 dark:text-amber-300 mb-2">
+                            Scan to pay
+                          </p>
+                          <img
+                            src={selectedRace.manualPaymentQrImage}
+                            alt="GCash or QRPh payment code"
+                            className="mx-auto w-48 max-w-full rounded-xl bg-white p-2 shadow-sm"
+                          />
+                        </div>
+                      )}
+                      <div>
+                        <label
+                          htmlFor="reg-payment-ref"
+                          className="block text-xs font-semibold uppercase tracking-widest text-amber-900 dark:text-amber-300 mb-1.5"
+                        >
+                          Payment reference number <span className="text-red-700 dark:text-red-400">*</span>
+                        </label>
+                        <input
+                          id="reg-payment-ref"
+                          name="paymentReference"
+                          type="text"
+                          required
+                          aria-invalid={Boolean(paymentRefError)}
+                          aria-describedby={paymentRefError ? 'reg-payment-ref-help reg-payment-ref-error' : 'reg-payment-ref-help'}
+                          value={paymentReference}
+                          onChange={(event) => setPaymentReference(event.target.value.toUpperCase())}
+                          onBlur={() => handleFieldBlur('paymentReference', 'Payment Reference')}
+                          maxLength={100}
+                          autoCapitalize="characters"
+                          autoCorrect="off"
+                          spellCheck={false}
+                          enterKeyHint="done"
+                          placeholder="GCash / bank transaction reference"
+                          className="w-full min-h-11 glass-inset px-3 py-2 text-base sm:text-sm font-mono font-semibold tracking-wide text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-amber-500/50"
+                        />
+                        <p id="reg-payment-ref-help" className="mt-1.5 text-xs text-[var(--text-secondary)]">
+                          Used solely to reconcile your transfer. A screenshot is not required.
+                        </p>
+                        {paymentRefError && (
+                          <p id="reg-payment-ref-error" className="mt-1 text-xs font-semibold text-red-700 dark:text-red-400 flex items-center gap-1">
+                            <AlertTriangle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                            <span>{paymentRefError}</span>
+                          </p>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {!existingForRace && paymentSummary.mode === 'free' && (
+                    <div className="text-xs text-[var(--text-secondary)] border border-[var(--border-default)] bg-[var(--surface-card)] rounded-xl px-3.5 py-2.5 flex items-start gap-2">
+                      <CheckCircle2 className="w-4 h-4 text-emerald-700 dark:text-emerald-400 shrink-0 mt-0.5" aria-hidden="true" />
+                      <span>{paymentSummary.nextStepHint}</span>
+                    </div>
+                  )}
+
+                  {(checkingPayment || ((paymentReturn?.status === 'pending' || paymentReturn?.status === 'creating') && !paymentPollTimedOut)) && (
+                    <p className="text-xs text-amber-900 dark:text-amber-300 border border-amber-500/30 bg-amber-500/10 rounded-xl px-3 py-2 flex items-center gap-2">
+                      <RefreshCw className="w-3.5 h-3.5 motion-safe:animate-spin shrink-0" aria-hidden="true" />
+                      Verifying your PayMongo payment securely...
+                    </p>
+                  )}
+
+                  {paymentPollTimedOut && (paymentReturn?.status === 'pending' || paymentReturn?.status === 'creating') && (
+                    <div
+                      role="status"
+                      className="text-xs text-amber-900 dark:text-amber-300 border border-amber-500/30 bg-amber-500/10 rounded-xl px-3 py-2.5 flex flex-wrap items-center justify-between gap-2"
+                    >
+                      <span>Confirmation is taking longer than expected. Refresh once your payment finishes.</span>
+                      <button
+                        type="button"
+                        disabled={checkingPayment}
+                        onClick={() => setPaymentCheckNonce((n) => n + 1)}
+                        className="min-h-11 lg:min-h-9 px-3 rounded-lg border border-amber-600/40 bg-amber-500/15 font-semibold hover:bg-amber-500/25 transition-colors"
+                      >
+                        Refresh status
+                      </button>
+                    </div>
+                  )}
+
+                  {(paymentReturn?.status === 'failed' || paymentReturn?.status === 'expired') && (
+                    <p
+                      role="alert"
+                      className="text-xs text-red-700 dark:text-red-400 border border-red-500/30 bg-red-500/10 rounded-xl px-3 py-2"
+                    >
+                      Your checkout was not completed. No registration or charge was created; you may retry payment anytime.
+                    </p>
+                  )}
+
+                  <div
+                    aria-hidden="true"
+                    style={{ position: 'absolute', left: '-9999px', width: '1px', height: '1px', overflow: 'hidden', opacity: 0, pointerEvents: 'none' }}
+                  >
+                    <label htmlFor="reg-company-website">Leave blank</label>
+                    <input
+                      id="reg-company-website"
+                      type="text"
+                      tabIndex={-1}
+                      autoComplete="off"
+                      value={honeypot}
+                      onChange={(e) => setHoneypot(e.target.value)}
+                    />
+                  </div>
+
+                  {!existingForRace && selectedRace.onlinePaymentEnabled && entryFee > 0 && (
+                    <TurnstileChallenge action="checkout" resetNonce={turnstileNonce} onToken={setTurnstileToken} />
+                  )}
+
+                  <div className="bg-[var(--surface-card)] border border-[var(--border-default)] p-3.5 space-y-3 rounded-xl">
+                    <div className="flex items-start gap-2">
                       <input
-                        id="reg-parental-consent"
+                        id="reg-terms-consent"
                         type="checkbox"
-                        checked={parentalConsentConfirmed}
-                        onChange={(e) => setParentalConsentConfirmed(e.target.checked)}
+                        aria-invalid={Boolean(termsError)}
+                        aria-describedby={termsError ? 'reg-terms-error' : undefined}
+                        checked={acceptedRegistrationTerms}
+                        onChange={(e) => {
+                          const checked = e.target.checked;
+                          setAcceptedRegistrationTerms(checked);
+                          handleFieldBlur('acceptedRegistrationTerms', 'Event Policies', {
+                            acceptedRegistrationTerms: checked,
+                          });
+                        }}
                         className="rp-checkbox shrink-0"
                       />
-                      <div className="pt-2 text-xs text-[var(--text-primary)] leading-relaxed flex-1 min-w-0 space-y-2">
-                        <label htmlFor="reg-parental-consent" className="cursor-pointer block">
-                          I certify that I am the parent or legal guardian (aged 18+) of this minor participant and grant
-                          verifiable parental consent for race participation, emergency contact use, and event timing under the
-                          Privacy Policy.
+                      <div className="pt-2 text-xs text-[var(--text-primary)] leading-relaxed flex-1 min-w-0">
+                        <label htmlFor="reg-terms-consent" className="cursor-pointer block">
+                          I accept the Terms of Service, Privacy Policy, Refund Policy, and Cookie Policy for this event
+                          registration, including official timing and public leaderboard publication.
                         </label>
-                        <div>
-                          <a
-                            href="/privacy-policy"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              if (!isClientNavigationClick(e)) return;
-                              e.preventDefault();
-                              openLegalDoc('privacy');
-                            }}
-                            className="inline-flex items-center whitespace-nowrap min-h-8 px-2 py-1 rounded-lg border border-[var(--border-default)] bg-[var(--surface-card)] text-xs font-semibold text-red-700 dark:text-red-400 underline underline-offset-2 hover:border-red-600/50 hover:bg-red-50 dark:hover:bg-red-950/30 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
-                          >
-                            Read Privacy Policy
-                          </a>
+                        {termsError && (
+                          <p id="reg-terms-error" className="mt-1.5 text-xs font-semibold text-red-700 dark:text-red-400 flex items-center gap-1">
+                            <AlertTriangle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                            <span>{termsError}</span>
+                          </p>
+                        )}
+                        <div className="flex flex-wrap items-center gap-2 pt-2" role="group" aria-label="Event legal and cookie policies">
+                          {(
+                            [
+                              { docKey: 'terms', href: '/terms-of-service', label: 'Terms of Service' },
+                              { docKey: 'privacy', href: '/privacy-policy', label: 'Privacy Policy' },
+                              { docKey: 'refund', href: '/refund-policy', label: 'Refund Policy' },
+                              { docKey: 'cookies', href: '/cookie-policy', label: 'Cookie Policy' },
+                            ] as const
+                          ).map((item) => (
+                            <a
+                              key={item.docKey}
+                              href={item.href}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                if (!isClientNavigationClick(e)) return;
+                                e.preventDefault();
+                                openLegalDoc(item.docKey);
+                              }}
+                              className="inline-flex items-center whitespace-nowrap min-h-11 lg:min-h-8 px-2.5 py-1 rounded-lg border border-[var(--border-default)] bg-[var(--surface-inset)] text-xs font-semibold text-red-700 dark:text-red-400 underline underline-offset-2 hover:border-red-600/50 hover:bg-red-50 dark:hover:bg-red-950/30 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
+                            >
+                              {item.label}
+                            </a>
+                          ))}
                         </div>
                       </div>
                     </div>
-                  </div>
-                )}
-
-                <div className="glass-inset p-4 space-y-3">
-                  <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
-                    <HeartPulse className="w-4 h-4 text-red-700 dark:text-red-400" aria-hidden="true" />
-                    Emergency Contact
-                  </div>
-                  <p className="text-xs text-[var(--text-secondary)] -mt-1">
-                    Collected strictly for race-day medical emergency response by authorized organizers.
-                  </p>
-                  <div>
-                    <label
-                      htmlFor="reg-emergency-name"
-                      className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] mb-2"
-                    >
-                      Contact Person <span className="text-red-700 dark:text-red-400">*</span>
-                    </label>
-                    <input
-                      ref={emergencyNameInputRef}
-                      id="reg-emergency-name"
-                      type="text"
-                      required
-                      value={emergencyContactName}
-                      onChange={(e) => setEmergencyContactName(e.target.value.toUpperCase())}
-                      maxLength={100}
-                      className="w-full min-h-11 glass-inset px-4 py-3 text-sm font-semibold text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-red-600 dark:focus:ring-red-400"
-                      placeholder="EX: MARIA DELA CRUZ (MOTHER)"
-                    />
-                  </div>
-                  <div>
-                    <label
-                      htmlFor="reg-emergency-phone"
-                      className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] mb-2"
-                    >
-                      Contact Number <span className="text-red-700 dark:text-red-400">*</span>
-                    </label>
-                    <div className="relative">
-                      <Phone
-                        className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-[var(--text-secondary)] pointer-events-none"
-                        aria-hidden="true"
-                      />
+                    <label htmlFor="reg-marketing-optin" className="min-h-11 flex items-start gap-2 cursor-pointer">
                       <input
-                        ref={emergencyPhoneInputRef}
-                        id="reg-emergency-phone"
-                        type="tel"
-                        inputMode="tel"
-                        autoComplete="tel"
-                        required
-                        value={emergencyContactPhone}
-                        onChange={(e) => setEmergencyContactPhone(e.target.value)}
-                        maxLength={30}
-                        className="w-full min-h-11 glass-inset pl-10 pr-4 py-3 text-sm font-semibold text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-red-600 dark:focus:ring-red-400"
-                        placeholder="EX: 0917 123 4567"
+                        id="reg-marketing-optin"
+                        type="checkbox"
+                        checked={marketingOptIn}
+                        onChange={(e) => setMarketingOptIn(e.target.checked)}
+                        className="rp-checkbox shrink-0"
                       />
-                    </div>
+                      <span className="text-xs text-[var(--text-secondary)] leading-relaxed">
+                        Send me optional announcements about future runs and post-race certificates (optional, unsubscribe
+                        anytime).
+                      </span>
+                    </label>
                   </div>
-                </div>
-
-                <div>
-                  <label
-                    htmlFor="reg-shirt-size"
-                    className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] mb-2"
-                  >
-                    Shirt Size{' '}
-                    <span className="normal-case font-normal text-[var(--text-secondary)]">
-                      (optional unless included with race kit)
-                    </span>
-                  </label>
-                  <ShirtSizePicker
-                    id="reg-shirt-size"
-                    key={`${selectedRace.id}_${existingForRace?.shirtSize || initialShirtSize || ''}`}
-                    value={shirtSize}
-                    onChange={setShirtSize}
-                    emptyLabel="Select shirt size"
-                  />
-                  <p className="text-xs text-[var(--text-secondary)] mt-2 pl-1">
-                    Shared only with the kit desk for size allocation.
-                  </p>
-                </div>
-
-                {!existingForRace && selectedRace.onlinePaymentEnabled && entryFee > 0 && (
-                  <p className="text-xs text-emerald-800 dark:text-emerald-300 border border-emerald-500/30 bg-emerald-500/10 rounded-xl px-3 py-2 flex items-center gap-2">
-                    <Coins className="w-4 h-4 shrink-0" aria-hidden="true" />
-                    Secure checkout: GCash, Maya, QRPh, or card. Your registration is confirmed only after payment
-                    verification.
-                  </p>
-                )}
-
-                {!existingForRace && selectedRace.manualPaymentEnabled && entryFee > 0 && (
-                  <div className="text-xs text-amber-900 dark:text-amber-300 border border-amber-500/30 bg-amber-500/10 rounded-xl px-4 py-3 space-y-2">
-                    <p className="font-semibold">Manual payment · PHP {entryFee.toFixed(2)}</p>
-                    <p className="text-[var(--text-secondary)] whitespace-pre-line">
-                      {selectedRace.manualPaymentInstructions ||
-                        'Submit your registration, then follow the organizer payment instructions. Your bib will be reserved pending verification.'}
-                    </p>
-                    {selectedRace.manualPaymentQrImage && (
-                      <div className="pt-2 text-center">
-                        <p className="text-xs font-semibold uppercase tracking-widest text-amber-900 dark:text-amber-300 mb-2">
-                          Scan to pay
-                        </p>
-                        <img
-                          src={selectedRace.manualPaymentQrImage}
-                          alt="GCash or QRPh payment code"
-                          className="mx-auto w-48 max-w-full rounded-xl bg-white p-2 shadow-sm"
-                        />
-                      </div>
-                    )}
-                    <div>
-                      <label
-                        htmlFor="reg-payment-ref"
-                        className="block text-xs font-semibold uppercase tracking-widest text-amber-900 dark:text-amber-300 mb-2"
-                      >
-                        Payment reference number <span className="text-red-700 dark:text-red-400">required</span>
-                      </label>
-                      <input
-                        id="reg-payment-ref"
-                        type="text"
-                        required
-                        value={paymentReference}
-                        onChange={(event) => setPaymentReference(event.target.value.toUpperCase())}
-                        maxLength={100}
-                        autoCapitalize="characters"
-                        autoCorrect="off"
-                        placeholder="GCash / bank transaction reference"
-                        className="w-full min-h-11 glass-inset px-3 py-2 text-sm font-mono font-semibold tracking-wide text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-amber-500/50"
-                      />
-                      <p className="mt-1.5 text-xs text-[var(--text-secondary)]">
-                        Used solely to reconcile your transfer. A screenshot is not required.
-                      </p>
-                    </div>
-                  </div>
-                )}
-
-                {(checkingPayment || ((paymentReturn?.status === 'pending' || paymentReturn?.status === 'creating') && !paymentPollTimedOut)) && (
-                  <p className="text-xs text-amber-900 dark:text-amber-300 border border-amber-500/30 bg-amber-500/10 rounded-xl px-3 py-2 flex items-center gap-2">
-                    <RefreshCw className="w-3.5 h-3.5 motion-safe:animate-spin shrink-0" aria-hidden="true" />
-                    Verifying your PayMongo payment securely...
-                  </p>
-                )}
-
-                {paymentPollTimedOut && (paymentReturn?.status === 'pending' || paymentReturn?.status === 'creating') && (
-                  <div
-                    role="status"
-                    className="text-xs text-amber-900 dark:text-amber-300 border border-amber-500/30 bg-amber-500/10 rounded-xl px-3 py-2.5 flex flex-wrap items-center justify-between gap-2"
-                  >
-                    <span>Confirmation is taking longer than expected. Refresh once your payment finishes.</span>
-                    <button
-                      type="button"
-                      disabled={checkingPayment}
-                      onClick={() => setPaymentCheckNonce((n) => n + 1)}
-                      className="min-h-9 px-3 rounded-lg border border-amber-600/40 bg-amber-500/15 font-semibold hover:bg-amber-500/25 transition-colors"
-                    >
-                      Refresh status
-                    </button>
-                  </div>
-                )}
-
-                {(paymentReturn?.status === 'failed' || paymentReturn?.status === 'expired') && (
-                  <p
-                    role="alert"
-                    className="text-xs text-red-700 dark:text-red-400 border border-red-500/30 bg-red-500/10 rounded-xl px-3 py-2"
-                  >
-                    Your checkout was not completed. No registration or charge was created; you may retry payment anytime.
-                  </p>
-                )}
-
-                <div
-                  aria-hidden="true"
-                  style={{ position: 'absolute', left: '-9999px', width: '1px', height: '1px', overflow: 'hidden', opacity: 0, pointerEvents: 'none' }}
-                >
-                  <label htmlFor="reg-company-website">Leave blank</label>
-                  <input
-                    id="reg-company-website"
-                    type="text"
-                    tabIndex={-1}
-                    autoComplete="off"
-                    value={honeypot}
-                    onChange={(e) => setHoneypot(e.target.value)}
-                  />
-                </div>
-
-                {!existingForRace && selectedRace.onlinePaymentEnabled && entryFee > 0 && (
-                  <TurnstileChallenge action="checkout" resetNonce={turnstileNonce} onToken={setTurnstileToken} />
-                )}
-
-                <div className="glass-inset p-4 space-y-3 rounded-xl">
-                  <div className="flex items-start gap-2">
-                    <input
-                      id="reg-terms-consent"
-                      type="checkbox"
-                      checked={acceptedRegistrationTerms}
-                      onChange={(e) => setAcceptedRegistrationTerms(e.target.checked)}
-                      className="rp-checkbox shrink-0"
-                    />
-                    <div className="pt-2 text-xs text-[var(--text-primary)] leading-relaxed flex-1 min-w-0">
-                      <label htmlFor="reg-terms-consent" className="cursor-pointer block">
-                        I accept the Terms of Service, Privacy Policy, Refund Policy, and Cookie Policy for this event
-                        registration, including official timing and public leaderboard publication.
-                      </label>
-                      <div className="flex flex-wrap items-center gap-2 pt-2" role="group" aria-label="Event legal and cookie policies">
-                        {(
-                          [
-                            { docKey: 'terms', href: '/terms-of-service', label: 'Terms of Service' },
-                            { docKey: 'privacy', href: '/privacy-policy', label: 'Privacy Policy' },
-                            { docKey: 'refund', href: '/refund-policy', label: 'Refund Policy' },
-                            { docKey: 'cookies', href: '/cookie-policy', label: 'Cookie Policy' },
-                          ] as const
-                        ).map((item) => (
-                          <a
-                            key={item.docKey}
-                            href={item.href}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              if (!isClientNavigationClick(e)) return;
-                              e.preventDefault();
-                              openLegalDoc(item.docKey);
-                            }}
-                            className="inline-flex items-center whitespace-nowrap min-h-8 px-2 py-1 rounded-lg border border-[var(--border-default)] bg-[var(--surface-card)] text-xs font-semibold text-red-700 dark:text-red-400 underline underline-offset-2 hover:border-red-600/50 hover:bg-red-50 dark:hover:bg-red-950/30 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
-                          >
-                            {item.label}
-                          </a>
-                        ))}
-                      </div>
-                    </div>
-                  </div>
-                  <label htmlFor="reg-marketing-optin" className="min-h-11 flex items-start gap-2 cursor-pointer">
-                    <input
-                      id="reg-marketing-optin"
-                      type="checkbox"
-                      checked={marketingOptIn}
-                      onChange={(e) => setMarketingOptIn(e.target.checked)}
-                      className="rp-checkbox shrink-0"
-                    />
-                    <span className="text-xs text-[var(--text-secondary)] leading-relaxed">
-                      Send me optional announcements about future runs and post-race certificates (optional, unsubscribe
-                      anytime).
-                    </span>
-                  </label>
-                </div>
+                </fieldset>
 
                 {error && (
                   <div
@@ -1975,8 +2726,8 @@ export default function RunnerEventsPanel({
                 {(isSplitPane || imeOpen) && (
                   <button
                     type="submit"
-                    disabled={saving}
-                    className="min-h-12 w-full py-3 px-6 rounded-xl font-display font-semibold uppercase text-xs tracking-widest flex items-center justify-center gap-2 transition text-white bg-red-700 hover:bg-red-600 disabled:opacity-60 tabular-nums"
+                    disabled={saving || !can('personal.register')}
+                    className="min-h-12 w-full py-3 px-6 rounded-xl font-display font-semibold uppercase text-xs tracking-widest flex items-center justify-center gap-2 transition text-white bg-red-700 hover:bg-red-600 disabled:opacity-60 tabular-nums cursor-pointer"
                   >
                     {saving ? (
                       <RefreshCw className="w-4 h-4 motion-safe:animate-spin" aria-hidden="true" />
@@ -1988,7 +2739,7 @@ export default function RunnerEventsPanel({
                         ? 'Update Registration'
                         : selectedRace.onlinePaymentEnabled && entryFee > 0
                           ? `Continue to checkout (PHP ${entryFee.toFixed(2)})`
-                          : selectedRace.manualPaymentEnabled && entryFee > 0
+                        : !selectedRace.onlinePaymentEnabled && selectedRace.manualPaymentEnabled && entryFee > 0
                             ? `Reserve slot (PHP ${entryFee.toFixed(2)})`
                             : 'Save Race Registration'}
                     </span>
@@ -1998,7 +2749,7 @@ export default function RunnerEventsPanel({
             </form>
           </div>
 
-          <aside className="lg:col-span-5 rounded-xl border border-[var(--border-default)] border-l-4 border-l-red-600 bg-[var(--surface-card)] p-3 sm:p-5 space-y-3 lg:sticky lg:top-20">
+          <aside className="lg:col-span-5 rounded-xl border border-[var(--border-default)] border-l-4 border-l-red-600 bg-[var(--surface-card)] p-3 sm:p-5 space-y-3.5 lg:sticky lg:top-20">
             <div className="flex items-start justify-between gap-3 pb-2.5 border-b border-[var(--border-subtle)]">
               <div className="min-w-0">
                 <p className="text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
@@ -2014,12 +2765,62 @@ export default function RunnerEventsPanel({
               </span>
             </div>
 
+            {/* Live Readiness Checklist */}
+            <div className="hidden lg:block border-b border-[var(--border-subtle)] pb-3 space-y-2">
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="font-semibold uppercase tracking-wider text-[var(--text-primary)]">
+                  Readiness Checklist
+                </span>
+                <span className="font-mono font-semibold tabular-nums text-red-700 dark:text-red-400">
+                  {readiness.completedCount}/{readiness.totalCount} ({readiness.percent}%)
+                </span>
+              </div>
+              <div
+                role="progressbar"
+                aria-label="Registration readiness progress"
+                aria-valuenow={readiness.percent}
+                aria-valuemin={0}
+                aria-valuemax={100}
+                className="h-1.5 w-full rounded-full bg-[var(--surface-inset)] overflow-hidden"
+              >
+                <div
+                  className="h-full rounded-full bg-red-700 transition-all duration-200"
+                  style={{ width: `${readiness.percent}%` }}
+                />
+              </div>
+              <ul className="space-y-1">
+                {readiness.items.map((item) => (
+                  <li key={item.id}>
+                    <button
+                      type="button"
+                      onClick={() => jumpToField(item.targetFieldId)}
+                      className="w-full min-h-9 py-1 px-2 rounded-lg hover:bg-[var(--surface-hover)] flex items-center justify-between gap-2 text-xs text-left cursor-pointer transition-colors"
+                    >
+                      <span className="flex items-center gap-2 min-w-0">
+                        {item.done ? (
+                          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-700 dark:text-emerald-400 shrink-0" aria-hidden="true" />
+                        ) : (
+                          <span className="w-3.5 h-3.5 rounded-full border border-[var(--border-control)] shrink-0" aria-hidden="true" />
+                        )}
+                        <span className={item.done ? 'font-semibold text-[var(--text-primary)]' : 'text-[var(--text-secondary)]'}>
+                          {item.label}
+                        </span>
+                      </span>
+                      <span className={`font-mono text-[11px] shrink-0 ${item.done ? 'text-emerald-700 dark:text-emerald-400' : 'text-red-700 dark:text-red-400'}`}>
+                        {item.done ? 'Ready' : 'Go'}
+                      </span>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </div>
+
             <div className="border-b border-[var(--border-subtle)] pb-2.5 text-xs flex items-start gap-2 text-[var(--text-secondary)]">
               <Hash className="w-4 h-4 text-red-700 dark:text-red-400 shrink-0 mt-0.5" aria-hidden="true" />
               <span>
                 {existingForRace
                   ? `Your official bib number remains #${existingForRace.bibNumber}.`
-                  : 'Your bib number is assigned automatically by distance sequence upon confirmation (for example, first 5K solo gets 5-001).'}
+                  : paymentSummary.nextStepHint}
               </span>
             </div>
 
@@ -2065,7 +2866,7 @@ export default function RunnerEventsPanel({
                       event.preventDefault();
                       openLegalDoc('refund');
                     }}
-                    className="inline-flex items-center min-h-7 py-0.5 font-semibold text-red-700 dark:text-red-400 underline underline-offset-2 rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
+                    className="inline-flex items-center min-h-11 lg:min-h-7 py-0.5 font-semibold text-red-700 dark:text-red-400 underline underline-offset-2 rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
                   >
                     Refund Policy
                   </a>{' '}
@@ -2075,7 +2876,7 @@ export default function RunnerEventsPanel({
             )}
 
             {friendIdentity?.username && can('personal.invites') && (
-              <InviteFriendsToRace uid={uid} senderName={friendIdentity.displayName} race={selectedRace} />
+              <InviteFriendsToRace uid={uid} senderName={friendIdentity.displayName} race={selectedRace} sharedFriends={sharedFriends} />
             )}
 
             <EventCourseRunnerPanel
@@ -2104,7 +2905,7 @@ export default function RunnerEventsPanel({
                   ? 'Update Registration'
                   : selectedRace.onlinePaymentEnabled && entryFee > 0
                     ? `Checkout (PHP ${entryFee.toFixed(2)})`
-                    : selectedRace.manualPaymentEnabled && entryFee > 0
+                    : !selectedRace.onlinePaymentEnabled && selectedRace.manualPaymentEnabled && entryFee > 0
                       ? `Reserve Slot (PHP ${entryFee.toFixed(2)})`
                       : 'Save Registration'}
               </span>
@@ -2129,6 +2930,7 @@ export default function RunnerEventsPanel({
           canRegister={can('personal.register')}
           canInvite={can('personal.invites')}
           friendIdentity={friendIdentity}
+          sharedFriends={sharedFriends}
           onStartForm={() => setShowForm(true)}
           onBrowseAllRaces={onBrowseAllRaces}
           onOpenLightbox={setLightboxMedia}
@@ -2160,9 +2962,9 @@ export default function RunnerEventsPanel({
           <div className="flex-1 min-h-0 flex flex-col min-[600px]:grid min-[600px]:grid-cols-[minmax(236px,38%)_minmax(0,1fr)] min-[920px]:grid-cols-[340px_minmax(0,1fr)] lg:grid-cols-[minmax(0,65fr)_minmax(0,35fr)]">
             <section
               aria-label="Open race events directory"
-              className="flex flex-col flex-1 min-h-0 bg-[var(--surface-page)] min-[600px]:border-r min-[600px]:border-[var(--border-default)] overflow-hidden"
+              className="rp-pane-contain flex flex-col flex-1 min-h-0 bg-[var(--surface-page)] min-[600px]:border-r min-[600px]:border-[var(--border-default)] overflow-hidden"
             >
-              {!isDesktop && (
+              {!isDesktop && !hideStatusFilterRail && (
                 <RunnerFilterRail<OpenEventsFilter>
                   ariaLabel="Filter open events"
                   options={[
@@ -2187,38 +2989,52 @@ export default function RunnerEventsPanel({
                 aria-label="Open events list"
                 className="flex-1 min-h-0 overflow-x-hidden overflow-y-auto overscroll-y-contain rp-runner-scroll"
               >
-                {availableDistances.length > 0 && (
-                  <div className="px-3 py-1.5 border-b border-[var(--border-subtle)] bg-[var(--surface-card)] flex items-center gap-1.5 overflow-x-auto racepulse-horizontal-scroll touch-pan-x">
-                    <span className="text-xs font-semibold text-[var(--text-secondary)] whitespace-nowrap shrink-0">
-                      Distance:
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => setDistanceFilter('all')}
-                      aria-pressed={distanceFilter === 'all'}
-                      className={`min-h-11 min-w-11 min-[600px]:min-h-8 min-[600px]:min-w-0 px-3 rounded-lg border text-xs font-semibold whitespace-nowrap shrink-0 transition-colors ${
-                        distanceFilter === 'all'
-                          ? 'border-red-600 bg-red-700 text-white'
-                          : 'border-[var(--border-default)] bg-[var(--surface-inset)] text-[var(--text-primary)] hover:border-red-600'
-                      }`}
-                    >
-                      All
-                    </button>
-                    {availableDistances.map((label) => (
-                      <button
-                        key={label}
-                        type="button"
-                        onClick={() => setDistanceFilter(label)}
-                        aria-pressed={distanceFilter === label}
-                        className={`min-h-11 min-w-11 min-[600px]:min-h-8 min-[600px]:min-w-0 px-3 rounded-lg border text-xs font-semibold whitespace-nowrap shrink-0 transition-colors ${
-                          distanceFilter === label
-                            ? 'border-red-600 bg-red-700 text-white'
-                            : 'border-[var(--border-default)] bg-[var(--surface-inset)] text-[var(--text-primary)] hover:border-red-600'
-                        }`}
-                      >
-                        {label}
-                      </button>
-                    ))}
+                {(availableDistances.length > 0 || (onOpenGuide && !hideGuideButton) || Boolean(searchQuery.trim())) && (
+                  <div className="px-3 py-1.5 border-b border-[var(--border-subtle)] bg-[var(--surface-card)] flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      {availableDistances.length > 0 && (
+                        <Select
+                          value={distanceFilter}
+                          onChange={setDistanceFilter}
+                          ariaLabel="Filter open events by distance"
+                          surface="inset"
+                          size="sm"
+                          leadingIcon={<Flag className="w-3.5 h-3.5 text-[var(--text-secondary)]" aria-hidden="true" />}
+                          triggerClassName="min-h-11 min-[600px]:min-h-8 w-auto min-w-[144px] max-w-[200px]"
+                          options={[
+                            { value: 'all', label: 'All distances' },
+                            ...availableDistances.map((label) => ({ value: label, label })),
+                          ]}
+                        />
+                      )}
+                      <span className="font-mono text-xs tabular-nums text-[var(--text-secondary)] whitespace-nowrap">
+                        {filteredRaces.length} {filteredRaces.length === 1 ? 'race' : 'races'}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      {(distanceFilter !== 'all' || Boolean(searchQuery.trim())) && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setDistanceFilter('all');
+                            onSearchQueryChange('');
+                          }}
+                          className="min-h-11 min-[600px]:min-h-8 px-2.5 rounded-lg text-xs font-semibold text-red-700 dark:text-red-400 hover:bg-red-600/10 cursor-pointer transition-colors whitespace-nowrap"
+                        >
+                          Reset
+                        </button>
+                      )}
+                      {onOpenGuide && !hideGuideButton && (
+                        <button
+                          type="button"
+                          onClick={onOpenGuide}
+                          className="min-h-11 min-[600px]:min-h-8 px-2.5 rounded-lg border border-[var(--border-default)] bg-[var(--surface-inset)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-primary)] inline-flex items-center gap-1.5 shrink-0 cursor-pointer transition-colors"
+                        >
+                          <HelpCircle className="w-3.5 h-3.5 text-red-700 dark:text-red-400 shrink-0" aria-hidden="true" />
+                          <span>Guide</span>
+                        </button>
+                      )}
+                    </div>
                   </div>
                 )}
 
@@ -2274,10 +3090,15 @@ export default function RunnerEventsPanel({
                       const isJoined = registeredRaceIds.has(race.id);
                       const dists = sortedRaceDistances(race);
                       const distSummary = dists.map((d) => d.label).join(' · ');
+                      const countdown = computeRegistrationCountdown(race.date, todayStr);
+                      const minPositivePrice = dists.reduce((min, d) => (d.price > 0 && (min === 0 || d.price < min) ? d.price : min), 0);
+                      const paymentSummary = summarizeRacePaymentMode(race, minPositivePrice);
                       return (
                         <article
                           key={race.id}
                           className={`rounded-2xl border bg-[var(--surface-card)] overflow-hidden transition-colors ${
+                            raceIndex >= 2 ? 'rp-deferred-card ' : ''
+                          }${
                             isSelected && isSplitPane
                               ? 'border-red-600 ring-2 ring-red-600'
                               : 'border-[var(--border-default)]'
@@ -2291,7 +3112,8 @@ export default function RunnerEventsPanel({
                                   alt={`${race.name} official event poster`}
                                   width={800}
                                   height={450}
-                                  loading="lazy"
+                                  loading={raceIndex === 0 ? 'eager' : 'lazy'}
+                                  fetchPriority={raceIndex >= 2 ? 'low' : undefined}
                                   className="w-full h-full object-contain block"
                                 />
                                 <button
@@ -2321,15 +3143,22 @@ export default function RunnerEventsPanel({
 
                           <div className="p-3.5 space-y-2.5">
                             <div className="flex flex-wrap items-center justify-between gap-2">
-                              <span
-                                className={`inline-flex items-center px-2.5 py-0.5 rounded-lg border text-xs font-semibold leading-tight ${
-                                  isJoined
-                                    ? 'bg-red-500/10 text-red-700 dark:text-red-300 border-red-500/30'
-                                    : 'bg-emerald-100 text-emerald-900 border-emerald-400 dark:bg-emerald-950/60 dark:text-emerald-300 dark:border-emerald-700'
-                                }`}
-                              >
-                                {isJoined ? 'Joined' : 'Reg Open'}
-                              </span>
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span
+                                  className={`inline-flex items-center px-2.5 py-0.5 rounded-lg border text-xs font-semibold leading-tight ${
+                                    isJoined
+                                      ? 'bg-red-500/10 text-red-700 dark:text-red-300 border-red-500/30'
+                                      : 'bg-emerald-100 text-emerald-900 border-emerald-400 dark:bg-emerald-950/60 dark:text-emerald-300 dark:border-emerald-700'
+                                  }`}
+                                >
+                                  {isJoined ? 'Joined' : 'Reg Open'}
+                                </span>
+                                {countdown && (
+                                  <span className="inline-flex items-center px-2 py-0.5 rounded-lg border border-[var(--border-default)] bg-[var(--surface-inset)] text-xs font-mono font-semibold tabular-nums text-[var(--text-secondary)]">
+                                    {countdown.label}
+                                  </span>
+                                )}
+                              </div>
                               <span className="font-mono text-xs font-semibold tabular-nums text-[var(--text-secondary)]">
                                 {race.date} · {formatFeeRangePH(dists)}
                               </span>
@@ -2341,7 +3170,7 @@ export default function RunnerEventsPanel({
 
                             {distSummary && (
                               <p className="font-mono text-xs text-[var(--text-secondary)] truncate">
-                                {distSummary}
+                                {distSummary} · {paymentSummary.badgeLabel}
                               </p>
                             )}
 
@@ -2425,11 +3254,16 @@ export default function RunnerEventsPanel({
                         const isJoined = registeredRaceIds.has(race.id);
                         const dists = sortedRaceDistances(race);
                         const distSummary = dists.map((d) => d.label).join(' · ');
+                        const countdown = computeRegistrationCountdown(race.date, todayStr);
+                        const minPositivePrice = dists.reduce((min, d) => (d.price > 0 && (min === 0 || d.price < min) ? d.price : min), 0);
+                        const paymentSummary = summarizeRacePaymentMode(race, minPositivePrice);
 
                         return (
                           <article
                             key={race.id}
                             className={`rounded-2xl border bg-[var(--surface-card)] overflow-hidden flex flex-col justify-between transition-colors ${
+                              raceIndex >= 2 ? 'rp-deferred-card ' : ''
+                            }${
                               isSelected
                                 ? 'border-red-600 ring-2 ring-red-600'
                                 : 'border-[var(--border-default)] hover:border-[var(--border-button)]'
@@ -2449,7 +3283,8 @@ export default function RunnerEventsPanel({
                                       alt={`${race.name} official event poster`}
                                       width={800}
                                       height={450}
-                                      loading="lazy"
+                                      loading={raceIndex === 0 ? 'eager' : 'lazy'}
+                                      fetchPriority={raceIndex >= 2 ? 'low' : undefined}
                                       className="w-full h-full object-contain block"
                                     />
                                   </button>
@@ -2468,15 +3303,22 @@ export default function RunnerEventsPanel({
 
                               <div className="p-4 space-y-2">
                                 <div className="flex flex-wrap items-center justify-between gap-2">
-                                  <span
-                                    className={`inline-flex items-center px-2 py-0.5 rounded-lg border text-xs font-semibold leading-tight ${
-                                      isJoined
-                                        ? 'bg-red-500/10 text-red-700 dark:text-red-300 border-red-500/30'
-                                        : 'bg-emerald-100 text-emerald-900 border-emerald-400 dark:bg-emerald-950/60 dark:text-emerald-300 dark:border-emerald-700'
-                                    }`}
-                                  >
-                                    {isJoined ? 'Registered' : 'Reg Open'}
-                                  </span>
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <span
+                                      className={`inline-flex items-center px-2 py-0.5 rounded-lg border text-xs font-semibold leading-tight ${
+                                        isJoined
+                                          ? 'bg-red-500/10 text-red-700 dark:text-red-300 border-red-500/30'
+                                          : 'bg-emerald-100 text-emerald-900 border-emerald-400 dark:bg-emerald-950/60 dark:text-emerald-300 dark:border-emerald-700'
+                                      }`}
+                                    >
+                                      {isJoined ? 'Registered' : 'Reg Open'}
+                                    </span>
+                                    {countdown && (
+                                      <span className="inline-flex items-center px-2 py-0.5 rounded-lg border border-[var(--border-default)] bg-[var(--surface-inset)] text-xs font-mono font-semibold tabular-nums text-[var(--text-secondary)]">
+                                        {countdown.label}
+                                      </span>
+                                    )}
+                                  </div>
                                   <span className="font-mono text-xs font-semibold tabular-nums text-[var(--text-secondary)]">
                                     {race.date}
                                   </span>
@@ -2492,7 +3334,7 @@ export default function RunnerEventsPanel({
                                 </button>
 
                                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-mono text-[var(--text-secondary)]">
-                                  <span className="truncate">{distSummary || 'Custom'}</span>
+                                  <span className="truncate">{distSummary || 'Custom'} · {paymentSummary.badgeLabel}</span>
                                   <span className="font-semibold text-[var(--text-primary)] shrink-0">
                                     {formatFeeRangePH(dists)}
                                   </span>
@@ -2545,7 +3387,7 @@ export default function RunnerEventsPanel({
           <aside
             id="runner_event_inspector_dock"
             aria-label="Selected event details and registration"
-            className="flex flex-col min-h-0 h-full bg-[var(--surface-card)] overflow-hidden"
+            className="rp-pane-contain flex flex-col min-h-0 h-full bg-[var(--surface-card)] overflow-hidden"
           >
             {selectedRace ? (
               <>
@@ -2655,6 +3497,7 @@ export default function RunnerEventsPanel({
                     existingForRace={existingForRace}
                     preferredDistance={distanceFilter !== 'all' ? distanceFilter : distance}
                     friendIdentity={friendIdentity}
+                    sharedFriends={sharedFriends}
                     canInvite={can('personal.invites')}
                     onOpenLightbox={setLightboxMedia}
                     compactCourse={false}

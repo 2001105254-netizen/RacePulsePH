@@ -4,6 +4,7 @@ import {
   BADGE_CATEGORY_META,
   BADGE_TIER_META,
   BADGE_TIERS,
+  buildAwardFallbackBadge,
   computeLevelXpWindow,
   formatBadgeRuleSummary,
 } from '../../lib/badges/presets';
@@ -11,7 +12,6 @@ import type {
   AthleteProgression,
   BadgeCategory,
   BadgeDefinition,
-  BadgeTier,
   UserBadgeAward,
 } from '../../lib/badges/types';
 import { cn } from '../../lib/utils';
@@ -19,6 +19,8 @@ import BadgeArtwork from '../badges/BadgeArtwork';
 import DialogSurface from '../ui/DialogSurface';
 import { Select, type SelectOption } from '../ui/Select';
 import { RunnerQueueSkeleton } from './RunnerMobilePrimitives';
+
+export { buildAwardFallbackBadge };
 
 type BadgeStatusFilter = 'all' | 'earned' | 'locked';
 
@@ -35,37 +37,6 @@ interface TrophyCaseEntry {
   badge: BadgeDefinition;
   award: UserBadgeAward | null;
   isMystery: boolean;
-}
-
-export function buildAwardFallbackBadge(award: UserBadgeAward): BadgeDefinition {
-  const safeTier: BadgeTier =
-    award.tier && BADGE_TIER_META[award.tier] ? award.tier : 'common';
-  const safeCategory: BadgeCategory =
-    award.category && BADGE_CATEGORY_META[award.category] ? award.category : 'special';
-  const tierDefaults = BADGE_TIER_META[safeTier];
-  return {
-    badgeId: award.badgeId,
-    name: award.badgeName?.trim() || award.badgeId,
-    description: 'Earned milestone preserved on your RacePulsePH athlete record.',
-    tier: safeTier,
-    category: safeCategory,
-    artworkType: 'emblem',
-    emblemId: 'trophy-crest',
-    artworkUrl: '',
-    borderStyle: 'solid-ring',
-    primaryColor: tierDefaults.defaultPrimary,
-    secondaryColor: tierDefaults.defaultSecondary,
-    animationEffect: 'none',
-    xpReward: award.xpAwarded,
-    rule: { type: 'manual_grant' },
-    hiddenUntilEarned: false,
-    status: 'archived',
-    sortOrder: 9999,
-    createdAt: award.earnedAt,
-    createdBy: award.grantedBy || 'system',
-    updatedAt: award.earnedAt,
-    updatedBy: award.grantedBy || 'system',
-  };
 }
 
 function formatEarnedAtPht(iso: string): string {
@@ -332,7 +303,7 @@ export default function RunnerBadgesPanel({
         </div>
       ) : (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-          {filteredEntries.map((entry) => {
+          {filteredEntries.map((entry, badgeIdx) => {
             const { badge, award, isMystery } = entry;
             const isEarned = Boolean(award);
             const tierMeta = BADGE_TIER_META[badge.tier];
@@ -351,6 +322,7 @@ export default function RunnerBadgesPanel({
                 onClick={() => setSelectedBadgeId(badge.badgeId)}
                 className={cn(
                   'min-h-11 text-left rounded-2xl border p-3.5 flex items-start gap-3 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400',
+                  badgeIdx >= 4 && 'rp-deferred-card',
                   isEarned
                     ? 'border-[var(--border-default)] bg-[var(--surface-card)] hover:bg-[var(--surface-hover)]'
                     : 'border-[var(--border-default)] bg-[var(--surface-inset)] hover:bg-[var(--surface-hover)]',

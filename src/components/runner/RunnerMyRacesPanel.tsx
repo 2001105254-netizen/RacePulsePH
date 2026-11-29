@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { collection, doc, onSnapshot, query, where } from 'firebase/firestore';
 import {
   AlertTriangle,
@@ -21,7 +21,6 @@ import { QRCodeSVG } from 'qrcode.react';
 import { db } from '../../firebase';
 import { useAccess } from '../../lib/access';
 import { useAndroidBackHandler } from '../../lib/capacitorAndroid';
-import { downloadFinisherCertificate } from '../../lib/finisherCertificate';
 import { formatClockTime, formatRaceTime } from '../../lib/preciseTime';
 import { raceBibNameLines, resolveRaceBibTemplate } from '../../lib/raceBib';
 import { ensureRaceBibCustomFont, raceBibFontFamily } from '../../lib/raceBibFont';
@@ -29,6 +28,7 @@ import { runnerDivisionLabel, runnerEntryCategory } from '../../lib/raceEntry';
 import { checkpointType, computeResults, getWaveStartTime } from '../../lib/timing';
 import { ChipRead, PublicLeaderboardEntry, PublicLiveResults, Race, RunnerProfile } from '../../types';
 import EventCourseRunnerPanel from '../routes/EventCourseRunnerPanel';
+import { TimingChipDot } from '../ui/KineticTelemetry';
 import RaceTimeText from '../ui/RaceTimeText';
 import {
   RunnerBottomSheetDetent,
@@ -321,21 +321,26 @@ function DigitalRaceBib({ race, runnerProfile }: { race: Race; runnerProfile: Ru
 }
 
 function useLivePassTelemetry(runnerProfile: RunnerProfile, race: Race | undefined) {
-  const [liveRace, setLiveRace] = useState<Race | null | undefined>(race);
+  const [fallbackRace, setFallbackRace] = useState<Race | null | undefined>(race);
   const [chipReads, setChipReads] = useState<ChipRead[]>([]);
   const [officialEntry, setOfficialEntry] = useState<PublicLeaderboardEntry | null>(null);
+  const hasRaceProp = Boolean(race);
 
+  // Skip attaching a second races/{raceId} snapshot when subscribeSharedRaces already supplies it.
   useEffect(() => {
-    setLiveRace(race);
+    if (hasRaceProp) {
+      setFallbackRace(undefined);
+      return;
+    }
     const unsubscribe = onSnapshot(
       doc(db, 'races', runnerProfile.raceId),
       (docSnap) => {
-        setLiveRace(docSnap.exists() ? (docSnap.data() as Race) : null);
+        setFallbackRace(docSnap.exists() ? (docSnap.data() as Race) : null);
       },
       (err) => console.warn('Race listener failed:', err.message),
     );
     return () => unsubscribe();
-  }, [runnerProfile.raceId, race]);
+  }, [runnerProfile.raceId, hasRaceProp]);
 
   useEffect(() => {
     const unsubscribe = onSnapshot(
@@ -365,7 +370,7 @@ function useLivePassTelemetry(runnerProfile: RunnerProfile, race: Race | undefin
     return () => unsubscribe();
   }, [runnerProfile.raceId, runnerProfile.bibNumber]);
 
-  const activeRace = liveRace ?? race;
+  const activeRace = race ?? fallbackRace ?? undefined;
   const resultsArePublic = !!activeRace?.completedAt || Object.keys(activeRace?.waveStartTimes || {}).length > 0 || !!activeRace?.gunStartTime;
 
   const localResult = useMemo(() => {
@@ -528,6 +533,7 @@ function ActiveRunMobileView({
     setDownloadingCert(true);
     setCertError('');
     try {
+      const { downloadFinisherCertificate } = await import('../../lib/finisherCertificate');
       await downloadFinisherCertificate(activeRace, runnerProfile, result);
     } catch {
       setCertError('Could not prepare your E-Certificate PDF right now.');
@@ -683,22 +689,38 @@ function ActiveRunMobileView({
           </p>
         )}
 
-        {/* Half Detent Content: Scannable Bib QR + Checkpoint Splits */}
-        <div className="flex items-center justify-between gap-3 py-2 border-b border-[var(--border-subtle)]">
-          <div className="min-w-0">
-            <h3 className="text-xs font-semibold font-display uppercase tracking-wider text-[var(--text-secondary)]">
-              Checkpoint Bib QR
-            </h3>
-            <p className="text-xs text-[var(--text-secondary)] mt-0.5">
-              Show at check-in, start, and finish gates.
-            </p>
-            <p className="mt-1 font-mono text-base font-semibold tabular-nums text-red-700 dark:text-red-400">
-              #{runnerProfile.bibNumber}
-            </p>
+        {/* Half Detent Content: Laminated Checkpoint Bib QR + Splits */}
+        <div className="rp-bib-pass-shell p-3 space-y-2.5">
+          <div className="flex items-center justify-between gap-3">
+            <div className="min-w-0">
+              <div className="flex items-center gap-1.5">
+                <TimingChipDot />
+                <h3 className="text-xs font-semibold font-display uppercase tracking-wider text-[var(--text-secondary)]">
+                  Checkpoint Bib QR
+                </h3>
+              </div>
+              <p className="text-xs text-[var(--text-secondary)] mt-0.5">
+                Show at check-in, start, and finish gates.
+              </p>
+              <p className="mt-1 font-mono text-lg font-semibold tabular-nums text-red-700 dark:text-red-400">
+                #{runnerProfile.bibNumber}
+              </p>
+            </div>
+            <div className="bg-white p-2 rounded-xl border border-[var(--border-default)] shrink-0">
+              <QRCodeSVG value={`RPCHIPv1|${runnerProfile.raceId}|${runnerProfile.bibNumber}`} size={96} level="M" />
+            </div>
           </div>
-          <div className="bg-white p-2 rounded-xl border border-[var(--border-default)] shrink-0">
-            <QRCodeSVG value={`RPCHIPv1|${runnerProfile.raceId}|${runnerProfile.bibNumber}`} size={96} level="M" />
+
+          <div className="relative h-px">
+            <span aria-hidden="true" className="rp-bib-tear-seam" />
+            <span aria-hidden="true" className="rp-bib-notch rp-bib-notch-l" />
+            <span aria-hidden="true" className="rp-bib-notch rp-bib-notch-r" />
           </div>
+
+          <p className="font-mono text-xs tabular-nums text-[var(--text-secondary)] flex items-center justify-between gap-2 pt-1">
+            <span>{runnerProfile.distance}</span>
+            <span>{runnerProfile.fullName}</span>
+          </p>
         </div>
 
         <CheckpointSplitList
@@ -751,6 +773,7 @@ function RunnerPassInspector({
     setDownloadingCert(true);
     setCertError('');
     try {
+      const { downloadFinisherCertificate } = await import('../../lib/finisherCertificate');
       await downloadFinisherCertificate(activeRace, runnerProfile, result);
     } catch {
       setCertError('Could not prepare your E-Certificate PDF right now. Please try again.');
@@ -866,12 +889,15 @@ function RunnerPassInspector({
           </div>
         </div>
 
-        <div className="xl:col-span-5 border border-[var(--border-default)] rounded-xl bg-[var(--surface-card)] p-3 space-y-3">
+        <div className="xl:col-span-5 rp-bib-pass-shell p-3.5 space-y-3">
           <div className="flex items-center justify-between gap-3">
             <div className="min-w-0">
-              <h3 className="text-xs font-semibold font-display uppercase tracking-wider text-[var(--text-secondary)]">
-                Checkpoint Bib QR
-              </h3>
+              <div className="flex items-center gap-1.5">
+                <TimingChipDot />
+                <h3 className="text-xs font-semibold font-display uppercase tracking-wider text-[var(--text-secondary)]">
+                  Checkpoint Bib QR
+                </h3>
+              </div>
               <p className="text-xs text-[var(--text-secondary)] mt-0.5">
                 Present at check-in, start, and finish gates.
               </p>
@@ -882,6 +908,12 @@ function RunnerPassInspector({
             <div className="bg-white p-2 rounded-xl border border-[var(--border-default)] shrink-0">
               <QRCodeSVG value={`RPCHIPv1|${runnerProfile.raceId}|${runnerProfile.bibNumber}`} size={108} level="M" />
             </div>
+          </div>
+
+          <div className="relative h-px">
+            <span aria-hidden="true" className="rp-bib-tear-seam" />
+            <span aria-hidden="true" className="rp-bib-notch rp-bib-notch-l" />
+            <span aria-hidden="true" className="rp-bib-notch rp-bib-notch-r" />
           </div>
 
           {activeRace && <DigitalRaceBib race={activeRace} runnerProfile={runnerProfile} />}
@@ -959,8 +991,9 @@ export default function RunnerMyRacesPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sortedProfiles, races, todayStr]);
 
+  const deferredSearchQuery = useDeferredValue(searchQuery);
   const filteredProfiles = useMemo(() => {
-    const term = searchQuery.trim().toLowerCase();
+    const term = deferredSearchQuery.trim().toLowerCase();
     return sortedProfiles.filter((rp) => {
       const done = isDoneRace(rp);
       if (statusFilter === 'upcoming' && done) return false;
@@ -975,7 +1008,7 @@ export default function RunnerMyRacesPanel({
       );
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sortedProfiles, statusFilter, searchQuery, raceById, todayStr]);
+  }, [sortedProfiles, statusFilter, deferredSearchQuery, raceById, todayStr]);
 
   useEffect(() => {
     onMetricsChange?.({
@@ -1099,7 +1132,7 @@ export default function RunnerMyRacesPanel({
         {/* LEFT PASSES QUEUE */}
         <section
           aria-label="Registered race passes"
-          className="flex flex-col flex-1 min-h-0 bg-[var(--surface-page)] min-[600px]:border-r min-[600px]:border-[var(--border-default)] overflow-hidden"
+          className="rp-pane-contain flex flex-col flex-1 min-h-0 bg-[var(--surface-page)] min-[600px]:border-r min-[600px]:border-[var(--border-default)] overflow-hidden"
         >
           {!isDesktop && (
             <RunnerFilterRail<MyPassesFilter>
@@ -1148,7 +1181,7 @@ export default function RunnerMyRacesPanel({
               </div>
             ) : (
               <div id="runner_passes_list" className="divide-y divide-[var(--border-subtle)] bg-[var(--surface-card)]">
-                {filteredProfiles.map((p) => {
+                {filteredProfiles.map((p, passIdx) => {
                   const race = raceById.get(p.raceId);
                   const isCompleted = !!race && (Boolean(race.completedAt) || race.date < todayStr);
                   const isRaceDay = !!race && !race.completedAt && race.date === todayStr;
@@ -1160,6 +1193,7 @@ export default function RunnerMyRacesPanel({
                     <RunnerQueueRow
                       key={p.raceId}
                       selected={isSelected && isSplitPane}
+                      deferred={passIdx >= 4}
                       idTag={`#${p.bibNumber}`}
                       title={race?.name || 'Registered Race Event'}
                       meta={`${race?.date || '--'} · ${p.distance} · ${kitLabel}`}
@@ -1196,7 +1230,7 @@ export default function RunnerMyRacesPanel({
           <aside
             id="runner_pass_inspector"
             aria-label="Selected race pass and splits"
-            className="flex flex-col min-h-0 h-full bg-[var(--surface-card)] overflow-hidden"
+            className="rp-pane-contain flex flex-col min-h-0 h-full bg-[var(--surface-card)] overflow-hidden"
           >
             {selectedProfile ? (
               <>

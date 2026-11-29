@@ -158,6 +158,9 @@ export const searchRunnerFriends = async (query: string): Promise<FriendProfile[
 
 export interface SignupDraft {
   displayName: string;
+  firstName?: string;
+  middleInitial?: string;
+  lastName?: string;
   username: string;
   role: 'runner' | 'organizer' | 'superadmin';
   over13Confirmed?: boolean;

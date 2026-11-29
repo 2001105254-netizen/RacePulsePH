@@ -1,15 +1,20 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, useTransition } from 'react';
 import { createPortal } from 'react-dom';
 import { collection, doc, onSnapshot, query, setDoc, updateDoc, where, writeBatch } from 'firebase/firestore';
 import {
+  Award,
   BellRing,
   Camera,
-  CircleDot,
+  ClipboardList,
   Compass,
+  Flag,
   Home,
   Inbox,
+  LocateFixed,
   Search,
+  Trophy,
   User,
+  Users2,
   X,
 } from 'lucide-react';
 import { db } from '../firebase';
@@ -44,6 +49,8 @@ import { subscribeSharedLiveResults } from '../lib/liveResultsStore';
 import { claimRaceBib, claimableEntryLabel, parseRaceBibQr, previewRaceBibClaim, RaceBibClaimPreview } from '../lib/raceBibClaim';
 import { subscribeSharedRaces } from '../lib/racesStore';
 import {
+  buildFriendActivitySyncFingerprint,
+  buildFriendDirectorySyncFingerprint,
   buildHomeFriendFeed,
   computeRunnerPortfolioCounts,
   countInboxUnreadTotal,
@@ -57,6 +64,7 @@ import {
   type RunnerTab,
   type YouSection,
 } from '../lib/runnerShell';
+import { resolveRunnerDesktopNavActiveKey } from '../lib/runnerRegistrationGuide';
 import {
   deleteRecordedRun,
   loadRecordedRunTrackPoints,
@@ -70,31 +78,24 @@ import type { RecordedRunPrivacy, RecordedRunSummary } from '../lib/runs/types';
 import { useWorkspaceHeader } from '../lib/workspaceHeader';
 import type { PersonalNavigationIntent } from '../lib/workspaceModes';
 import { FriendActivity, FriendProfile, PublicLiveResults, Race, RunnerProfile, UserProfile } from '../types';
-import AccountPrivacyModal from './AccountPrivacyModal';
 import type { WorkspaceNavItem } from './BottomNav';
-import CustomerForm, { type EngravingRacePrefill } from './CustomerForm';
+import type { EngravingRacePrefill } from './CustomerForm';
 import type { WorkspaceSwitchProps } from './DesktopSidebar';
-import QrScannerModal from './QrScannerModal';
 import { RunnerRemindersPanel, useRunnerReminders } from './RunnerReminderCenter';
 import WorkspaceShell from './WorkspaceShell';
 import AchievementUnlockToast from './runner/AchievementUnlockToast';
-import RunnerExplorePanel, { type ExploreCourseRunTarget, type ExploreMetrics } from './runner/RunnerExplorePanel';
+import type { ExploreCourseRunTarget, ExploreMetrics } from './runner/RunnerExplorePanel';
 import RunnerHomePanel from './runner/RunnerHomePanel';
-import RunnerInboxPanel, {
-  type InboxFriendRequestItem,
-  type InboxRaceInviteItem,
+import type {
+  InboxFriendRequestItem,
+  InboxRaceInviteItem,
 } from './runner/RunnerInboxPanel';
 import {
   RunnerOfflineBanner,
   RunnerQueueSkeleton,
-  RunnerTelemetryStrip,
-  type RunnerTelemetryItem,
 } from './runner/RunnerMobilePrimitives';
 import type { MyPassesFilter } from './runner/RunnerMyRacesPanel';
-import AndroidOnboardingGuide from './runner/AndroidOnboardingGuide';
 import RunnerOnboardingHint from './runner/RunnerOnboardingHint';
-import RunnerRecordPanel from './runner/RunnerRecordPanel';
-import RunnerYouHubPanel from './runner/RunnerYouHubPanel';
 import {
   philippineTodayStr,
   useNetworkSyncStatus,
@@ -108,6 +109,15 @@ import {
   resolveTabDirection,
   type NavDirection,
 } from './ui/MotionPrimitives';
+
+const AccountPrivacyModal = lazy(() => import('./AccountPrivacyModal'));
+const CustomerForm = lazy(() => import('./CustomerForm'));
+const QrScannerModal = lazy(() => import('./QrScannerModal'));
+const AndroidOnboardingGuide = lazy(() => import('./runner/AndroidOnboardingGuide'));
+const RunnerExplorePanel = lazy(() => import('./runner/RunnerExplorePanel'));
+const RunnerInboxPanel = lazy(() => import('./runner/RunnerInboxPanel'));
+const RunnerRecordPanel = lazy(() => import('./runner/RunnerRecordPanel'));
+const RunnerYouHubPanel = lazy(() => import('./runner/RunnerYouHubPanel'));
 
 interface RunnerDashboardProps {
   profile: UserProfile;
@@ -178,6 +188,10 @@ export default function RunnerDashboard({
   const [racesLoaded, setRacesLoaded] = useState(false);
   const [racesError, setRacesError] = useState<string | null>(null);
   const [friendsCount, setFriendsCount] = useState(0);
+  const [friendsLoaded, setFriendsLoaded] = useState(false);
+  const [, startUiTransition] = useTransition();
+  const lastDirectorySyncFpRef = useRef<{ uid: string; fp: string } | null>(null);
+  const lastActivitySyncFpRef = useRef<{ uid: string; fp: string } | null>(null);
 
   const [incomingRequests, setIncomingRequests] = useState<InboxFriendRequestItem[]>([]);
   const [raceInvites, setRaceInvites] = useState<InboxRaceInviteItem[]>([]);
@@ -229,6 +243,7 @@ export default function RunnerDashboard({
   const [showEventQrScanner, setShowEventQrScanner] = useState(false);
   const [scannedRaceId, setScannedRaceId] = useState<string | null>(null);
   const [pendingDeepLinkRaceId, setPendingDeepLinkRaceId] = useState<string | null>(() => initialRaceId || null);
+  const [pendingDeepLinkAction, setPendingDeepLinkAction] = useState<'inspect' | 'register'>('inspect');
   const [requestedPassRaceId, setRequestedPassRaceId] = useState<string | null>(null);
   const [eventQrMessage, setEventQrMessage] = useState('');
   const [eventQrError, setEventQrError] = useState('');
@@ -277,6 +292,7 @@ export default function RunnerDashboard({
     [],
   );
   const [androidGuideOpen, setAndroidGuideOpen] = useState(false);
+  const [androidGuideInitialStep, setAndroidGuideInitialStep] = useState<AndroidGuideStepId>('explore');
   const autoLaunchedGuideUidRef = useRef<string | null>(null);
 
   useEffect(() => {
@@ -325,6 +341,7 @@ export default function RunnerDashboard({
   const handleEventsDeepLinkHandled = useCallback(() => {
     setScannedRaceId(null);
     setPendingDeepLinkRaceId(null);
+    setPendingDeepLinkAction('inspect');
   }, []);
 
   const handlePassDeepLinkHandled = useCallback(() => {
@@ -383,8 +400,10 @@ export default function RunnerDashboard({
       }
       setMobileCanvasActive(false);
       setEventsInFormFlow(false);
-      setTabDirection(explicitDirection ?? resolveTabDirection(RUNNER_TAB_ORDER, currentTab, nextTab));
-      setTab(nextTab);
+      startUiTransition(() => {
+        setTabDirection(explicitDirection ?? resolveTabDirection(RUNNER_TAB_ORDER, currentTab, nextTab));
+        setTab(nextTab);
+      });
       if (typeof window !== 'undefined') {
         window.scrollTo({ top: 0, behavior: 'auto' });
       }
@@ -583,7 +602,7 @@ export default function RunnerDashboard({
       return;
     }
     return onSnapshot(
-      query(collection(db, 'friendRequests'), where('toUid', '==', profile.uid)),
+      query(collection(db, 'friendRequests'), where('toUid', '==', profile.uid), where('status', '==', 'pending')),
       (snapshot) => {
         const items: InboxFriendRequestItem[] = [];
         snapshot.forEach((docSnap) => {
@@ -615,7 +634,7 @@ export default function RunnerDashboard({
       return;
     }
     return onSnapshot(
-      query(collection(db, 'raceInvites'), where('toUid', '==', profile.uid)),
+      query(collection(db, 'raceInvites'), where('toUid', '==', profile.uid), where('status', '==', 'pending')),
       (snapshot) => {
         const items: InboxRaceInviteItem[] = [];
         snapshot.forEach((docSnap) => {
@@ -646,11 +665,13 @@ export default function RunnerDashboard({
   useEffect(() => {
     if (!canFriends) {
       setFriendsCount(0);
+      setFriendsLoaded(true);
       setFriendProfilesByUid({});
       setFriendActivitiesByUid({});
       return;
     }
 
+    setFriendsLoaded(false);
     const perFriendUnsubs = new Map<string, () => void>();
 
     const cleanupFriendListener = (friendUid: string) => {
@@ -677,13 +698,6 @@ export default function RunnerDashboard({
       query(collection(db, 'friendships'), where('members', 'array-contains', profile.uid)),
       (snapshot) => {
         setFriendsCount(snapshot.size);
-
-        if (!canSocial) {
-          for (const friendUid of Array.from(perFriendUnsubs.keys())) {
-            cleanupFriendListener(friendUid);
-          }
-          return;
-        }
 
         const activeFriendUids = new Set<string>();
         snapshot.forEach((docSnap) => {
@@ -741,10 +755,12 @@ export default function RunnerDashboard({
             unsubActivity();
           });
         }
+        setFriendsLoaded(true);
       },
       (error) => {
         console.warn('[RunnerDashboard] friendships listener failed:', error);
         setFriendsCount(0);
+        setFriendsLoaded(true);
       },
     );
 
@@ -755,7 +771,7 @@ export default function RunnerDashboard({
       }
       perFriendUnsubs.clear();
     };
-  }, [canFriends, canSocial, profile.uid]);
+  }, [canFriends, profile.uid]);
 
   useAndroidBackHandler(showProfile, () => setShowProfile(false));
   useAndroidBackHandler(alertsOpen, () => setAlertsOpen(false));
@@ -887,10 +903,45 @@ export default function RunnerDashboard({
     };
   }, [profile.uid, canAnyRunnerData]);
 
-  // Publish safe public friend card without private account/medical fields
+  const runnerRecentRaces = useMemo(() => {
+    if (!runnerProfiles || !racesLoaded) return null;
+    const raceById = new Map(sharedRaces.map((r) => [r.id, r]));
+    return [...runnerProfiles]
+      .map((runner) => {
+        const race = raceById.get(runner.raceId);
+        return race ? { raceId: race.id, raceName: race.name, date: race.date, distance: runner.distance } : null;
+      })
+      .filter((item): item is NonNullable<typeof item> => item !== null)
+      .sort((a, b) => b.date.localeCompare(a.date))
+      .slice(0, 6);
+  }, [runnerProfiles, racesLoaded, sharedRaces]);
+
+  // Publish safe public friend card only when semantic identity fields actually changed
   useEffect(() => {
     const username = profile.username?.trim().toLowerCase();
     if (!username) return;
+    const fp = buildFriendDirectorySyncFingerprint({
+      uid: profile.uid,
+      username,
+      displayName: profile.displayName,
+      nickname: profile.nickname,
+      photoURL: profile.photoURL,
+      runClub: profile.runClub,
+      role: profile.role,
+    });
+    const storageKey = `rp_friend_dir_fp:${profile.uid}`;
+    let storedFp =
+      lastDirectorySyncFpRef.current?.uid === profile.uid ? lastDirectorySyncFpRef.current.fp : null;
+    if (!storedFp && typeof window !== 'undefined') {
+      try {
+        storedFp = window.sessionStorage.getItem(storageKey);
+      } catch {
+        // Ignore restricted sessionStorage contexts.
+      }
+    }
+    if (storedFp === fp) return;
+
+    let cancelled = false;
     const payload = {
       uid: profile.uid,
       username,
@@ -902,30 +953,64 @@ export default function RunnerDashboard({
     void Promise.all([
       setDoc(doc(db, 'friendDirectory', username), payload, { merge: true }),
       setDoc(doc(db, 'friendProfiles', profile.uid), payload, { merge: true }),
-    ]).catch((err) => console.warn('Failed to update friend profile:', err));
-  }, [profile.uid, profile.username, profile.displayName, profile.nickname, profile.photoURL]);
+    ])
+      .then(() => {
+        if (cancelled) return;
+        lastDirectorySyncFpRef.current = { uid: profile.uid, fp };
+        try {
+          if (typeof window !== 'undefined') {
+            window.sessionStorage.setItem(storageKey, fp);
+          }
+        } catch {
+          // Ignore restricted sessionStorage contexts.
+        }
+      })
+      .catch((err) => console.warn('Failed to update friend profile:', err));
 
-  // Publish short race activity summary for accepted friends
+    return () => {
+      cancelled = true;
+    };
+  }, [profile.uid, profile.username, profile.displayName, profile.nickname, profile.photoURL, profile.runClub, profile.role]);
+
+  // Publish short race activity summary only when recentRaces fingerprint changed
   useEffect(() => {
-    if (!runnerProfiles || !racesLoaded) return;
+    if (!runnerRecentRaces) return;
+    const fp = buildFriendActivitySyncFingerprint({
+      uid: profile.uid,
+      displayName: profile.displayName,
+      nickname: profile.nickname,
+      photoURL: profile.photoURL,
+      recentRaces: runnerRecentRaces,
+    });
+    const storageKey = `rp_friend_act_fp:${profile.uid}`;
+    let storedFp =
+      lastActivitySyncFpRef.current?.uid === profile.uid ? lastActivitySyncFpRef.current.fp : null;
+    if (!storedFp && typeof window !== 'undefined') {
+      try {
+        storedFp = window.sessionStorage.getItem(storageKey);
+      } catch {
+        // Ignore restricted sessionStorage contexts.
+      }
+    }
+    if (storedFp === fp) return;
+
     let cancelled = false;
     void (async () => {
       try {
-        const raceById = new Map(sharedRaces.map((r) => [r.id, r]));
-        const recentRaces = [...runnerProfiles]
-          .map((runner) => {
-            const race = raceById.get(runner.raceId);
-            return race ? { raceId: race.id, raceName: race.name, date: race.date, distance: runner.distance } : null;
-          })
-          .filter((item): item is NonNullable<typeof item> => item !== null)
-          .sort((a, b) => b.date.localeCompare(a.date))
-          .slice(0, 6);
-        if (cancelled) return;
         await setDoc(doc(db, 'friendActivities', profile.uid), {
           uid: profile.uid,
-          recentRaces,
+          recentRaces: runnerRecentRaces,
           updatedAt: new Date().toISOString(),
         } satisfies FriendActivity);
+        if (cancelled) return;
+        lastActivitySyncFpRef.current = { uid: profile.uid, fp };
+        try {
+          if (typeof window !== 'undefined') {
+            window.sessionStorage.setItem(storageKey, fp);
+          }
+        } catch {
+          // Ignore restricted sessionStorage contexts.
+        }
       } catch (err) {
         console.warn('Failed to update friend activity:', err);
       }
@@ -933,7 +1018,7 @@ export default function RunnerDashboard({
     return () => {
       cancelled = true;
     };
-  }, [profile.uid, runnerProfiles, racesLoaded, sharedRaces]);
+  }, [profile.uid, profile.displayName, profile.nickname, profile.photoURL, runnerRecentRaces]);
 
   const { reminders, dismiss, notificationPermission, requestAlerts } = useRunnerReminders(runnerProfiles);
 
@@ -954,30 +1039,13 @@ export default function RunnerDashboard({
     [friendProfilesList, friendActivitiesByUid],
   );
 
-  // Viewport lock: Inbox, Explore & You (passes/friends) lock 100dvh; Home, Record, You Overview/Engraving, and Forms scroll cleanly
-  const isLockedTab =
-    tab === 'inbox' ||
-    (tab === 'explore' && (exploreSection !== 'races' || !eventsInFormFlow)) ||
-    (tab === 'you' && (youSection === 'passes' || youSection === 'friends'));
-  const isLocked = isDesktop && isLockedTab;
-  const isSplitLocked = isLockedTab;
+  // Keep Runner Portal inside the unified 100dvh frame unless active registration form sticky scrolling is open.
+  const isShellLocked = !eventsInFormFlow;
+  const isLocked = isDesktop && isShellLocked;
+  const isSplitLocked = isShellLocked;
   const imeOpen = useSoftKeyboardOpen(
     isCompact && !showProfile && !showEventQrScanner && !pendingBibClaim && !alertsOpen,
   );
-
-  const setDesktopLocked = headerCtx?.setDesktopLocked;
-  const setSplitViewportLocked = headerCtx?.setSplitViewportLocked;
-  useEffect(() => {
-    if (!setDesktopLocked) return;
-    setDesktopLocked(isLocked);
-    return () => setDesktopLocked(false);
-  }, [isLocked, setDesktopLocked]);
-
-  useEffect(() => {
-    if (!setSplitViewportLocked) return;
-    setSplitViewportLocked(isSplitLocked);
-    return () => setSplitViewportLocked(false);
-  }, [isSplitLocked, setSplitViewportLocked]);
 
   useEffect(() => {
     if (isSplitPane) setMobileCanvasActive(false);
@@ -1279,6 +1347,17 @@ export default function RunnerDashboard({
     [notify],
   );
 
+  const registeredRaceIds = useMemo(
+    () => new Set((runnerProfiles || []).map((rp) => rp.raceId)),
+    [runnerProfiles],
+  );
+  const todayStr = philippineTodayStr();
+
+  const portfolioCounts = useMemo(
+    () => computeRunnerPortfolioCounts(runnerProfiles || [], sharedRaces, todayStr),
+    [runnerProfiles, sharedRaces, todayStr],
+  );
+
   const navItems: WorkspaceNavItem[] = useMemo(
     () =>
       allowedTabs.map((key) => {
@@ -1295,16 +1374,25 @@ export default function RunnerDashboard({
           case 'explore':
             return {
               key: 'explore',
-              icon: <Compass className="w-4 h-4" />,
-              label: 'Explore',
-              shortLabel: 'Explore',
+              icon: <Flag className="w-4 h-4" />,
+              label: 'Events & Explore',
+              shortLabel: 'Events',
               active: tab === 'explore',
-              onClick: () => selectTab('explore'),
+              onClick: () => {
+                if (tab !== 'explore') {
+                  switchTabThen('explore', () => {
+                    setExploreSection('races');
+                    setExploreRacesFilter('open');
+                  });
+                } else {
+                  void selectTab('explore');
+                }
+              },
             };
           case 'record':
             return {
               key: 'record',
-              icon: <CircleDot className="w-4 h-4" />,
+              icon: <LocateFixed className="w-4 h-4" />,
               label: 'Record',
               shortLabel: 'Record',
               emphasis: 'primary-record',
@@ -1332,19 +1420,189 @@ export default function RunnerDashboard({
             };
         }
       }),
-    [allowedTabs, tab, inboxUnreadCount, selectTab],
+    [allowedTabs, tab, inboxUnreadCount, selectTab, switchTabThen],
   );
 
-  const registeredRaceIds = useMemo(
-    () => new Set((runnerProfiles || []).map((rp) => rp.raceId)),
-    [runnerProfiles],
+  const activeDesktopNavKey = useMemo(
+    () =>
+      resolveRunnerDesktopNavActiveKey({
+        tab,
+        exploreSection,
+        exploreRacesFilter,
+        youSection,
+      }),
+    [tab, exploreSection, exploreRacesFilter, youSection],
   );
-  const todayStr = philippineTodayStr();
 
-  const portfolioCounts = useMemo(
-    () => computeRunnerPortfolioCounts(runnerProfiles || [], sharedRaces, todayStr),
-    [runnerProfiles, sharedRaces, todayStr],
-  );
+  const desktopNavItems: WorkspaceNavItem[] = useMemo(() => {
+    const items: WorkspaceNavItem[] = [];
+    const canSeeMyRaces =
+      can('personal.results') || can('personal.bibs') || can('personal.certificates');
+
+    if (allowedTabs.includes('explore') && (canRegister || can('personal.results'))) {
+      items.push({
+        key: 'events',
+        group: 'Race Hub',
+        tourTarget: 'nav-events',
+        icon: <Flag className="w-4 h-4" />,
+        label: 'Events',
+        shortLabel: 'Events',
+        countLabel: racesLoaded && portfolioCounts.openRaces > 0 ? portfolioCounts.openRaces : undefined,
+        active: activeDesktopNavKey === 'events',
+        onClick: () =>
+          switchTabThen('explore', () => {
+            setExploreSection('races');
+            setExploreRacesFilter('open');
+          }),
+      });
+      items.push({
+        key: 'all-races',
+        group: 'Race Hub',
+        icon: <Trophy className="w-4 h-4" />,
+        label: 'All Races',
+        shortLabel: 'All Races',
+        active: activeDesktopNavKey === 'all-races',
+        onClick: () =>
+          switchTabThen('explore', () => {
+            setExploreSection('races');
+            setExploreRacesFilter('all');
+          }),
+      });
+    }
+
+    if (allowedTabs.includes('you') && canSeeMyRaces) {
+      items.push({
+        key: 'my-races',
+        group: 'Race Hub',
+        tourTarget: 'nav-my-races',
+        icon: <ClipboardList className="w-4 h-4" />,
+        label: 'My Races',
+        shortLabel: 'My Races',
+        countLabel: portfolioCounts.totalPasses > 0 ? portfolioCounts.totalPasses : undefined,
+        active: activeDesktopNavKey === 'my-races',
+        onClick: () =>
+          switchTabThen('you', () => {
+            setMyPassesFilter('all');
+            setYouSection('passes');
+          }),
+      });
+    }
+
+    if (allowedTabs.includes('you') && canFriends) {
+      items.push({
+        key: 'friends',
+        group: 'Race Hub',
+        icon: <Users2 className="w-4 h-4" />,
+        label: 'Friends',
+        shortLabel: 'Friends',
+        countLabel: friendsCount > 0 ? friendsCount : undefined,
+        active: activeDesktopNavKey === 'friends',
+        onClick: () =>
+          switchTabThen('you', () => {
+            setYouSection('friends');
+          }),
+      });
+    }
+
+    if (allowedTabs.includes('you') && canEngraving) {
+      items.push({
+        key: 'engraving',
+        group: 'Race Hub',
+        icon: <Award className="w-4 h-4" />,
+        label: 'Engraving',
+        shortLabel: 'Engraving',
+        active: activeDesktopNavKey === 'engraving',
+        onClick: () =>
+          switchTabThen('you', () => {
+            setYouSection('engraving');
+          }),
+      });
+    }
+
+    if (allowedTabs.includes('home')) {
+      items.push({
+        key: 'home',
+        group: 'Portal & Training',
+        icon: <Home className="w-4 h-4" />,
+        label: 'Home',
+        shortLabel: 'Home',
+        active: activeDesktopNavKey === 'home',
+        onClick: () => selectTab('home'),
+      });
+    }
+
+    if (allowedTabs.includes('explore')) {
+      items.push({
+        key: 'routes-clubs',
+        group: 'Portal & Training',
+        icon: <Compass className="w-4 h-4" />,
+        label: 'Routes & Clubs',
+        shortLabel: 'Routes',
+        active: activeDesktopNavKey === 'routes-clubs',
+        onClick: () =>
+          switchTabThen('explore', () => {
+            setExploreSection('routes');
+          }),
+      });
+    }
+
+    if (allowedTabs.includes('record')) {
+      items.push({
+        key: 'record',
+        group: 'Portal & Training',
+        icon: <LocateFixed className="w-4 h-4" />,
+        label: 'Record',
+        shortLabel: 'Record',
+        emphasis: 'primary-record',
+        active: activeDesktopNavKey === 'record',
+        onClick: () => selectTab('record'),
+      });
+    }
+
+    if (allowedTabs.includes('inbox')) {
+      items.push({
+        key: 'inbox',
+        group: 'Portal & Training',
+        icon: <Inbox className="w-4 h-4" />,
+        label: 'Inbox',
+        shortLabel: 'Inbox',
+        badgeCount: inboxUnreadCount,
+        active: activeDesktopNavKey === 'inbox',
+        onClick: () => selectTab('inbox'),
+      });
+    }
+
+    if (allowedTabs.includes('you')) {
+      items.push({
+        key: 'profile-badges',
+        group: 'Portal & Training',
+        icon: <User className="w-4 h-4" />,
+        label: 'Profile & Badges',
+        shortLabel: 'Profile',
+        active: activeDesktopNavKey === 'profile-badges',
+        onClick: () =>
+          switchTabThen('you', () => {
+            setYouSection('overview');
+          }),
+      });
+    }
+
+    return items;
+  }, [
+    activeDesktopNavKey,
+    allowedTabs,
+    can,
+    canEngraving,
+    canFriends,
+    canRegister,
+    friendsCount,
+    inboxUnreadCount,
+    portfolioCounts.openRaces,
+    portfolioCounts.totalPasses,
+    racesLoaded,
+    selectTab,
+    switchTabThen,
+  ]);
 
   const activeTabMeta: Record<RunnerTab, { title: string; icon: React.ReactNode }> = {
     home: {
@@ -1357,7 +1615,7 @@ export default function RunnerDashboard({
     },
     record: {
       title: 'Record',
-      icon: <CircleDot className="w-4 h-4 text-red-400 shrink-0" aria-hidden="true" />,
+      icon: <LocateFixed className="w-4 h-4 text-red-400 shrink-0" aria-hidden="true" />,
     },
     inbox: {
       title: 'Inbox',
@@ -1455,7 +1713,7 @@ export default function RunnerDashboard({
 
   const renderSegmentedHeaderFilter = <T extends string>(
     ariaLabel: string,
-    options: { key: T; label: string; count: number }[],
+    options: { key: T; label: string; count: number; tourTarget?: string }[],
     value: T,
     onChange: (next: T) => void,
   ) => (
@@ -1470,7 +1728,8 @@ export default function RunnerDashboard({
           <button
             key={item.key}
             type="button"
-            onClick={() => onChange(item.key)}
+            data-tour-target={item.tourTarget}
+            onClick={() => startUiTransition(() => onChange(item.key))}
             aria-pressed={active}
             className={`h-8 px-2.5 rounded-md text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-400 ${
               active ? 'bg-red-700 text-white' : 'text-zinc-200 hover:bg-white/10 hover:text-white'
@@ -1494,7 +1753,7 @@ export default function RunnerDashboard({
         renderSegmentedHeaderFilter<ExploreRacesFilter>(
           'Filter explore races by status',
           [
-            { key: 'open', label: 'Open Now', count: exploreMetrics.total },
+            { key: 'open', label: 'Open Now', count: exploreMetrics.total, tourTarget: 'explore-open-filter' },
             { key: 'upcoming', label: 'Upcoming', count: exploreMetrics.catalogUpcoming },
             { key: 'completed', label: 'Completed', count: exploreMetrics.catalogCompleted },
             { key: 'all', label: 'All', count: exploreMetrics.catalogAll },
@@ -1517,6 +1776,27 @@ export default function RunnerDashboard({
           setMyPassesFilter,
         )}
 
+      {(runnerProfiles?.length ?? 0) > 0 && (
+        <button
+          type="button"
+          onClick={() => setAlertsOpen((open) => !open)}
+          aria-expanded={alertsOpen}
+          aria-controls="runner_alerts_drawer"
+          aria-label={`Race alerts (${reminders.length})`}
+          className={`min-h-11 px-3 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-400 ${
+            alertsOpen
+              ? 'border-red-500/40 bg-red-700 text-white'
+              : reminders.length > 0
+                ? 'border-amber-400/35 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25'
+                : 'border-white/15 bg-white/10 text-zinc-200 hover:bg-white/15 hover:text-white'
+          }`}
+        >
+          <BellRing className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+          <span className="hidden xl:inline">Alerts</span>
+          <span className="font-mono text-xs tabular-nums">{reminders.length}</span>
+        </button>
+      )}
+
       <button
         type="button"
         onClick={openQrScanner}
@@ -1528,7 +1808,6 @@ export default function RunnerDashboard({
     </div>
   );
 
-  const telemetryLoading = runnerProfiles === undefined;
   const exploreRacesMode = mapExploreRacesMode(exploreRacesFilter);
   const telemetryContextSummary =
     tab === 'home'
@@ -1565,78 +1844,7 @@ export default function RunnerDashboard({
                   ? `${friendsCount}`
                   : `${portfolioCounts.totalPasses}`;
 
-  const telemetryItems: RunnerTelemetryItem[] = [
-    {
-      key: 'passes',
-      label: 'Passes',
-      value: portfolioCounts.totalPasses,
-      loading: telemetryLoading,
-      active: tab === 'you' && youSection === 'passes' && myPassesFilter === 'all',
-      onClick: allowedTabs.includes('you')
-        ? () => {
-            switchTabThen('you', () => {
-              setMyPassesFilter('all');
-              setYouSection('passes');
-            });
-          }
-        : undefined,
-    },
-    {
-      key: 'upcoming',
-      label: 'Upcoming',
-      value: portfolioCounts.upcomingPasses,
-      loading: telemetryLoading,
-      accent: 'emerald',
-      active: tab === 'you' && youSection === 'passes' && myPassesFilter === 'upcoming',
-      onClick: allowedTabs.includes('you')
-        ? () => {
-            switchTabThen('you', () => {
-              setMyPassesFilter('upcoming');
-              setYouSection('passes');
-            });
-          }
-        : undefined,
-    },
-    ...(canRegister && allowedTabs.includes('explore')
-      ? [
-          {
-            key: 'events',
-            label: 'Open',
-            value: portfolioCounts.openRaces,
-            loading: !racesLoaded,
-            accent: 'red' as const,
-            active: tab === 'explore' && exploreSection === 'races' && exploreRacesFilter === 'open',
-            onClick: () => {
-              switchTabThen('explore', () => {
-                setExploreSection('races');
-                setExploreRacesFilter('open');
-              });
-            },
-          },
-        ]
-      : []),
-    ...(canFriends && allowedTabs.includes('you')
-      ? [
-          {
-            key: 'friends',
-            label: 'Friends',
-            value: friendsCount,
-            active: tab === 'you' && youSection === 'friends',
-            onClick: () => {
-              switchTabThen('you', () => {
-                setYouSection('friends');
-              });
-            },
-          },
-        ]
-      : []),
-  ];
-
   const showCompactHeader = !isDesktop && !(isCompact && mobileCanvasActive);
-  const showTelemetryBar = !(
-    isCompact &&
-    (mobileCanvasActive || eventsInFormFlow || tab === 'record' || tab === 'inbox')
-  );
 
   const mobileHeaderLeftMarkup = (
     <div className="flex items-center gap-2 min-w-0 flex-1">
@@ -1749,8 +1957,11 @@ export default function RunnerDashboard({
 
   const handleAndroidGuideStepChange = useCallback(
     (stepId: AndroidGuideStepId) => {
+      if (eventsInFormFlow) {
+        return;
+      }
       if (stepId === 'explore') {
-        if (allowedTabs.includes('home') && tabRef.current !== 'home') {
+        if (!isDesktop && allowedTabs.includes('home') && tabRef.current !== 'home') {
           void selectTab('home', 'back', { force: true });
         }
         return;
@@ -1763,14 +1974,20 @@ export default function RunnerDashboard({
         }
       }
     },
-    [allowedTabs, selectTab],
+    [allowedTabs, eventsInFormFlow, isDesktop, selectTab],
   );
 
   const handleAndroidGuideComplete = useCallback(
-    (action: 'finish' | 'skip') => {
+    (action: 'finish' | 'skip', options?: { navigateToExplore?: boolean }) => {
       markAndroidGuideCompleted(profile.uid, action === 'finish' ? 'completed' : 'skipped');
       setAndroidGuideOpen(false);
-      if (action === 'finish' && allowedTabs.includes('explore')) {
+      setAndroidGuideInitialStep('explore');
+      if (
+        action === 'finish' &&
+        options?.navigateToExplore !== false &&
+        !eventsInFormFlow &&
+        allowedTabs.includes('explore')
+      ) {
         setExploreSection('races');
         setExploreRacesFilter('open');
         if (tabRef.current !== 'explore') {
@@ -1778,21 +1995,28 @@ export default function RunnerDashboard({
         }
       }
     },
-    [profile.uid, allowedTabs, selectTab],
+    [profile.uid, allowedTabs, eventsInFormFlow, selectTab],
   );
 
   const handleReplayAndroidGuide = useCallback(() => {
-    if (allowedTabs.includes('home') && tabRef.current !== 'home') {
+    if (eventsInFormFlow) {
+      setAndroidGuideInitialStep('details');
+      setAndroidGuideOpen(true);
+      return;
+    }
+    setAndroidGuideInitialStep('explore');
+    if (!isDesktop && allowedTabs.includes('home') && tabRef.current !== 'home') {
       void selectTab('home', 'back', { force: true });
     }
     setAndroidGuideOpen(true);
-  }, [allowedTabs, selectTab]);
+  }, [allowedTabs, eventsInFormFlow, isDesktop, selectTab]);
 
   return (
     <WorkspaceShell
       spaceTitle="Runner Portal"
       navLabel="Runner navigation"
       items={navItems}
+      desktopItems={desktopNavItems}
       profile={profile}
       workspaceSwitch={workspaceSwitch}
       hideWorkspaceSwitch={isCompact && (mobileCanvasActive || eventsInFormFlow || imeOpen || isRecordingRun)}
@@ -1834,47 +2058,6 @@ export default function RunnerDashboard({
       ) : !showCompactHeader ? (
         <h1 className="sr-only">{currentMeta.title}</h1>
       ) : null}
-
-      {/* Compact Horizontal Telemetry Strip (< 96px height, divide-x, tabular-nums) */}
-      {showTelemetryBar && (
-        <div
-          id="runner_portfolio_telemetry"
-          className="shrink-0 w-full flex items-stretch justify-between bg-[var(--surface-card)] border-b border-[var(--border-default)]"
-        >
-          <RunnerTelemetryStrip
-            items={telemetryItems}
-            ariaLabel="Runner portfolio summary"
-            className="flex-1 border-b-0"
-          />
-          {isDesktop && (
-            <div className="hidden xl:flex items-center gap-3 px-4 border-l border-[var(--border-subtle)] shrink-0 text-xs text-[var(--text-secondary)]">
-              {(runnerProfiles?.length ?? 0) > 0 && (
-                <button
-                  type="button"
-                  onClick={() => setAlertsOpen((open) => !open)}
-                  aria-expanded={alertsOpen}
-                  aria-controls="runner_alerts_drawer"
-                  className={`h-8 px-2.5 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap ${
-                    alertsOpen
-                      ? 'border-red-600 bg-red-700 text-white'
-                      : reminders.length > 0
-                        ? 'border-amber-600/35 bg-amber-500/10 text-amber-800 dark:text-amber-300'
-                        : 'border-[var(--border-subtle)] bg-[var(--surface-inset)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                  }`}
-                >
-                  <BellRing className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                  <span>Alerts</span>
-                  <span className="font-mono tabular-nums">{reminders.length}</span>
-                </button>
-              )}
-              <span className="font-mono tabular-nums">Showing {telemetryContextSummary}</span>
-              <span className="font-mono px-2.5 py-0.5 rounded-md bg-[var(--surface-inset)] border border-[var(--border-default)] text-[var(--text-primary)]">
-                {profile.username ? `@${profile.username}` : profile.displayName}
-              </span>
-            </div>
-          )}
-        </div>
-      )}
 
       {alertsOpen && (runnerProfiles?.length ?? 0) > 0 && (
         isCompact ? (
@@ -1923,7 +2106,9 @@ export default function RunnerDashboard({
       )}
 
       {showProfile && (
-        <AccountPrivacyModal profile={profile} runnerProfiles={runnerProfiles || []} onClose={() => setShowProfile(false)} />
+        <Suspense fallback={null}>
+          <AccountPrivacyModal profile={profile} runnerProfiles={runnerProfiles || []} onClose={() => setShowProfile(false)} />
+        </Suspense>
       )}
 
       {pendingBibClaim && (
@@ -2025,273 +2210,356 @@ export default function RunnerDashboard({
           className="flex-1 min-h-0 flex flex-col"
         >
           {tab === 'home' && allowedTabs.includes('home') && (
-            <RunnerHomePanel
-              profile={profile}
-              runnerProfiles={runnerProfiles}
-              races={sharedRaces}
-              racesLoaded={racesLoaded}
-              friendsCount={friendsCount}
-              friendFeed={friendFeed}
-              recordedRuns={recordedRuns}
-              canSocial={canSocial}
-              onOpenSocials={onOpenSocials}
-              onOpenPass={
-                allowedTabs.includes('you')
-                  ? (raceId) => {
-                      setMyPassesFilter('all');
-                      setRequestedPassRaceId(raceId);
-                      setYouSection('passes');
-                      void selectTab('you');
-                    }
-                  : undefined
-              }
-              onOpenExplore={
-                allowedTabs.includes('explore')
-                  ? (section = 'races', filter = 'open', raceId) => {
-                      setExploreSection(section);
-                      setExploreRacesFilter(filter);
-                      if (raceId) {
-                        setPendingDeepLinkRaceId(raceId);
-                      }
-                      void selectTab('explore');
-                    }
-                  : undefined
-              }
-              onOpenRecord={allowedTabs.includes('record') ? () => void selectTab('record') : undefined}
-              onOpenRuns={
-                allowedTabs.includes('you') && (canRecord || recordedRuns.length > 0)
-                  ? () => {
-                      setYouSection('runs');
-                      void selectTab('you');
-                    }
-                  : undefined
-              }
-              onOpenFriends={
-                canFriends && allowedTabs.includes('you')
-                  ? () => {
-                      setYouSection('friends');
-                      void selectTab('you');
-                    }
-                  : undefined
-              }
-            />
+            <div className="flex-1 min-h-0 overflow-y-auto overscroll-y-contain rp-runner-scroll px-3 sm:px-4 py-2 sm:py-3">
+              <div className="w-full max-w-[1800px] mx-auto">
+                <RunnerHomePanel
+                  profile={profile}
+                  runnerProfiles={runnerProfiles}
+                  races={sharedRaces}
+                  racesLoaded={racesLoaded}
+                  friendsCount={friendsCount}
+                  friendFeed={friendFeed}
+                  recordedRuns={recordedRuns}
+                  athleteProgression={athleteProgression}
+                  remindersCount={reminders.length}
+                  alertsOpen={alertsOpen}
+                  onToggleAlerts={() => setAlertsOpen((open) => !open)}
+                  canSocial={canSocial}
+                  canRegister={canRegister && allowedTabs.includes('explore')}
+                  canFriends={canFriends && allowedTabs.includes('you')}
+                  canEngraving={canEngraving && allowedTabs.includes('you')}
+                  onOpenSocials={onOpenSocials}
+                  onOpenPass={
+                    allowedTabs.includes('you')
+                      ? (raceId) => {
+                          setMyPassesFilter('all');
+                          setRequestedPassRaceId(raceId);
+                          setYouSection('passes');
+                          void selectTab('you');
+                        }
+                      : undefined
+                  }
+                  onOpenExplore={
+                    allowedTabs.includes('explore')
+                      ? (section = 'races', filter = 'open', raceId) => {
+                          setExploreSection(section);
+                          setExploreRacesFilter(filter);
+                          setPendingDeepLinkAction('inspect');
+                          if (raceId) {
+                            setPendingDeepLinkRaceId(raceId);
+                          }
+                          void selectTab('explore');
+                        }
+                      : undefined
+                  }
+                  onRegisterRace={
+                    allowedTabs.includes('explore') && canRegister
+                      ? (raceId) => {
+                          setExploreSection('races');
+                          setExploreRacesFilter('open');
+                          setPendingDeepLinkAction('register');
+                          setPendingDeepLinkRaceId(raceId);
+                          void selectTab('explore');
+                        }
+                      : undefined
+                  }
+                  onInspectRace={
+                    allowedTabs.includes('explore')
+                      ? (raceId) => {
+                          setExploreSection('races');
+                          setExploreRacesFilter('open');
+                          setPendingDeepLinkAction('inspect');
+                          setPendingDeepLinkRaceId(raceId);
+                          void selectTab('explore');
+                        }
+                      : undefined
+                  }
+                  onOpenMyRaces={
+                    allowedTabs.includes('you')
+                      ? () => {
+                          setMyPassesFilter('all');
+                          setYouSection('passes');
+                          void selectTab('you');
+                        }
+                      : undefined
+                  }
+                  onOpenEngraving={
+                    canEngraving && allowedTabs.includes('you')
+                      ? () => {
+                          setYouSection('engraving');
+                          void selectTab('you');
+                        }
+                      : undefined
+                  }
+                  onOpenRegistrationGuide={
+                    canRegister && allowedTabs.includes('explore') ? handleReplayAndroidGuide : undefined
+                  }
+                  onScanQr={openQrScanner}
+                  onOpenRecord={allowedTabs.includes('record') ? () => void selectTab('record') : undefined}
+                  onOpenRuns={
+                    allowedTabs.includes('you') && (canRecord || recordedRuns.length > 0)
+                      ? () => {
+                          setYouSection('runs');
+                          void selectTab('you');
+                        }
+                      : undefined
+                  }
+                  onOpenFriends={
+                    canFriends && allowedTabs.includes('you')
+                      ? () => {
+                          setYouSection('friends');
+                          void selectTab('you');
+                        }
+                      : undefined
+                  }
+                />
+              </div>
+            </div>
           )}
 
           {tab === 'explore' && allowedTabs.includes('explore') && (
-            <RunnerExplorePanel
-              section={exploreSection}
-              onSectionChange={setExploreSection}
-              racesFilter={exploreRacesFilter}
-              onRacesFilterChange={setExploreRacesFilter}
-              searchQuery={exploreSearch}
-              onSearchQueryChange={setExploreSearch}
-              uid={profile.uid}
-              profile={profile}
-              friendIdentity={{ username: profile.username, displayName: profile.nickname || profile.displayName }}
-              runnerProfiles={runnerProfiles}
-              registeredRaceIds={registeredRaceIds}
-              initialShirtSize={profile.shirtSize}
-              profileRunClub={profile.runClub}
-              badgeCatalog={badgeCatalog}
-              requestedRaceId={scannedRaceId || pendingDeepLinkRaceId}
-              onRequestedRaceHandled={handleEventsDeepLinkHandled}
-              onScanQr={openQrScanner}
-              onSaved={() => {
-                setMyPassesFilter('all');
-                setYouSection('passes');
-                selectTab('you');
-              }}
-              onOpenProfile={() => setShowProfile(true)}
-              onStartCourseRun={
-                allowedTabs.includes('record')
-                  ? (course) => {
-                      setPreselectedCourse(course);
-                      selectTab('record');
-                    }
-                  : undefined
-              }
-              onOpenClubChat={allowedTabs.includes('inbox') ? handleOpenClubChat : undefined}
-              races={sharedRaces}
-              racesLoaded={racesLoaded}
-              racesError={racesError}
-              isDesktop={isDesktop}
-              isSplitPane={isSplitPane}
-              isCompact={isCompact}
-              imeOpen={imeOpen}
-              onCanvasModeChange={setMobileCanvasActive}
-              onMetricsChange={handleExploreMetricsChange}
-              onFormViewChange={setEventsInFormFlow}
-              desktopSearchRef={headerSearchRef}
-            />
+            <Suspense fallback={<RunnerQueueSkeleton rows={5} label="Loading Explore" />}>
+              <RunnerExplorePanel
+                section={exploreSection}
+                onSectionChange={(next) => startUiTransition(() => setExploreSection(next))}
+                racesFilter={exploreRacesFilter}
+                onRacesFilterChange={(next) => startUiTransition(() => setExploreRacesFilter(next))}
+                searchQuery={exploreSearch}
+                onSearchQueryChange={setExploreSearch}
+                uid={profile.uid}
+                profile={profile}
+                friendIdentity={{ username: profile.username, displayName: profile.nickname || profile.displayName }}
+                sharedFriends={friendProfilesList}
+                runnerProfiles={runnerProfiles}
+                registeredRaceIds={registeredRaceIds}
+                initialShirtSize={profile.shirtSize}
+                profileRunClub={profile.runClub}
+                badgeCatalog={badgeCatalog}
+                requestedRaceId={scannedRaceId || pendingDeepLinkRaceId}
+                requestedRaceAction={scannedRaceId ? 'inspect' : pendingDeepLinkAction}
+                onRequestedRaceHandled={handleEventsDeepLinkHandled}
+                onScanQr={openQrScanner}
+                onOpenGuide={canRegister ? handleReplayAndroidGuide : undefined}
+                onOpenEngraving={
+                  canEngraving && allowedTabs.includes('you')
+                    ? () => {
+                        setYouSection('engraving');
+                        void selectTab('you');
+                      }
+                    : undefined
+                }
+                onSaved={() => {
+                  setMyPassesFilter('all');
+                  setYouSection('passes');
+                  selectTab('you');
+                }}
+                onOpenProfile={() => setShowProfile(true)}
+                onStartCourseRun={
+                  allowedTabs.includes('record')
+                    ? (course) => {
+                        setPreselectedCourse(course);
+                        selectTab('record');
+                      }
+                    : undefined
+                }
+                onOpenClubChat={allowedTabs.includes('inbox') ? handleOpenClubChat : undefined}
+                races={sharedRaces}
+                racesLoaded={racesLoaded}
+                racesError={racesError}
+                isDesktop={isDesktop}
+                isSplitPane={isSplitPane}
+                isCompact={isCompact}
+                imeOpen={imeOpen}
+                onCanvasModeChange={setMobileCanvasActive}
+                onMetricsChange={handleExploreMetricsChange}
+                onFormViewChange={setEventsInFormFlow}
+                desktopSearchRef={headerSearchRef}
+              />
+            </Suspense>
           )}
 
           {tab === 'record' && allowedTabs.includes('record') && (
-            <RunnerRecordPanel
-              profile={profile}
-              preselectedCourse={preselectedCourse}
-              onSelectCourse={setPreselectedCourse}
-              onOpenProfile={() => setShowProfile(true)}
-              onBrowseRoutes={
-                allowedTabs.includes('explore')
-                  ? () => {
-                      switchTabThen('explore', () => {
-                        setExploreSection('routes');
-                      });
+            <div className="flex-1 min-h-0 overflow-y-auto overscroll-y-contain rp-runner-scroll px-3 sm:px-4 py-2 sm:py-3">
+              <div className="w-full max-w-[1800px] mx-auto">
+                <Suspense fallback={<RunnerQueueSkeleton rows={5} label="Loading GPS recorder" />}>
+                  <RunnerRecordPanel
+                    profile={profile}
+                    preselectedCourse={preselectedCourse}
+                    onSelectCourse={setPreselectedCourse}
+                    onOpenProfile={() => setShowProfile(true)}
+                    onBrowseRoutes={
+                      allowedTabs.includes('explore')
+                        ? () => {
+                            switchTabThen('explore', () => {
+                              setExploreSection('routes');
+                            });
+                          }
+                        : undefined
                     }
-                  : undefined
-              }
-              onRecordingStateChange={setIsRecordingRun}
-              onRunSaved={handleRunSaved}
-              theme={theme}
-            />
+                    onRecordingStateChange={setIsRecordingRun}
+                    onRunSaved={handleRunSaved}
+                    theme={theme}
+                  />
+                </Suspense>
+              </div>
+            </div>
           )}
 
           {tab === 'inbox' && allowedTabs.includes('inbox') && (
-            <RunnerInboxPanel
-              profile={profile}
-              incomingRequests={incomingRequests}
-              raceInvites={raceInvites}
-              reminders={reminders}
-              friends={friendProfilesList}
-              races={sharedRaces}
-              recordedRuns={recordedRuns}
-              badgeCatalog={badgeCatalog}
-              userBadges={userBadges}
-              canFriends={canFriends}
-              canInvites={canInvites}
-              isDesktop={isDesktop}
-              isSplitPane={isSplitPane}
-              isCompact={isCompact}
-              requestedTarget={requestedInboxTarget}
-              onRequestedTargetHandled={() => setRequestedInboxTarget(null)}
-              onMobileThreadOpenChange={setMobileCanvasActive}
-              onUnreadSummaryChange={setInboxExtraUnread}
-              onAcceptRequest={handleAcceptFriendRequest}
-              onDeclineRequest={handleDeclineFriendRequest}
-              onOpenInvite={handleOpenRaceInvite}
-              onOpenPass={
-                allowedTabs.includes('you')
-                  ? (raceId) => {
-                      setMyPassesFilter('all');
-                      setRequestedPassRaceId(raceId);
-                      setYouSection('passes');
-                      selectTab('you');
-                    }
-                  : undefined
-              }
-              onDismissReminder={dismiss}
-              onOpenFriends={
-                canFriends && allowedTabs.includes('you')
-                  ? () => {
-                      setYouSection('friends');
-                      selectTab('you');
-                    }
-                  : undefined
-              }
-              onOpenExploreRace={
-                allowedTabs.includes('explore')
-                  ? (raceId) => {
-                      setPendingDeepLinkRaceId(raceId);
-                      switchTabThen('explore', () => {
-                        setExploreSection('races');
-                        setExploreRacesFilter('open');
-                      });
-                    }
-                  : undefined
-              }
-              onOpenExploreClub={
-                allowedTabs.includes('explore')
-                  ? () => {
-                      switchTabThen('explore', () => {
-                        setExploreSection('clubs');
-                      });
-                    }
-                  : undefined
-              }
-              onOpenBadges={
-                allowedTabs.includes('you')
-                  ? () => switchTabThen('you', () => setYouSection('badges'))
-                  : undefined
-              }
-              onOpenRuns={
-                allowedTabs.includes('you')
-                  ? () => switchTabThen('you', () => setYouSection('runs'))
-                  : undefined
-              }
-            />
+            <Suspense fallback={<RunnerQueueSkeleton rows={5} label="Loading Inbox" />}>
+              <RunnerInboxPanel
+                profile={profile}
+                incomingRequests={incomingRequests}
+                raceInvites={raceInvites}
+                reminders={reminders}
+                friends={friendProfilesList}
+                races={sharedRaces}
+                recordedRuns={recordedRuns}
+                badgeCatalog={badgeCatalog}
+                userBadges={userBadges}
+                canFriends={canFriends}
+                canInvites={canInvites}
+                isDesktop={isDesktop}
+                isSplitPane={isSplitPane}
+                isCompact={isCompact}
+                requestedTarget={requestedInboxTarget}
+                onRequestedTargetHandled={() => setRequestedInboxTarget(null)}
+                onMobileThreadOpenChange={setMobileCanvasActive}
+                onUnreadSummaryChange={setInboxExtraUnread}
+                onAcceptRequest={handleAcceptFriendRequest}
+                onDeclineRequest={handleDeclineFriendRequest}
+                onOpenInvite={handleOpenRaceInvite}
+                onOpenPass={
+                  allowedTabs.includes('you')
+                    ? (raceId) => {
+                        setMyPassesFilter('all');
+                        setRequestedPassRaceId(raceId);
+                        setYouSection('passes');
+                        selectTab('you');
+                      }
+                    : undefined
+                }
+                onDismissReminder={dismiss}
+                onOpenFriends={
+                  canFriends && allowedTabs.includes('you')
+                    ? () => {
+                        setYouSection('friends');
+                        selectTab('you');
+                      }
+                    : undefined
+                }
+                onOpenExploreRace={
+                  allowedTabs.includes('explore')
+                    ? (raceId) => {
+                        setPendingDeepLinkRaceId(raceId);
+                        switchTabThen('explore', () => {
+                          setExploreSection('races');
+                          setExploreRacesFilter('open');
+                        });
+                      }
+                    : undefined
+                }
+                onOpenExploreClub={
+                  allowedTabs.includes('explore')
+                    ? () => {
+                        switchTabThen('explore', () => {
+                          setExploreSection('clubs');
+                        });
+                      }
+                    : undefined
+                }
+                onOpenBadges={
+                  allowedTabs.includes('you')
+                    ? () => switchTabThen('you', () => setYouSection('badges'))
+                    : undefined
+                }
+                onOpenRuns={
+                  allowedTabs.includes('you')
+                    ? () => switchTabThen('you', () => setYouSection('runs'))
+                    : undefined
+                }
+              />
+            </Suspense>
           )}
 
           {tab === 'you' && allowedTabs.includes('you') && (
-            <RunnerYouHubPanel
-              section={youSection}
-              onSectionChange={setYouSection}
-              profile={profile}
-              runnerProfiles={runnerProfiles}
-              races={sharedRaces}
-              racesLoaded={racesLoaded}
-              friendsCount={friendsCount}
-              canFriends={canFriends}
-              canEngraving={canEngraving}
-              canRecord={canRecord}
-              recordedRuns={recordedRuns}
-              recordedRunsLoaded={recordedRunsLoaded}
-              recordedRunsError={recordedRunsError}
-              onUpdateRunPrivacy={handleUpdateRunPrivacy}
-              onDeleteRun={handleDeleteRun}
-              onExportRunGpx={handleExportRunGpx}
-              badgeCatalog={badgeCatalog}
-              badgesLoaded={badgesLoaded}
-              badgesError={badgesError}
-              userBadges={userBadges}
-              userBadgesLoaded={userBadgesLoaded}
-              athleteProgression={athleteProgression}
-              requestedPassRaceId={requestedPassRaceId}
-              onRequestedPassHandled={handlePassDeepLinkHandled}
-              onBrowseEvents={() => {
-                if (!allowedTabs.includes('explore')) return;
-                setExploreSection('races');
-                setExploreRacesFilter('open');
-                selectTab('explore');
-              }}
-              onOpenExploreRace={(raceId) => {
-                if (!allowedTabs.includes('explore')) return;
-                setScannedRaceId(raceId);
-                setExploreSection('races');
-                setExploreRacesFilter('open');
-                selectTab('explore');
-              }}
-              onScanQr={openQrScanner}
-              onOpenProfile={() => setShowProfile(true)}
-              onOpenRecord={allowedTabs.includes('record') ? () => selectTab('record') : undefined}
-              onStartDm={allowedTabs.includes('inbox') ? handleStartDm : undefined}
-              myPassesSearch={myPassesSearch}
-              onMyPassesSearchChange={setMyPassesSearch}
-              myPassesFilter={myPassesFilter}
-              onMyPassesFilterChange={setMyPassesFilter}
-              onMyPassesMetricsChange={handleMyPassesMetricsChange}
-              friendsSearch={friendsSearch}
-              onFriendsSearchChange={setFriendsSearch}
-              isDesktop={isDesktop}
-              isSplitPane={isSplitPane}
-              isCompact={isCompact}
-              onCanvasModeChange={setMobileCanvasActive}
-              desktopSearchRef={headerSearchRef}
-              onReplayAndroidGuide={
-                androidGuideEnabled && canRegister && allowedTabs.includes('explore')
-                  ? handleReplayAndroidGuide
-                  : undefined
-              }
-              engravingNode={
-                canEngraving ? (
-                  <RunnerEngravingView
-                    profile={profile}
-                    runnerProfiles={runnerProfiles}
-                    races={sharedRaces}
-                    onBackToMyRaces={() => setYouSection('passes')}
-                  />
-                ) : undefined
-              }
-            />
+            <Suspense fallback={<RunnerQueueSkeleton rows={5} label="Loading athlete hub" />}>
+              <RunnerYouHubPanel
+                section={youSection}
+                onSectionChange={(next) => startUiTransition(() => setYouSection(next))}
+                profile={profile}
+                runnerProfiles={runnerProfiles}
+                races={sharedRaces}
+                racesLoaded={racesLoaded}
+                friendsCount={friendsCount}
+                canFriends={canFriends}
+                canEngraving={canEngraving}
+                canRecord={canRecord}
+                recordedRuns={recordedRuns}
+                recordedRunsLoaded={recordedRunsLoaded}
+                recordedRunsError={recordedRunsError}
+                onUpdateRunPrivacy={handleUpdateRunPrivacy}
+                onDeleteRun={handleDeleteRun}
+                onExportRunGpx={handleExportRunGpx}
+                badgeCatalog={badgeCatalog}
+                badgesLoaded={badgesLoaded}
+                badgesError={badgesError}
+                userBadges={userBadges}
+                userBadgesLoaded={userBadgesLoaded}
+                athleteProgression={athleteProgression}
+                requestedPassRaceId={requestedPassRaceId}
+                onRequestedPassHandled={handlePassDeepLinkHandled}
+                onBrowseEvents={() => {
+                  if (!allowedTabs.includes('explore')) return;
+                  setExploreSection('races');
+                  setExploreRacesFilter('open');
+                  selectTab('explore');
+                }}
+                onOpenExploreRace={(raceId) => {
+                  if (!allowedTabs.includes('explore')) return;
+                  setScannedRaceId(raceId);
+                  setExploreSection('races');
+                  setExploreRacesFilter('open');
+                  selectTab('explore');
+                }}
+                onScanQr={openQrScanner}
+                onOpenProfile={() => setShowProfile(true)}
+                onOpenRecord={allowedTabs.includes('record') ? () => selectTab('record') : undefined}
+                onStartDm={allowedTabs.includes('inbox') ? handleStartDm : undefined}
+                myPassesSearch={myPassesSearch}
+                onMyPassesSearchChange={setMyPassesSearch}
+                myPassesFilter={myPassesFilter}
+                onMyPassesFilterChange={(next) => startUiTransition(() => setMyPassesFilter(next))}
+                onMyPassesMetricsChange={handleMyPassesMetricsChange}
+                friendsSearch={friendsSearch}
+                onFriendsSearchChange={setFriendsSearch}
+                isDesktop={isDesktop}
+                isSplitPane={isSplitPane}
+                isCompact={isCompact}
+                onCanvasModeChange={setMobileCanvasActive}
+                desktopSearchRef={headerSearchRef}
+                onReplayAndroidGuide={
+                  canRegister && allowedTabs.includes('explore')
+                    ? handleReplayAndroidGuide
+                    : undefined
+                }
+                sharedFriends={friendProfilesList}
+                sharedFriendsLoaded={friendsLoaded}
+                sharedActivities={friendActivitiesByUid}
+                sharedIncomingRequests={incomingRequests}
+                sharedRaceInvites={raceInvites}
+                engravingNode={
+                  canEngraving ? (
+                    <RunnerEngravingView
+                      profile={profile}
+                      runnerProfiles={runnerProfiles}
+                      races={sharedRaces}
+                      onBackToMyRaces={() => setYouSection('passes')}
+                    />
+                  ) : undefined
+                }
+              />
+            </Suspense>
           )}
         </AnimatedTabView>
       )}
@@ -2325,22 +2593,29 @@ export default function RunnerDashboard({
       />
 
       {showEventQrScanner && (
-        <QrScannerModal
-          onClose={() => setShowEventQrScanner(false)}
-          onScanSuccess={scanEventQr}
-          successMessage={eventQrMessage}
-          errorMessage={eventQrError}
-          title="Scan Race or Bib QR"
-          subtitle="OPEN EVENT OR ADD MY RACE"
-          instructions="Scan an organizer event QR to open registration, or scan the QR printed on your race bib to add that event and its result to My Passes."
-        />
+        <Suspense fallback={null}>
+          <QrScannerModal
+            onClose={() => setShowEventQrScanner(false)}
+            onScanSuccess={scanEventQr}
+            successMessage={eventQrMessage}
+            errorMessage={eventQrError}
+            title="Scan Race or Bib QR"
+            subtitle="OPEN EVENT OR ADD MY RACE"
+            instructions="Scan an organizer event QR to open registration, or scan the QR printed on your race bib to add that event and its result to My Passes."
+          />
+        </Suspense>
       )}
 
-      <AndroidOnboardingGuide
-        open={androidGuideOpen}
-        onStepChange={handleAndroidGuideStepChange}
-        onComplete={handleAndroidGuideComplete}
-      />
+      {androidGuideOpen && (
+        <Suspense fallback={null}>
+          <AndroidOnboardingGuide
+            open={androidGuideOpen}
+            initialStepId={androidGuideInitialStep}
+            onStepChange={handleAndroidGuideStepChange}
+            onComplete={handleAndroidGuideComplete}
+          />
+        </Suspense>
+      )}
     </WorkspaceShell>
   );
 }
@@ -2412,14 +2687,16 @@ function RunnerEngravingView({
 
   const fallbackProfile = runnerProfiles[0];
   return (
-    <CustomerForm
-      embedded
-      onBackToRoleSelection={onBackToMyRaces}
-      backLabel="← Back to My Passes"
-      ownerUid={profile.uid}
-      initialRunnerName={fallbackProfile?.fullName || profile.displayName || ''}
-      initialBibNumber={fallbackProfile?.bibNumber || ''}
-      racePrefills={racePrefills}
-    />
+    <Suspense fallback={<RunnerQueueSkeleton rows={4} label="Loading medal engraving" />}>
+      <CustomerForm
+        embedded
+        onBackToRoleSelection={onBackToMyRaces}
+        backLabel="← Back to My Passes"
+        ownerUid={profile.uid}
+        initialRunnerName={fallbackProfile?.fullName || profile.displayName || ''}
+        initialBibNumber={fallbackProfile?.bibNumber || ''}
+        racePrefills={racePrefills}
+      />
+    </Suspense>
   );
 }

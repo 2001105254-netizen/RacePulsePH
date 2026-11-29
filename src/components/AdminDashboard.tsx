@@ -1,11 +1,20 @@
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { collection, doc, getDoc, getDocs, onSnapshot, query, setDoc, updateDoc, where, writeBatch } from 'firebase/firestore';
 import { useAccess, accessCommand } from '../lib/access';
+import {
+  ADMIN_NAV_ITEM_META,
+  ADMIN_TAB_ORDER,
+  buildPermittedAdminNavGroups,
+  partitionAdminMobileNav,
+  type AdminTab,
+} from '../lib/adminNav';
 import { db, signOutUser } from '../firebase';
 import { RunnerProfile, UserProfile } from '../types';
 import WorkspaceShell from './WorkspaceShell';
+import type { WorkspaceNavItem } from './BottomNav';
 import type { WorkspaceSwitchProps } from './DesktopSidebar';
 import AccountPrivacyModal from './AccountPrivacyModal';
+import DialogSurface from './ui/DialogSurface';
 import { useFeedback } from './ui/FeedbackProvider';
 import { AnimatedMetricValue, AnimatedTabView, ViewLoadingSkeleton, resolveTabDirection, type NavDirection } from './ui/MotionPrimitives';
 import type { TimingLaunchRequest } from './TimingConsole';
@@ -13,7 +22,7 @@ import type { RaceSetupLaunchRequest } from './RaceSetupPanel';
 import type { LiveBroadcastLaunchRequest } from './LiveBroadcastPanel';
 import type { EngravingLaunchRequest } from './OperatorDashboard';
 import {
-  Award, Building2, CalendarDays, Timer, Tv, Flag, MapPinned, Medal, UserCog, Users, LogOut, CheckCircle, XCircle, ShieldAlert, ShieldCheck, Search, Trash2, Printer, Sparkles, Sliders,
+  Award, Building2, CalendarDays, Timer, Tv, Flag, LayoutGrid, MapPinned, Medal, UserCog, Users, LogOut, CheckCircle, X, XCircle, ShieldAlert, ShieldCheck, Search, Trash2, Printer, Sparkles, Sliders,
 } from 'lucide-react';
 
 const LiveBroadcastPanel = lazy(() => import('./LiveBroadcastPanel'));
@@ -29,10 +38,6 @@ const BadgeStudioPanel = lazy(() => import('./admin/BadgeStudioPanel'));
 const ClubStudioPanel = lazy(() => import('./admin/ClubStudioPanel'));
 const ModerationQueuePanel = lazy(() => import('./admin/ModerationQueuePanel'));
 
-type AdminTab = 'engraving' | 'timing' | 'race' | 'routes' | 'bibstudio' | 'highlights' | 'badges' | 'clubs' | 'moderation' | 'organizers' | 'runners' | 'access' | 'events' | 'hub';
-
-const ADMIN_TAB_ORDER: readonly AdminTab[] = ['events', 'hub', 'highlights', 'badges', 'clubs', 'moderation', 'engraving', 'timing', 'race', 'routes', 'bibstudio', 'organizers', 'runners', 'access'];
-
 interface AdminDashboardProps {
   profile: UserProfile;
   workspaceSwitch?: WorkspaceSwitchProps;
@@ -43,6 +48,7 @@ export default function AdminDashboard({ profile, workspaceSwitch, pendingApprov
   const { can, authority: isSuperAdmin } = useAccess();
   const [tab, setTab] = useState<AdminTab>('events');
   const [tabDirection, setTabDirection] = useState<NavDirection>('forward');
+  const [moreSheetOpen, setMoreSheetOpen] = useState(false);
   const [showAccountPrivacy, setShowAccountPrivacy] = useState(false);
   const [accessTargetUid, setAccessTargetUid] = useState<string | null>(null);
   const launchSeqRef = useRef(0);
@@ -118,48 +124,127 @@ export default function AdminDashboard({ profile, workspaceSwitch, pendingApprov
         ? 'Organizer Console'
         : 'Operations';
 
-  const navItems = [
-    { key: 'events', icon: <CalendarDays className="w-4 h-4" />, label: 'My Events', shortLabel: 'Events', active: active === 'events', onClick: () => selectTab('events') },
-    { key: 'hub', icon: <Tv className="w-4 h-4" />, label: 'Live Hub', shortLabel: 'Live Hub', active: active === 'hub', onClick: () => selectTab('hub') },
-    { key: 'highlights', icon: <Sparkles className="w-4 h-4" />, label: 'Highlights', shortLabel: 'Highlights', active: active === 'highlights', onClick: () => selectTab('highlights') },
-    { key: 'badges', icon: <Medal className="w-4 h-4" />, label: 'Badge Studio', shortLabel: 'Badges', active: active === 'badges', onClick: () => selectTab('badges') },
-    { key: 'clubs', icon: <Building2 className="w-4 h-4" />, label: 'Club Studio', shortLabel: 'Clubs', active: active === 'clubs', onClick: () => selectTab('clubs') },
-    { key: 'moderation', icon: <ShieldAlert className="w-4 h-4" />, label: 'Moderation', shortLabel: 'Safety', active: active === 'moderation', onClick: () => selectTab('moderation') },
-    { key: 'engraving', icon: <Award className="w-4 h-4" />, label: 'Engraving', shortLabel: 'Engrave', active: active === 'engraving', onClick: () => selectTab('engraving') },
-    { key: 'timing', icon: <Timer className="w-4 h-4" />, label: 'Timing', shortLabel: 'Timing', active: active === 'timing', onClick: () => selectTab('timing') },
-    { key: 'race', icon: <Flag className="w-4 h-4" />, label: 'Race Setup', shortLabel: 'Setup', active: active === 'race', onClick: () => selectTab('race') },
-    { key: 'routes', icon: <MapPinned className="w-4 h-4" />, label: 'Route Studio', shortLabel: 'Routes', active: active === 'routes', onClick: () => selectTab('routes') },
-    { key: 'bibstudio', icon: <Printer className="w-4 h-4" />, label: 'Bib Studio', shortLabel: 'Bibs', active: active === 'bibstudio', onClick: () => selectTab('bibstudio') },
-    { key: 'organizers', icon: <UserCog className="w-4 h-4" />, label: 'Organizers', shortLabel: 'Orgs', active: active === 'organizers', onClick: () => selectTab('organizers') },
-    { key: 'runners', icon: <Users className="w-4 h-4" />, label: 'Runners', shortLabel: 'Runners', active: active === 'runners', onClick: () => selectTab('runners') },
-    { key: 'access', icon: <ShieldCheck className="w-4 h-4" />, label: 'Access', shortLabel: 'Access', active: active === 'access', onClick: () => selectTab('access') },
-  ].filter(item => allowed[item.key as AdminTab]);
+  const adminTabIcons: Record<AdminTab, React.ReactNode> = {
+    events: <CalendarDays className="w-4 h-4" />,
+    timing: <Timer className="w-4 h-4" />,
+    hub: <Tv className="w-4 h-4" />,
+    engraving: <Award className="w-4 h-4" />,
+    race: <Flag className="w-4 h-4" />,
+    routes: <MapPinned className="w-4 h-4" />,
+    bibstudio: <Printer className="w-4 h-4" />,
+    highlights: <Sparkles className="w-4 h-4" />,
+    badges: <Medal className="w-4 h-4" />,
+    clubs: <Building2 className="w-4 h-4" />,
+    moderation: <ShieldAlert className="w-4 h-4" />,
+    organizers: <UserCog className="w-4 h-4" />,
+    runners: <Users className="w-4 h-4" />,
+    access: <ShieldCheck className="w-4 h-4" />,
+  };
+
+  const permittedGroups = useMemo(() => buildPermittedAdminNavGroups(allowed), [
+    allowed.events,
+    allowed.timing,
+    allowed.hub,
+    allowed.engraving,
+    allowed.race,
+    allowed.routes,
+    allowed.bibstudio,
+    allowed.highlights,
+    allowed.badges,
+    allowed.clubs,
+    allowed.moderation,
+    allowed.organizers,
+    allowed.runners,
+    allowed.access,
+  ]);
+
+  const desktopNavItems: WorkspaceNavItem[] = permittedGroups.flatMap((group) =>
+    group.items.map((item) => ({
+      key: item.key,
+      icon: adminTabIcons[item.key],
+      label: item.label,
+      shortLabel: item.shortLabel,
+      group: group.label,
+      groupId: group.id,
+      groupDefaultCollapsed: group.defaultCollapsed,
+      active: active === item.key,
+      onClick: () => selectTab(item.key),
+    })),
+  );
+
+  const permittedTabs = permittedGroups.flatMap((group) => group.items.map((item) => item.key));
+  const { primary: mobilePrimaryTabs, overflow: mobileOverflowTabs } = partitionAdminMobileNav(permittedTabs, 4);
+
+  const mobileNavItems: WorkspaceNavItem[] = [
+    ...mobilePrimaryTabs.map((key) => {
+      const meta = ADMIN_NAV_ITEM_META[key];
+      return {
+        key: meta.key,
+        icon: adminTabIcons[meta.key],
+        label: meta.label,
+        shortLabel: meta.shortLabel,
+        active: active === meta.key,
+        onClick: () => selectTab(meta.key),
+      };
+    }),
+    ...(mobileOverflowTabs.length > 0
+      ? [
+          {
+            key: 'more',
+            icon: <LayoutGrid className="w-4 h-4" />,
+            label: 'More modules',
+            shortLabel: 'More',
+            active: mobileOverflowTabs.includes(active) || moreSheetOpen,
+            onClick: () => setMoreSheetOpen(true),
+          },
+        ]
+      : []),
+  ];
 
   const isLocked = active === 'engraving' || active === 'events' || active === 'hub' || active === 'timing' || active === 'routes';
+  const activePanelOwnsH1 =
+    active === 'events' ||
+    active === 'hub' ||
+    active === 'highlights' ||
+    active === 'engraving' ||
+    active === 'routes' ||
+    active === 'organizers' ||
+    active === 'runners';
 
   return (
     <WorkspaceShell
       spaceTitle={spaceTitle}
       navLabel="Operations navigation"
-      items={navItems}
+      items={mobileNavItems}
+      desktopItems={desktopNavItems}
+      collapsibleGroups
+      groupStorageKey="racepulse_admin_sidebar_groups_v1"
       profile={profile}
       workspaceSwitch={workspaceSwitch}
       pendingApprovalNotice={pendingApprovalNotice}
       maxWidthClass={active === 'routes' ? 'max-w-none' : 'max-w-[1800px]'}
-      desktopLocked={isLocked}
+      desktopLocked
+      splitLocked
+      mobileBreakpoint="md600"
+      bottomNavVariant="docked"
+      compactGutters
       onOpenProfile={() => setShowAccountPrivacy(true)}
     >
       {/* Mobile-only compact console header + account privacy + sign out; desktop uses the sidebar avatar tooltip and persistent top bar */}
       <div
-        className={`lg:hidden glass-panel hero-glow flex justify-between ${
+        className={`lg:hidden shrink-0 mx-3 mt-2 glass-panel hero-glow flex justify-between ${
           active === 'timing'
             ? 'flex-row items-center px-3 py-2 gap-2'
-            : 'flex-col sm:flex-row sm:items-center px-4 py-4 gap-3'
+            : 'flex-col sm:flex-row sm:items-center px-4 py-3 gap-2'
         }`}
       >
         <div className="min-w-0">
           <span className="text-xs tracking-wider font-semibold text-red-700 dark:text-red-400 uppercase block truncate">{spaceTitle}</span>
-          <h1 className={`heading-float font-semibold tracking-tight font-display text-[var(--text-primary)] truncate ${active === 'timing' ? 'text-sm' : 'text-xl mt-1'}`}>{profile.displayName}</h1>
+          {activePanelOwnsH1 ? (
+            <p className="heading-float font-semibold tracking-tight font-display text-[var(--text-primary)] truncate text-xl mt-1">{profile.displayName}</p>
+          ) : (
+            <h1 className={`heading-float font-semibold tracking-tight font-display text-[var(--text-primary)] truncate ${active === 'timing' ? 'text-sm' : 'text-xl mt-1'}`}>{profile.displayName}</h1>
+          )}
         </div>
         <div className="flex flex-wrap items-center gap-2 shrink-0">
           <button
@@ -191,7 +276,11 @@ export default function AdminDashboard({ profile, workspaceSwitch, pendingApprov
       <AnimatedTabView
         tabKey={active}
         direction={tabDirection}
-        className={isLocked ? 'lg:flex-1 lg:min-h-0 lg:flex lg:flex-col' : ''}
+        className={
+          isLocked
+            ? 'flex-1 min-h-0 flex flex-col overflow-y-auto overscroll-y-contain rp-runner-scroll lg:overflow-hidden'
+            : 'flex-1 min-h-0 overflow-y-auto overscroll-y-contain rp-runner-scroll px-3 sm:px-4 py-3 sm:py-4'
+        }
       >
         <Suspense fallback={<ViewLoadingSkeleton label="Loading module" compact />}>
           {active === 'engraving' && <OperatorDashboard launchRequest={engravingLaunch} />}
@@ -234,6 +323,74 @@ export default function AdminDashboard({ profile, workspaceSwitch, pendingApprov
       </AnimatedTabView>
 
       {showAccountPrivacy && <AccountPrivacyModal profile={profile} onClose={() => setShowAccountPrivacy(false)} />}
+
+      {moreSheetOpen && (
+        <DialogSurface
+          variant="sheet"
+          dismissOnBackdropClick
+          titleId="admin-more-modules-title"
+          onRequestClose={() => setMoreSheetOpen(false)}
+          bodyClassName="max-h-[75dvh] overflow-y-auto overscroll-y-contain p-4 space-y-4"
+        >
+          <div className="flex items-center justify-between gap-2 pb-2 border-b border-[var(--border-subtle)]">
+            <div>
+              <h2
+                id="admin-more-modules-title"
+                className="font-display font-semibold text-base text-[var(--text-primary)]"
+              >
+                Operations Modules
+              </h2>
+              <p className="text-xs text-[var(--text-secondary)]">
+                Switch between race-day controls, studios, and access management.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setMoreSheetOpen(false)}
+              aria-label="Close operations modules sheet"
+              className="min-h-11 min-w-11 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] hover:bg-[var(--surface-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center justify-center shrink-0 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
+            >
+              <X className="w-4 h-4" aria-hidden="true" />
+            </button>
+          </div>
+
+          <div className="space-y-4">
+            {permittedGroups.map((group) => (
+              <section key={group.id} aria-label={group.label} className="space-y-2">
+                <h3 className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-secondary)] px-1">
+                  {group.label}
+                </h3>
+                <div className="grid grid-cols-2 gap-2">
+                  {group.items.map((item) => {
+                    const isActive = active === item.key;
+                    return (
+                      <button
+                        key={item.key}
+                        type="button"
+                        onClick={() => {
+                          selectTab(item.key);
+                          setMoreSheetOpen(false);
+                        }}
+                        aria-current={isActive ? 'page' : undefined}
+                        className={`min-h-11 px-3 py-2 rounded-xl border text-left text-xs font-semibold flex items-center gap-2.5 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400 ${
+                          isActive
+                            ? 'border-red-600 bg-red-700 text-white'
+                            : 'border-[var(--border-default)] bg-[var(--surface-inset)] hover:bg-[var(--surface-hover)] text-[var(--text-primary)]'
+                        }`}
+                      >
+                        <span className="shrink-0" aria-hidden="true">
+                          {adminTabIcons[item.key]}
+                        </span>
+                        <span className="truncate">{item.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </section>
+            ))}
+          </div>
+        </DialogSurface>
+      )}
     </WorkspaceShell>
   );
 }

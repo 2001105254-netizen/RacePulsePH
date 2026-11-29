@@ -45,6 +45,88 @@ export interface DistanceGroup {
   runners: RunnerProfile[];
 }
 
+export type RosterSortBy = 'bib' | 'alphabetical' | 'date';
+export type RosterSortDirection = 'asc' | 'desc';
+
+export interface RosterSortOptions {
+  sortBy?: RosterSortBy;
+  sortDirection?: RosterSortDirection;
+}
+
+const ROSTER_DATE_FORMATTER = new Intl.DateTimeFormat('en-US', {
+  month: 'short',
+  day: 'numeric',
+  year: 'numeric',
+});
+
+export function parseRosterTimestampMs(value: unknown): number | null {
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? value : null;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    const ms = Date.parse(trimmed);
+    return Number.isFinite(ms) ? ms : null;
+  }
+  if (value && typeof value === 'object') {
+    const candidate = value as { toMillis?: unknown; seconds?: unknown; nanoseconds?: unknown };
+    if (typeof candidate.toMillis === 'function') {
+      const ms = Number((candidate as { toMillis: () => unknown }).toMillis());
+      return Number.isFinite(ms) ? ms : null;
+    }
+    if (typeof candidate.seconds === 'number' && Number.isFinite(candidate.seconds)) {
+      const nanos = typeof candidate.nanoseconds === 'number' && Number.isFinite(candidate.nanoseconds) ? candidate.nanoseconds : 0;
+      const ms = candidate.seconds * 1000 + Math.floor(nanos / 1_000_000);
+      return Number.isFinite(ms) ? ms : null;
+    }
+  }
+  return null;
+}
+
+export function formatRosterRegistrationDate(value: unknown): string {
+  const ms = parseRosterTimestampMs(value);
+  if (ms === null) return 'No date';
+  return ROSTER_DATE_FORMATTER.format(new Date(ms));
+}
+
+function compareBibNumbers(a: RunnerProfile, b: RunnerProfile): number {
+  return a.bibNumber.localeCompare(b.bibNumber, undefined, { numeric: true, sensitivity: 'base' });
+}
+
+function compareRunnerNames(a: RunnerProfile, b: RunnerProfile): number {
+  return a.fullName.trim().localeCompare(b.fullName.trim(), undefined, { sensitivity: 'base' });
+}
+
+export function compareRosterRunners(a: RunnerProfile, b: RunnerProfile, options: RosterSortOptions = {}): number {
+  const sortBy = options.sortBy ?? 'bib';
+  const dir = (options.sortDirection ?? 'asc') === 'desc' ? -1 : 1;
+  const compareUid = a.uid.localeCompare(b.uid);
+
+  if (sortBy === 'alphabetical') {
+    const cmp = compareRunnerNames(a, b);
+    return cmp !== 0 ? cmp * dir : compareBibNumbers(a, b) || compareUid;
+  }
+
+  if (sortBy === 'date') {
+    const aMs = parseRosterTimestampMs(a.createdAt);
+    const bMs = parseRosterTimestampMs(b.createdAt);
+    if (aMs === null && bMs !== null) return 1;
+    if (aMs !== null && bMs === null) return -1;
+    if (aMs !== null && bMs !== null && aMs !== bMs) {
+      return (aMs - bMs) * dir;
+    }
+    return compareRunnerNames(a, b) || compareBibNumbers(a, b) || compareUid;
+  }
+
+  const cmp = compareBibNumbers(a, b);
+  return cmp !== 0 ? cmp * dir : compareRunnerNames(a, b) || compareUid;
+}
+
+export function sortRosterRunners(runners: RunnerProfile[], options: RosterSortOptions = {}): RunnerProfile[] {
+  return [...runners].sort((a, b) => compareRosterRunners(a, b, options));
+}
+
 const shirtSizeColumns = ['XS', 'S', 'M', 'L', 'XL', '2XL', '3XL'] as const;
 
 function shirtInventoryRow(distance: string, runners: RunnerProfile[]): (string | number)[] {
@@ -58,7 +140,7 @@ function shirtInventoryRow(distance: string, runners: RunnerProfile[]): (string 
 
 // Simple distance-only bucketing for the on-screen roster (the PDF report
 // further splits each of these by age category - see groupRunnersForReport).
-export function groupRunnersByDistance(runners: RunnerProfile[]): DistanceGroup[] {
+export function groupRunnersByDistance(runners: RunnerProfile[], options: RosterSortOptions = {}): DistanceGroup[] {
   const groups = new Map<string, RunnerProfile[]>();
   for (const runner of runners) {
     const division = runnerDivisionLabel(runner);
@@ -69,9 +151,9 @@ export function groupRunnersByDistance(runners: RunnerProfile[]): DistanceGroup[
   return Array.from(groups.entries())
     .map(([distance, groupRunners]) => ({
       distance,
-      runners: groupRunners.sort((a, b) => a.bibNumber.localeCompare(b.bibNumber)),
+      runners: sortRosterRunners(groupRunners, options),
     }))
-    .sort((a, b) => a.distance.localeCompare(b.distance));
+    .sort((a, b) => a.distance.localeCompare(b.distance, undefined, { numeric: true, sensitivity: 'base' }));
 }
 
 // Renders the kit inventory first (runner totals by distance and shirt size),

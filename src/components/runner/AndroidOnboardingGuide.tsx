@@ -25,7 +25,8 @@ import { EMIL_EASE } from '../ui/MotionPrimitives';
 
 export interface AndroidOnboardingGuideProps {
   open: boolean;
-  onComplete: (action: 'finish' | 'skip') => void;
+  initialStepId?: AndroidGuideStepId;
+  onComplete: (action: 'finish' | 'skip', options?: { navigateToExplore?: boolean }) => void;
   onStepChange: (stepId: AndroidGuideStepId) => void;
 }
 
@@ -71,7 +72,7 @@ const PAYMENT_PREVIEW_ITEMS: readonly PaymentPreviewItem[] = [
     id: 'online',
     title: 'Online Checkout',
     badge: 'Instant',
-    actionCue: 'Checkout -> Paid',
+    actionCue: 'Checkout · Paid',
     detail: 'Pay via PayMongo (GCash, Maya, QRPh, or card). Your bib confirms automatically when checkout finishes.',
     icon: 'online',
   },
@@ -79,7 +80,7 @@ const PAYMENT_PREVIEW_ITEMS: readonly PaymentPreviewItem[] = [
     id: 'manual',
     title: 'Manual Transfer',
     badge: 'Verify Ref',
-    actionCue: 'Paste Ref -> Reserve',
+    actionCue: 'Paste Ref · Reserve',
     detail: 'Scan the organizer QR or transfer via GCash/bank, paste your reference number, then tap Reserve Slot.',
     icon: 'manual',
   },
@@ -87,7 +88,7 @@ const PAYMENT_PREVIEW_ITEMS: readonly PaymentPreviewItem[] = [
     id: 'free',
     title: 'Free Race Event',
     badge: 'No Fee',
-    actionCue: 'Save -> Confirmed',
+    actionCue: 'Save · Confirmed',
     detail: 'Free events skip payment and assign your official bib number right away.',
     icon: 'free',
   },
@@ -223,6 +224,7 @@ function GuidingCursor({
 
 export default function AndroidOnboardingGuide({
   open,
+  initialStepId,
   onComplete,
   onStepChange,
 }: AndroidOnboardingGuideProps) {
@@ -241,16 +243,32 @@ export default function AndroidOnboardingGuide({
   const [stageCursorPoint, setStageCursorPoint] = useState<CursorPoint | null>(null);
 
   const stageRowRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const dialogRef = useRef<HTMLElement | null>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
   const primaryBtnRef = useRef<HTMLButtonElement | null>(null);
   const targetElementRef = useRef<HTMLElement | null>(null);
 
   const currentStep = ANDROID_GUIDE_STEPS[stepIndex] ?? ANDROID_GUIDE_STEPS[0];
   const isLastStep = stepIndex === ANDROID_GUIDE_STEPS.length - 1;
 
-  // Reset step state and focus primary action whenever opened fresh
+  // Reset step state, save/restore focus, and focus primary action whenever opened fresh
   useEffect(() => {
-    if (!open) return;
-    setStepIndex(0);
+    if (!open) {
+      const prev = previousFocusRef.current;
+      previousFocusRef.current = null;
+      if (prev && prev.isConnected) {
+        window.requestAnimationFrame(() => prev.focus());
+      }
+      return;
+    }
+    previousFocusRef.current =
+      typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
+    const requestedIdx = initialStepId
+      ? ANDROID_GUIDE_STEPS.findIndex((step) => step.id === initialStepId)
+      : -1;
+    setStepIndex(requestedIdx >= 0 ? requestedIdx : 0);
     setActiveDetailsIdx(0);
     setActivePaymentIdx(0);
     setStagePaused(false);
@@ -259,7 +277,7 @@ export default function AndroidOnboardingGuide({
       primaryBtnRef.current?.focus();
     });
     return () => window.cancelAnimationFrame(rafId);
-  }, [open]);
+  }, [open, initialStepId]);
 
   // Notify parent when active step changes so underlying UI navigates into position
   useEffect(() => {
@@ -292,13 +310,34 @@ export default function AndroidOnboardingGuide({
     return true;
   });
 
-  // Keyboard support inside dialog
+  // Keyboard support and Tab focus trap inside dialog
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         event.preventDefault();
         handleSkip();
+      } else if (event.key === 'Tab' && dialogRef.current) {
+        const focusable = Array.from(
+          dialogRef.current.querySelectorAll<HTMLElement>(
+            'button:not([disabled]), [href], input:not([disabled]), [tabindex]:not([tabindex="-1"])',
+          ),
+        ).filter((node) => isElementVisible(node));
+        if (focusable.length > 0) {
+          const first = focusable[0];
+          const last = focusable[focusable.length - 1];
+          const active = document.activeElement;
+          if (!dialogRef.current.contains(active)) {
+            event.preventDefault();
+            first.focus();
+          } else if (event.shiftKey && active === first) {
+            event.preventDefault();
+            last.focus();
+          } else if (!event.shiftKey && active === last) {
+            event.preventDefault();
+            first.focus();
+          }
+        }
       } else if (event.key === 'ArrowRight' && document.activeElement?.tagName !== 'BUTTON') {
         event.preventDefault();
         handleNext();
@@ -352,7 +391,9 @@ export default function AndroidOnboardingGuide({
 
     let rafId = 0;
     let settleTimer = 0;
+    let observerRafId = 0;
     let resizeObserver: ResizeObserver | null = null;
+    let mutationObserver: MutationObserver | null = null;
     let scrolledTarget: HTMLElement | null = null;
 
     const measure = (allowScrollIntoView: boolean) => {
@@ -401,6 +442,19 @@ export default function AndroidOnboardingGuide({
     if (typeof ResizeObserver !== 'undefined') {
       resizeObserver = new ResizeObserver(() => measure(false));
     }
+    if (typeof MutationObserver !== 'undefined' && typeof document !== 'undefined') {
+      mutationObserver = new MutationObserver(() => {
+        if (observerRafId) return;
+        observerRafId = window.requestAnimationFrame(() => {
+          observerRafId = 0;
+          const primary = findFirstVisibleTarget(currentStep.targetSelector);
+          if (primary && primary !== targetElementRef.current) {
+            measure(true);
+          }
+        });
+      });
+      mutationObserver.observe(document.body, { childList: true, subtree: true });
+    }
 
     measure(true);
     rafId = window.requestAnimationFrame(() => measure(true));
@@ -414,8 +468,10 @@ export default function AndroidOnboardingGuide({
 
     return () => {
       window.cancelAnimationFrame(rafId);
+      window.cancelAnimationFrame(observerRafId);
       window.clearTimeout(settleTimer);
       resizeObserver?.disconnect();
+      mutationObserver?.disconnect();
       window.removeEventListener('resize', onViewportChange);
       window.removeEventListener('orientationchange', onViewportChange);
       window.removeEventListener('scroll', onViewportChange, true);
@@ -434,7 +490,7 @@ export default function AndroidOnboardingGuide({
           setStepIndex((idx) => (idx < ANDROID_GUIDE_STEPS.length - 1 ? idx + 1 : idx));
         }, 120);
       } else if (currentStep.id === 'passes') {
-        onComplete('finish');
+        onComplete('finish', { navigateToExplore: false });
       }
     };
 
@@ -577,6 +633,7 @@ export default function AndroidOnboardingGuide({
 
       {/* Main Guide Card */}
       <m.section
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
@@ -781,7 +838,7 @@ export default function AndroidOnboardingGuide({
         {currentStep.id === 'passes' && (
           <div className="rounded-xl border border-emerald-600/30 bg-emerald-500/10 px-3 py-2 flex items-center gap-2.5 text-xs text-[var(--text-primary)]">
             <Ticket className="w-4 h-4 text-emerald-700 dark:text-emerald-400 shrink-0" aria-hidden="true" />
-            <span>Look for My Passes inside You to open your Bib # and QR check-in pass.</span>
+            <span>Open My Races anytime to view your Bib # and QR check-in pass.</span>
           </div>
         )}
 

@@ -42,6 +42,13 @@ import { auth, changeAccountPassword, db, signOutUser, updateAccountDisplayName 
 import { updateMarketingPreference } from '../lib/accountSecurity';
 import { useAndroidBackHandler } from '../lib/capacitorAndroid';
 import { resizeImageToDataUrl } from '../lib/image';
+import {
+  formatFullName,
+  isValidMiddleInitialInput,
+  normalizeMiddleInitial,
+  splitLegacyFullName,
+  validatePersonNameParts,
+} from '../lib/personName';
 import { subscribeSharedRaces } from '../lib/racesStore';
 import { validateOptionalBodyMetric } from '../lib/runnerShell';
 import { computeResults } from '../lib/timing';
@@ -493,7 +500,15 @@ export default function AccountPrivacyModal({ profile, runnerProfiles: providedR
   };
 
   // Editable profile fields
-  const [displayName, setDisplayName] = useState(profile.displayName || '');
+  const initialNameParts = splitLegacyFullName(profile.displayName, {
+    firstName: profile.firstName,
+    middleInitial: profile.middleInitial,
+    lastName: profile.lastName,
+  });
+  const [firstName, setFirstName] = useState(initialNameParts.firstName);
+  const [middleInitial, setMiddleInitial] = useState(initialNameParts.middleInitial);
+  const [lastName, setLastName] = useState(initialNameParts.lastName);
+  const composedDisplayName = formatFullName({ firstName, middleInitial, lastName });
   const [nickname, setNickname] = useState(profile.nickname || '');
   const [username, setUsername] = useState(profile.username || '');
   const [photoPreview, setPhotoPreview] = useState(profile.photoURL || '');
@@ -713,14 +728,14 @@ export default function AccountPrivacyModal({ profile, runnerProfiles: providedR
     setStatusMessage('');
     setSaving(true);
     try {
-      const safeDisplayName = (partial.displayName ?? displayName.trim()) || profile.displayName || 'RacePulse Athlete';
+      const safeDisplayName = (partial.displayName ?? composedDisplayName) || profile.displayName || 'RacePulse Athlete';
       await updateDoc(doc(db, 'users', profile.uid), {
         ...partial,
         displayName: safeDisplayName,
       });
       if (partial.displayName !== undefined || partial.nickname !== undefined || partial.photoURL !== undefined) {
         await syncFriendProfileCard(
-          partial.displayName ?? displayName,
+          partial.displayName ?? composedDisplayName,
           partial.nickname ?? nickname,
           partial.photoURL ?? photoPreview,
         );
@@ -739,7 +754,7 @@ export default function AccountPrivacyModal({ profile, runnerProfiles: providedR
 
   const handleSaveAllProfile = async (event?: React.FormEvent) => {
     event?.preventDefault();
-    const trimmedName = displayName.trim();
+    const nameCheck = validatePersonNameParts({ firstName, middleInitial, lastName });
     const trimmedNickname = nickname.trim();
     const nextUsername = username.trim().toLowerCase();
     const trimmedBio = bio.trim();
@@ -755,10 +770,11 @@ export default function AccountPrivacyModal({ profile, runnerProfiles: providedR
     setErrorMessage('');
     setStatusMessage('');
 
-    if (!trimmedName || trimmedName.length > 100) {
-      setErrorMessage('Full name must be between 1 and 100 characters.');
+    if (!nameCheck.ok) {
+      setErrorMessage(nameCheck.error);
       return;
     }
+    const trimmedName = nameCheck.fullName;
     if (trimmedNickname.length > 30) {
       setErrorMessage('Nickname must be 30 characters or fewer.');
       return;
@@ -798,8 +814,14 @@ export default function AccountPrivacyModal({ profile, runnerProfiles: providedR
     setSaving(true);
     try {
       await updateAccountDisplayName(trimmedName).catch(() => undefined);
+      setFirstName(nameCheck.firstName);
+      setMiddleInitial(nameCheck.middleInitial);
+      setLastName(nameCheck.lastName);
       const profileUpdate = {
         displayName: trimmedName,
+        firstName: nameCheck.firstName,
+        middleInitial: nameCheck.middleInitial,
+        lastName: nameCheck.lastName,
         nickname: trimmedNickname,
         photoURL: photoPreview,
         coverURL: coverPreview,
@@ -928,7 +950,7 @@ export default function AccountPrivacyModal({ profile, runnerProfiles: providedR
     );
   }
 
-  const effectiveName = displayName.trim() || profile.displayName || 'RacePulse Athlete';
+  const effectiveName = composedDisplayName || profile.displayName || 'RacePulse Athlete';
   const effectiveNickname = nickname.trim();
   const effectiveUsername = (profile.username || username.trim()).toLowerCase();
   const avatarInitial = (effectiveNickname || effectiveName).charAt(0).toUpperCase();
@@ -1612,21 +1634,64 @@ export default function AccountPrivacyModal({ profile, runnerProfiles: providedR
               <h3 className="text-sm font-semibold text-[var(--text-primary)]">Identity &amp; Customize Your Intro</h3>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label htmlFor={`${dialogId}-fullname`} className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] mb-1">
-                    Full Name
-                  </label>
-                  <input
-                    id={`${dialogId}-fullname`}
-                    type="text"
-                    required
-                    maxLength={100}
-                    value={displayName}
-                    onChange={(event) => setDisplayName(event.target.value)}
-                    disabled={saving}
-                    placeholder="Your full name"
-                    className="w-full min-h-11 rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] px-3 py-2 text-sm font-semibold text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-red-700/50 dark:focus:ring-red-400/50"
-                  />
+                <div className="sm:col-span-2 grid grid-cols-12 gap-3">
+                  <div className="col-span-8 sm:col-span-5">
+                    <label htmlFor={`${dialogId}-firstname`} className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] mb-1">
+                      First Name
+                    </label>
+                    <input
+                      id={`${dialogId}-firstname`}
+                      type="text"
+                      required
+                      maxLength={50}
+                      autoComplete="given-name"
+                      value={firstName}
+                      onChange={(event) => setFirstName(event.target.value)}
+                      disabled={saving}
+                      placeholder="Juan"
+                      className="w-full min-h-11 rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] px-3 py-2 text-sm font-semibold text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-red-700/50 dark:focus:ring-red-400/50"
+                    />
+                  </div>
+
+                  <div className="col-span-4 sm:col-span-2">
+                    <label htmlFor={`${dialogId}-middleinitial`} className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] mb-1">
+                      M.I.
+                    </label>
+                    <input
+                      id={`${dialogId}-middleinitial`}
+                      type="text"
+                      maxLength={3}
+                      autoComplete="additional-name"
+                      value={middleInitial}
+                      onChange={(event) => setMiddleInitial(event.target.value.toUpperCase())}
+                      onBlur={() => {
+                        if (isValidMiddleInitialInput(middleInitial)) {
+                          setMiddleInitial(normalizeMiddleInitial(middleInitial));
+                        }
+                      }}
+                      disabled={saving}
+                      placeholder="A."
+                      className="w-full min-h-11 rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] px-3 py-2 text-sm font-semibold text-center uppercase text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-red-700/50 dark:focus:ring-red-400/50"
+                    />
+                  </div>
+
+                  <div className="col-span-12 sm:col-span-5">
+                    <label htmlFor={`${dialogId}-lastname`} className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] mb-1">
+                      Last Name
+                    </label>
+                    <input
+                      id={`${dialogId}-lastname`}
+                      type="text"
+                      required
+                      maxLength={50}
+                      autoComplete="family-name"
+                      value={lastName}
+                      onChange={(event) => setLastName(event.target.value)}
+                      disabled={saving}
+                      placeholder="Dela Cruz"
+                      className="w-full min-h-11 rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] px-3 py-2 text-sm font-semibold text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-red-700/50 dark:focus:ring-red-400/50"
+                    />
+                  </div>
                 </div>
 
                 <div>
@@ -1640,7 +1705,7 @@ export default function AccountPrivacyModal({ profile, runnerProfiles: providedR
                     value={nickname}
                     onChange={(event) => setNickname(event.target.value)}
                     disabled={saving}
-                    placeholder={displayName.trim() || profile.displayName}
+                    placeholder={composedDisplayName || profile.displayName}
                     className="w-full min-h-11 rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] px-3 py-2 text-sm font-semibold text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-red-700/50 dark:focus:ring-red-400/50"
                   />
                 </div>

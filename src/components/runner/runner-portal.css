@@ -1,0 +1,203 @@
+/* RacePulsePH Runner Portal stylesheet
+ * Modern Web Platform CSS: anchor-positioned tab underline, scroll-driven edge fades,
+ * container queries, deferred off-screen rendering, and Kinetic Minimalism surfaces.
+ */
+
+@property --rp-fade-start {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+@property --rp-fade-end {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+@keyframes rp-reveal-fade-start {
+  from {
+    --rp-fade-start: 0px;
+  }
+  to {
+    --rp-fade-start: var(--fade-size, 2rem);
+  }
+}
+
+@keyframes rp-hide-fade-end {
+  from {
+    --rp-fade-end: var(--fade-size, 2rem);
+  }
+  to {
+    --rp-fade-end: 0px;
+  }
+}
+
+/* Horizontal tab & filter scrollers with scroll-driven mask subtract bands so focus rings never clip */
+.rp-tablist-scroll,
+.rp-filter-scroll {
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  scroll-padding-inline: 2rem;
+  scroll-snap-type: inline proximity;
+  overscroll-behavior-x: contain;
+}
+
+.rp-tablist-scroll::-webkit-scrollbar,
+.rp-filter-scroll::-webkit-scrollbar {
+  display: none;
+}
+
+.rp-tablist-scroll > *,
+.rp-filter-scroll > * {
+  flex: none;
+  scroll-snap-align: start;
+}
+
+@supports (animation-timeline: scroll(self inline)) {
+  .rp-tablist-scroll,
+  .rp-filter-scroll {
+    --fade-size: 2rem;
+    mask:
+      linear-gradient(black, black) no-clip subtract,
+      linear-gradient(to right, black, transparent) 0 0 / var(--rp-fade-start) 100% no-repeat no-clip,
+      linear-gradient(to right, transparent, black) 100% 0 / var(--rp-fade-end) 100% no-repeat no-clip;
+    animation: rp-reveal-fade-start linear both, rp-hide-fade-end linear both;
+    animation-timeline: scroll(self inline);
+    animation-range: 0 var(--fade-size), calc(100% - var(--fade-size)) 100%;
+  }
+}
+
+/* CSS Anchor Positioning tab underline: border-based so Forced Colors preserves indicator */
+.rp-anchor-tablist {
+  position: relative;
+  anchor-scope: all;
+  display: flex;
+  align-items: stretch;
+  flex-wrap: nowrap;
+}
+
+.rp-anchor-tablist [role="tab"] {
+  position: relative;
+  flex: none;
+}
+
+.rp-anchor-tablist [role="tab"][aria-selected="true"] {
+  anchor-name: --rp-tab-active;
+}
+
+.rp-anchor-tablist::before {
+  content: '';
+  position: absolute;
+  position-anchor: --rp-tab-active;
+  inset-block-start: calc(anchor(self-end) - 2px);
+  inset-inline-start: anchor(self-start);
+  inset-inline-end: anchor(self-end);
+  border-block-end: 2px solid var(--accent-red, #cc251c);
+  pointer-events: none;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .rp-anchor-tablist::before {
+    transition: inset 200ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+}
+
+@supports not (position-anchor: --rp-tab-active) {
+  .rp-anchor-tablist::before {
+    content: none;
+  }
+
+  .rp-anchor-tablist [role="tab"][aria-selected="true"] {
+    border-block-end: 2px solid var(--accent-red, #cc251c);
+  }
+}
+
+/* Container-aware layouts so Home & Dossier reflow smoothly across sidebar & foldable panes */
+.rp-cq-surface {
+  container-type: inline-size;
+}
+
+.rp-home-command-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+}
+
+@container (min-width: 720px) {
+  .rp-home-command-grid {
+    grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr);
+    align-items: center;
+    gap: 24px;
+  }
+}
+
+.rp-home-deck-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+}
+
+@container (min-width: 720px) {
+  .rp-home-deck-grid {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr);
+    align-items: start;
+    gap: 20px;
+  }
+}
+
+.rp-dossier-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+}
+
+@container (min-width: 680px) {
+  .rp-dossier-grid {
+    grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr);
+    align-items: center;
+    gap: 24px;
+  }
+}
+
+/* Strict off-screen deferral & layout containment for scroll/interaction performance */
+.rp-deferred-card {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 18rem;
+}
+
+.rp-deferred-row {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 5.5rem;
+}
+
+.rp-pane-contain {
+  contain: layout style paint;
+}
+
+/* Bespoke RacePulsePH athletic surfaces aligned with public-landing Kinetic Minimalism */
+.rp-athlete-stage {
+  position: relative;
+  overflow: hidden;
+  border-radius: 16px;
+  border: 1px solid var(--border-default);
+  background: var(--surface-card);
+}
+
+.rp-raceweek-stage {
+  position: relative;
+  overflow: hidden;
+  border-radius: 16px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: #141416;
+  color: #ffffff;
+}
+
+.rp-bib-pass-shell {
+  position: relative;
+  overflow: hidden;
+  border-radius: 16px;
+  border: 1px solid var(--border-default);
+  background: var(--surface-card);
+}

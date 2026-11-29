@@ -1,9 +1,10 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Calendar,
   ChevronLeft,
   ChevronRight,
+  Flag,
   LayoutGrid,
   Maximize2,
   Search,
@@ -17,6 +18,7 @@ import { useAndroidBackHandler } from '../../lib/capacitorAndroid';
 import PublicRaceResults from '../PublicRaceResults';
 import EventCourseRunnerPanel from '../routes/EventCourseRunnerPanel';
 import DialogSurface from '../ui/DialogSurface';
+import { Select } from '../ui/Select';
 import {
   RunnerBottomSheetDetent,
   RunnerFilterRail,
@@ -37,6 +39,8 @@ export interface RunnerAllRacesPanelProps {
   racesLoaded: boolean;
   racesError: string | null;
   registeredRaceIds: Set<string>;
+  requestedRaceId?: string | null;
+  onRequestedRaceHandled?: () => void;
   onRegister: (raceId: string) => void;
   isDesktop: boolean;
   isSplitPane?: boolean;
@@ -48,6 +52,8 @@ export interface RunnerAllRacesPanelProps {
   onStatusFilterChange: (value: CatalogStatusFilter) => void;
   onMetricsChange?: (metrics: { all: number; upcoming: number; completed: number; showing: number }) => void;
   desktopSearchRef?: React.RefObject<HTMLInputElement | null>;
+  hideStatusFilterRail?: boolean;
+  onFocusMobileSearch?: () => void;
 }
 
 function CatalogRaceCanvasView({
@@ -199,6 +205,8 @@ export default function RunnerAllRacesPanel({
   racesLoaded,
   racesError,
   registeredRaceIds,
+  requestedRaceId,
+  onRequestedRaceHandled,
   onRegister,
   isDesktop,
   isSplitPane = isDesktop,
@@ -210,6 +218,8 @@ export default function RunnerAllRacesPanel({
   onStatusFilterChange,
   onMetricsChange,
   desktopSearchRef,
+  hideStatusFilterRail = false,
+  onFocusMobileSearch,
 }: RunnerAllRacesPanelProps) {
   const [selectedRaceId, setSelectedRaceId] = useState('');
   const [mobileInspecting, setMobileInspecting] = useState(false);
@@ -244,8 +254,9 @@ export default function RunnerAllRacesPanel({
     return { all: sortedRaces.length, upcoming: upcomingCount, completed: completedCount };
   }, [sortedRaces, today]);
 
+  const deferredSearchQuery = useDeferredValue(searchQuery);
   const filteredRaces = useMemo(() => {
-    const term = searchQuery.trim().toLowerCase();
+    const term = deferredSearchQuery.trim().toLowerCase();
     return sortedRaces.filter((race) => {
       const isDone = !!race.completedAt || race.date < today;
       const matchesStatus =
@@ -261,7 +272,7 @@ export default function RunnerAllRacesPanel({
         distanceFilter === 'all' || (race.distances || []).some((d) => d.label === distanceFilter);
       return matchesStatus && matchesSearch && matchesDistance;
     });
-  }, [sortedRaces, statusFilter, searchQuery, distanceFilter, today]);
+  }, [sortedRaces, statusFilter, deferredSearchQuery, distanceFilter, today]);
 
   useEffect(() => {
     onMetricsChange?.({
@@ -271,6 +282,15 @@ export default function RunnerAllRacesPanel({
       showing: filteredRaces.length,
     });
   }, [statusCounts.all, statusCounts.upcoming, statusCounts.completed, filteredRaces.length, onMetricsChange]);
+
+  useEffect(() => {
+    if (!requestedRaceId || !racesLoaded) return;
+    if (races.some((r) => r.id === requestedRaceId)) {
+      setSelectedRaceId(requestedRaceId);
+      if (isCompact) setMobileInspecting(true);
+    }
+    onRequestedRaceHandled?.();
+  }, [requestedRaceId, racesLoaded, races, isCompact, onRequestedRaceHandled]);
 
   useEffect(() => {
     if (filteredRaces.length === 0) return;
@@ -305,7 +325,11 @@ export default function RunnerAllRacesPanel({
 
       if (event.key === '/' && !isFormField && !event.ctrlKey && !event.metaKey && !event.altKey) {
         event.preventDefault();
-        (isDesktop ? desktopSearchRef?.current : mobileSearchRef.current)?.focus();
+        if (!isDesktop && hideStatusFilterRail && onFocusMobileSearch) {
+          onFocusMobileSearch();
+        } else {
+          (isDesktop ? desktopSearchRef?.current : mobileSearchRef.current)?.focus();
+        }
         return;
       }
       if (!isFormField && filteredRaces.length > 1) {
@@ -351,9 +375,9 @@ export default function RunnerAllRacesPanel({
           <div className="flex-1 min-h-0 flex flex-col min-[600px]:grid min-[600px]:grid-cols-[minmax(236px,38%)_minmax(0,1fr)] min-[920px]:grid-cols-[340px_minmax(0,1fr)]">
             <section
               aria-label="Published race catalog"
-              className="flex flex-col flex-1 min-h-0 bg-[var(--surface-page)] min-[600px]:border-r min-[600px]:border-[var(--border-default)] overflow-hidden"
+              className="rp-pane-contain flex flex-col flex-1 min-h-0 bg-[var(--surface-page)] min-[600px]:border-r min-[600px]:border-[var(--border-default)] overflow-hidden"
             >
-              {!isDesktop && (
+              {!isDesktop && !hideStatusFilterRail && (
                 <RunnerFilterRail<CatalogStatusFilter>
                   ariaLabel="Filter catalog by status"
                   options={[
@@ -378,38 +402,40 @@ export default function RunnerAllRacesPanel({
                 aria-label="Race catalog list"
                 className="flex-1 min-h-0 overflow-y-auto overscroll-y-contain rp-runner-scroll"
               >
-                {availableDistances.length > 0 && (
-                  <div className="px-3 py-1.5 border-b border-[var(--border-subtle)] bg-[var(--surface-card)] flex items-center gap-1.5 overflow-x-auto racepulse-horizontal-scroll touch-pan-x">
-                    <span className="text-xs font-semibold text-[var(--text-secondary)] whitespace-nowrap shrink-0">
-                      Distance:
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => setDistanceFilter('all')}
-                      aria-pressed={distanceFilter === 'all'}
-                      className={`min-h-11 min-w-11 min-[600px]:min-h-8 min-[600px]:min-w-0 px-3 rounded-lg border text-xs font-semibold whitespace-nowrap shrink-0 transition-colors ${
-                        distanceFilter === 'all'
-                          ? 'border-red-600 bg-red-700 text-white'
-                          : 'border-[var(--border-default)] bg-[var(--surface-inset)] text-[var(--text-primary)] hover:border-red-600'
-                      }`}
-                    >
-                      All
-                    </button>
-                    {availableDistances.map((label) => (
+                {(availableDistances.length > 0 || Boolean(searchQuery.trim())) && (
+                  <div className="px-3 py-1.5 border-b border-[var(--border-subtle)] bg-[var(--surface-card)] flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      {availableDistances.length > 0 && (
+                        <Select
+                          value={distanceFilter}
+                          onChange={setDistanceFilter}
+                          ariaLabel="Filter races by distance"
+                          surface="inset"
+                          size="sm"
+                          leadingIcon={<Flag className="w-3.5 h-3.5 text-[var(--text-secondary)]" aria-hidden="true" />}
+                          triggerClassName="min-h-11 min-[600px]:min-h-8 w-auto min-w-[144px] max-w-[200px]"
+                          options={[
+                            { value: 'all', label: 'All distances' },
+                            ...availableDistances.map((label) => ({ value: label, label })),
+                          ]}
+                        />
+                      )}
+                      <span className="font-mono text-xs tabular-nums text-[var(--text-secondary)] whitespace-nowrap">
+                        {filteredRaces.length} {filteredRaces.length === 1 ? 'race' : 'races'}
+                      </span>
+                    </div>
+                    {(distanceFilter !== 'all' || Boolean(searchQuery.trim())) && (
                       <button
-                        key={label}
                         type="button"
-                        onClick={() => setDistanceFilter(label)}
-                        aria-pressed={distanceFilter === label}
-                        className={`min-h-11 min-w-11 min-[600px]:min-h-8 min-[600px]:min-w-0 px-3 rounded-lg border text-xs font-semibold whitespace-nowrap shrink-0 transition-colors ${
-                          distanceFilter === label
-                            ? 'border-red-600 bg-red-700 text-white'
-                            : 'border-[var(--border-default)] bg-[var(--surface-inset)] text-[var(--text-primary)] hover:border-red-600'
-                        }`}
+                        onClick={() => {
+                          setDistanceFilter('all');
+                          onSearchQueryChange('');
+                        }}
+                        className="min-h-11 min-[600px]:min-h-8 px-2.5 rounded-lg text-xs font-semibold text-red-700 dark:text-red-400 hover:bg-red-600/10 cursor-pointer transition-colors whitespace-nowrap"
                       >
-                        {label}
+                        Reset
                       </button>
-                    ))}
+                    )}
                   </div>
                 )}
 
@@ -453,7 +479,7 @@ export default function RunnerAllRacesPanel({
                 ) : (
                   <div id="runner_catalog_list" className="@container p-3 bg-[var(--surface-page)]">
                     <div className="grid grid-cols-1 @xl:grid-cols-2 gap-3">
-                      {filteredRaces.map((race) => {
+                      {filteredRaces.map((race, raceIdx) => {
                         const isSelected = selectedRace?.id === race.id;
                         const isDone = !!race.completedAt || race.date < today;
                         const regOpen = isRaceRegistrationOpen(race);
@@ -465,6 +491,8 @@ export default function RunnerAllRacesPanel({
                           <article
                             key={race.id}
                             className={`rounded-2xl border bg-[var(--surface-card)] overflow-hidden transition-colors ${
+                              raceIdx >= 4 ? 'rp-deferred-card ' : ''
+                            }${
                               isSelected && isSplitPane
                                 ? 'border-red-600 ring-2 ring-red-600'
                                 : 'border-[var(--border-default)] hover:border-[var(--border-button)]'
@@ -488,7 +516,8 @@ export default function RunnerAllRacesPanel({
                                       alt={`${race.name} official event poster`}
                                       width={800}
                                       height={450}
-                                      loading="lazy"
+                                      loading={raceIdx === 0 ? 'eager' : 'lazy'}
+                                      fetchPriority={raceIdx >= 4 ? 'low' : undefined}
                                       className="w-full h-full object-contain block"
                                     />
                                   </button>
@@ -576,7 +605,7 @@ export default function RunnerAllRacesPanel({
               <aside
                 id="runner_catalog_inspector"
                 aria-label="Selected race leaderboard and details"
-                className="flex flex-col min-h-0 h-full bg-[var(--surface-card)] overflow-hidden"
+                className="rp-pane-contain flex flex-col min-h-0 h-full bg-[var(--surface-card)] overflow-hidden"
               >
                 {selectedRace ? (
                   <>

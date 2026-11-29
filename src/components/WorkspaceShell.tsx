@@ -1,4 +1,6 @@
-import React from 'react';
+import React, { useEffect, useLayoutEffect } from 'react';
+import { m, useReducedMotion } from 'motion/react';
+import { useWorkspaceHeader } from '../lib/workspaceHeader';
 import { UserProfile } from '../types';
 import BottomNav, { getWorkspaceNavBadge, WorkspaceNavItem } from './BottomNav';
 import DesktopSidebar, {
@@ -6,11 +8,15 @@ import DesktopSidebar, {
   resolveWorkspaceSwitchModes,
   type WorkspaceSwitchProps,
 } from './DesktopSidebar';
+import { EMIL_EASE, TAB_PILL_SPRING } from './ui/MotionPrimitives';
 
 interface WorkspaceShellProps {
   spaceTitle: string;
   navLabel: string;
   items: WorkspaceNavItem[];
+  desktopItems?: WorkspaceNavItem[];
+  collapsibleGroups?: boolean;
+  groupStorageKey?: string;
   profile: UserProfile;
   workspaceSwitch?: WorkspaceSwitchProps;
   hideWorkspaceSwitch?: boolean;
@@ -32,6 +38,9 @@ export default function WorkspaceShell({
   spaceTitle,
   navLabel,
   items,
+  desktopItems,
+  collapsibleGroups = false,
+  groupStorageKey,
   profile,
   workspaceSwitch,
   hideWorkspaceSwitch = false,
@@ -47,9 +56,31 @@ export default function WorkspaceShell({
   children,
 }: WorkspaceShellProps) {
   const showMediumRail = mobileBreakpoint === 'md600';
+  const prefersReducedMotion = useReducedMotion();
+  const headerCtx = useWorkspaceHeader();
+  const setDesktopLocked = headerCtx?.setDesktopLocked;
+  const setSplitViewportLocked = headerCtx?.setSplitViewportLocked;
+
+  useLayoutEffect(() => {
+    setDesktopLocked?.(desktopLocked);
+    setSplitViewportLocked?.(splitLocked);
+  }, [desktopLocked, splitLocked, setDesktopLocked, setSplitViewportLocked]);
+
+  useEffect(() => {
+    setDesktopLocked?.(desktopLocked);
+    setSplitViewportLocked?.(splitLocked);
+  }, [desktopLocked, splitLocked, setDesktopLocked, setSplitViewportLocked]);
+
+  useLayoutEffect(() => {
+    if (!workspaceSwitch?.transitionKey || typeof window === 'undefined') return;
+    window.scrollTo({ top: 0, left: 0, behavior: 'auto' });
+  }, [workspaceSwitch?.transitionKey]);
+
   const avatarInitial = (profile.nickname || profile.displayName || 'R').trim().charAt(0).toUpperCase() || 'R';
   const switchModes = workspaceSwitch ? resolveWorkspaceSwitchModes(workspaceSwitch.available) : [];
   const showWorkspaceSwitch = Boolean(workspaceSwitch) && !hideWorkspaceSwitch && switchModes.length > 1;
+  const shouldAnimateEnter = Boolean(workspaceSwitch?.animateContent) && !prefersReducedMotion;
+  const transitionDirection = workspaceSwitch?.direction ?? 'forward';
 
   const outerLockClass = splitLocked
     ? 'flex-1 min-h-0 overflow-hidden'
@@ -60,8 +91,8 @@ export default function WorkspaceShell({
   const mainLockClass = splitLocked
     ? 'min-h-0 flex flex-col overflow-hidden'
     : desktopLocked
-      ? 'lg:min-h-0 lg:flex lg:flex-col lg:overflow-hidden'
-      : '';
+      ? 'lg:min-h-0 lg:flex lg:flex-col lg:overflow-hidden overflow-x-clip'
+      : 'overflow-x-clip';
 
   const innerContentClass = (() => {
     if (splitLocked) {
@@ -97,7 +128,9 @@ export default function WorkspaceShell({
       <DesktopSidebar
         spaceTitle={spaceTitle}
         navLabel={navLabel}
-        items={items}
+        items={desktopItems ?? items}
+        collapsibleGroups={collapsibleGroups}
+        groupStorageKey={groupStorageKey}
         profile={profile}
         workspaceSwitch={workspaceSwitch}
         onOpenProfile={onOpenProfile}
@@ -119,22 +152,35 @@ export default function WorkspaceShell({
                 const meta = WORKSPACE_SWITCH_META[mode];
                 const Icon = meta.icon;
                 const active = workspaceSwitch.current === mode;
+                const isPending = workspaceSwitch.pendingMode === mode && !active;
                 return (
                   <button
                     key={mode}
                     type="button"
                     onClick={() => workspaceSwitch.onSelect(mode)}
+                    onMouseEnter={() => workspaceSwitch.onPreload?.(mode)}
+                    onFocus={() => workspaceSwitch.onPreload?.(mode)}
                     aria-pressed={active}
                     aria-label={meta.ariaLabel}
                     title={meta.label}
-                    className={`min-h-[44px] w-full rounded-lg flex flex-col items-center justify-center gap-0.5 text-xs font-semibold transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400 ${
+                    className={`relative overflow-hidden min-h-[44px] w-full rounded-lg flex flex-col items-center justify-center gap-0.5 text-xs font-semibold transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400 ${
                       active
-                        ? 'bg-red-700 text-white'
+                        ? 'text-white'
                         : 'text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]'
-                    }`}
+                    } ${isPending ? 'opacity-80' : ''}`}
                   >
-                    <Icon className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                    <span className="truncate max-w-full px-0.5">{meta.railLabel}</span>
+                    {active && (
+                      <m.span
+                        layoutId="workspace-switch-rail-pill"
+                        transition={TAB_PILL_SPRING}
+                        aria-hidden="true"
+                        className="pointer-events-none absolute inset-0 rounded-lg bg-red-700"
+                      />
+                    )}
+                    <span className="relative z-10 flex flex-col items-center justify-center gap-0.5 max-w-full px-0.5">
+                      <Icon className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                      <span className="truncate max-w-full">{meta.railLabel}</span>
+                    </span>
                   </button>
                 );
               })}
@@ -152,7 +198,7 @@ export default function WorkspaceShell({
                 <button
                   key={item.key}
                   type="button"
-                  data-tour-target={`nav-${item.key}`}
+                  data-tour-target={item.tourTarget || `nav-${item.key}`}
                   onClick={item.onClick}
                   aria-label={ariaLabel}
                   aria-current={item.active ? 'page' : undefined}
@@ -233,49 +279,51 @@ export default function WorkspaceShell({
         } focus:outline-none ${mainLockClass}`}
       >
         {showWorkspaceSwitch && workspaceSwitch && (
-          <div
-            className={`${showMediumRail ? 'min-[600px]:hidden' : 'lg:hidden'} ${
-              compactGutters ? 'px-3 pt-2' : 'px-4 pt-4'
-            }`}
-          >
+          <div className={`${showMediumRail ? 'min-[600px]:hidden' : 'lg:hidden'} px-3 pt-2 shrink-0`}>
             <div
               role="group"
               aria-label="Workspace mode"
-              className={`${
-                compactGutters
-                  ? 'w-full p-0.5 rounded-xl bg-[var(--surface-card)] border border-[var(--border-default)]'
-                  : 'max-w-md mx-auto p-1 rounded-2xl bg-[var(--surface-card)] border border-[var(--border-default)] shadow-sm'
-              } grid ${switchModes.length >= 3 ? 'grid-cols-3' : 'grid-cols-2'} gap-1`}
+              className={`w-full p-0.5 rounded-xl bg-[var(--surface-card)] border border-[var(--border-default)] grid ${
+                switchModes.length >= 3 ? 'grid-cols-3' : 'grid-cols-2'
+              } gap-1`}
             >
               {switchModes.map((mode) => {
                 const meta = WORKSPACE_SWITCH_META[mode];
                 const active = workspaceSwitch.current === mode;
-                const buttonPaddingText = compactGutters
-                  ? 'min-h-11 px-1.5 py-1 rounded-lg text-xs'
-                  : switchModes.length >= 3
-                    ? 'min-h-11 px-1.5 sm:px-3 py-2 rounded-xl text-xs sm:text-sm'
-                    : 'min-h-11 px-3 py-2 rounded-xl text-sm';
+                const isPending = workspaceSwitch.pendingMode === mode && !active;
                 return (
                   <button
                     key={mode}
                     type="button"
                     onClick={() => workspaceSwitch.onSelect(mode)}
+                    onMouseEnter={() => workspaceSwitch.onPreload?.(mode)}
+                    onFocus={() => workspaceSwitch.onPreload?.(mode)}
                     aria-pressed={active}
                     aria-label={meta.ariaLabel}
-                    className={`relative min-w-0 truncate ${buttonPaddingText} font-semibold transition-colors duration-150 motion-safe:active:scale-[0.98] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400 ${
+                    className={`relative overflow-hidden min-w-0 min-h-11 px-1.5 py-1 rounded-lg text-xs font-semibold transition-colors duration-150 motion-safe:active:scale-[0.98] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400 ${
                       active
-                        ? 'bg-red-700 text-white'
+                        ? 'text-white'
                         : 'text-zinc-700 dark:text-zinc-300 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]'
-                    }`}
+                    } ${isPending ? 'opacity-80' : ''}`}
                   >
-                    {meta.mobileShortLabel !== meta.label ? (
-                      <>
-                        <span className="min-[400px]:hidden">{meta.mobileShortLabel}</span>
-                        <span className="hidden min-[400px]:inline">{meta.label}</span>
-                      </>
-                    ) : (
-                      meta.label
+                    {active && (
+                      <m.span
+                        layoutId="workspace-switch-mobile-pill"
+                        transition={TAB_PILL_SPRING}
+                        aria-hidden="true"
+                        className="pointer-events-none absolute inset-0 rounded-lg bg-red-700"
+                      />
                     )}
+                    <span className="relative z-10 block truncate">
+                      {meta.mobileShortLabel !== meta.label ? (
+                        <>
+                          <span className="min-[400px]:hidden">{meta.mobileShortLabel}</span>
+                          <span className="hidden min-[400px]:inline">{meta.label}</span>
+                        </>
+                      ) : (
+                        meta.label
+                      )}
+                    </span>
                   </button>
                 );
               })}
@@ -283,14 +331,32 @@ export default function WorkspaceShell({
           </div>
         )}
 
-        <div className={innerContentClass}>
+        <m.div
+          key={workspaceSwitch?.transitionKey ?? 'workspace-static'}
+          initial={
+            shouldAnimateEnter
+              ? { opacity: 0, x: transitionDirection === 'forward' ? 16 : -16 }
+              : false
+          }
+          animate={{
+            opacity: 1,
+            x: 0,
+            transitionEnd: { transform: 'none' },
+          }}
+          transition={
+            shouldAnimateEnter
+              ? { duration: 0.2, ease: EMIL_EASE }
+              : { duration: 0 }
+          }
+          className={`${innerContentClass} [backface-visibility:hidden]`}
+        >
           {pendingApprovalNotice && (
             <div role="status" className="border-b border-[var(--border-default)] bg-[var(--surface-inset)] px-3 py-2 text-xs text-[var(--text-primary)]">
               Organizer operations are awaiting approval. Your personal features remain available.
             </div>
           )}
           {children}
-        </div>
+        </m.div>
       </main>
 
       <BottomNav

@@ -615,3 +615,142 @@ test('CORS gates localhost origins unless emulator or RACEPULSE_ALLOW_LOCALHOST_
     else process.env.RACEPULSE_ALLOW_LOCALHOST_CORS = prevLocal;
   }
 });
+
+test('createCheckout validates and persists split name fields while remaining backward-compatible with legacy fullName', async () => {
+  const webhookSecret = ['whsec', 'unit000000000000'].join('_');
+  const liveKey = ['sk', 'live', 'unit000000000000'].join('_');
+  const clockMs = 1_795_000_000_000;
+  const nowSec = Math.floor(clockMs / 1000);
+  const store = createMockFirestore({
+    ...baseDocs(),
+    'users/runner-2': { uid: 'runner-2', role: 'runner', approved: true, email: 'runner2@example.com' },
+  });
+  const admin = createMockAdmin({
+    'tok-1': { uid: 'runner-1', email: 'runner@example.com' },
+    'tok-2': { uid: 'runner-2', email: 'runner2@example.com' },
+  });
+
+  const handler = createPaymentsApp({
+    admin,
+    db: store.db,
+    getPaymongoSecretKey: () => liveKey,
+    getPaymongoWebhookSecret: () => webhookSecret,
+    getAppUrl: () => 'https://racepulseph.web.app',
+    appCheckMode: 'off',
+    turnstileMode: 'off',
+    now: () => clockMs,
+    fetchImpl: async () => ({
+      ok: true,
+      async json() {
+        return { data: { id: 'cs_split', attributes: { checkout_url: 'https://checkout.paymongo.com/cs_split' } } };
+      },
+    }),
+  });
+
+  // Invalid middle initial (>2 letters or digits) -> 400
+  const badMiddleRes = makeRes();
+  await handler(
+    makeReq({
+      headers: { authorization: 'Bearer tok-1' },
+      body: {
+        registration: {
+          ...validRegistration(),
+          firstName: 'Juan',
+          middleInitial: 'ABC',
+          lastName: 'Dela Cruz',
+        },
+      },
+    }),
+    badMiddleRes,
+  );
+  assert.equal(badMiddleRes.statusCode, 400);
+
+  const digitMiddleRes = makeRes();
+  await handler(
+    makeReq({
+      headers: { authorization: 'Bearer tok-1' },
+      body: {
+        registration: {
+          ...validRegistration(),
+          firstName: 'Juan',
+          middleInitial: '12',
+          lastName: 'Dela Cruz',
+        },
+      },
+    }),
+    digitMiddleRes,
+  );
+  assert.equal(digitMiddleRes.statusCode, 400);
+
+  // Structured split fields without fullName compose fullName and normalize middleInitial
+  const splitRes = makeRes();
+  await handler(
+    makeReq({
+      headers: { authorization: 'Bearer tok-1' },
+      body: {
+        registration: {
+          ...validRegistration(),
+          fullName: undefined,
+          firstName: 'juan',
+          middleInitial: 'a',
+          lastName: 'dela cruz',
+        },
+      },
+    }),
+    splitRes,
+  );
+  assert.equal(splitRes.statusCode, 200);
+  const pendingDoc = store.docs.get('pendingRegistrations/runner-1_race_1');
+  assert.equal(pendingDoc.registration.fullName, 'JUAN A. DELA CRUZ');
+  assert.equal(pendingDoc.registration.firstName, 'JUAN');
+  assert.equal(pendingDoc.registration.middleInitial, 'A.');
+  assert.equal(pendingDoc.registration.lastName, 'DELA CRUZ');
+
+  // Webhook persists structured split fields onto runners/{uid}_{raceId}
+  const webhookBody = {
+    data: {
+      attributes: {
+        livemode: true,
+        type: 'checkout_session.payment.paid',
+        data: {
+          id: 'cs_split',
+          attributes: {
+            reference_number: splitRes.body.paymentId,
+            payments: [{ attributes: { status: 'paid', amount: 150_000, currency: 'PHP', source: { type: 'gcash' } } }],
+          },
+        },
+      },
+    },
+  };
+  const sig = signWebhook({ secret: webhookSecret, timestampSec: nowSec, body: webhookBody, livemode: true });
+  const webhookRes = makeRes();
+  await handler(
+    makeReq({
+      path: '/webhooks/paymongo',
+      headers: { 'paymongo-signature': sig.signature },
+      body: webhookBody,
+      rawBody: sig.rawBody,
+    }),
+    webhookRes,
+  );
+  assert.equal(webhookRes.statusCode, 200);
+  const runnerDoc = store.docs.get('runners/runner-1_race_1');
+  assert.equal(runnerDoc.fullName, 'JUAN A. DELA CRUZ');
+  assert.equal(runnerDoc.firstName, 'JUAN');
+  assert.equal(runnerDoc.middleInitial, 'A.');
+  assert.equal(runnerDoc.lastName, 'DELA CRUZ');
+
+  // Legacy payload with only fullName continues to succeed
+  const legacyRes = makeRes();
+  await handler(
+    makeReq({
+      headers: { authorization: 'Bearer tok-2' },
+      body: { registration: validRegistration() },
+    }),
+    legacyRes,
+  );
+  assert.equal(legacyRes.statusCode, 200);
+  const legacyPending = store.docs.get('pendingRegistrations/runner-2_race_1');
+  assert.equal(legacyPending.registration.fullName, 'JUAN DELA CRUZ');
+  assert.equal(legacyPending.registration.firstName, undefined);
+});

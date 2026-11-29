@@ -8,8 +8,13 @@ export interface WorkspaceNavItem {
   shortLabel?: string;
   active: boolean;
   onClick: () => void;
-  emphasis?: 'primary-record';
+  emphasis?: 'primary-record' | 'cta-red';
   badgeCount?: number;
+  countLabel?: string | number;
+  group?: string;
+  groupId?: string;
+  groupDefaultCollapsed?: boolean;
+  tourTarget?: string;
 }
 
 export type BottomNavItem = WorkspaceNavItem;
@@ -66,19 +71,27 @@ export default function BottomNav({
     return () => el.removeEventListener('wheel', onWheel);
   }, []);
 
-  // Keep the active destination scrolled into view when navigating programmatically or via keyboard.
+  // Keep the active destination horizontally visible without triggering document vertical scroll.
   useEffect(() => {
     if (!activeKey) return;
+    const container = scrollRef.current;
     const activeEl = itemRefs.current[activeKey];
-    if (!activeEl) return;
+    if (!container || !activeEl || container.scrollWidth <= container.clientWidth) return;
     const reduceMotion =
       typeof window !== 'undefined' &&
       window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    activeEl.scrollIntoView({
-      inline: 'nearest',
-      block: 'nearest',
-      behavior: reduceMotion ? 'auto' : 'smooth',
-    });
+    const targetLeft = Math.max(
+      0,
+      activeEl.offsetLeft - container.clientWidth / 2 + activeEl.offsetWidth / 2,
+    );
+    if (typeof container.scrollTo === 'function') {
+      container.scrollTo({
+        left: targetLeft,
+        behavior: reduceMotion ? 'auto' : 'smooth',
+      });
+    } else {
+      container.scrollLeft = targetLeft;
+    }
   }, [activeKey]);
 
   const handlePointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
@@ -131,6 +144,7 @@ export default function BottomNav({
   if (hidden) return null;
 
   if (variant === 'docked') {
+    const scrollableDocked = items.length > 5;
     return (
       <nav
         aria-label={navLabel}
@@ -138,7 +152,12 @@ export default function BottomNav({
         data-nav-variant="docked"
         className={`${hideBreakpointClass} fixed bottom-0 inset-x-0 z-40 border-t border-[var(--border-default)] bg-[var(--surface-card)] pb-[var(--rp-safe-bottom)] pl-[var(--rp-safe-left)] pr-[var(--rp-safe-right)]`}
       >
-        <div className="min-h-[56px] w-full flex items-stretch justify-around px-1 gap-0.5">
+        <div
+          ref={scrollRef}
+          className={`min-h-[56px] w-full flex items-stretch px-1 gap-0.5 ${
+            scrollableDocked ? 'overflow-x-auto racepulse-horizontal-scroll touch-pan-x justify-start' : 'justify-around'
+          }`}
+        >
           {items.map((item) => {
             const compactText = item.shortLabel || item.label;
             const { badgeText, ariaLabel } = getWorkspaceNavBadge(item);
@@ -150,11 +169,11 @@ export default function BottomNav({
                   itemRefs.current[item.key] = node;
                 }}
                 type="button"
-                data-tour-target={`nav-${item.key}`}
+                data-tour-target={item.tourTarget || `nav-${item.key}`}
                 onClick={item.onClick}
                 aria-label={ariaLabel}
                 aria-current={item.active ? 'page' : undefined}
-                className={`relative flex-1 min-w-0 min-h-[44px] my-1 px-1 pt-2.5 pb-0.5 rounded-xl flex flex-col items-center justify-center gap-0.5 cursor-pointer transition-colors duration-150 motion-safe:active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400 ${
+                className={`relative ${scrollableDocked ? 'min-w-[68px] shrink-0' : 'flex-1 min-w-0'} min-h-[44px] my-1 px-1.5 pt-2.5 pb-0.5 rounded-xl flex flex-col items-center justify-center gap-0.5 cursor-pointer transition-colors duration-150 motion-safe:active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400 ${
                   item.active
                     ? isPrimaryRecord
                       ? 'bg-red-700 text-white shadow-sm forced-colors:border forced-colors:border-current'
@@ -230,7 +249,7 @@ export default function BottomNav({
                       itemRefs.current[item.key] = node;
                     }}
                     type="button"
-                    data-tour-target={`nav-${item.key}`}
+                    data-tour-target={item.tourTarget || `nav-${item.key}`}
                     onClick={item.onClick}
                     aria-label={ariaLabel}
                     aria-current={item.active ? 'page' : undefined}

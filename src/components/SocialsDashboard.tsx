@@ -6,6 +6,7 @@ import {
   Compass,
   ImagePlus,
   Inbox,
+  LocateFixed,
   MapPin,
   Navigation,
   Newspaper,
@@ -209,7 +210,7 @@ export default function SocialsDashboard({
       ? [
           {
             key: 'record',
-            icon: <Navigation className="w-4 h-4" aria-hidden="true" />,
+            icon: <LocateFixed className="w-4 h-4" aria-hidden="true" />,
             label: 'Record',
             shortLabel: 'Record',
             active: false,
@@ -299,6 +300,8 @@ export default function SocialsDashboard({
       workspaceSwitch={workspaceSwitch}
       pendingApprovalNotice={pendingApprovalNotice}
       maxWidthClass="max-w-6xl"
+      desktopLocked
+      splitLocked
       mobileBreakpoint="md600"
       bottomNavVariant="docked"
       compactGutters
@@ -317,12 +320,13 @@ export default function SocialsDashboard({
       {isDesktop ? (
         <h1 className="sr-only">Socials {feedModeLabel} Feed</h1>
       ) : !headerCtx?.leftSlotEl ? (
-        <h1 className="font-display font-semibold text-lg text-[var(--text-primary)] px-1">
+        <h1 className="font-display font-semibold text-lg text-[var(--text-primary)] px-3 pt-2">
           Socials {feedModeLabel}
         </h1>
       ) : null}
 
-      <div className="w-full py-2 sm:py-4 xl:grid xl:grid-cols-[minmax(0,680px)_320px] xl:justify-center xl:gap-6">
+      <div className="flex-1 min-h-0 overflow-y-auto overscroll-y-contain rp-runner-scroll px-3 sm:px-4">
+        <div className="w-full py-2 sm:py-4 xl:grid xl:grid-cols-[minmax(0,680px)_320px] xl:justify-center xl:gap-6">
         {/* Main Facebook-style Feed Column */}
         <div className="w-full max-w-[680px] mx-auto xl:mx-0 space-y-3">
           {canSocial && (
@@ -566,6 +570,7 @@ export default function SocialsDashboard({
             )}
           </section>
         </aside>
+        </div>
       </div>
 
       <SocialPostComposerDialog

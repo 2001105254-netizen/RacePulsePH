@@ -12,10 +12,16 @@ import { groupRankingFolders } from '../lib/rankingFolders';
 import { useOfflineScanQueue } from '../lib/offlineScanQueue';
 import { computeBackoffMs, parseRetryAfterSeconds } from '../lib/resilientFetch';
 import { Race, ChipRead, PublicLeaderboardEntry, PublicLiveResults, RunnerProfile, RunnerResult } from '../types';
-import { groupRunnersByDistance, generateRunnerRosterPdf } from '../lib/runnerReport';
+import {
+  groupRunnersByDistance,
+  generateRunnerRosterPdf,
+  formatRosterRegistrationDate,
+  type RosterSortBy,
+  type RosterSortDirection,
+} from '../lib/runnerReport';
 import { generateRankingsReportPdf } from '../lib/rankingsReport';
 import { entryCategoryLabels, runnerDivisionLabel, runnerEntryCategory, runnerWaveLabel } from '../lib/raceEntry';
-import { Radio, ScanLine, Trophy, Clock, Wifi, WifiOff, QrCode, RefreshCw, ArrowLeft, Cpu, Users2, FileDown, Maximize2, X, ListChecks, CheckCircle2, Circle, PlayCircle, RotateCcw, Timer, Keyboard, Smartphone, Search, UserCheck, Undo2, Folder, FolderOpen, ChevronRight, AlertTriangle, Ban } from 'lucide-react';
+import { Radio, ScanLine, Trophy, Clock, Wifi, WifiOff, QrCode, RefreshCw, ArrowLeft, ArrowUp, ArrowDown, Cpu, Users2, FileDown, Maximize2, X, ListChecks, CheckCircle2, Circle, PlayCircle, RotateCcw, Timer, Keyboard, Smartphone, Search, UserCheck, Undo2, Folder, FolderOpen, ChevronRight, AlertTriangle, Ban } from 'lucide-react';
 import QrScannerModal from './QrScannerModal';
 import RaceList from './RaceList';
 import LiveRankingsScreen from './LiveRankingsScreen';
@@ -3588,16 +3594,25 @@ interface RunnerRosterPanelProps {
   runnerProfiles: RunnerProfile[];
 }
 
-function RunnerRosterPanel({ race, runnerProfiles }: RunnerRosterPanelProps) {
+export function RunnerRosterPanel({ race, runnerProfiles }: RunnerRosterPanelProps) {
   const { can } = useAccess();
   const { notify } = useFeedback();
   const [rosterSearch, setRosterSearch] = useState('');
   const [distanceFilter, setDistanceFilter] = useState('all');
-  const distanceGroups = useMemo(() => groupRunnersByDistance(runnerProfiles), [runnerProfiles]);
+  const [sortBy, setSortBy] = useState<RosterSortBy>('bib');
+  const [sortDirection, setSortDirection] = useState<RosterSortDirection>('asc');
+  const distanceGroups = useMemo(
+    () => groupRunnersByDistance(runnerProfiles, { sortBy, sortDirection }),
+    [runnerProfiles, sortBy, sortDirection],
+  );
+  const effectiveDistanceFilter = useMemo(
+    () => (distanceFilter === 'all' || distanceGroups.some((g) => g.distance === distanceFilter) ? distanceFilter : 'all'),
+    [distanceFilter, distanceGroups],
+  );
   const visibleGroups = useMemo(() => {
     const term = rosterSearch.trim().toUpperCase().replace(/^#/, '');
     return distanceGroups
-      .filter((group) => distanceFilter === 'all' || group.distance === distanceFilter)
+      .filter((group) => effectiveDistanceFilter === 'all' || group.distance === effectiveDistanceFilter)
       .map((group) => ({
         ...group,
         runners: group.runners.filter((r) =>
@@ -3605,7 +3620,13 @@ function RunnerRosterPanel({ race, runnerProfiles }: RunnerRosterPanelProps) {
         ),
       }))
       .filter((group) => group.runners.length > 0);
-  }, [distanceFilter, distanceGroups, rosterSearch]);
+  }, [distanceGroups, effectiveDistanceFilter, rosterSearch]);
+
+  const visibleRunnerCount = useMemo(
+    () => visibleGroups.reduce((sum, group) => sum + group.runners.length, 0),
+    [visibleGroups],
+  );
+  const hasActiveFilter = Boolean(rosterSearch.trim()) || effectiveDistanceFilter !== 'all';
 
   const handleDownload = async () => {
     if (!(await generateRunnerRosterPdf(race, runnerProfiles))) {
@@ -3620,7 +3641,9 @@ function RunnerRosterPanel({ race, runnerProfiles }: RunnerRosterPanelProps) {
           <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-primary)] flex items-center gap-2">
             <Users2 className="w-4 h-4 text-red-700 dark:text-red-400" aria-hidden="true" /> Registered Runners by Distance
           </h3>
-          <p className="text-xs text-[var(--text-secondary)] mt-1 tabular-nums">{runnerProfiles.length} total registered</p>
+          <p className="text-xs text-[var(--text-secondary)] mt-1 tabular-nums">
+            {runnerProfiles.length} total registered{hasActiveFilter ? ` • ${visibleRunnerCount} shown` : ''}
+          </p>
         </div>
         <button
           hidden={!can('roster.export')}
@@ -3646,7 +3669,7 @@ function RunnerRosterPanel({ race, runnerProfiles }: RunnerRosterPanelProps) {
         {distanceGroups.length > 1 && (
           <Select
             aria-label="Filter roster by distance"
-            value={distanceFilter}
+            value={effectiveDistanceFilter}
             onChange={setDistanceFilter}
             surface="inset"
             size="md"
@@ -3658,6 +3681,55 @@ function RunnerRosterPanel({ race, runnerProfiles }: RunnerRosterPanelProps) {
             ]}
           />
         )}
+      </div>
+
+      <div className="flex flex-wrap items-center justify-between gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-2" role="group" aria-label="Sort roster by">
+          {([
+            ['bib', 'Bib'],
+            ['alphabetical', 'Alphabetical'],
+            ['date', 'By Date'],
+          ] as const).map(([value, label]) => (
+            <button
+              key={value}
+              type="button"
+              aria-pressed={sortBy === value}
+              onClick={() => setSortBy(value)}
+              className={`min-h-11 rounded-xl border px-3 text-xs font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 ${
+                sortBy === value
+                  ? 'border-red-700 bg-red-700 text-white'
+                  : 'border-[var(--border-default)] bg-[var(--surface-inset)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+
+        <div className="inline-flex items-center gap-1" role="group" aria-label="Sort direction">
+          {([
+            ['asc', 'Ascending', ArrowUp],
+            ['desc', 'Descending', ArrowDown],
+          ] as const).map(([value, label, Icon]) => {
+            const active = sortDirection === value;
+            return (
+              <button
+                key={value}
+                type="button"
+                aria-pressed={active}
+                onClick={() => setSortDirection(value)}
+                className={`min-h-11 rounded-xl border px-3 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 ${
+                  active
+                    ? 'border-red-600/60 dark:border-red-400/60 bg-red-50 dark:bg-red-950/45 text-[var(--text-primary)]'
+                    : 'border-[var(--border-default)] bg-[var(--surface-inset)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                <Icon className={`w-3.5 h-3.5 shrink-0 ${active ? 'text-red-700 dark:text-red-400' : ''}`} aria-hidden="true" />
+                <span>{label}</span>
+              </button>
+            );
+          })}
+        </div>
       </div>
 
       <div className="flex-1 min-h-0 overflow-y-auto space-y-4 pr-1 max-h-96 lg:max-h-none">
@@ -3674,9 +3746,21 @@ function RunnerRosterPanel({ race, runnerProfiles }: RunnerRosterPanelProps) {
               </div>
               <div className="space-y-2">
                 {group.runners.map((r) => (
-                  <div key={r.uid} className="flex items-center justify-between glass-inset px-3 py-3 text-xs gap-2">
+                  <div key={r.uid} data-roster-row="true" className="flex items-center justify-between glass-inset px-3 py-3 text-xs gap-2">
                     <span className="font-mono font-semibold text-[var(--text-primary)] w-16 shrink-0">#{r.bibNumber}</span>
-                    <span className="flex-1 truncate text-[var(--text-primary)] font-semibold">{r.fullName}</span>
+                    <div className="flex-1 min-w-0">
+                      <span className="block truncate text-[var(--text-primary)] font-semibold">{r.fullName}</span>
+                      {sortBy === 'date' && (
+                        <span className="block sm:hidden text-[var(--text-secondary)] font-mono tabular-nums mt-0.5">
+                          {formatRosterRegistrationDate(r.createdAt)}
+                        </span>
+                      )}
+                    </div>
+                    {sortBy === 'date' && (
+                      <span className="hidden sm:inline text-[var(--text-secondary)] font-mono shrink-0 tabular-nums">
+                        {formatRosterRegistrationDate(r.createdAt)}
+                      </span>
+                    )}
                     <span className="text-[var(--text-secondary)] shrink-0 tabular-nums">{r.ageNotProvided ? 'Age --' : `${r.gender === 'male' ? 'M' : 'F'} • ${r.age}`}</span>
                   </div>
                 ))}
