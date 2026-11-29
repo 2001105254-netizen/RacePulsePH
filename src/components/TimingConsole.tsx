@@ -2,7 +2,7 @@ import { formatClockTime, formatDateTime, formatRaceTime, formatElapsed } from '
 import { useAccess, useScopedRaces, authenticatedFetch } from '../lib/access';
 import { useWorkspaceHeader } from '../lib/workspaceHeader';
 import { useAndroidBackHandler } from '../lib/capacitorAndroid';
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { collection, query, where, doc, setDoc, updateDoc, deleteDoc, onSnapshot, writeBatch, deleteField, runTransaction } from 'firebase/firestore';
 import { db } from '../firebase';
@@ -222,6 +222,27 @@ interface TimingConsoleProps {
   launchRequest?: TimingLaunchRequest | null;
 }
 
+const DESKTOP_MEDIA_QUERY = '(min-width: 1024px)';
+
+function useIsDesktop(): boolean {
+  const [isDesktop, setIsDesktop] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.matchMedia(DESKTOP_MEDIA_QUERY).matches : true,
+  );
+  useLayoutEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const media = window.matchMedia(DESKTOP_MEDIA_QUERY);
+    const sync = () => setIsDesktop(media.matches);
+    sync();
+    media.addEventListener('change', sync);
+    window.addEventListener('resize', sync, { passive: true });
+    return () => {
+      media.removeEventListener('change', sync);
+      window.removeEventListener('resize', sync);
+    };
+  }, []);
+  return isDesktop;
+}
+
 // Live checkpoint recording + results, shared by the Organizer and Admin dashboards.
 // The operator's browser validates and saves reads.  A local Windows bridge can
 // feed it live EPC sightings from a VF-787P reader through /api/rfid-events.
@@ -296,11 +317,11 @@ export default function TimingConsole({ uid, canSeeAllRaces: _canSeeAllRaces, la
         {headerCtx?.leftSlotEl && createPortal(
           <div className="flex items-center gap-2 min-w-0">
             <span className="text-sm font-semibold text-white truncate">Race Timing</span>
-            <span className="text-xs font-mono font-semibold text-white/70 tabular-nums shrink-0">{races.length} {races.length === 1 ? 'event' : 'events'}</span>
+            <span className="hidden min-[360px]:inline text-xs font-mono font-semibold text-white/70 tabular-nums shrink-0">{races.length} {races.length === 1 ? 'event' : 'events'}</span>
           </div>,
           headerCtx.leftSlotEl,
         )}
-        <div className="w-full flex-1 min-h-0 overflow-y-auto px-0 sm:px-2 py-1 lg:px-6 lg:py-4">
+        <div className="w-full flex-1 min-h-0 overflow-y-auto px-3 sm:px-4 py-2 lg:px-6 lg:py-4">
           <RaceList
             races={races}
             onSelectRace={handleSelectRace}
@@ -338,10 +359,11 @@ interface TimingConsoleForRaceProps {
   initialModeNonce?: number;
 }
 
-function TimingConsoleForRace({ race, races, onSelectRace, uid, initialMode, initialModeNonce = 0 }: TimingConsoleForRaceProps) {
+export function TimingConsoleForRace({ race, races, onSelectRace, uid, initialMode, initialModeNonce = 0 }: TimingConsoleForRaceProps) {
   const { can, authority } = useAccess();
   const { confirm, notify } = useFeedback();
   const headerCtx = useWorkspaceHeader();
+  const isDesktop = useIsDesktop();
   const defaultMode = can('timing.view') ? 'record' : (can('roster.view') ? 'roster' : 'assign');
   const [mode, setMode] = useState<'record' | 'mobile-checkin' | 'assign' | 'roster' | 'payments' | 'rankings' | 'rollcall'>(() => initialMode || defaultMode);
   const [mobileRecordPane, setMobileRecordPane] = useState<'reads' | 'results'>('reads');
@@ -1356,40 +1378,47 @@ function TimingConsoleForRace({ race, races, onSelectRace, uid, initialMode, ini
   ];
 
   return (
-    <div className="w-full flex-1 min-h-0 flex flex-col gap-4 lg:gap-0 lg:overflow-hidden">
+    <div className="w-full flex-1 min-h-0 flex flex-col gap-3 px-3 sm:px-4 py-2 lg:p-0 lg:gap-0 lg:overflow-hidden">
       {headerCtx?.leftSlotEl && createPortal(
-        <div className="flex items-center gap-2 min-w-0">
-          <button
-            type="button"
-            onClick={() => onSelectRace('')}
-            aria-label="Back to race list"
-            title="All race events"
-            className="w-11 h-11 shrink-0 rounded-xl border border-white/15 bg-white/10 text-white/90 hover:text-red-400 hover:border-red-500/50 flex items-center justify-center transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-400"
-          >
-            <ArrowLeft className="w-4 h-4" aria-hidden="true" />
-          </button>
-          <Select
-            aria-label="Active race event"
-            name="active-race-desktop"
-            value={race.id}
-            onChange={onSelectRace}
-            searchable={races.length >= 6}
-            searchPlaceholder="Filter race events..."
-            surface="header"
-            size="md"
-            className="w-[260px]"
-            triggerClassName="text-xs"
-            options={[
-              ...races.map((item) => ({ value: item.id, label: item.name })),
-              { value: '', label: 'All race events...' },
-            ]}
-          />
-        </div>,
+        isDesktop ? (
+          <div className="hidden lg:flex items-center gap-2 min-w-0">
+            <button
+              type="button"
+              onClick={() => onSelectRace('')}
+              aria-label="Back to race list"
+              title="All race events"
+              className="w-11 h-11 shrink-0 rounded-xl border border-white/15 bg-white/10 text-white/90 hover:text-red-400 hover:border-red-500/50 flex items-center justify-center transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-400"
+            >
+              <ArrowLeft className="w-4 h-4" aria-hidden="true" />
+            </button>
+            <Select
+              aria-label="Active race event"
+              name="active-race-desktop"
+              value={race.id}
+              onChange={onSelectRace}
+              searchable={races.length >= 6}
+              searchPlaceholder="Filter race events..."
+              surface="header"
+              size="md"
+              className="w-auto min-w-[160px] max-w-[200px] xl:max-w-[260px]"
+              triggerClassName="text-xs"
+              options={[
+                ...races.map((item) => ({ value: item.id, label: item.name })),
+                { value: '', label: 'All race events...' },
+              ]}
+            />
+          </div>
+        ) : (
+          <div className="flex lg:hidden items-center gap-2 min-w-0 flex-1">
+            <span className="h-4 w-px bg-white/15 shrink-0" aria-hidden="true" />
+            <span className="text-sm font-semibold text-white truncate">{race.name}</span>
+          </div>
+        ),
         headerCtx.leftSlotEl,
       )}
 
-      {headerCtx?.rightSlotEl && createPortal(
-        <div className="flex items-center gap-2 min-w-0">
+      {isDesktop && headerCtx?.rightSlotEl && createPortal(
+        <div className="hidden lg:flex items-center gap-2 min-w-0">
           <LiveClock gunStartTime={race.gunStartTime} size="header" />
           <span
             className={`inline-flex items-center gap-2 text-xs font-mono font-semibold px-3 min-h-11 rounded-xl border shrink-0 ${
@@ -1447,7 +1476,7 @@ function TimingConsoleForRace({ race, races, onSelectRace, uid, initialMode, ini
       )}
 
       {/* Mobile-only compact race switcher & telemetry card */}
-      <div className="timing-mobile-header lg:hidden glass-panel rounded-2xl p-4 space-y-4 shrink-0">
+      <div className="timing-mobile-header lg:hidden glass-panel rounded-2xl p-3 sm:p-4 space-y-3 shrink-0">
         <div className="flex items-center gap-3">
           <button
             type="button"
@@ -1545,7 +1574,7 @@ function TimingConsoleForRace({ race, races, onSelectRace, uid, initialMode, ini
                   aria-label={label}
                   title={label}
                   onClick={() => setMode(key)}
-                  className={`flex items-center justify-center md:justify-start gap-1 2xl:gap-2 whitespace-nowrap shrink-0 min-h-11 px-2 2xl:px-3 rounded-xl text-xs font-semibold uppercase tracking-normal transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400 ${
+                  className={`flex items-center justify-center md:justify-start gap-1 2xl:gap-2 whitespace-nowrap shrink-0 min-w-11 min-h-11 px-2.5 md:px-2 2xl:px-3 rounded-xl text-xs font-semibold uppercase tracking-normal transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400 ${
                     active
                       ? 'bg-red-700 text-white shadow-sm'
                       : 'bg-[var(--surface-inset)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)]'
@@ -1916,8 +1945,8 @@ function TimingConsoleForRace({ race, races, onSelectRace, uid, initialMode, ini
             </div>
           </section>
 
-          {/* Bottom-Right Desktop / Sticky Thumb-Dock Mobile: Scan Terminal + Lookup */}
-          <section className="order-3 lg:order-none lg:col-start-2 lg:row-start-2 sticky bottom-[76px] lg:static z-30 flex flex-col gap-3 lg:min-h-0 lg:overflow-y-auto">
+          {/* Bottom-Right Desktop / Flow Below Station on Mobile: Scan Terminal + Lookup */}
+          <section className="order-3 lg:order-none lg:col-start-2 lg:row-start-2 flex flex-col gap-3 lg:min-h-0 lg:overflow-y-auto">
             {pendingScanCount > 0 && (
               <div className="px-4 py-3 rounded-xl border border-amber-700/30 bg-amber-500/10 text-xs text-amber-800 dark:text-amber-300 flex items-start gap-2 shrink-0">
                 <WifiOff className="w-4 h-4 shrink-0 mt-1" aria-hidden="true" />
@@ -2205,8 +2234,8 @@ function MobileCheckInPanel({
         </div>
       </section>
 
-      {/* Right 36% Desktop / Sticky Bottom Thumb-Dock Mobile: QR Scan & Manual Lookup */}
-      <section className="order-2 lg:order-none sticky bottom-[76px] lg:static z-30 flex flex-col gap-3 lg:min-h-0 lg:overflow-y-auto">
+      {/* Right 36% Desktop / Top Mobile: QR Scan & Manual Lookup */}
+      <section className="order-1 lg:order-none flex flex-col gap-3 lg:min-h-0 lg:overflow-y-auto">
         {!checkInCheckpoint ? (
           <div className="glass-panel p-4 text-sm font-semibold text-amber-800 dark:text-amber-300 bg-amber-500/10 border border-amber-700/30">
             Add a Check-In checkpoint in Race Setup first. This tool records attendance only and never creates a split time.

@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Activity, Clock, Flag, Keyboard, Radio, Trophy, Users } from 'lucide-react';
 import DialogSurface from './ui/DialogSurface';
 import { useAndroidBackHandler } from '../lib/capacitorAndroid';
@@ -496,7 +497,8 @@ export default function LiveRankingsScreen({
           if (document.fullscreenElement) {
             void document.exitFullscreen?.();
           } else {
-            void document.documentElement.requestFullscreen?.();
+            const target = stageRef.current ?? document.documentElement;
+            void target.requestFullscreen?.();
           }
         } catch {
           // Ignore browser fullscreen permission restrictions cleanly.
@@ -507,6 +509,14 @@ export default function LiveRankingsScreen({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [distanceLabels, divisionViews.length, helpOpen, onClose, selectedDistance]);
+
+  useEffect(() => {
+    return () => {
+      if (typeof document !== 'undefined' && document.fullscreenElement === stageRef.current) {
+        void document.exitFullscreen?.().catch(() => {});
+      }
+    };
+  }, []);
 
   const activeGun = resolveActiveGunStart(race, selectedDistance, activeDivisionView);
   const gunElapsedSeconds = activeGun.timestamp ? elapsedSeconds(activeGun.timestamp, nowIso) : undefined;
@@ -549,18 +559,18 @@ export default function LiveRankingsScreen({
     [race.checkpoints],
   );
 
-  return (
+  const stageMarkup = (
     <div
       ref={stageRef}
       tabIndex={-1}
       role="region"
       aria-label="Live ranking views"
-      className="fixed inset-0 z-50 bg-[#09090b] text-[#f4f4f5] overflow-y-auto lg:overflow-hidden outline-none select-none"
+      className="fixed inset-0 z-[80] bg-[#09090b] text-[#f4f4f5] overflow-y-auto overflow-x-hidden lg:overflow-hidden outline-none select-none"
     >
       <div className="min-h-full lg:h-full flex flex-col px-4 py-3 lg:px-6 lg:py-4">
-      {/* 1. TOP BROADCAST HEADER (Non-interactive display chrome + enlarged gun clock) */}
+      {/* 1. TOP BROADCAST HEADER (Non-interactive display chrome on desktop + enlarged gun clock) */}
       <header className="shrink-0 flex flex-wrap items-center justify-between gap-3 border-b border-white/10 pb-3">
-        <div className="min-w-0">
+        <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
             <span className="text-xs font-semibold uppercase tracking-[0.18em] text-[#f87171]">
               {race.name}
@@ -588,7 +598,7 @@ export default function LiveRankingsScreen({
         </div>
 
         {/* Enlarged Digital Broadcast Gun Clock */}
-        <div className="flex items-center gap-4 rounded-xl border border-white/10 bg-[#111216] px-4 py-2">
+        <div className="w-full sm:w-auto flex items-center justify-end rounded-xl border border-white/10 bg-[#111216] px-3 sm:px-4 py-2">
           <div className="text-right">
             <div className="flex items-center justify-end gap-1.5 text-xs font-semibold uppercase tracking-wider text-[#a1a1aa]">
               <Clock className="w-3.5 h-3.5 text-[#a1a1aa]" aria-hidden="true" />
@@ -1298,6 +1308,8 @@ export default function LiveRankingsScreen({
       </div>
     </div>
   );
+
+  return typeof document !== 'undefined' ? createPortal(stageMarkup, document.body) : stageMarkup;
 }
 
 function FinishChuteFeedPanel({

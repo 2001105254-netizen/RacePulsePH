@@ -328,7 +328,7 @@ function AppContent() {
 
     const measureTier = (force = false) => {
       const currentWidth = innerEl.clientWidth;
-      if (!force && currentWidth === lastWidth) return;
+      if (!force && currentWidth === lastWidth && innerEl.scrollWidth <= currentWidth) return;
       lastWidth = currentWidth;
 
       const wasNativeOpen = supportsNativePopover && popEl.matches(':popover-open');
@@ -352,8 +352,10 @@ function AppContent() {
       const available = innerEl.clientWidth - padLeft - padRight;
 
       const fitsCurrentLayout = () => {
-        const required = leftEl.getBoundingClientRect().width + colGap + rightEl.getBoundingClientRect().width;
-        return required <= available - 1;
+        const leftW = Math.max(leftEl.getBoundingClientRect().width, leftEl.scrollWidth);
+        const rightW = Math.max(rightEl.getBoundingClientRect().width, rightEl.scrollWidth);
+        const required = leftW + colGap + rightW;
+        return required <= available - 1 && innerEl.scrollWidth <= innerEl.clientWidth;
       };
 
       headerEl.setAttribute('data-nav-tier', 'wide');
@@ -400,7 +402,7 @@ function AppContent() {
       ro = new ResizeObserver(() => measureTier(false));
       ro.observe(innerEl);
     }
-    const onResize = () => measureTier(false);
+    const onResize = () => measureTier(true);
     window.addEventListener('resize', onResize, { passive: true });
     let cancelled = false;
     document.fonts?.ready?.then(() => {
@@ -1424,7 +1426,7 @@ function AppContent() {
                 transitionEnd: { transform: 'none' },
               }}
               transition={{ duration: 0.16, ease: EMIL_EASE }}
-              className={`relative z-10 w-full flex-grow flex flex-col [backface-visibility:hidden] ${desktopLocked && !signedInUtilityView ? 'lg:min-h-0 lg:overflow-hidden' : ''} ${splitViewportLocked && !signedInUtilityView ? 'min-h-0 overflow-hidden' : ''}`}
+              className={`relative ${isLandingGuest ? 'z-10' : ''} w-full flex-grow flex flex-col ${desktopLocked && !signedInUtilityView ? 'lg:min-h-0 lg:overflow-hidden' : ''} ${splitViewportLocked && !signedInUtilityView ? 'min-h-0 overflow-hidden' : ''}`}
             >
               {content}
             </m.div>

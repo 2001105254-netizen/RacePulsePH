@@ -232,18 +232,18 @@ export default function AdminDashboard({ profile, workspaceSwitch, pendingApprov
     >
       {/* Mobile-only compact console header + account privacy + sign out; desktop uses the sidebar avatar tooltip and persistent top bar */}
       <div
-        className={`lg:hidden shrink-0 mx-3 mt-2 glass-panel hero-glow flex justify-between ${
+        className={`lg:hidden shrink-0 mx-3 mt-2 glass-panel hero-glow flex flex-col min-[460px]:flex-row min-[460px]:items-center justify-between gap-2 ${
           active === 'timing'
-            ? 'flex-row items-center px-3 py-2 gap-2'
-            : 'flex-col sm:flex-row sm:items-center px-4 py-3 gap-2'
+            ? 'px-3 py-2'
+            : 'px-4 py-3'
         }`}
       >
         <div className="min-w-0">
           <span className="text-xs tracking-wider font-semibold text-red-700 dark:text-red-400 uppercase block truncate">{spaceTitle}</span>
           {activePanelOwnsH1 ? (
-            <p className="heading-float font-semibold tracking-tight font-display text-[var(--text-primary)] truncate text-xl mt-1">{profile.displayName}</p>
+            <p className="heading-float font-semibold tracking-tight font-display text-[var(--text-primary)] truncate text-lg sm:text-xl mt-0.5">{profile.displayName}</p>
           ) : (
-            <h1 className={`heading-float font-semibold tracking-tight font-display text-[var(--text-primary)] truncate ${active === 'timing' ? 'text-sm' : 'text-xl mt-1'}`}>{profile.displayName}</h1>
+            <h1 className={`heading-float font-semibold tracking-tight font-display text-[var(--text-primary)] truncate ${active === 'timing' ? 'text-sm' : 'text-lg sm:text-xl mt-0.5'}`}>{profile.displayName}</h1>
           )}
         </div>
         <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -266,7 +266,7 @@ export default function AdminDashboard({ profile, workspaceSwitch, pendingApprov
           <button
             type="button"
             onClick={() => signOutUser()}
-            className="min-h-11 shrink-0 text-xs text-[var(--text-secondary)] border border-[var(--border-default)] hover:bg-[var(--surface-inset)] hover:text-[var(--text-primary)] font-semibold px-4 py-2 rounded-[20px] transition flex items-center gap-2 uppercase tracking-wider"
+            className="min-h-11 shrink-0 text-xs text-[var(--text-secondary)] border border-[var(--border-default)] hover:bg-[var(--surface-inset)] hover:text-[var(--text-primary)] font-semibold px-3 py-2 rounded-[20px] transition flex items-center gap-2 uppercase tracking-wider"
           >
             <LogOut className="w-3.5 h-3.5" aria-hidden="true" /> Sign Out
           </button>

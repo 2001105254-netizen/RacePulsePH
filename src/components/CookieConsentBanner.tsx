@@ -91,7 +91,7 @@ export default function CookieConsentBanner({
         <div
           className={
             floating
-              ? 'fixed bottom-[4.5rem] lg:bottom-3 left-3 right-[4.25rem] sm:right-auto lg:left-auto lg:right-3 z-50 w-auto sm:max-w-md lg:max-w-xl max-h-[min(52dvh,320px)] overflow-y-auto overscroll-contain rounded-2xl shadow-2xl'
+              ? 'fixed bottom-[4.5rem] lg:bottom-3 left-3 right-3 sm:left-4 sm:right-auto lg:left-auto lg:right-3 z-50 w-auto sm:max-w-md lg:max-w-xl max-h-[calc(100dvh-6rem)] overflow-y-auto overscroll-contain rounded-2xl shadow-2xl'
               : 'shrink-0 w-full max-w-[1600px] mx-auto pl-[max(1rem,var(--rp-safe-left))] pr-[max(1rem,var(--rp-safe-right))] sm:pl-[max(1.5rem,var(--rp-safe-left))] sm:pr-[max(1.5rem,var(--rp-safe-right))] pt-3 pb-2'
           }
         >
