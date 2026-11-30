@@ -511,7 +511,10 @@ export default function LiveRankingsScreen({
   }, [distanceLabels, divisionViews.length, helpOpen, onClose, selectedDistance]);
 
   useEffect(() => {
+    const root = document.documentElement;
+    root.setAttribute('data-live-rankings-open', 'true');
     return () => {
+      root.removeAttribute('data-live-rankings-open');
       if (typeof document !== 'undefined' && document.fullscreenElement === stageRef.current) {
         void document.exitFullscreen?.().catch(() => {});
       }
@@ -565,7 +568,7 @@ export default function LiveRankingsScreen({
       tabIndex={-1}
       role="region"
       aria-label="Live ranking views"
-      className="fixed inset-0 z-[80] bg-[#09090b] text-[#f4f4f5] overflow-y-auto overflow-x-hidden lg:overflow-hidden outline-none select-none"
+      className="fixed inset-0 z-[120] bg-[#09090b] text-[#f4f4f5] overflow-y-auto overflow-x-hidden lg:overflow-hidden outline-none select-none"
     >
       <div className="min-h-full lg:h-full flex flex-col px-4 py-3 lg:px-6 lg:py-4">
       {/* 1. TOP BROADCAST HEADER (Non-interactive display chrome on desktop + enlarged gun clock) */}
@@ -704,7 +707,7 @@ export default function LiveRankingsScreen({
               </div>
             </section>
 
-            <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-12 gap-4">
+            <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-12 lg:grid-rows-[minmax(0,1fr)] gap-4">
               {/* Left: Active Waves & Course Splits */}
               <section className="lg:col-span-7 rounded-xl border border-white/10 bg-[#111216] p-4 flex flex-col min-h-0">
                 <div className="flex items-center justify-between border-b border-white/10 pb-2.5">
@@ -813,7 +816,7 @@ export default function LiveRankingsScreen({
           </div>
         ) : selectedDistance === 'all' ? (
           /* MODE B: ALL DISTANCES OVERVIEW (Per-distance Podium Decks + Unified Live Finish Chute Feed) */
-          <div className="lg:flex-1 lg:min-h-0 grid grid-cols-1 lg:grid-cols-12 gap-4">
+          <div className="lg:flex-1 lg:min-h-0 grid grid-cols-1 lg:grid-cols-12 lg:grid-rows-[minmax(0,1fr)] gap-4">
             {/* Left 8 Columns: Per-Distance 4-Place Podiums */}
             <section className="lg:col-span-8 flex flex-col lg:min-h-0 gap-3">
               <div className="flex items-center justify-between shrink-0">
@@ -827,7 +830,7 @@ export default function LiveRankingsScreen({
                 )}
               </div>
 
-              <div className="lg:flex-1 lg:min-h-0 flex flex-col gap-3 lg:overflow-hidden">
+              <div className="lg:flex-1 lg:min-h-0 flex flex-col gap-3 lg:overflow-y-auto pr-1">
                 {pagedAllDistanceDecks.map((deck) => {
                   const leaderSecs = computeBestLeaderSeconds(deck.runners);
                   const podiumRunners = deck.runners.slice(0, 4);
@@ -1070,7 +1073,7 @@ export default function LiveRankingsScreen({
             </section>
 
             {/* Lower Split: Chaser Standings (#5+) Left 8 cols + Finish Chute Feed Right 4 cols */}
-            <div className="lg:flex-1 lg:min-h-0 grid grid-cols-1 lg:grid-cols-12 gap-4">
+            <div className="lg:flex-1 lg:min-h-0 grid grid-cols-1 lg:grid-cols-12 lg:grid-rows-[minmax(0,1fr)] gap-4">
               <section className="lg:col-span-8 rounded-xl border border-white/10 bg-[#111216] p-3 flex flex-col lg:min-h-0">
                 <div className="flex items-center justify-between border-b border-white/10 pb-2 shrink-0">
                   <h2 className="text-xs font-semibold uppercase tracking-wider text-[#d4d4d8]">

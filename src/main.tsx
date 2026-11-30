@@ -15,7 +15,7 @@ const isLocalDevelopment = ['localhost', '127.0.0.1'].includes(window.location.h
 
 if ('serviceWorker' in navigator && !isLocalDevelopment) {
   window.addEventListener('load', () => {
-    navigator.serviceWorker.register('/sw.js').catch((error) => {
+    navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' }).catch((error) => {
       console.warn('RacePulsePH offline service worker could not start:', error);
     });
   });

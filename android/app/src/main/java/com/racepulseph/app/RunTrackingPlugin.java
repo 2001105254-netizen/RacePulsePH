@@ -1,12 +1,23 @@
 package com.racepulseph.app;
 
 import android.Manifest;
+import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.provider.Settings;
+import androidx.activity.result.ActivityResult;
+import androidx.activity.result.ActivityResultLauncher;
+import androidx.activity.result.ActivityResultRegistryOwner;
+import androidx.activity.result.IntentSenderRequest;
+import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
+import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
 import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
@@ -17,6 +28,11 @@ import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
 import com.getcapacitor.annotation.Permission;
 import com.getcapacitor.annotation.PermissionCallback;
+import com.google.android.gms.common.api.ResolvableApiException;
+import com.google.android.gms.location.LocationRequest;
+import com.google.android.gms.location.LocationServices;
+import com.google.android.gms.location.LocationSettingsRequest;
+import com.google.android.gms.location.Priority;
 import java.util.List;
 
 @CapacitorPlugin(
@@ -40,27 +56,72 @@ import java.util.List;
 public class RunTrackingPlugin extends Plugin {
 
     private static final String EVENT_LOCATION_FIX = "locationFix";
+    private static final String EVENT_TRACKING_ERROR = "trackingError";
     private static final String MODE_NATIVE = "native-foreground-service";
     private static final String DEFAULT_TITLE = "RacePulsePH Run Recording";
     private static final String DEFAULT_SUBTITLE = "Tracking live GPS pace and distance";
+    private static final String PREFS_NAME = "racepulse_run_tracking_prefs";
+    private static final String KEY_ASKED_LOCATION = "asked_location_once";
+    private static final String KEY_ASKED_NOTIFICATIONS = "asked_notifications_once";
+    private static final String LOCATION_DISABLED_PROMPT_ERR =
+        "LOCATION_DISABLED: Location (GPS) is turned off. Turn on Location to detect your GPS signal and record your run.";
+    private static final String LOCATION_DISABLED_SETTINGS_ERR =
+        "LOCATION_DISABLED: Location (GPS) is turned off. Open Location Settings to enable GPS.";
 
     private final RunTrackingForegroundService.FixListener fixListener = this::dispatchLocationFix;
+    private final RunTrackingForegroundService.ErrorListener errorListener = this::dispatchTrackingError;
+
+    @Nullable
+    private ActivityResultLauncher<IntentSenderRequest> locationSettingsLauncher;
+    @Nullable
+    private PluginCall pendingSettingsCall;
+    private boolean pendingSettingsShouldStart = false;
 
     @Override
     public void load() {
         RunTrackingForegroundService.setJsBackgrounded(false);
+        Activity activity = getActivity();
+        if (activity instanceof ActivityResultRegistryOwner && locationSettingsLauncher == null) {
+            locationSettingsLauncher = ((ActivityResultRegistryOwner) activity)
+                .getActivityResultRegistry()
+                .register(
+                    "racepulse_location_settings",
+                    new ActivityResultContracts.StartIntentSenderForResult(),
+                    this::handleLocationSettingsResult
+                );
+        }
         if (RunTrackingForegroundService.isRunning()) {
             RunTrackingForegroundService.setFixListener(fixListener);
+            RunTrackingForegroundService.setErrorListener(errorListener);
         }
     }
 
     @PluginMethod
+    public void checkDeviceReadiness(PluginCall call) {
+        call.resolve(buildReadinessObject());
+    }
+
+    @PluginMethod
+    public void ensureTrackingReady(PluginCall call) {
+        boolean requestNotifications = !Boolean.FALSE.equals(call.getBoolean("requestNotifications", true));
+        call.getData().put("requestNotifications", requestNotifications);
+        call.getData().put("_shouldStartAfterReady", false);
+        beginReadinessFlow(call);
+    }
+
+    @PluginMethod
     public void startTracking(PluginCall call) {
+        call.getData().put("requestNotifications", true);
+        call.getData().put("_shouldStartAfterReady", true);
+        beginReadinessFlow(call);
+    }
+
+    private void beginReadinessFlow(@NonNull PluginCall call) {
         if (!hasFineLocationPermission()) {
             requestPermissionForAlias("location", call, "locationPermsCallback");
             return;
         }
-        maybeRequestNotificationsThenStart(call);
+        continueAfterLocationPermission(call);
     }
 
     @PermissionCallback
@@ -68,11 +129,21 @@ public class RunTrackingPlugin extends Plugin {
         if (call == null) {
             return;
         }
+        markPermissionAsked(KEY_ASKED_LOCATION);
         if (!hasFineLocationPermission()) {
-            call.reject("Precise location permission is required for background run tracking.");
+            call.reject("Precise location permission is required to detect your GPS signal and record runs.");
             return;
         }
-        maybeRequestNotificationsThenStart(call);
+        continueAfterLocationPermission(call);
+    }
+
+    private void continueAfterLocationPermission(@NonNull PluginCall call) {
+        boolean requestNotifications = !Boolean.FALSE.equals(call.getBoolean("requestNotifications", true));
+        if (requestNotifications && shouldPromptForNotifications()) {
+            requestPermissionForAlias("notifications", call, "notificationsPermsCallback");
+            return;
+        }
+        verifyDeviceLocationSettings(call);
     }
 
     @PermissionCallback
@@ -80,11 +151,128 @@ public class RunTrackingPlugin extends Plugin {
         if (call == null) {
             return;
         }
+        markPermissionAsked(KEY_ASKED_NOTIFICATIONS);
         if (!hasFineLocationPermission()) {
-            call.reject("Precise location permission is required for background run tracking.");
+            call.reject("Precise location permission is required to detect your GPS signal and record runs.");
             return;
         }
-        launchForegroundServiceAndResolve(call);
+        verifyDeviceLocationSettings(call);
+    }
+
+    private void verifyDeviceLocationSettings(@NonNull PluginCall call) {
+        boolean shouldStart = Boolean.TRUE.equals(call.getBoolean("_shouldStartAfterReady", false));
+        Context context = getContext();
+        Activity activity = getActivity();
+
+        if (activity == null) {
+            if (!RunTrackingForegroundService.isDeviceLocationEnabled(context)) {
+                call.reject(LOCATION_DISABLED_SETTINGS_ERR);
+                return;
+            }
+            completeReadinessOrStart(call, shouldStart);
+            return;
+        }
+
+        LocationRequest highAccuracyRequest = new LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 1000L).build();
+        LocationSettingsRequest settingsRequest = new LocationSettingsRequest.Builder()
+            .addLocationRequest(highAccuracyRequest)
+            .setAlwaysShow(true)
+            .build();
+
+        LocationServices.getSettingsClient(activity)
+            .checkLocationSettings(settingsRequest)
+            .addOnSuccessListener(response -> {
+                if (!RunTrackingForegroundService.isDeviceLocationEnabled(context)) {
+                    call.reject(LOCATION_DISABLED_SETTINGS_ERR);
+                    return;
+                }
+                completeReadinessOrStart(call, shouldStart);
+            })
+            .addOnFailureListener(err -> {
+                if (err instanceof ResolvableApiException && locationSettingsLauncher != null) {
+                    ResolvableApiException resolvable = (ResolvableApiException) err;
+                    if (pendingSettingsCall != null && pendingSettingsCall != call) {
+                        pendingSettingsCall.reject("Superseded by a newer location check.");
+                    }
+                    pendingSettingsCall = call;
+                    pendingSettingsShouldStart = shouldStart;
+                    try {
+                        IntentSenderRequest intentRequest = new IntentSenderRequest.Builder(resolvable.getResolution()).build();
+                        locationSettingsLauncher.launch(intentRequest);
+                        return;
+                    } catch (RuntimeException launchEx) {
+                        pendingSettingsCall = null;
+                        pendingSettingsShouldStart = false;
+                        call.reject(LOCATION_DISABLED_SETTINGS_ERR, launchEx);
+                        return;
+                    }
+                }
+                if (!RunTrackingForegroundService.isDeviceLocationEnabled(context)) {
+                    call.reject(LOCATION_DISABLED_SETTINGS_ERR);
+                } else {
+                    completeReadinessOrStart(call, shouldStart);
+                }
+            });
+    }
+
+    private void handleLocationSettingsResult(@Nullable ActivityResult result) {
+        PluginCall call = pendingSettingsCall;
+        boolean shouldStart = pendingSettingsShouldStart;
+        pendingSettingsCall = null;
+        pendingSettingsShouldStart = false;
+        if (call == null) {
+            return;
+        }
+        boolean enabled = RunTrackingForegroundService.isDeviceLocationEnabled(getContext());
+        if ((result != null && result.getResultCode() == Activity.RESULT_OK && enabled) || enabled) {
+            completeReadinessOrStart(call, shouldStart);
+        } else {
+            call.reject(LOCATION_DISABLED_PROMPT_ERR);
+        }
+    }
+
+    private void completeReadinessOrStart(@NonNull PluginCall call, boolean shouldStart) {
+        if (shouldStart) {
+            launchForegroundServiceAndResolve(call);
+            return;
+        }
+        JSObject ret = buildReadinessObject();
+        ret.put("ready", true);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void openLocationSettings(PluginCall call) {
+        Activity activity = getActivity();
+        Context targetContext = activity != null ? activity : getContext();
+        Intent intent = new Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS);
+        if (activity == null) {
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        }
+        try {
+            targetContext.startActivity(intent);
+            call.resolve();
+        } catch (RuntimeException ex) {
+            call.reject("Unable to open Android Location Settings.", ex);
+        }
+    }
+
+    @PluginMethod
+    public void openAppSettings(PluginCall call) {
+        Activity activity = getActivity();
+        Context context = getContext();
+        Context targetContext = activity != null ? activity : context;
+        Intent intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+        intent.setData(Uri.fromParts("package", context.getPackageName(), null));
+        if (activity == null) {
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        }
+        try {
+            targetContext.startActivity(intent);
+            call.resolve();
+        } catch (RuntimeException ex) {
+            call.reject("Unable to open RacePulsePH App Settings.", ex);
+        }
     }
 
     @PluginMethod
@@ -112,6 +300,7 @@ public class RunTrackingPlugin extends Plugin {
     @PluginMethod
     public void stopTracking(PluginCall call) {
         RunTrackingForegroundService.clearFixListener(fixListener);
+        RunTrackingForegroundService.clearErrorListener(errorListener);
         RunTrackingForegroundService.setJsBackgrounded(false);
         Context context = getContext();
         context.stopService(new Intent(context, RunTrackingForegroundService.class));
@@ -154,12 +343,23 @@ public class RunTrackingPlugin extends Plugin {
         RunTrackingForegroundService.setJsBackgrounded(false);
         if (RunTrackingForegroundService.isRunning()) {
             RunTrackingForegroundService.setFixListener(fixListener);
+            RunTrackingForegroundService.setErrorListener(errorListener);
         }
     }
 
     @Override
     protected void handleOnDestroy() {
         RunTrackingForegroundService.clearFixListener(fixListener);
+        RunTrackingForegroundService.clearErrorListener(errorListener);
+        if (locationSettingsLauncher != null) {
+            locationSettingsLauncher.unregister();
+            locationSettingsLauncher = null;
+        }
+        if (pendingSettingsCall != null) {
+            pendingSettingsCall.reject("Plugin destroyed before location settings resolved.");
+            pendingSettingsCall = null;
+            pendingSettingsShouldStart = false;
+        }
         super.handleOnDestroy();
     }
 
@@ -169,24 +369,77 @@ public class RunTrackingPlugin extends Plugin {
                 == PackageManager.PERMISSION_GRANTED;
     }
 
-    private void maybeRequestNotificationsThenStart(PluginCall call) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            boolean granted = ContextCompat.checkSelfPermission(
-                getContext(),
-                Manifest.permission.POST_NOTIFICATIONS
-            ) == PackageManager.PERMISSION_GRANTED;
-            PermissionState state = getPermissionState("notifications");
-            if (!granted && state != PermissionState.DENIED) {
-                requestPermissionForAlias("notifications", call, "notificationsPermsCallback");
-                return;
-            }
+    private boolean hasNotificationsPermission() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            return true;
         }
-        launchForegroundServiceAndResolve(call);
+        return ContextCompat.checkSelfPermission(getContext(), Manifest.permission.POST_NOTIFICATIONS)
+            == PackageManager.PERMISSION_GRANTED;
     }
 
-    private void launchForegroundServiceAndResolve(PluginCall call) {
+    private boolean shouldPromptForNotifications() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU || hasNotificationsPermission()) {
+            return false;
+        }
+        boolean askedOnce = getPrefs().getBoolean(KEY_ASKED_NOTIFICATIONS, false);
+        Activity activity = getActivity();
+        boolean showRationale = activity != null
+            && ActivityCompat.shouldShowRequestPermissionRationale(activity, Manifest.permission.POST_NOTIFICATIONS);
+        return !askedOnce || showRationale;
+    }
+
+    private String resolvePermissionStatus(@NonNull String permission, @NonNull String askedKey, boolean granted) {
+        if (granted) {
+            return "granted";
+        }
+        boolean askedOnce = getPrefs().getBoolean(askedKey, false);
+        Activity activity = getActivity();
+        boolean showRationale = activity != null
+            && ActivityCompat.shouldShowRequestPermissionRationale(activity, permission);
+        if (askedOnce && !showRationale) {
+            return "denied";
+        }
+        return "prompt";
+    }
+
+    private JSObject buildReadinessObject() {
+        boolean locEnabled = RunTrackingForegroundService.isDeviceLocationEnabled(getContext());
+        String locPerm = resolvePermissionStatus(
+            Manifest.permission.ACCESS_FINE_LOCATION,
+            KEY_ASKED_LOCATION,
+            hasFineLocationPermission()
+        );
+        String notifPerm = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU
+            ? "granted"
+            : resolvePermissionStatus(
+                Manifest.permission.POST_NOTIFICATIONS,
+                KEY_ASKED_NOTIFICATIONS,
+                hasNotificationsPermission()
+            );
+
+        JSObject ret = new JSObject();
+        ret.put("locationPermission", locPerm);
+        ret.put("notificationsPermission", notifPerm);
+        ret.put("locationEnabled", locEnabled);
+        ret.put("mode", MODE_NATIVE);
+        return ret;
+    }
+
+    private SharedPreferences getPrefs() {
+        return getContext().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+    }
+
+    private void markPermissionAsked(@NonNull String key) {
+        getPrefs().edit().putBoolean(key, true).apply();
+    }
+
+    private void launchForegroundServiceAndResolve(@NonNull PluginCall call) {
         if (!hasFineLocationPermission()) {
             call.reject("Precise location permission is required for background run tracking.");
+            return;
+        }
+        if (!RunTrackingForegroundService.isDeviceLocationEnabled(getContext())) {
+            call.reject(LOCATION_DISABLED_SETTINGS_ERR);
             return;
         }
         String title = call.getString("title", DEFAULT_TITLE);
@@ -195,6 +448,7 @@ public class RunTrackingPlugin extends Plugin {
         RunTrackingForegroundService.clearBufferedFixesIfIdle();
         RunTrackingForegroundService.setJsBackgrounded(false);
         RunTrackingForegroundService.setFixListener(fixListener);
+        RunTrackingForegroundService.setErrorListener(errorListener);
 
         Context context = getContext();
         Intent startIntent = new Intent(context, RunTrackingForegroundService.class);
@@ -205,6 +459,7 @@ public class RunTrackingPlugin extends Plugin {
             ContextCompat.startForegroundService(context, startIntent);
         } catch (RuntimeException ex) {
             RunTrackingForegroundService.clearFixListener(fixListener);
+            RunTrackingForegroundService.clearErrorListener(errorListener);
             call.reject("Unable to start background run tracking service.", ex);
             return;
         }
@@ -217,5 +472,12 @@ public class RunTrackingPlugin extends Plugin {
 
     private void dispatchLocationFix(@NonNull Bundle fixBundle) {
         notifyListeners(EVENT_LOCATION_FIX, RunTrackingForegroundService.bundleToJsObject(fixBundle));
+    }
+
+    private void dispatchTrackingError(int code, @NonNull String message) {
+        JSObject err = new JSObject();
+        err.put("code", code);
+        err.put("message", message);
+        notifyListeners(EVENT_TRACKING_ERROR, err);
     }
 }

@@ -1,4 +1,5 @@
 import type { AddProtocolAction } from 'maplibre-gl';
+import { readCachedOfflineTileBlob, writeCachedOfflineTileBlob } from './offlineMapCache';
 import type {
   CanonicalRouteGeometry,
   CourseCloudMaskCheck,
@@ -1744,7 +1745,25 @@ export function ensurePhilippinesMapProtocolRegistered(maplibreMod: {
     if (!pending) {
       const sharedSignal = new AbortController().signal;
       pending = (async () => {
+        const persistedBlob = await readCachedOfflineTileBlob(layer, z, x, y);
+        if (persistedBlob) {
+          const readyBlob = layer === 'glo30' ? await clampTerrariumOceanToSeaLevel(persistedBlob) : persistedBlob;
+          const persistedEntry: CachedTileEntry = {
+            blob: readyBlob,
+            tileSize: LIVE_TILE_PIXEL_SIZE,
+            estimatedTransferBytes: readyBlob.size,
+          };
+          if (tileCache.size >= MAX_TILE_CACHE) {
+            const oldestKey = tileCache.keys().next().value;
+            if (oldestKey) tileCache.delete(oldestKey);
+          }
+          tileCache.set(cacheKey, persistedEntry);
+          return persistedEntry;
+        }
         const entry = await fetchLiveRemoteTileEntry(layer, scopeId, z, x, y, sharedSignal);
+        if (entry.blob) {
+          void writeCachedOfflineTileBlob(layer, z, x, y, entry.blob);
+        }
         if (tileCache.size >= MAX_TILE_CACHE) {
           const oldestKey = tileCache.keys().next().value;
           if (oldestKey) tileCache.delete(oldestKey);

@@ -38,6 +38,9 @@ import {
 } from '../../lib/routes/gpsFilter';
 import { buildLiveTrailGeoJson, type LiveTrailSegment } from '../../lib/runs/liveTrailTrack';
 import {
+  ensureOfflineVectorProtocolRegistered,
+} from '../../lib/routes/offlineMapCache';
+import {
   ensurePhilippinesMapProtocolRegistered,
   PHILIPPINES_MAX_BOUNDS,
   PHILIPPINES_NATIONAL_BOUNDS,
@@ -61,6 +64,7 @@ import type { RouteSnapPin } from '../../lib/social/types';
 if (typeof window !== 'undefined') {
   maplibregl.setWorkerUrl(maplibreWorkerUrl);
   ensurePhilippinesMapProtocolRegistered(maplibregl);
+  ensureOfflineVectorProtocolRegistered(maplibregl);
 }
 
 export type MapDrawMode = 'view' | 'set-start' | 'paint' | 'draw' | 'erase' | 'edit' | 'place-marker';
@@ -552,7 +556,7 @@ export default function RouteMapCanvas({
   const [tileErrorNotice, setTileErrorNotice] = useState<string>('');
   const [styleLoadedNonce, setStyleLoadedNonce] = useState(0);
   const [internalImagery, setInternalImagery] = useState(false);
-  const [internal3D, setInternal3D] = useState(false);
+  const [internal3D, setInternal3D] = useState(true);
   const [terrainNotice, setTerrainNotice] = useState('');
   const [isPlayingPreview, setIsPlayingPreview] = useState(false);
   const [mapFatalError, setMapFatalError] = useState(false);
@@ -982,7 +986,7 @@ export default function RouteMapCanvas({
               (route.bounds.south + route.bounds.north) / 2,
             ],
         zoom: isEmptyCanvas ? 5.2 : 13,
-        pitch: 0,
+        pitch: active3D ? 45 : 0,
         bearing: 0,
         minZoom: 4.4,
         maxZoom: 19,
@@ -1375,7 +1379,7 @@ export default function RouteMapCanvas({
       }
       map.setTerrain({ source: 'rp-relief-dem', exaggeration: 1.0 });
       map.easeTo({ pitch: 45, duration: reducedMotion ? 0 : 220 });
-      setTerrainNotice(`3D terrain active (${RACEPULSE_TERRAIN_LABEL}). Official profile uses GPX elevation.`);
+      setTerrainNotice(hideHud ? '' : `3D terrain active (${RACEPULSE_TERRAIN_LABEL}). Official profile uses GPX elevation.`);
     } catch {
       map.easeTo({ pitch: 45, duration: reducedMotion ? 0 : 200 });
       setTerrainNotice('3D terrain could not initialize on this device; showing tilted 2D view.');
@@ -1383,6 +1387,7 @@ export default function RouteMapCanvas({
   }, [
     active3D,
     activeImagery,
+    hideHud,
     theme,
     providerConfig.terrainDemTiles,
     styleLoadedNonce,
@@ -2488,10 +2493,11 @@ export default function RouteMapCanvas({
               </button>
               <button
                 type="button"
+                data-quick-control
                 onClick={toggle3D}
                 aria-pressed={active3D}
                 aria-label={active3D ? 'Switch to 2D map view' : 'Switch to 3D terrain relief view'}
-                title={active3D ? 'Switch to 2D' : '2D default (tap for 3D)'}
+                title={active3D ? 'Switch to 2D' : 'Switch to 3D'}
                 className={`flex min-h-11 min-w-11 lg:min-h-9 lg:min-w-9 items-center justify-center rounded-xl border text-xs font-semibold shadow-sm ${
                   active3D
                     ? 'border-red-600 bg-red-700 text-white'

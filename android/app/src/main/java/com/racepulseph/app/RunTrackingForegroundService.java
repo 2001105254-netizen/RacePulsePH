@@ -6,11 +6,14 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
 import android.location.Location;
+import android.location.LocationManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.IBinder;
@@ -21,9 +24,12 @@ import androidx.annotation.Nullable;
 import androidx.core.app.ActivityCompat;
 import androidx.core.app.NotificationCompat;
 import androidx.core.app.ServiceCompat;
+import androidx.core.content.ContextCompat;
+import androidx.core.location.LocationManagerCompat;
 import com.getcapacitor.JSObject;
 import com.google.android.gms.location.FusedLocationProviderClient;
 import com.google.android.gms.location.Granularity;
+import com.google.android.gms.location.LocationAvailability;
 import com.google.android.gms.location.LocationCallback;
 import com.google.android.gms.location.LocationRequest;
 import com.google.android.gms.location.LocationResult;
@@ -41,11 +47,17 @@ public class RunTrackingForegroundService extends Service {
         void onLocationFix(Bundle fixBundle);
     }
 
+    public interface ErrorListener {
+        void onTrackingError(int code, String message);
+    }
+
     public static final String CHANNEL_ID = "racepulse_run_tracking";
     private static final String CHANNEL_NAME = "Run Tracking";
     private static final int NOTIFICATION_ID = 4201;
     private static final int MAX_BUFFERED_FIXES = 20_000;
     private static final long WAKE_LOCK_TIMEOUT_MS = 6L * 60L * 60L * 1000L;
+    private static final String LOCATION_DISABLED_MSG =
+        "LOCATION_DISABLED: Device Location (GPS) is turned off. Turn on Location to continue tracking.";
 
     public static final String ACTION_START = "com.racepulseph.app.action.RUN_TRACKING_START";
     public static final String ACTION_UPDATE_NOTIFICATION = "com.racepulseph.app.action.RUN_TRACKING_UPDATE_NOTIFICATION";
@@ -59,6 +71,7 @@ public class RunTrackingForegroundService extends Service {
     private static final Object STATE_LOCK = new Object();
     private static final ArrayDeque<Bundle> BUFFERED_FIXES = new ArrayDeque<>();
     private static FixListener fixListener;
+    private static ErrorListener errorListener;
     private static boolean jsBackgrounded = false;
     private static boolean running = false;
 
@@ -68,17 +81,83 @@ public class RunTrackingForegroundService extends Service {
     @Nullable
     private CancellationTokenSource currentLocationCts;
     private boolean locationUpdatesActive = false;
+    private boolean providersReceiverRegistered = false;
+    private boolean locationDisabledReported = false;
     private String currentTitle = DEFAULT_TITLE;
     private String currentSubtitle = DEFAULT_SUBTITLE;
+
+    private final BroadcastReceiver providersChangedReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            if (!isRunning() || context == null) {
+                return;
+            }
+            if (!isDeviceLocationEnabled(context)) {
+                reportLocationDisabledIfNeeded();
+            } else {
+                locationDisabledReported = false;
+            }
+        }
+    };
 
     private final LocationCallback locationCallback = new LocationCallback() {
         @Override
         public void onLocationResult(@NonNull LocationResult locationResult) {
+            locationDisabledReported = false;
             for (Location location : locationResult.getLocations()) {
                 handleIncomingLocation(location);
             }
         }
+
+        @Override
+        public void onLocationAvailability(@NonNull LocationAvailability availability) {
+            if (isRunning() && !availability.isLocationAvailable() && !isDeviceLocationEnabled(RunTrackingForegroundService.this)) {
+                reportLocationDisabledIfNeeded();
+            } else if (availability.isLocationAvailable()) {
+                locationDisabledReported = false;
+            }
+        }
     };
+
+    public static boolean isDeviceLocationEnabled(@NonNull Context context) {
+        LocationManager lm = (LocationManager) context.getSystemService(Context.LOCATION_SERVICE);
+        if (lm == null) {
+            return false;
+        }
+        return LocationManagerCompat.isLocationEnabled(lm);
+    }
+
+    private void reportLocationDisabledIfNeeded() {
+        if (locationDisabledReported) {
+            return;
+        }
+        locationDisabledReported = true;
+        dispatchTrackingError(2, LOCATION_DISABLED_MSG);
+    }
+
+    public static void setErrorListener(@Nullable ErrorListener listener) {
+        synchronized (STATE_LOCK) {
+            errorListener = listener;
+        }
+    }
+
+    public static void clearErrorListener(@Nullable ErrorListener listener) {
+        synchronized (STATE_LOCK) {
+            if (listener == null || errorListener == listener) {
+                errorListener = null;
+            }
+        }
+    }
+
+    private static void dispatchTrackingError(int code, @NonNull String message) {
+        ErrorListener target;
+        synchronized (STATE_LOCK) {
+            target = errorListener;
+        }
+        if (target != null) {
+            target.onTrackingError(code, message);
+        }
+    }
 
     public static void setFixListener(@Nullable FixListener listener) {
         synchronized (STATE_LOCK) {
@@ -259,6 +338,8 @@ public class RunTrackingForegroundService extends Service {
         synchronized (STATE_LOCK) {
             running = true;
         }
+        locationDisabledReported = false;
+        registerProvidersReceiver();
         acquireWakeLock();
         if (!startLocationUpdates()) {
             shutdownService(true);
@@ -270,6 +351,7 @@ public class RunTrackingForegroundService extends Service {
 
     @Override
     public void onDestroy() {
+        unregisterProvidersReceiver();
         stopLocationUpdates();
         releaseWakeLock();
         synchronized (STATE_LOCK) {
@@ -353,6 +435,7 @@ public class RunTrackingForegroundService extends Service {
     }
 
     private void shutdownService(boolean stopForegroundNotification) {
+        unregisterProvidersReceiver();
         stopLocationUpdates();
         releaseWakeLock();
         synchronized (STATE_LOCK) {
@@ -362,6 +445,36 @@ public class RunTrackingForegroundService extends Service {
             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE);
         }
         stopSelf();
+    }
+
+    private void registerProvidersReceiver() {
+        if (providersReceiverRegistered) {
+            return;
+        }
+        try {
+            IntentFilter filter = new IntentFilter(LocationManager.PROVIDERS_CHANGED_ACTION);
+            ContextCompat.registerReceiver(
+                this,
+                providersChangedReceiver,
+                filter,
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            );
+            providersReceiverRegistered = true;
+        } catch (RuntimeException ignored) {
+            providersReceiverRegistered = false;
+        }
+    }
+
+    private void unregisterProvidersReceiver() {
+        if (!providersReceiverRegistered) {
+            return;
+        }
+        try {
+            unregisterReceiver(providersChangedReceiver);
+        } catch (IllegalArgumentException ignored) {
+            // Receiver already unregistered.
+        }
+        providersReceiverRegistered = false;
     }
 
     private void acquireWakeLock() {

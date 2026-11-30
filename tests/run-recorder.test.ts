@@ -40,6 +40,7 @@ import {
 } from '../src/lib/runs/runCrashRecovery';
 import type { PendingRunUpload, RecordedRunSummary, RecordedTrackPoint } from '../src/lib/runs/types';
 import {
+  isLocationDisabledMessage,
   RunTracking,
   RunTrackingWeb,
   type NativeRunFix,
@@ -2249,4 +2250,56 @@ test('BufferedFixCoordinator: reset() cancels in-flight wake drain across discar
 
   assert.equal(await staleWake, null);
   assert.deepEqual(coordinator.completeDrainAndTakeFixes(), []);
+});
+
+test('RunTrackingWeb: checkDeviceReadiness and ensureTrackingReady reflect granted, denied, and unavailable geolocation plus LOCATION_DISABLED errors', async () => {
+  assert.equal(isLocationDisabledMessage('LOCATION_DISABLED: Location (GPS) is turned off.'), true);
+  assert.equal(isLocationDisabledMessage('Turn on Location to continue tracking.'), true);
+  assert.equal(isLocationDisabledMessage('Waiting for satellite lock.'), false);
+
+  const navDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  const setNavigator = (geo: unknown, permState: 'granted' | 'denied' | 'prompt' = 'granted') => {
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      writable: true,
+      value: geo
+        ? {
+            geolocation: geo,
+            permissions: { query: async () => ({ state: permState }) },
+          }
+        : {},
+    });
+  };
+
+  try {
+    // 1. Unavailable geolocation
+    setNavigator(null);
+    const plugin = new RunTrackingWeb();
+    const unavail = await plugin.checkDeviceReadiness();
+    assert.equal(unavail.locationEnabled, false);
+    assert.equal(unavail.locationPermission, 'denied');
+    const unavailReady = await plugin.ensureTrackingReady({ requestNotifications: true });
+    assert.equal(unavailReady.ready, false);
+    assert.equal(isLocationDisabledMessage(unavailReady.reason), true);
+
+    // 2. Denied permission
+    setNavigator({ watchPosition: () => 1, clearWatch: () => {}, getCurrentPosition: () => {} }, 'denied');
+    const denied = await plugin.ensureTrackingReady();
+    assert.equal(denied.ready, false);
+    assert.equal(denied.locationEnabled, true);
+    assert.equal(denied.locationPermission, 'denied');
+
+    // 3. Granted permission
+    setNavigator({ watchPosition: () => 1, clearWatch: () => {}, getCurrentPosition: () => {} }, 'granted');
+    const granted = await plugin.ensureTrackingReady({ requestNotifications: true });
+    assert.equal(granted.ready, true);
+    assert.equal(granted.locationEnabled, true);
+    assert.equal(granted.locationPermission, 'granted');
+    await plugin.openLocationSettings();
+    await plugin.openAppSettings();
+  } finally {
+    if (navDesc) {
+      Object.defineProperty(globalThis, 'navigator', navDesc);
+    }
+  }
 });

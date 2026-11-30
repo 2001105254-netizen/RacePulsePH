@@ -1,4 +1,4 @@
-const CACHE_NAME = 'racepulseph-shell-v4';
+const CACHE_NAME = 'racepulseph-shell-v5';
 const APP_SHELL = ['/', '/index.html', '/manifest.webmanifest', '/assets/racepulse-startup.webp', '/startup.js'];
 const MAX_RUNTIME_CACHE_ENTRIES = 120;
 const HASHED_ASSET_RE = /^\/assets\/.+-[a-zA-Z0-9_-]{6,}\.[a-z0-9]+$/i;
@@ -26,7 +26,11 @@ self.addEventListener('install', (event) => {
     self.skipWaiting();
     return;
   }
-  event.waitUntil(caches.open(CACHE_NAME).then((cache) => cache.addAll(APP_SHELL)));
+  event.waitUntil(
+    caches.open(CACHE_NAME).then((cache) =>
+      cache.addAll(APP_SHELL.map((url) => new Request(url, { cache: 'no-cache' })))
+    )
+  );
   self.skipWaiting();
 });
 
@@ -56,7 +60,7 @@ self.addEventListener('fetch', (event) => {
   // when race-day connectivity drops, the last cached app shell still opens.
   if (request.mode === 'navigate') {
     event.respondWith(
-      fetch(request)
+      fetch(new Request(request, { cache: 'no-cache' }))
         .then((response) => {
           const contentType = response.headers.get('content-type') || '';
           if (response.ok && contentType.includes('text/html')) {

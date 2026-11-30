@@ -21,6 +21,7 @@ import type {
   RouteMarker,
   RouteSelectionState,
 } from '../../lib/routes/types';
+import { isLocationDisabledMessage } from '../../lib/runs/nativeRunTracking';
 import type { RunnerLocationProjection } from '../../lib/routes/useRunnerGeolocation';
 import type { LiveTrailSegment } from '../../lib/runs/liveTrailTrack';
 import {
@@ -69,6 +70,7 @@ export interface RecordLiveViewProps {
   onMapFirstCameraReady: () => void;
   onLocateMe: () => void;
   onCenterOnUser: () => void;
+  onEnableLocation?: () => void;
   onPauseRun: () => void;
   onResumeRun: () => void;
   onFinishRun: () => void;
@@ -103,6 +105,7 @@ export function RecordLiveView({
   onMapFirstCameraReady,
   onLocateMe,
   onCenterOnUser,
+  onEnableLocation,
   onPauseRun,
   onResumeRun,
   onFinishRun,
@@ -162,10 +165,21 @@ export function RecordLiveView({
       {liveTrackingError && (
         <div
           role="alert"
-          className="rounded-xl border border-amber-600/40 bg-amber-500/10 px-3 py-2 text-xs font-semibold text-amber-900 dark:text-amber-300 flex items-start gap-2"
+          className="rounded-xl border border-amber-600/40 bg-amber-500/10 px-3 py-2 text-xs font-semibold text-amber-900 dark:text-amber-300 flex flex-wrap items-center justify-between gap-2"
         >
-          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
-          <span>{liveTrackingError}</span>
+          <div className="flex items-start gap-2 min-w-0 flex-1">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+            <span>{liveTrackingError}</span>
+          </div>
+          {onEnableLocation && isLocationDisabledMessage(liveTrackingError) && (
+            <button
+              type="button"
+              onClick={onEnableLocation}
+              className="min-h-11 shrink-0 rounded-lg border border-amber-700/45 bg-amber-600/15 px-3 text-xs font-semibold text-amber-950 hover:bg-amber-600/25 dark:text-amber-200 cursor-pointer"
+            >
+              Turn on Location
+            </button>
+          )}
         </div>
       )}
 

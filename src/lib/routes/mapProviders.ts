@@ -1,6 +1,11 @@
 import type * as maplibregl from 'maplibre-gl';
 import type { LayerSpecification, StyleSpecification } from 'maplibre-gl';
 import {
+  encodeOfflineVectorTileUrl,
+  readCachedOfflineStyle,
+  writeCachedOfflineStyle,
+} from './offlineMapCache';
+import {
   buildCopernicusTileTemplate,
   buildPhilippinesArchipelagoGeoJson,
   buildPhilippinesWorldMaskGeoJson,
@@ -235,64 +240,87 @@ export async function resolveAndClipPhilippinesVectorStyle(
   let pending = RESOLVED_PH_STYLE_INFLIGHT.get(cacheKey);
   if (!pending) {
     pending = (async () => {
-      const response = await fetch(styleUrl, { signal: signal ?? AbortSignal.timeout(8000) });
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      const style = (await response.json()) as StyleSpecification;
-      if (!style || !Array.isArray(style.layers) || !style.sources) {
-        throw new Error('Invalid map style specification');
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        const offlineFirst = (await readCachedOfflineStyle(theme)) as StyleSpecification | null;
+        if (offlineFirst && Array.isArray(offlineFirst.layers) && offlineFirst.sources) {
+          RESOLVED_PH_STYLE_CACHE.set(cacheKey, offlineFirst);
+          return offlineFirst;
+        }
       }
 
-      // Resolve TileJSON sources inline so we can enforce Philippines-only source bounds cleanly
-      const sourceEntries = Object.entries(style.sources as Record<string, Record<string, unknown>>);
-      await Promise.all(
-        sourceEntries.map(async ([_srcId, srcDef]) => {
-          if (!srcDef || (srcDef.type !== 'vector' && srcDef.type !== 'raster')) return;
-          if (typeof srcDef.url === 'string' && srcDef.url.startsWith('http')) {
-            try {
-              const tjRes = await fetch(srcDef.url, { signal: AbortSignal.timeout(6000) });
-              if (tjRes.ok) {
-                const tj = (await tjRes.json()) as {
-                  tiles?: string[];
-                  minzoom?: number;
-                  maxzoom?: number;
-                };
-                if (Array.isArray(tj.tiles) && tj.tiles.length > 0) {
-                  delete srcDef.url;
-                  srcDef.tiles = tj.tiles;
-                  if (typeof tj.minzoom === 'number') srcDef.minzoom = tj.minzoom;
-                  if (typeof tj.maxzoom === 'number') srcDef.maxzoom = tj.maxzoom;
+      try {
+        const response = await fetch(styleUrl, { signal: signal ?? AbortSignal.timeout(8000) });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const style = (await response.json()) as StyleSpecification;
+        if (!style || !Array.isArray(style.layers) || !style.sources) {
+          throw new Error('Invalid map style specification');
+        }
+
+        // Resolve TileJSON sources inline so we can enforce Philippines-only source bounds cleanly
+        const sourceEntries = Object.entries(style.sources as Record<string, Record<string, unknown>>);
+        await Promise.all(
+          sourceEntries.map(async ([_srcId, srcDef]) => {
+            if (!srcDef || (srcDef.type !== 'vector' && srcDef.type !== 'raster')) return;
+            if (typeof srcDef.url === 'string' && srcDef.url.startsWith('http')) {
+              try {
+                const tjRes = await fetch(srcDef.url, { signal: AbortSignal.timeout(6000) });
+                if (tjRes.ok) {
+                  const tj = (await tjRes.json()) as {
+                    tiles?: string[];
+                    minzoom?: number;
+                    maxzoom?: number;
+                  };
+                  if (Array.isArray(tj.tiles) && tj.tiles.length > 0) {
+                    delete srcDef.url;
+                    srcDef.tiles = tj.tiles;
+                    if (typeof tj.minzoom === 'number') srcDef.minzoom = tj.minzoom;
+                    if (typeof tj.maxzoom === 'number') srcDef.maxzoom = tj.maxzoom;
+                  }
                 }
+              } catch {
+                // Keep original source if TileJSON lookup fails transiently
               }
-            } catch {
-              // Keep original source if TileJSON lookup fails transiently
             }
-          }
-          srcDef.bounds = [...PHILIPPINES_SOURCE_BOUNDS];
-          srcDef.attribution = '';
-        }),
-      );
+            if (srcDef.type === 'vector' && Array.isArray(srcDef.tiles)) {
+              srcDef.tiles = srcDef.tiles.map((tpl) =>
+                typeof tpl === 'string' ? encodeOfflineVectorTileUrl(tpl) : tpl,
+              );
+            }
+            srcDef.bounds = [...PHILIPPINES_SOURCE_BOUNDS];
+            srcDef.attribution = '';
+          }),
+        );
 
-      enhanceBasemapStyleForOceanAndHybrid(style, theme);
+        enhanceBasemapStyleForOceanAndHybrid(style, theme);
 
-      // Inject inverted world-minus-Philippines mask so zero foreign landmasses or labels appear
-      (style.sources as Record<string, unknown>)['rp-ph-world-mask'] = {
-        type: 'geojson',
-        data: buildPhilippinesWorldMaskGeoJson(),
-      };
+        // Inject inverted world-minus-Philippines mask so zero foreign landmasses or labels appear
+        (style.sources as Record<string, unknown>)['rp-ph-world-mask'] = {
+          type: 'geojson',
+          data: buildPhilippinesWorldMaskGeoJson(),
+        };
 
-      const maskColor = theme === 'dark' ? '#0c2640' : '#a5cdf0';
-      style.layers.push({
-        id: 'rp-ph-world-mask-layer',
-        type: 'fill',
-        source: 'rp-ph-world-mask',
-        paint: {
-          'fill-color': maskColor,
-          'fill-opacity': 1,
-        },
-      } as LayerSpecification);
+        const maskColor = theme === 'dark' ? '#0c2640' : '#a5cdf0';
+        style.layers.push({
+          id: 'rp-ph-world-mask-layer',
+          type: 'fill',
+          source: 'rp-ph-world-mask',
+          paint: {
+            'fill-color': maskColor,
+            'fill-opacity': 1,
+          },
+        } as LayerSpecification);
 
-      RESOLVED_PH_STYLE_CACHE.set(cacheKey, style);
-      return style;
+        RESOLVED_PH_STYLE_CACHE.set(cacheKey, style);
+        await writeCachedOfflineStyle(theme, style);
+        return style;
+      } catch (networkErr) {
+        const offlineStyle = (await readCachedOfflineStyle(theme)) as StyleSpecification | null;
+        if (offlineStyle && Array.isArray(offlineStyle.layers) && offlineStyle.sources) {
+          RESOLVED_PH_STYLE_CACHE.set(cacheKey, offlineStyle);
+          return offlineStyle;
+        }
+        throw networkErr;
+      }
     })().finally(() => {
       RESOLVED_PH_STYLE_INFLIGHT.delete(cacheKey);
     });

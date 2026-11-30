@@ -165,7 +165,7 @@ export default function EventCourseRunnerPanel({
 
   const [colorMode, setColorMode] = useState<MapColorMode>('surface');
   const [satelliteEnabled, setSatelliteEnabled] = useState(false);
-  const [terrain3DEnabled, setTerrain3DEnabled] = useState(false);
+  const [terrain3DEnabled, setTerrain3DEnabled] = useState(true);
   const [targetPaceMinPerKm, setTargetPaceMinPerKm] = useState<number>(6.0);
   const [selection, setSelection] = useState<RouteSelectionState | null>(null);
   const [activePass, setActivePass] = useState(1);

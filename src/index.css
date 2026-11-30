@@ -306,6 +306,11 @@ video {
   }
 }
 
+html[data-live-rankings-open="true"] .brand-nav {
+  visibility: hidden !important;
+  pointer-events: none !important;
+}
+
 @layer components {
   .glass-panel {
     background: var(--surface-card);

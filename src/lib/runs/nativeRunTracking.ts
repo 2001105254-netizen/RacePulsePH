@@ -1,6 +1,7 @@
 import { WebPlugin, registerPlugin, type Plugin, type PluginListenerHandle } from '@capacitor/core';
 import {
   isGeolocationAvailable,
+  requestDeviceLocationPermission,
   watchDeviceLocation,
   type DeviceLocationError,
   type DeviceRawFix,
@@ -10,6 +11,19 @@ export type { DeviceLocationError } from '../routes/deviceGeolocation';
 
 export type NativeRunFixProvider = 'native-foreground-gnss' | 'web-geolocation';
 export type NativeRunTrackingMode = 'native-foreground-service' | 'web-wake-lock';
+export type TrackingPermissionStatus = 'granted' | 'prompt' | 'denied';
+
+export interface DeviceTrackingReadiness {
+  locationPermission: TrackingPermissionStatus;
+  notificationsPermission: TrackingPermissionStatus;
+  locationEnabled: boolean;
+  mode: NativeRunTrackingMode;
+}
+
+export interface EnsureTrackingReadyResult extends DeviceTrackingReadiness {
+  ready: boolean;
+  reason?: string;
+}
 
 export interface NativeRunFix {
   latitude: number;
@@ -39,6 +53,12 @@ export interface NativeRunTrackingStatus {
 }
 
 export interface RunTrackingPluginInterface extends Plugin {
+  checkDeviceReadiness(): Promise<DeviceTrackingReadiness>;
+  ensureTrackingReady(
+    options?: { requestNotifications?: boolean },
+  ): Promise<EnsureTrackingReadyResult>;
+  openLocationSettings(): Promise<void>;
+  openAppSettings(): Promise<void>;
   startTracking(
     options?: NativeRunTrackingStartOptions,
   ): Promise<{ active: boolean; mode: NativeRunTrackingMode }>;
@@ -55,6 +75,13 @@ export interface RunTrackingPluginInterface extends Plugin {
     listenerFunc: (error: DeviceLocationError) => void,
   ): Promise<PluginListenerHandle>;
   removeAllListeners(): Promise<void>;
+}
+
+const LOCATION_DISABLED_RE = /LOCATION_DISABLED|Location\s*\(GPS\)\s*is\s*turned\s*off|Turn on Location|location services? (are|is) (disabled|off)/i;
+
+/** Returns true when a native or service error indicates device GPS/Location is turned off. */
+export function isLocationDisabledMessage(message?: string | null): boolean {
+  return Boolean(message && LOCATION_DISABLED_RE.test(message));
 }
 
 interface WakeLockSentinelLike {
@@ -153,6 +180,51 @@ export class RunTrackingWeb extends WebPlugin implements RunTrackingPluginInterf
       document.removeEventListener('visibilitychange', this.visibilityHandler);
     }
     this.visibilityHandler = null;
+  }
+
+  async checkDeviceReadiness(): Promise<DeviceTrackingReadiness> {
+    const locationEnabled = isGeolocationAvailable();
+    const locationPermission: TrackingPermissionStatus = locationEnabled
+      ? await requestDeviceLocationPermission()
+      : 'denied';
+    return {
+      locationPermission,
+      notificationsPermission: 'granted',
+      locationEnabled,
+      mode: 'web-wake-lock',
+    };
+  }
+
+  async ensureTrackingReady(
+    _options?: { requestNotifications?: boolean },
+  ): Promise<EnsureTrackingReadyResult> {
+    const readiness = await this.checkDeviceReadiness();
+    if (!readiness.locationEnabled) {
+      return {
+        ...readiness,
+        ready: false,
+        reason: 'LOCATION_DISABLED: Location is unavailable in this browser.',
+      };
+    }
+    if (readiness.locationPermission === 'denied') {
+      return {
+        ...readiness,
+        ready: false,
+        reason: 'Location permission was denied. Allow location in your browser address bar.',
+      };
+    }
+    return {
+      ...readiness,
+      ready: true,
+    };
+  }
+
+  async openLocationSettings(): Promise<void> {
+    // Web browsers do not expose an OS Location Settings intent.
+  }
+
+  async openAppSettings(): Promise<void> {
+    // Web browsers manage permissions through the browser address bar.
   }
 
   async startTracking(

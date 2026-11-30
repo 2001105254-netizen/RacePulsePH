@@ -2,7 +2,9 @@ import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 
 import type { PluginListenerHandle } from '@capacitor/core';
 import {
   AlertTriangle,
+  Check,
   Compass,
+  Download,
   Flag,
   Info,
   LocateFixed,
@@ -16,9 +18,17 @@ import {
   Square,
   Trash2,
   UploadCloud,
+  X,
 } from 'lucide-react';
 import { isClientNavigationClick } from '../../lib/appRouting';
 import { useAndroidBackHandler } from '../../lib/capacitorAndroid';
+import {
+  findMatchingOfflinePack,
+  predownloadOfflineMapArea,
+  type OfflineDownloadProgress,
+  type OfflineMapAreaSpec,
+  type OfflineMapPackSummary,
+} from '../../lib/routes/offlineMapCache';
 import { createEmptyRouteGeometry, processCanonicalGeometry } from '../../lib/routes/geometry';
 import { loadPublishedCourse, subscribePublishedCatalog } from '../../lib/routes/routeStore';
 import { buildRaceCoursePath } from '../../lib/routes/routing';
@@ -45,8 +55,11 @@ import {
   type CompleteRecordedRunResponse,
 } from '../../lib/runs/communityRunsClient';
 import {
+  isLocationDisabledMessage,
   RunTracking,
   type DeviceLocationError,
+  type DeviceTrackingReadiness,
+  type EnsureTrackingReadyResult,
   type NativeRunFix,
 } from '../../lib/runs/nativeRunTracking';
 import {
@@ -163,7 +176,7 @@ export default function RunnerRecordPanel({
   const [nowTickMs, setNowTickMs] = useState(() => Date.now());
   const [liveTrackingError, setLiveTrackingError] = useState<string | null>(null);
   const [splitsOpen, setSplitsOpen] = useState(false);
-  const [is3DEnabled, setIs3DEnabled] = useState(false);
+  const [is3DEnabled, setIs3DEnabled] = useState(true);
   const [autoFollowLive, setAutoFollowLive] = useState(true);
   const [flyToTrigger, setFlyToTrigger] = useState<{
     lat: number;
@@ -171,6 +184,15 @@ export default function RunnerRecordPanel({
     zoom?: number;
     nonce: number;
   } | null>(null);
+  const [readiness, setReadiness] = useState<DeviceTrackingReadiness | null>(null);
+  const [readinessLoading, setReadinessLoading] = useState(false);
+  const [readinessError, setReadinessError] = useState<string | null>(null);
+  const [offlinePack, setOfflinePack] = useState<OfflineMapPackSummary | null>(null);
+  const [offlineDownloading, setOfflineDownloading] = useState(false);
+  const [offlineProgress, setOfflineProgress] = useState<OfflineDownloadProgress | null>(null);
+  const [offlineError, setOfflineError] = useState<string | null>(null);
+  const offlineAbortRef = useRef<AbortController | null>(null);
+  const autoPrefetchedKeysRef = useRef<Set<string>>(new Set());
 
   const [summaryData, setSummaryData] = useState<SummaryComputation | null>(null);
   const [enrichingSummary, setEnrichingSummary] = useState(false);
@@ -224,6 +246,154 @@ export default function RunnerRecordPanel({
     pendingSetupLocateRef.current = false;
     centerMapOn(geo.position.lat, geo.position.lon, 17);
   }, [phase, geo.position, centerMapOn]);
+
+  const geoStatusRef = useRef(geo.status);
+  geoStatusRef.current = geo.status;
+  const geoStartTrackingRef = useRef(geo.startTracking);
+  geoStartTrackingRef.current = geo.startTracking;
+  const geoStopTrackingRef = useRef(geo.stopTracking);
+  geoStopTrackingRef.current = geo.stopTracking;
+  const selectedCourseKeyRef = useRef(selectedCourseKey);
+  selectedCourseKeyRef.current = selectedCourseKey;
+
+  const ensureTrackingReadySafely = useCallback(
+    async (requestNotifications: boolean): Promise<EnsureTrackingReadyResult> => {
+      try {
+        const res = await RunTracking.ensureTrackingReady({ requestNotifications });
+        setReadiness({
+          locationPermission: res.locationPermission,
+          notificationsPermission: res.notificationsPermission,
+          locationEnabled: res.locationEnabled,
+          mode: res.mode,
+        });
+        return res;
+      } catch (err) {
+        const msg =
+          err instanceof Error && err.message
+            ? err.message
+            : 'Turn on device Location (GPS) and allow permission before starting.';
+        const locDisabled = isLocationDisabledMessage(msg);
+        const permDenied = /permission/i.test(msg);
+        const currentReadiness = await RunTracking.checkDeviceReadiness().catch(() => null);
+        if (currentReadiness) {
+          setReadiness(currentReadiness);
+        }
+        return {
+          ready: false,
+          locationEnabled: locDisabled ? false : (currentReadiness?.locationEnabled ?? false),
+          locationPermission: permDenied ? 'denied' : (currentReadiness?.locationPermission ?? 'prompt'),
+          notificationsPermission: currentReadiness?.notificationsPermission ?? 'prompt',
+          mode: currentReadiness?.mode ?? 'native-foreground-service',
+          reason: msg,
+        };
+      }
+    },
+    [],
+  );
+
+  const refreshDeviceReadiness = useCallback(async (autoStartGps: boolean) => {
+    try {
+      const next = await RunTracking.checkDeviceReadiness();
+      setReadiness(next);
+      if (!next.locationEnabled) {
+        setReadinessError('Location (GPS) is turned off on this device.');
+        if (geoStatusRef.current !== 'idle') {
+          geoStopTrackingRef.current();
+        }
+        return;
+      }
+      if (next.locationPermission === 'denied') {
+        setReadinessError('Location permission is required to lock your GPS signal.');
+        return;
+      }
+      setReadinessError(null);
+      if (
+        autoStartGps &&
+        next.locationPermission === 'granted' &&
+        (geoStatusRef.current === 'idle' ||
+          geoStatusRef.current === 'unavailable' ||
+          geoStatusRef.current === 'error')
+      ) {
+        if (!selectedCourseKeyRef.current) {
+          pendingSetupLocateRef.current = true;
+        }
+        geoStartTrackingRef.current();
+      }
+    } catch {
+      // Ignore readiness probe errors when unmounting or in restricted contexts.
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!recoveryLoaded) return;
+    if (phase === 'setup') {
+      void refreshDeviceReadiness(true);
+    }
+  }, [phase, recoveryLoaded, refreshDeviceReadiness]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof document === 'undefined') return;
+    const onForeground = () => {
+      if (document.visibilityState !== 'visible') return;
+      if (phaseRef.current === 'setup') {
+        void refreshDeviceReadiness(true);
+      } else if (phaseRef.current === 'live') {
+        void RunTracking.checkDeviceReadiness()
+          .then((next) => {
+            setReadiness(next);
+            if (next.locationEnabled && next.locationPermission === 'granted') {
+              setLiveTrackingError((prev) => (isLocationDisabledMessage(prev) ? null : prev));
+            }
+          })
+          .catch(() => {});
+      }
+    };
+    document.addEventListener('visibilitychange', onForeground);
+    window.addEventListener('focus', onForeground);
+    return () => {
+      document.removeEventListener('visibilitychange', onForeground);
+      window.removeEventListener('focus', onForeground);
+    };
+  }, [refreshDeviceReadiness]);
+
+  const handleEnableLocation = useCallback(
+    async (mode: 'setup' | 'live' = 'setup') => {
+      if (readinessLoading) return;
+      setReadinessLoading(true);
+      try {
+        const res = await ensureTrackingReadySafely(false);
+        if (!res.ready) {
+          const msg = res.reason || 'Location permission and device GPS are required.';
+          if (mode === 'setup') {
+            setReadinessError(msg);
+          } else {
+            setLiveTrackingError(msg);
+          }
+          if (isLocationDisabledMessage(msg) && /Settings/i.test(msg)) {
+            await RunTracking.openLocationSettings().catch(() => {});
+          } else if (res.locationPermission === 'denied') {
+            await RunTracking.openAppSettings().catch(() => {});
+          }
+          notify({
+            tone: 'error',
+            title: 'Enable Location (GPS)',
+            message: msg,
+          });
+          return;
+        }
+        setReadinessError(null);
+        if (mode === 'setup') {
+          pendingSetupLocateRef.current = true;
+          geoStartTrackingRef.current();
+        } else {
+          setLiveTrackingError(null);
+        }
+      } finally {
+        setReadinessLoading(false);
+      }
+    },
+    [ensureTrackingReadySafely, notify, readinessLoading],
+  );
 
   const updateSession = useCallback((next: ActiveRunSession | null) => {
     sessionRef.current = next;
@@ -417,6 +587,130 @@ export default function RunnerRecordPanel({
 
   const courseMarkers = useMemo(() => loadedCourse?.markers ?? [], [loadedCourse]);
 
+  const offlineTarget = useMemo<{
+    area: OfflineMapAreaSpec;
+    scopeId: string;
+    label: string;
+  } | null>(() => {
+    if (loadedCourse && courseRoute) {
+      return {
+        area: { bounds: courseRoute.bounds },
+        scopeId: `${loadedCourse.raceId}_${loadedCourse.distanceId}`,
+        label: `${loadedCourse.raceName} (${loadedCourse.distanceLabel})`,
+      };
+    }
+    if (geo.position) {
+      return {
+        area: {
+          center: { lat: geo.position.lat, lon: geo.position.lon },
+          radiusKm: 2.5,
+        },
+        scopeId: `local_${geo.position.lat.toFixed(2)}_${geo.position.lon.toFixed(2)}`,
+        label: 'Current area (2.5 km + 3D relief)',
+      };
+    }
+    return null;
+  }, [loadedCourse, courseRoute, geo.position]);
+
+  useEffect(() => {
+    if (!offlineTarget) {
+      setOfflinePack(null);
+      return;
+    }
+    setOfflinePack(findMatchingOfflinePack(offlineTarget.area, offlineTarget.scopeId));
+  }, [offlineTarget]);
+
+  // Automatically warm nearby vector + 3D terrain tiles once GPS or course is ready
+  useEffect(() => {
+    if (phase !== 'setup' || !offlineTarget || offlineDownloading) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+    if (findMatchingOfflinePack(offlineTarget.area, offlineTarget.scopeId)) return;
+    if (autoPrefetchedKeysRef.current.has(offlineTarget.scopeId)) return;
+
+    autoPrefetchedKeysRef.current.add(offlineTarget.scopeId);
+    const ctrl = new AbortController();
+    const prefetchArea: OfflineMapAreaSpec = offlineTarget.area.bounds
+      ? offlineTarget.area
+      : { ...offlineTarget.area, radiusKm: 1.2 };
+    void predownloadOfflineMapArea({
+      area: prefetchArea,
+      scopeId: offlineTarget.scopeId,
+      label: offlineTarget.label,
+      include3DTerrain: true,
+      maxVectorTiles: 36,
+      maxDemTiles: 16,
+      signal: ctrl.signal,
+    })
+      .then((summary) => {
+        if (!ctrl.signal.aborted && summary.vectorTileCount + summary.demTileCount > 0) {
+          setOfflinePack(summary);
+        }
+      })
+      .catch(() => {
+        // Best-effort prefetch skips quietly when offline or aborted.
+      });
+
+    return () => {
+      ctrl.abort();
+    };
+  }, [phase, offlineTarget, offlineDownloading]);
+
+  useEffect(
+    () => () => {
+      offlineAbortRef.current?.abort();
+    },
+    [],
+  );
+
+  const handleDownloadOfflineMap = useCallback(async () => {
+    if (offlineDownloading) {
+      offlineAbortRef.current?.abort();
+      offlineAbortRef.current = null;
+      setOfflineDownloading(false);
+      return;
+    }
+    if (!offlineTarget) {
+      notify({
+        tone: 'info',
+        title: 'Waiting for area',
+        message: 'Wait for a GPS location lock or select a race course before downloading offline tiles.',
+      });
+      return;
+    }
+    const ctrl = new AbortController();
+    offlineAbortRef.current = ctrl;
+    setOfflineDownloading(true);
+    setOfflineError(null);
+    setOfflineProgress({ completed: 0, total: 0, cachedTiles: 0, failedTiles: 0, cachedBytes: 0 });
+    try {
+      const summary = await predownloadOfflineMapArea({
+        area: offlineTarget.area,
+        scopeId: offlineTarget.scopeId,
+        label: offlineTarget.label,
+        include3DTerrain: true,
+        signal: ctrl.signal,
+        onProgress: (progress) => setOfflineProgress(progress),
+      });
+      setOfflinePack(summary);
+      notify({
+        tone: 'success',
+        title: 'Offline Map & 3D Ready',
+        message: `Cached ${summary.vectorTileCount} map tiles and ${summary.demTileCount} 3D terrain tiles for ${summary.label}.`,
+      });
+    } catch (err) {
+      if (!(err instanceof DOMException && err.name === 'AbortError')) {
+        const msg = 'Unable to finish downloading offline map tiles. Check your connection and retry.';
+        setOfflineError(msg);
+        notify({ tone: 'error', title: 'Offline download paused', message: msg });
+      }
+    } finally {
+      if (offlineAbortRef.current === ctrl) {
+        offlineAbortRef.current = null;
+      }
+      setOfflineDownloading(false);
+    }
+  }, [offlineDownloading, offlineTarget, notify]);
+
   const applyAcceptedFixBatch = useCallback(
     (fixes: NativeRunFix[], baseSession: ActiveRunSession): ActiveRunSession | null => {
       if (fixes.length === 0) return null;
@@ -546,6 +840,12 @@ export default function RunnerRecordPanel({
           tone: 'error',
           title: 'Location permission denied',
           message: 'Recording was paused. Enable location permission and tap Resume.',
+        });
+      } else if (isLocationDisabledMessage(msg) && sessionRef.current?.status === 'recording') {
+        notify({
+          tone: 'error',
+          title: 'Device GPS turned off',
+          message: 'Turn on Location on your phone so distance and pace continue recording.',
         });
       }
     },
@@ -756,6 +1056,33 @@ export default function RunnerRecordPanel({
     if (transitionLockRef.current) return;
     transitionLockRef.current = true;
     try {
+      const readyCheck = await ensureTrackingReadySafely(true);
+      if (!readyCheck.ready) {
+        const msg =
+          readyCheck.reason ||
+          'Turn on device Location (GPS) and allow permission before starting your run.';
+        setReadinessError(msg);
+        notify({
+          tone: 'error',
+          title: 'Enable Location to Start',
+          message: msg,
+        });
+        return;
+      }
+
+      if (
+        readyCheck.mode === 'native-foreground-service' &&
+        readyCheck.notificationsPermission === 'denied'
+      ) {
+        notify({
+          tone: 'info',
+          title: 'Notifications disabled',
+          message:
+            'GPS tracking is active, but the Android run status notification is disabled in App Settings.',
+        });
+      }
+      setReadinessError(null);
+
       const preStartPos =
         geo.position &&
         Date.now() - geo.position.updatedAtMs <= 15_000 &&
@@ -1606,6 +1933,7 @@ export default function RunnerRecordPanel({
           if (!liveGpsPosition) return;
           centerMapOn(liveGpsPosition.lat, liveGpsPosition.lon, 17);
         }}
+        onEnableLocation={() => void handleEnableLocation('live')}
         onPauseRun={() => void handlePauseRun()}
         onResumeRun={() => void handleResumeRun()}
         onFinishRun={() => void handleFinishRun()}
@@ -1796,21 +2124,126 @@ export default function RunnerRecordPanel({
             courseScopeId={loadedCourse ? `${loadedCourse.raceId}_${loadedCourse.distanceId}` : undefined}
           />
         </React.Suspense>
-        <div className="flex flex-wrap items-center justify-between gap-3 p-4">
-          <div className="min-w-0">
-            <h2 className="text-xl font-semibold text-[var(--text-primary)]">
-              {selectedCatalogEntry?.raceName ?? (selectedCourseKey ? 'Course run' : 'Free Run')}
-            </h2>
-            <p className="text-sm text-[var(--text-secondary)]">
-              {selectedCatalogEntry?.distanceLabel ?? 'Record your route with GPS'}
-            </p>
+        <div className="space-y-3 p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-inset)] px-3 py-2">
+            <div className="min-w-0 flex flex-wrap items-center gap-2">
+              <span
+                role="status"
+                aria-live="polite"
+                className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-semibold tabular-nums ${
+                  readiness && !readiness.locationEnabled
+                    ? 'border-red-600/35 bg-red-500/10 text-red-800 dark:text-red-300'
+                    : readiness?.locationPermission === 'denied'
+                      ? 'border-red-600/35 bg-red-500/10 text-red-800 dark:text-red-300'
+                      : pillClasses
+                }`}
+              >
+                <Radio className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                <span>
+                  {readiness && !readiness.locationEnabled
+                    ? 'GPS is off'
+                    : readiness?.locationPermission === 'denied'
+                      ? 'Permission needed'
+                      : geo.position
+                        ? `GPS Ready · ±${geo.position.accuracyM} m`
+                        : geo.status === 'locating'
+                          ? 'Acquiring GPS...'
+                          : 'GPS standby'}
+                </span>
+              </span>
+              {geo.position && (
+                <span className="font-mono text-xs text-[var(--text-secondary)] tabular-nums">
+                  {geo.position.lat.toFixed(4)}, {geo.position.lon.toFixed(4)}
+                </span>
+              )}
+              {readinessError && (
+                <span className="text-xs font-semibold text-red-700 dark:text-red-300">
+                  {readinessError}
+                </span>
+              )}
+            </div>
+
+            {((readiness && (!readiness.locationEnabled || readiness.locationPermission !== 'granted')) ||
+              (!readiness && !geo.position && geo.status !== 'locating')) && (
+              <button
+                type="button"
+                onClick={() => void handleEnableLocation('setup')}
+                disabled={readinessLoading}
+                className="min-h-11 shrink-0 rounded-xl border border-red-600/40 bg-red-600/10 px-3 text-xs font-semibold text-red-800 hover:bg-red-600/20 dark:text-red-300 inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+              >
+                <LocateFixed className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                <span>
+                  {readinessLoading
+                    ? 'Checking GPS...'
+                    : readiness && !readiness.locationEnabled
+                      ? 'Enable Location'
+                      : 'Allow GPS'}
+                </span>
+              </button>
+            )}
           </div>
-          <button type="button" onClick={() => void handleStartRun()}
-            disabled={Boolean(selectedCourseKey && courseLoading)}
-            className="inline-flex min-h-12 grow items-center justify-center gap-2 rounded-xl bg-red-700 px-6 text-sm font-semibold text-white hover:bg-red-600 focus-visible:outline-2 focus-visible:outline-offset-2 disabled:opacity-60 sm:grow-0">
-            <Play className="size-4" aria-hidden="true" />
-            {selectedCourseKey && courseLoading ? 'Loading Course...' : 'Start Run'}
-          </button>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-inset)] px-3 py-2">
+            <div className="min-w-0 flex items-center gap-2 text-xs">
+              <Mountain className="w-4 h-4 text-[var(--text-secondary)] shrink-0" aria-hidden="true" />
+              {offlineDownloading && offlineProgress ? (
+                <span className="font-mono tabular-nums text-[var(--text-primary)] font-semibold">
+                  Downloading Map &amp; 3D... {offlineProgress.completed}/{offlineProgress.total}
+                </span>
+              ) : offlinePack ? (
+                <span className="inline-flex items-center gap-1.5 text-emerald-800 dark:text-emerald-300 font-semibold">
+                  <Check className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  <span>
+                    Offline Map &amp; 3D Ready · {offlinePack.vectorTileCount + offlinePack.demTileCount} tiles (
+                    {Math.max(0.1, offlinePack.cachedBytes / (1024 * 1024)).toFixed(1)} MB)
+                  </span>
+                </span>
+              ) : (
+                <span className="text-[var(--text-secondary)]">
+                  {offlineError || 'Pre-download map and 3D terrain for offline trails.'}
+                </span>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => void handleDownloadOfflineMap()}
+              disabled={!offlineDownloading && !offlineTarget}
+              className="min-h-11 shrink-0 rounded-xl border border-[var(--border-button)] bg-[var(--surface-card)] hover:bg-[var(--surface-hover)] px-3 text-xs font-semibold text-[var(--text-primary)] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              {offlineDownloading ? (
+                <>
+                  <X className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  <span>Cancel</span>
+                </>
+              ) : (
+                <>
+                  <Download className="w-3.5 h-3.5 text-red-700 dark:text-red-400 shrink-0" aria-hidden="true" />
+                  <span>{offlinePack ? 'Refresh Map & 3D' : 'Download Map & 3D'}</span>
+                </>
+              )}
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+            <div className="min-w-0">
+              <h2 className="text-xl font-semibold text-[var(--text-primary)]">
+                {selectedCatalogEntry?.raceName ?? (selectedCourseKey ? 'Course run' : 'Free Run')}
+              </h2>
+              <p className="text-sm text-[var(--text-secondary)]">
+                {selectedCatalogEntry?.distanceLabel ?? 'Record your route with GPS'}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => void handleStartRun()}
+              disabled={Boolean(selectedCourseKey && courseLoading)}
+              className="inline-flex min-h-12 grow items-center justify-center gap-2 rounded-xl bg-red-700 px-6 text-sm font-semibold text-white hover:bg-red-600 focus-visible:outline-2 focus-visible:outline-offset-2 disabled:opacity-60 sm:grow-0 cursor-pointer"
+            >
+              <Play className="size-4" aria-hidden="true" />
+              {selectedCourseKey && courseLoading ? 'Loading Course...' : 'Start Run'}
+            </button>
+          </div>
         </div>
       </section>
       <details className="space-y-3">
