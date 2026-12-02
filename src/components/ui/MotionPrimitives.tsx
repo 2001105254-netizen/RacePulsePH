@@ -116,11 +116,13 @@ export function AnimatedTabView({
   tabKey,
   direction = 'forward',
   className = '',
+  contentClassName,
   children,
 }: {
   tabKey: string;
   direction?: NavDirection;
   className?: string;
+  contentClassName?: string;
   children: ReactNode;
 }) {
   const prefersReducedMotion = useReducedMotion();
@@ -154,7 +156,7 @@ export function AnimatedTabView({
                 ease: EMIL_EASE,
               }
         }
-        className={`w-full [backface-visibility:hidden] ${className}`}
+        className={`w-full [backface-visibility:hidden] ${contentClassName ?? className}`}
       >
         {children}
       </m.div>

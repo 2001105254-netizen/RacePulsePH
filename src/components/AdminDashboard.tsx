@@ -202,6 +202,7 @@ export default function AdminDashboard({ profile, workspaceSwitch, pendingApprov
   ];
 
   const isLocked = active === 'engraving' || active === 'events' || active === 'hub' || active === 'timing' || active === 'routes';
+  const isRouteViewportLocked = active === 'routes';
   const activePanelOwnsH1 =
     active === 'events' ||
     active === 'hub' ||
@@ -210,6 +211,52 @@ export default function AdminDashboard({ profile, workspaceSwitch, pendingApprov
     active === 'routes' ||
     active === 'organizers' ||
     active === 'runners';
+
+  const mobileConsoleHeader = (
+    <div
+      className={`lg:hidden ${
+        isRouteViewportLocked ? 'shrink-0 mx-3 mt-2' : isLocked ? 'mx-3 sm:mx-4 mt-2' : 'mb-3'
+      } glass-panel hero-glow flex flex-col min-[460px]:flex-row min-[460px]:items-center justify-between gap-2 ${
+        active === 'timing'
+          ? 'px-3 py-2'
+          : 'px-4 py-3'
+      }`}
+    >
+      <div className="min-w-0">
+        <span className="text-xs tracking-wider font-semibold text-red-700 dark:text-red-400 uppercase block truncate">{spaceTitle}</span>
+        {activePanelOwnsH1 ? (
+          <p className="heading-float font-semibold tracking-tight font-display text-[var(--text-primary)] truncate text-lg sm:text-xl mt-0.5">{profile.displayName}</p>
+        ) : (
+          <h1 className={`heading-float font-semibold tracking-tight font-display text-[var(--text-primary)] truncate ${active === 'timing' ? 'text-sm' : 'text-lg sm:text-xl mt-0.5'}`}>{profile.displayName}</h1>
+        )}
+      </div>
+      <div className="flex flex-wrap items-center gap-2 shrink-0">
+        <button
+          type="button"
+          onClick={() => setShowAccountPrivacy(true)}
+          aria-label="Open profile settings"
+          title="Profile and Account Settings"
+          className="min-h-11 shrink-0 text-xs text-[var(--text-primary)] border border-[var(--border-default)] hover:border-red-500/40 hover:text-red-700 dark:hover:text-red-400 font-semibold px-3 py-2 rounded-[20px] transition flex items-center gap-2 uppercase tracking-wider"
+        >
+          <span className="w-5 h-5 rounded-full overflow-hidden bg-red-700 text-white flex items-center justify-center text-xs font-semibold shrink-0" aria-hidden="true">
+            {profile.photoURL ? (
+              <img src={profile.photoURL} alt="" width={20} height={20} className="w-full h-full object-cover" />
+            ) : (
+              (profile.nickname || profile.displayName || 'R').charAt(0).toUpperCase()
+            )}
+          </span>
+          <span>Profile</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => signOutUser()}
+          className="min-h-11 shrink-0 text-xs text-[var(--text-secondary)] border border-[var(--border-default)] hover:bg-[var(--surface-inset)] hover:text-[var(--text-primary)] font-semibold px-3 py-2 rounded-[20px] transition flex items-center gap-2 uppercase tracking-wider"
+        >
+          <LogOut className="w-3.5 h-3.5" aria-hidden="true" /> Sign Out
+        </button>
+      </div>
+    </div>
+  );
 
   return (
     <WorkspaceShell
@@ -230,58 +277,22 @@ export default function AdminDashboard({ profile, workspaceSwitch, pendingApprov
       compactGutters
       onOpenProfile={() => setShowAccountPrivacy(true)}
     >
-      {/* Mobile-only compact console header + account privacy + sign out; desktop uses the sidebar avatar tooltip and persistent top bar */}
-      <div
-        className={`lg:hidden shrink-0 mx-3 mt-2 glass-panel hero-glow flex flex-col min-[460px]:flex-row min-[460px]:items-center justify-between gap-2 ${
-          active === 'timing'
-            ? 'px-3 py-2'
-            : 'px-4 py-3'
-        }`}
-      >
-        <div className="min-w-0">
-          <span className="text-xs tracking-wider font-semibold text-red-700 dark:text-red-400 uppercase block truncate">{spaceTitle}</span>
-          {activePanelOwnsH1 ? (
-            <p className="heading-float font-semibold tracking-tight font-display text-[var(--text-primary)] truncate text-lg sm:text-xl mt-0.5">{profile.displayName}</p>
-          ) : (
-            <h1 className={`heading-float font-semibold tracking-tight font-display text-[var(--text-primary)] truncate ${active === 'timing' ? 'text-sm' : 'text-lg sm:text-xl mt-0.5'}`}>{profile.displayName}</h1>
-          )}
-        </div>
-        <div className="flex flex-wrap items-center gap-2 shrink-0">
-          <button
-            type="button"
-            onClick={() => setShowAccountPrivacy(true)}
-            aria-label="Open profile settings"
-            title="Profile and Account Settings"
-            className="min-h-11 shrink-0 text-xs text-[var(--text-primary)] border border-[var(--border-default)] hover:border-red-500/40 hover:text-red-700 dark:hover:text-red-400 font-semibold px-3 py-2 rounded-[20px] transition flex items-center gap-2 uppercase tracking-wider"
-          >
-            <span className="w-5 h-5 rounded-full overflow-hidden bg-red-700 text-white flex items-center justify-center text-xs font-semibold shrink-0" aria-hidden="true">
-              {profile.photoURL ? (
-                <img src={profile.photoURL} alt="" width={20} height={20} className="w-full h-full object-cover" />
-              ) : (
-                (profile.nickname || profile.displayName || 'R').charAt(0).toUpperCase()
-              )}
-            </span>
-            <span>Profile</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => signOutUser()}
-            className="min-h-11 shrink-0 text-xs text-[var(--text-secondary)] border border-[var(--border-default)] hover:bg-[var(--surface-inset)] hover:text-[var(--text-primary)] font-semibold px-3 py-2 rounded-[20px] transition flex items-center gap-2 uppercase tracking-wider"
-          >
-            <LogOut className="w-3.5 h-3.5" aria-hidden="true" /> Sign Out
-          </button>
-        </div>
-      </div>
+      {/* Mobile-only compact console header + account privacy + sign out; scrolls with content except on viewport-locked Route Studio */}
+      {isRouteViewportLocked && mobileConsoleHeader}
 
       <AnimatedTabView
         tabKey={active}
         direction={tabDirection}
-        className={
-          isLocked
-            ? 'flex-1 min-h-0 flex flex-col overflow-y-auto overscroll-y-contain rp-runner-scroll lg:overflow-hidden'
-            : 'flex-1 min-h-0 overflow-y-auto overscroll-y-contain rp-runner-scroll px-3 sm:px-4 py-3 sm:py-4'
+        className="flex-1 min-h-0 flex flex-col"
+        contentClassName={
+          isRouteViewportLocked
+            ? 'flex-1 min-h-0 flex flex-col overflow-hidden'
+            : isLocked
+              ? 'flex-1 min-h-0 overflow-y-auto overscroll-y-contain rp-runner-scroll lg:flex lg:flex-col lg:overflow-hidden'
+              : 'flex-1 min-h-0 overflow-y-auto overscroll-y-contain rp-runner-scroll px-3 sm:px-4 py-3 sm:py-4'
         }
       >
+        {!isRouteViewportLocked && mobileConsoleHeader}
         <Suspense fallback={<ViewLoadingSkeleton label="Loading module" compact />}>
           {active === 'engraving' && <OperatorDashboard launchRequest={engravingLaunch} />}
           {active === 'timing' && <TimingConsole uid={profile.uid} canSeeAllRaces launchRequest={timingLaunch} />}

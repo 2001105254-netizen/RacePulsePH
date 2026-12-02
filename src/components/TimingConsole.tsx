@@ -313,7 +313,7 @@ export default function TimingConsole({ uid, canSeeAllRaces: _canSeeAllRaces, la
 
   if (!activeRace) {
     return (
-      <div className="w-full flex-1 min-h-0 flex flex-col lg:overflow-hidden">
+      <div className="w-full flex flex-col lg:flex-1 lg:min-h-0 lg:overflow-hidden">
         {headerCtx?.leftSlotEl && createPortal(
           <div className="flex items-center gap-2 min-w-0">
             <span className="text-sm font-semibold text-white truncate">Race Timing</span>
@@ -321,7 +321,7 @@ export default function TimingConsole({ uid, canSeeAllRaces: _canSeeAllRaces, la
           </div>,
           headerCtx.leftSlotEl,
         )}
-        <div className="w-full flex-1 min-h-0 overflow-y-auto px-3 sm:px-4 py-2 lg:px-6 lg:py-4">
+        <div className="w-full px-3 sm:px-4 py-2 pb-6 lg:flex-1 lg:min-h-0 lg:overflow-y-auto lg:px-6 lg:py-4">
           <RaceList
             races={races}
             onSelectRace={handleSelectRace}
@@ -355,11 +355,22 @@ interface TimingConsoleForRaceProps {
   races: Race[];
   onSelectRace: (raceId: string) => void;
   uid: string;
-  initialMode?: 'record' | 'roster';
+  initialMode?: 'record' | 'mobile-checkin' | 'assign' | 'roster' | 'payments' | 'rankings' | 'rollcall';
   initialModeNonce?: number;
+  fixtureRunners?: RunnerProfile[];
+  fixtureChipReads?: ChipRead[];
 }
 
-export function TimingConsoleForRace({ race, races, onSelectRace, uid, initialMode, initialModeNonce = 0 }: TimingConsoleForRaceProps) {
+export function TimingConsoleForRace({
+  race,
+  races,
+  onSelectRace,
+  uid,
+  initialMode,
+  initialModeNonce = 0,
+  fixtureRunners,
+  fixtureChipReads,
+}: TimingConsoleForRaceProps) {
   const { can, authority } = useAccess();
   const { confirm, notify } = useFeedback();
   const headerCtx = useWorkspaceHeader();
@@ -367,14 +378,21 @@ export function TimingConsoleForRace({ race, races, onSelectRace, uid, initialMo
   const defaultMode = can('timing.view') ? 'record' : (can('roster.view') ? 'roster' : 'assign');
   const [mode, setMode] = useState<'record' | 'mobile-checkin' | 'assign' | 'roster' | 'payments' | 'rankings' | 'rollcall'>(() => initialMode || defaultMode);
   const [mobileRecordPane, setMobileRecordPane] = useState<'reads' | 'results'>('reads');
+  const modeRibbonScrollRef = useRef<HTMLDivElement>(null);
   const modeTabRefs = useRef<Record<string, HTMLButtonElement | null>>({});
 
   useEffect(() => {
     const scrollActiveTab = () => {
+      const container = modeRibbonScrollRef.current;
       const activeTab = modeTabRefs.current[mode];
-      if (!activeTab) return;
+      if (!container || !activeTab || container.scrollWidth <= container.clientWidth) return;
       const reduceMotion = typeof window !== 'undefined' && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-      activeTab.scrollIntoView({ inline: 'center', block: 'nearest', behavior: reduceMotion ? 'auto' : 'smooth' });
+      const targetLeft = Math.max(0, activeTab.offsetLeft - container.clientWidth / 2 + activeTab.offsetWidth / 2);
+      if (typeof container.scrollTo === 'function') {
+        container.scrollTo({ left: targetLeft, behavior: reduceMotion ? 'auto' : 'smooth' });
+      } else {
+        container.scrollLeft = targetLeft;
+      }
     };
     scrollActiveTab();
     window.addEventListener('resize', scrollActiveTab);
@@ -418,7 +436,7 @@ export function TimingConsoleForRace({ race, races, onSelectRace, uid, initialMo
   const finishCheckpoint = getCheckpointByType(orderedCheckpoints, 'finish') || orderedCheckpoints[orderedCheckpoints.length - 1];
 
   const { items: rawChipReads, lanConnected } = useDualSync<ChipRead>({
-    enabled: can('timing.view'),
+    enabled: !fixtureChipReads && can('timing.view'),
     firestoreQuery: query(collection(db, 'chipReads'), where('raceId', '==', race.id)),
     lanEndpoint: `/api/chip-reads?raceId=${encodeURIComponent(race.id)}`,
     lanResponseKey: 'chipReads',
@@ -427,12 +445,12 @@ export function TimingConsoleForRace({ race, races, onSelectRace, uid, initialMo
     getUpdatedAt: (r) => r.createdAt,
   });
   const chipReads = useMemo(
-    () => rawChipReads.filter((read) => read.raceId === race.id),
-    [rawChipReads, race.id],
+    () => (fixtureChipReads ?? rawChipReads).filter((read) => read.raceId === race.id),
+    [fixtureChipReads, rawChipReads, race.id],
   );
   const { pendingCount: pendingScanCount, enqueue: enqueueScan, discard: discardQueuedScan, queueError } = useOfflineScanQueue(race.id);
 
-  const [runnerProfiles, setRunnerProfiles] = useState<RunnerProfile[]>([]);
+  const [runnerProfiles, setRunnerProfiles] = useState<RunnerProfile[]>(() => fixtureRunners ?? []);
   const [runnerProfilesError, setRunnerProfilesError] = useState('');
   useEffect(() => {
     if (!race.completedAt) return;
@@ -440,6 +458,11 @@ export function TimingConsoleForRace({ race, races, onSelectRace, uid, initialMo
     setArmStartOnEnter(false);
   }, [race.completedAt]);
   useEffect(() => {
+    if (fixtureRunners) {
+      setRunnerProfiles(fixtureRunners);
+      setRunnerProfilesError('');
+      return;
+    }
     const q = query(collection(db, 'runners'), where('raceId', '==', race.id));
     const unsubscribe = onSnapshot(q, (snapshot) => {
       const list: RunnerProfile[] = [];
@@ -451,7 +474,7 @@ export function TimingConsoleForRace({ race, races, onSelectRace, uid, initialMo
       setRunnerProfilesError(error.message);
     });
     return () => unsubscribe();
-  }, [race.id]);
+  }, [race.id, fixtureRunners]);
 
   const results = useMemo(
     () => computeResults(race.checkpoints, chipReads, runnerProfiles, race.ageCategories || [], race),
@@ -1368,17 +1391,17 @@ export function TimingConsoleForRace({ race, races, onSelectRace, uid, initialMo
   };
 
   const timingModes = [
-    { key: 'record' as const, label: 'Record Splits', Icon: Radio },
-    { key: 'mobile-checkin' as const, label: 'Mobile Check-In', Icon: Smartphone },
-    { key: 'assign' as const, label: 'Assign Chips', Icon: Cpu },
-    { key: 'roster' as const, label: 'Roster', Icon: Users2 },
-    ...(can('payment.confirm') || can('revenue.view') ? [{ key: 'payments' as const, label: 'Payments', Icon: CheckCircle2 }] : []),
-    { key: 'rankings' as const, label: 'Rankings', Icon: Trophy },
-    { key: 'rollcall' as const, label: 'Start Roll Call', Icon: ListChecks },
+    { key: 'record' as const, label: 'Record Splits', shortLabel: 'Timing', Icon: Radio },
+    { key: 'mobile-checkin' as const, label: 'Mobile Check-In', shortLabel: 'Check-In', Icon: Smartphone },
+    { key: 'assign' as const, label: 'Assign Chips', shortLabel: 'Chips', Icon: Cpu },
+    { key: 'roster' as const, label: 'Roster', shortLabel: 'Roster', Icon: Users2 },
+    ...(can('payment.confirm') || can('revenue.view') ? [{ key: 'payments' as const, label: 'Payments', shortLabel: 'Payments', Icon: CheckCircle2 }] : []),
+    { key: 'rankings' as const, label: 'Rankings', shortLabel: 'Rankings', Icon: Trophy },
+    { key: 'rollcall' as const, label: 'Start Roll Call', shortLabel: 'Roll Call', Icon: ListChecks },
   ];
 
   return (
-    <div className="w-full flex-1 min-h-0 flex flex-col gap-3 px-3 sm:px-4 py-2 lg:p-0 lg:gap-0 lg:overflow-hidden">
+    <div className="w-full flex flex-col gap-3 px-3 sm:px-4 py-2 pb-6 lg:flex-1 lg:min-h-0 lg:p-0 lg:gap-0 lg:overflow-hidden">
       {headerCtx?.leftSlotEl && createPortal(
         isDesktop ? (
           <div className="hidden lg:flex items-center gap-2 min-w-0">
@@ -1504,7 +1527,7 @@ export function TimingConsoleForRace({ race, races, onSelectRace, uid, initialMo
           />
         </div>
 
-        <div className="grid grid-cols-1 min-[480px]:grid-cols-[1fr_auto] items-center gap-4">
+        <div className="grid grid-cols-1 min-[480px]:grid-cols-[1fr_auto] items-center gap-3">
           <div className="flex flex-wrap items-center gap-3 min-w-0">
             <LiveClock gunStartTime={race.gunStartTime} />
             <span className={`inline-flex items-center gap-2 text-xs font-mono font-semibold px-3 py-1 rounded-lg border ${lanConnected ? 'bg-emerald-500/10 border-emerald-700/30 text-emerald-700 dark:text-emerald-400' : 'bg-red-500/10 border-red-700/30 text-red-700 dark:text-red-400'}`}>
@@ -1529,7 +1552,7 @@ export function TimingConsoleForRace({ race, races, onSelectRace, uid, initialMo
                   type="button"
                   onClick={() => void republishResults()}
                   disabled={updatingRaceStatus}
-                  className="inline-flex items-center gap-2 rounded-xl border border-sky-700/30 bg-sky-500/10 px-3 min-h-11 text-xs font-semibold uppercase tracking-wider text-sky-700 dark:text-sky-300 disabled:opacity-50"
+                  className="inline-flex items-center justify-center gap-2 rounded-xl border border-sky-700/30 bg-sky-500/10 px-3 min-h-11 text-xs font-semibold uppercase tracking-wider text-sky-700 dark:text-sky-300 disabled:opacity-50"
                 >
                   {updatingRaceStatus ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Trophy className="w-3.5 h-3.5" />} Republish
                 </button>
@@ -1538,7 +1561,7 @@ export function TimingConsoleForRace({ race, races, onSelectRace, uid, initialMo
                   type="button"
                   onClick={() => void reopenTiming()}
                   disabled={updatingRaceStatus}
-                  className="inline-flex items-center gap-2 rounded-xl border border-emerald-700/30 bg-emerald-500/10 px-3 min-h-11 text-xs font-semibold uppercase tracking-wider text-emerald-700 dark:text-emerald-400 disabled:opacity-50"
+                  className="inline-flex items-center justify-center gap-2 rounded-xl border border-emerald-700/30 bg-emerald-500/10 px-3 min-h-11 text-xs font-semibold uppercase tracking-wider text-emerald-700 dark:text-emerald-400 disabled:opacity-50"
                 >
                   {updatingRaceStatus ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <CheckCircle2 className="w-3.5 h-3.5" />} Reopen
                 </button>
@@ -1549,7 +1572,7 @@ export function TimingConsoleForRace({ race, races, onSelectRace, uid, initialMo
                 type="button"
                 onClick={() => void finishRace()}
                 disabled={updatingRaceStatus}
-                className="inline-flex items-center gap-2 rounded-xl border border-red-600/35 bg-red-600/10 px-3 min-h-11 text-xs font-semibold uppercase tracking-wider text-red-700 dark:text-red-400 hover:bg-red-700 hover:text-white disabled:opacity-50"
+                className="inline-flex items-center justify-center gap-2 rounded-xl border border-red-600/35 bg-red-600/10 px-3 min-h-11 text-xs font-semibold uppercase tracking-wider text-red-700 dark:text-red-400 hover:bg-red-700 hover:text-white disabled:opacity-50"
               >
                 {updatingRaceStatus ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <CheckCircle2 className="w-3.5 h-3.5" />} Finish race
               </button>
@@ -1560,9 +1583,9 @@ export function TimingConsoleForRace({ race, races, onSelectRace, uid, initialMo
 
       {/* Mode navigation + read-only telemetry ribbon */}
       <div className="glass-panel rounded-2xl px-3 py-2 lg:rounded-none lg:border-x-0 lg:border-t-0 lg:border-b lg:border-[var(--border-default)] lg:bg-[var(--surface-card)] lg:shadow-none lg:px-4 lg:py-2 flex items-center justify-between gap-3 shrink-0">
-        <div className="w-full racepulse-horizontal-scroll touch-pan-x md:flex-1 md:min-w-0">
-          <div role="tablist" aria-label="Timing tools" className="flex min-w-max items-center gap-1 py-1">
-            {timingModes.map(({ key, label, Icon }) => {
+        <div ref={modeRibbonScrollRef} className="w-full racepulse-horizontal-scroll touch-pan-x md:flex-1 md:min-w-0">
+          <div role="tablist" aria-label="Timing tools" className="flex min-w-max items-center gap-1.5 py-1">
+            {timingModes.map(({ key, label, shortLabel, Icon }) => {
               const active = mode === key;
               return (
                 <button
@@ -1574,13 +1597,14 @@ export function TimingConsoleForRace({ race, races, onSelectRace, uid, initialMo
                   aria-label={label}
                   title={label}
                   onClick={() => setMode(key)}
-                  className={`flex items-center justify-center md:justify-start gap-1 2xl:gap-2 whitespace-nowrap shrink-0 min-w-11 min-h-11 px-2.5 md:px-2 2xl:px-3 rounded-xl text-xs font-semibold uppercase tracking-normal transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400 ${
+                  className={`flex items-center justify-center md:justify-start gap-1.5 2xl:gap-2 whitespace-nowrap shrink-0 min-w-11 min-h-11 px-3 md:px-2.5 2xl:px-3 rounded-xl text-xs font-semibold uppercase tracking-normal transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400 ${
                     active
                       ? 'bg-red-700 text-white shadow-sm'
                       : 'bg-[var(--surface-inset)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)]'
                   }`}
                 >
-                  <Icon className="w-5 h-5 md:w-4 md:h-4 shrink-0" aria-hidden="true" />
+                  <Icon className="w-4 h-4 shrink-0" aria-hidden="true" />
+                  <span className="md:hidden">{shortLabel}</span>
                   <span className="hidden md:inline">{label}</span>
                 </button>
               );
@@ -1606,13 +1630,13 @@ export function TimingConsoleForRace({ race, races, onSelectRace, uid, initialMo
       )}
 
       {mode === 'assign' && (
-        <div className="flex-1 min-h-0 flex flex-col px-0 py-0 lg:p-4 lg:overflow-hidden">
+        <div className="flex flex-col px-0 py-0 lg:flex-1 lg:min-h-0 lg:p-4 lg:overflow-hidden">
           <ChipAssignmentPanel race={race} runnerProfiles={runnerProfiles} chipReads={chipReads} />
         </div>
       )}
 
       {mode === 'mobile-checkin' && (
-        <div className="flex-1 min-h-0 flex flex-col px-0 py-0 lg:p-4 lg:overflow-hidden">
+        <div className="flex flex-col px-0 py-0 lg:flex-1 lg:min-h-0 lg:p-4 lg:overflow-hidden">
           <MobileCheckInPanel
             raceId={race.id}
             raceName={race.name}
@@ -1629,24 +1653,24 @@ export function TimingConsoleForRace({ race, races, onSelectRace, uid, initialMo
       )}
 
       {mode === 'roster' && (
-        <div className="flex-1 min-h-0 flex flex-col lg:grid lg:grid-cols-[minmax(0,64fr)_minmax(0,36fr)] gap-3 lg:gap-4 px-0 py-0 lg:p-4 lg:overflow-hidden">
-          <div className="order-1 lg:order-none min-h-0 flex-1 flex flex-col">
+        <div className="flex flex-col lg:flex-1 lg:min-h-0 lg:grid lg:grid-cols-[minmax(0,64fr)_minmax(0,36fr)] gap-3 lg:gap-4 px-0 py-0 lg:p-4 lg:overflow-hidden">
+          <div className="order-2 lg:order-1 flex flex-col lg:min-h-0 lg:flex-1">
             <RunnerRosterPanel race={race} runnerProfiles={runnerProfiles} />
           </div>
-          <div className="order-2 lg:order-none lg:h-full lg:overflow-y-auto shrink-0">
+          <div className="order-1 lg:order-2 lg:h-full lg:overflow-y-auto shrink-0">
             <EntrySequencePanel race={race} runners={runnerProfiles} chipReads={chipReads} />
           </div>
         </div>
       )}
 
       {mode === 'payments' && (can('payment.confirm') || can('revenue.view')) && (
-        <div className="flex-1 min-h-0 flex flex-col px-0 py-0 lg:p-4 lg:overflow-hidden">
+        <div className="flex flex-col px-0 py-0 lg:flex-1 lg:min-h-0 lg:p-4 lg:overflow-hidden">
           <PaymentListPanel race={race} runnerProfiles={runnerProfiles} />
         </div>
       )}
 
       {mode === 'rankings' && (
-        <div className="flex-1 min-h-0 flex flex-col px-0 py-0 lg:p-4 lg:overflow-hidden">
+        <div className="flex flex-col px-0 py-0 lg:flex-1 lg:min-h-0 lg:p-4 lg:overflow-hidden">
           <RaceRankingsPanel
             race={race}
             results={results}
@@ -1662,7 +1686,7 @@ export function TimingConsoleForRace({ race, races, onSelectRace, uid, initialMo
       )}
 
       {mode === 'rollcall' && (
-        <div className="flex-1 min-h-0 flex flex-col px-0 py-0 lg:p-4 lg:overflow-hidden">
+        <div className="flex flex-col px-0 py-0 lg:flex-1 lg:min-h-0 lg:p-4 lg:overflow-hidden">
           <StartRollCallPanel
             race={race}
             runnerProfiles={runnerProfiles}
@@ -1674,7 +1698,7 @@ export function TimingConsoleForRace({ race, races, onSelectRace, uid, initialMo
       )}
 
       {mode === 'record' && (
-        <div className="flex-1 min-h-0 flex flex-col lg:grid lg:grid-cols-[minmax(0,64fr)_minmax(0,36fr)] lg:grid-rows-[auto_minmax(0,1fr)] gap-3 px-0 py-0 lg:p-4 lg:overflow-hidden">
+        <div className="flex flex-col lg:flex-1 lg:min-h-0 lg:grid lg:grid-cols-[minmax(0,64fr)_minmax(0,36fr)] lg:grid-rows-[auto_minmax(0,1fr)] gap-3 px-0 py-0 lg:p-4 lg:overflow-hidden">
           {queueError && (
             <p role="alert" className="lg:col-span-2 text-xs font-semibold text-red-700 dark:text-red-400 glass-inset px-3 py-2 shrink-0">
               {queueError}
@@ -1683,7 +1707,7 @@ export function TimingConsoleForRace({ race, races, onSelectRace, uid, initialMo
 
           {/* Top-Right Desktop / Top Mobile: Station & Capture Source Configuration */}
           <section className="order-1 lg:order-none lg:col-start-2 lg:row-start-1 glass-panel p-4 space-y-3 shrink-0">
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] flex items-center gap-2">
                 <Radio className="w-4 h-4 text-red-700 dark:text-red-400 shrink-0" aria-hidden="true" />
                 {selectedCheckpointType === 'checkin' ? 'Runner Check-In' : 'Race Day Station'}
@@ -1708,14 +1732,14 @@ export function TimingConsoleForRace({ race, races, onSelectRace, uid, initialMo
                     key={cp.id}
                     type="button"
                     onClick={() => { setSelectedCheckpointId(cp.id); setScannerArmed(false); setFeedback(null); }}
-                    className={`min-h-11 px-3 py-2 rounded-xl border text-xs font-semibold transition-colors flex items-center gap-2 ${
+                    className={`min-h-11 max-w-full px-3 py-2 rounded-xl border text-xs font-semibold text-left transition-colors flex items-center gap-2 ${
                       selectedCheckpointId === cp.id
                         ? 'bg-red-700 border-red-700 text-white shadow-sm'
                         : 'bg-[var(--surface-inset)] border-[var(--border-default)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
                     }`}
                   >
-                    <span>{cp.label}</span>
-                    <span className={selectedCheckpointId === cp.id ? 'text-white/80' : 'text-[var(--text-secondary)]'}>({phaseLabel})</span>
+                    <span className="truncate">{cp.label}</span>
+                    <span className={`shrink-0 ${selectedCheckpointId === cp.id ? 'text-white/80' : 'text-[var(--text-secondary)]'}`}>({phaseLabel})</span>
                   </button>
                 );
               })}
@@ -1730,7 +1754,7 @@ export function TimingConsoleForRace({ race, races, onSelectRace, uid, initialMo
                   setScannerArmed(false);
                   setFeedback({ type: 'success', text: 'Keyboard scanner selected. Scan the bib or chip into the field, then press Enter to record.' });
                 }}
-                className={`min-h-11 rounded-xl border px-3 py-2 text-left text-xs font-semibold transition-colors flex items-center gap-2 ${
+                className={`min-w-0 min-h-11 rounded-xl border px-3 py-2 text-left text-xs font-semibold transition-colors flex items-center gap-2 ${
                   scanSource === 'keyboard'
                     ? 'border-emerald-700/45 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
                     : 'bg-[var(--surface-inset)] border-[var(--border-default)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
@@ -1747,7 +1771,7 @@ export function TimingConsoleForRace({ race, races, onSelectRace, uid, initialMo
                   setScannerArmed(false);
                   setFeedback({ type: 'warning', text: 'VF-787P selected. Arm this station when you are ready to accept automatic tag reads.' });
                 }}
-                className={`min-h-11 rounded-xl border px-3 py-2 text-left text-xs font-semibold transition-colors flex items-center gap-2 ${
+                className={`min-w-0 min-h-11 rounded-xl border px-3 py-2 text-left text-xs font-semibold transition-colors flex items-center gap-2 ${
                   scanSource === 'vf787p'
                     ? 'border-sky-700/45 bg-sky-500/10 text-sky-700 dark:text-sky-300'
                     : 'bg-[var(--surface-inset)] border-[var(--border-default)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
@@ -1759,7 +1783,7 @@ export function TimingConsoleForRace({ race, races, onSelectRace, uid, initialMo
             </div>
 
             {scanSource === 'vf787p' && (
-              <div className={`rounded-xl border px-3 py-3 flex items-center justify-between gap-3 ${
+              <div className={`rounded-xl border px-3 py-3 flex flex-wrap sm:flex-nowrap items-center justify-between gap-3 ${
                 scannerArmed
                   ? 'border-emerald-700/35 bg-emerald-500/10'
                   : 'border-amber-700/35 bg-amber-500/10'
@@ -1794,47 +1818,47 @@ export function TimingConsoleForRace({ race, races, onSelectRace, uid, initialMo
             )}
           </section>
 
-          {/* Left 64% Desktop / Middle Mobile: Live Reads + Live Results */}
-          <section className="order-2 lg:order-none lg:col-start-1 lg:row-start-1 lg:row-span-2 min-h-0 flex-1 flex flex-col gap-3">
+          {/* Left 64% Desktop / Flow Below Capture Terminal on Mobile: Live Reads + Live Results */}
+          <section className="order-3 lg:order-none lg:col-start-1 lg:row-start-1 lg:row-span-2 flex flex-col gap-3 lg:min-h-0 lg:flex-1">
             <div className="flex xl:hidden items-center gap-2 shrink-0" role="tablist" aria-label="Live timing streams">
               <button
                 type="button"
                 role="tab"
                 aria-selected={mobileRecordPane === 'reads'}
                 onClick={() => setMobileRecordPane('reads')}
-                className={`flex-1 min-h-11 px-3 rounded-xl text-xs font-semibold uppercase tracking-wider border transition-colors flex items-center justify-center gap-2 ${
+                className={`flex-1 min-w-0 min-h-11 px-2.5 rounded-xl text-xs font-semibold uppercase tracking-wider border transition-colors flex items-center justify-center gap-1.5 ${
                   mobileRecordPane === 'reads'
                     ? 'bg-red-700 border-red-700 text-white'
                     : 'bg-[var(--surface-inset)] border-[var(--border-default)] text-[var(--text-secondary)]'
                 }`}
               >
-                <ScanLine className="w-3.5 h-3.5" aria-hidden="true" /> Recent Reads ({recentReads.length})
+                <ScanLine className="w-3.5 h-3.5 shrink-0" aria-hidden="true" /> <span className="truncate">Recent Reads ({recentReads.length})</span>
               </button>
               <button
                 type="button"
                 role="tab"
                 aria-selected={mobileRecordPane === 'results'}
                 onClick={() => setMobileRecordPane('results')}
-                className={`flex-1 min-h-11 px-3 rounded-xl text-xs font-semibold uppercase tracking-wider border transition-colors flex items-center justify-center gap-2 ${
+                className={`flex-1 min-w-0 min-h-11 px-2.5 rounded-xl text-xs font-semibold uppercase tracking-wider border transition-colors flex items-center justify-center gap-1.5 ${
                   mobileRecordPane === 'results'
                     ? 'bg-red-700 border-red-700 text-white'
                     : 'bg-[var(--surface-inset)] border-[var(--border-default)] text-[var(--text-secondary)]'
                 }`}
               >
-                <Trophy className="w-3.5 h-3.5" aria-hidden="true" /> Live Results ({results.length})
+                <Trophy className="w-3.5 h-3.5 shrink-0" aria-hidden="true" /> <span className="truncate">Live Results ({results.length})</span>
               </button>
             </div>
 
-            <div className="flex-1 min-h-0 grid grid-cols-1 xl:grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 xl:grid-cols-2 gap-3 lg:flex-1 lg:min-h-0">
               {/* Recent Reads */}
-              <div className={`${mobileRecordPane === 'reads' ? 'flex' : 'hidden'} xl:flex flex-col min-h-0 glass-panel p-4`}>
+              <div className={`${mobileRecordPane === 'reads' ? 'flex' : 'hidden'} xl:flex flex-col lg:min-h-0 glass-panel p-4`}>
                 <div className="flex items-center justify-between gap-2 pb-3 border-b border-[var(--border-default)] shrink-0">
                   <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] flex items-center gap-2">
                     <ScanLine className="w-4 h-4 text-red-700 dark:text-red-400" aria-hidden="true" /> Recent Reads
                   </h3>
                   <span className="text-xs font-mono text-[var(--text-secondary)] tabular-nums">{recentReads.length}</span>
                 </div>
-                <div className="flex-1 min-h-0 overflow-y-auto space-y-2 pt-3 pr-1 max-h-80 lg:max-h-none">
+                <div className="space-y-2 pt-3 max-h-96 overflow-y-auto pr-1 lg:flex-1 lg:min-h-0 lg:max-h-none">
                   {recentReads.length === 0 && (
                     <p className="text-xs text-[var(--text-secondary)] py-4">No reads recorded yet.</p>
                   )}
@@ -1864,14 +1888,14 @@ export function TimingConsoleForRace({ race, races, onSelectRace, uid, initialMo
               </div>
 
               {/* Live Results */}
-              <div className={`${mobileRecordPane === 'results' ? 'flex' : 'hidden'} xl:flex flex-col min-h-0 glass-panel p-4`}>
+              <div className={`${mobileRecordPane === 'results' ? 'flex' : 'hidden'} xl:flex flex-col lg:min-h-0 glass-panel p-4`}>
                 <div className="flex items-center justify-between gap-2 pb-3 border-b border-[var(--border-default)] shrink-0">
                   <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] flex items-center gap-2">
                     <Trophy className="w-4 h-4 text-red-700 dark:text-red-400" aria-hidden="true" /> Live Results
                   </h3>
                   <span className="text-xs font-mono text-[var(--text-secondary)] tabular-nums">{results.length}</span>
                 </div>
-                <div className="flex-1 min-h-0 overflow-y-auto space-y-2 pt-3 pr-1 max-h-80 lg:max-h-none">
+                <div className="space-y-2 pt-3 max-h-96 overflow-y-auto pr-1 lg:flex-1 lg:min-h-0 lg:max-h-none">
                   {results.length === 0 && (
                     <p className="text-xs text-[var(--text-secondary)] py-4">No results yet.</p>
                   )}
@@ -1946,7 +1970,7 @@ export function TimingConsoleForRace({ race, races, onSelectRace, uid, initialMo
           </section>
 
           {/* Bottom-Right Desktop / Flow Below Station on Mobile: Scan Terminal + Lookup */}
-          <section className="order-3 lg:order-none lg:col-start-2 lg:row-start-2 flex flex-col gap-3 lg:min-h-0 lg:overflow-y-auto">
+          <section className="order-2 lg:order-none lg:col-start-2 lg:row-start-2 flex flex-col gap-3 lg:min-h-0 lg:overflow-y-auto">
             {pendingScanCount > 0 && (
               <div className="px-4 py-3 rounded-xl border border-amber-700/30 bg-amber-500/10 text-xs text-amber-800 dark:text-amber-300 flex items-start gap-2 shrink-0">
                 <WifiOff className="w-4 h-4 shrink-0 mt-1" aria-hidden="true" />
@@ -1954,7 +1978,7 @@ export function TimingConsoleForRace({ race, races, onSelectRace, uid, initialMo
               </div>
             )}
 
-            <div className="glass-panel p-4 space-y-3 shadow-2xl lg:shadow-none">
+            <div className="glass-panel p-4 space-y-3">
               <div className="hidden lg:flex items-center justify-between gap-2 text-xs text-[var(--text-secondary)]">
                 <span className="font-semibold uppercase tracking-wider">Capture Terminal</span>
                 <span className="font-mono">F2 focus &bull; F4 camera</span>
@@ -1965,17 +1989,17 @@ export function TimingConsoleForRace({ race, races, onSelectRace, uid, initialMo
                   <input
                     ref={scanInputRef}
                     type="text"
-                    placeholder={scanSource === 'keyboard' ? 'Scan chip or enter bib...' : 'VF-787P active: use Camera or switch'}
+                    placeholder={scanSource === 'keyboard' ? 'Scan chip or enter bib...' : 'VF-787P active: use Camera'}
                     value={bibInput}
                     onChange={(e) => setBibInput(e.target.value.toUpperCase())}
                     autoComplete="off"
                     autoCapitalize="characters"
                     aria-label="RFID chip or runner bib scan input"
                     disabled={scanSource !== 'keyboard' || recording}
-                    className="min-h-12 w-full glass-inset px-4 py-3 text-sm sm:text-base font-semibold font-mono tracking-wider text-[var(--text-primary)] placeholder-[var(--text-secondary)] focus:outline-none focus:ring-2 focus:ring-red-600/60 disabled:opacity-50"
+                    className="min-h-12 w-full glass-inset px-4 py-3 text-sm sm:text-base font-semibold font-mono tracking-normal sm:tracking-wider text-[var(--text-primary)] placeholder-[var(--text-secondary)] focus:outline-none focus:ring-2 focus:ring-red-600/60 disabled:opacity-50"
                   />
                   {bibSuggestions.length > 0 && !recording && (
-                    <div className="absolute z-40 left-0 right-0 bottom-[calc(100%+0.4rem)] lg:bottom-auto lg:top-[calc(100%+0.4rem)] overflow-hidden rounded-xl border border-emerald-700/45 bg-[var(--surface-card)] shadow-2xl">
+                    <div className="absolute z-40 left-0 right-0 top-[calc(100%+0.4rem)] overflow-hidden rounded-xl border border-emerald-700/45 bg-[var(--surface-card)] shadow-2xl">
                       <p className="border-b border-[var(--border-default)] bg-[var(--surface-inset)] px-3 py-2 text-xs font-semibold uppercase tracking-wider text-emerald-700 dark:text-emerald-400">Matching runners: tap to fill</p>
                       <div className="max-h-48 overflow-y-auto p-2 space-y-1">
                         {bibSuggestions.map((runner) => (
@@ -2000,22 +2024,22 @@ export function TimingConsoleForRace({ race, races, onSelectRace, uid, initialMo
                   )}
                 </div>
 
-                <div className="grid grid-cols-[minmax(0,1fr)_auto] gap-2">
+                <div className="grid grid-cols-1 min-[340px]:grid-cols-[minmax(0,1fr)_auto] gap-2">
                   <button
                     type="submit"
                     disabled={scanSource !== 'keyboard' || recording}
-                    className="min-h-11 text-xs font-semibold uppercase tracking-wider px-4 rounded-xl text-white bg-red-700 hover:bg-red-600 flex items-center justify-center gap-2 transition-colors disabled:opacity-60"
+                    className="min-h-11 text-xs font-semibold uppercase tracking-wider px-3 sm:px-4 rounded-xl text-white bg-red-700 hover:bg-red-600 flex items-center justify-center gap-2 transition-colors disabled:opacity-60"
                   >
-                    {recording ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Clock className="w-4 h-4" />} {actionLabel}
+                    {recording ? <RefreshCw className="w-4 h-4 animate-spin shrink-0" /> : <Clock className="w-4 h-4 shrink-0" />} <span className="truncate">{actionLabel}</span>
                   </button>
                   <button
                     hidden={!can('timing.scan')}
                     type="button"
                     onClick={() => { setFeedback(null); setShowScanModal(true); }}
-                    className="min-h-11 px-4 rounded-xl border border-[var(--border-strong)] bg-[var(--surface-inset)] hover:border-red-600 hover:text-red-700 dark:hover:text-red-400 text-[var(--text-primary)] text-xs font-semibold uppercase tracking-wider flex items-center justify-center gap-2 transition-colors"
+                    className="min-h-11 px-3 sm:px-4 rounded-xl border border-[var(--border-strong)] bg-[var(--surface-inset)] hover:border-red-600 hover:text-red-700 dark:hover:text-red-400 text-[var(--text-primary)] text-xs font-semibold uppercase tracking-wider flex items-center justify-center gap-2 transition-colors shrink-0"
                     title="Camera Bib QR Scanner (F4)"
                   >
-                    <QrCode className="w-4 h-4" aria-hidden="true" /> Camera QR
+                    <QrCode className="w-4 h-4 shrink-0" aria-hidden="true" /> Camera QR
                   </button>
                 </div>
               </form>
@@ -2189,9 +2213,9 @@ function MobileCheckInPanel({
   const progressPct = runners.length > 0 ? Math.round((checkedInCount / runners.length) * 100) : 0;
 
   return (
-    <div className="flex-1 min-h-0 flex flex-col lg:grid lg:grid-cols-[minmax(0,64fr)_minmax(0,36fr)] gap-3 lg:gap-4 lg:overflow-hidden">
-      {/* Left 64% Desktop / Top Mobile: Live Attendance Telemetry + Check-In Feed */}
-      <section className="order-1 lg:order-none min-h-0 flex-1 flex flex-col glass-panel overflow-hidden">
+    <div className="flex flex-col lg:flex-1 lg:min-h-0 lg:grid lg:grid-cols-[minmax(0,64fr)_minmax(0,36fr)] gap-3 lg:gap-4 lg:overflow-hidden">
+      {/* Left 64% Desktop / Bottom Mobile: Live Attendance Telemetry + Check-In Feed */}
+      <section className="order-2 lg:order-1 flex flex-col glass-panel overflow-hidden lg:min-h-0 lg:flex-1">
         <div className="px-4 py-3 bg-zinc-950 text-white border-b border-white/10 shrink-0 space-y-2">
           <div className="flex items-center justify-between gap-3">
             <div className="min-w-0">
@@ -2212,7 +2236,7 @@ function MobileCheckInPanel({
           </div>
         </div>
 
-        <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-2 max-h-72 lg:max-h-none">
+        <div className="p-4 space-y-2 max-h-80 overflow-y-auto lg:flex-1 lg:min-h-0 lg:max-h-none">
           <div className="flex items-center justify-between gap-2 pb-1">
             <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
               Recent check-ins
@@ -2227,7 +2251,7 @@ function MobileCheckInPanel({
               <span className="min-w-0 flex-1 truncate text-sm font-semibold text-[var(--text-primary)]">
                 {runnerTimingName(runnerByBib.get(normalizeScanValue(read.bibNumber)), read.bibNumber)}
               </span>
-              <span className="font-mono text-xs font-semibold text-[var(--text-secondary)]">#{read.bibNumber}</span>
+              <span className="font-mono text-xs font-semibold text-[var(--text-secondary)] shrink-0">#{read.bibNumber}</span>
               <span className="font-mono text-xs text-[var(--text-secondary)] tabular-nums shrink-0">{formatClockTime(read.timestamp)}</span>
             </div>
           ))}
@@ -2235,13 +2259,13 @@ function MobileCheckInPanel({
       </section>
 
       {/* Right 36% Desktop / Top Mobile: QR Scan & Manual Lookup */}
-      <section className="order-1 lg:order-none flex flex-col gap-3 lg:min-h-0 lg:overflow-y-auto">
+      <section className="order-1 lg:order-2 flex flex-col gap-3 lg:min-h-0 lg:overflow-y-auto">
         {!checkInCheckpoint ? (
           <div className="glass-panel p-4 text-sm font-semibold text-amber-800 dark:text-amber-300 bg-amber-500/10 border border-amber-700/30">
             Add a Check-In checkpoint in Race Setup first. This tool records attendance only and never creates a split time.
           </div>
         ) : (
-          <div className="glass-panel p-4 space-y-3 shadow-2xl lg:shadow-none">
+          <div className="glass-panel p-4 space-y-3">
             <button
               hidden={!can('timing.scan')}
               type="button"
@@ -2261,7 +2285,7 @@ function MobileCheckInPanel({
                 inputMode="search"
                 value={search}
                 onChange={(event) => setSearch(event.target.value)}
-                placeholder="Search bib number or runner name"
+                placeholder="Search bib or runner name"
                 autoComplete="off"
                 className="w-full min-h-12 rounded-xl glass-inset pl-10 pr-4 py-3 text-sm font-semibold text-[var(--text-primary)] placeholder-[var(--text-secondary)] focus:outline-none focus:ring-2 focus:ring-red-600/60"
               />
@@ -2740,9 +2764,9 @@ function ChipAssignmentPanel({ race, runnerProfiles, chipReads }: ChipAssignment
   const progressPct = runnerProfiles.length ? Math.round((assignedCount / runnerProfiles.length) * 100) : 0;
 
   return (
-    <div className="flex-1 min-h-0 flex flex-col lg:grid lg:grid-cols-[minmax(0,64fr)_minmax(0,36fr)] gap-3 lg:gap-4 lg:overflow-hidden">
+    <div className="flex flex-col lg:flex-1 lg:min-h-0 lg:grid lg:grid-cols-[minmax(0,64fr)_minmax(0,36fr)] gap-3 lg:gap-4 lg:overflow-hidden">
       {/* Left 64% Desktop / Bottom Mobile: Chip Assignment Roster */}
-      <section className="order-2 lg:order-1 min-h-0 flex-1 flex flex-col glass-panel p-4 gap-3">
+      <section className="order-2 lg:order-1 flex flex-col glass-panel p-4 gap-3 lg:min-h-0 lg:flex-1">
         <div className="flex flex-wrap items-center justify-between gap-2 shrink-0">
           <div>
             <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-primary)]">
@@ -2752,13 +2776,13 @@ function ChipAssignmentPanel({ race, runnerProfiles, chipReads }: ChipAssignment
               {kitClaimedCount} kits claimed &bull; {assignedCount} / {runnerProfiles.length} chips assigned ({progressPct}%)
             </p>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             {(['unassigned', 'assigned', 'all'] as const).map((filter) => (
               <button
                 key={filter}
                 type="button"
                 onClick={() => setRosterFilter(filter)}
-                className={`min-h-11 text-xs font-semibold uppercase tracking-wider px-4 rounded-xl border transition-colors ${
+                className={`min-h-11 text-xs font-semibold uppercase tracking-wider px-3 sm:px-4 rounded-xl border transition-colors ${
                   rosterFilter === filter
                     ? 'bg-red-700 border-red-700 text-white'
                     : 'glass-inset border-[var(--border-default)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
@@ -2779,15 +2803,15 @@ function ChipAssignmentPanel({ race, runnerProfiles, chipReads }: ChipAssignment
             <Search className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-[var(--text-secondary)]" aria-hidden="true" />
             <input
               type="search"
-              placeholder="Search runner by name or bib"
+              placeholder="Search name or bib"
               value={rosterSearch}
               onChange={(e) => setRosterSearch(e.target.value)}
-              className="w-full min-h-11 glass-inset pl-9 pr-4 py-2 text-xs font-semibold font-mono tracking-wide text-[var(--text-primary)] placeholder-[var(--text-secondary)] focus:outline-none focus:ring-2 focus:ring-red-600/50"
+              className="w-full min-h-11 glass-inset pl-9 pr-4 py-2 text-xs font-semibold font-mono tracking-normal sm:tracking-wide text-[var(--text-primary)] placeholder-[var(--text-secondary)] focus:outline-none focus:ring-2 focus:ring-red-600/50"
             />
           </div>
         )}
 
-        <div className="flex-1 min-h-0 overflow-y-auto space-y-2 pr-1 max-h-80 lg:max-h-none">
+        <div className="space-y-2 max-h-[28rem] overflow-y-auto pr-1 lg:flex-1 lg:min-h-0 lg:max-h-none">
           {runnerProfiles.length === 0 && <p className="text-xs text-[var(--text-secondary)] py-3">No runners registered yet.</p>}
           {runnerProfiles.length > 0 && filteredRoster.length === 0 && (
             <p className="text-xs text-[var(--text-secondary)] py-3">No runners match "{rosterSearch}".</p>
@@ -2804,8 +2828,8 @@ function ChipAssignmentPanel({ race, runnerProfiles, chipReads }: ChipAssignment
               }`}
             >
               <span className="font-mono font-semibold text-[var(--text-primary)] w-16 shrink-0">#{r.bibNumber}</span>
-              <span className="flex-1 truncate text-[var(--text-primary)] font-semibold">{r.fullName}</span>
-              <span className={`font-mono text-xs font-semibold shrink-0 ${
+              <span className="min-w-0 flex-1 truncate text-[var(--text-primary)] font-semibold">{r.fullName}</span>
+              <span className={`font-mono text-xs font-semibold shrink-0 max-w-[7.5rem] sm:max-w-[10rem] truncate ${
                 r.kitClaimedAt
                   ? 'text-emerald-700 dark:text-emerald-400'
                   : r.chipId
@@ -2820,7 +2844,7 @@ function ChipAssignmentPanel({ race, runnerProfiles, chipReads }: ChipAssignment
       </section>
 
       {/* Right 36% Desktop / Top Mobile: Sub-Mode Tabs + Kit Pairing Terminal */}
-      <section className="timing-kit-panel order-1 lg:order-2 flex flex-col min-h-0 glass-panel lg:h-full">
+      <section className="timing-kit-panel order-1 lg:order-2 flex flex-col glass-panel lg:min-h-0 lg:h-full">
         {(can('roster.add') || can('roster.import')) && (
           <div className="timing-kit-tabs shrink-0" role="tablist" aria-label="Chip and roster actions">
             <button
@@ -2869,7 +2893,7 @@ function ChipAssignmentPanel({ race, runnerProfiles, chipReads }: ChipAssignment
           </div>
         )}
 
-        <div className="flex-1 min-h-0 overflow-y-auto space-y-3 pr-1">
+        <div className="space-y-3 lg:flex-1 lg:min-h-0 lg:overflow-y-auto lg:pr-1">
           {rightTab === 'add' && can('roster.add') && (
             <ManualRunnerPanel race={race} runnerProfiles={runnerProfiles} />
           )}
@@ -2916,7 +2940,7 @@ function ChipAssignmentPanel({ race, runnerProfiles, chipReads }: ChipAssignment
 
                   {bibInput.trim() && (
                     foundRunner ? (
-                      <div className="glass-inset px-4 py-3 flex items-center justify-between gap-3">
+                      <div className="glass-inset px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                         <div className="min-w-0">
                           <p className="text-sm font-semibold text-[var(--text-primary)] truncate">{foundRunner.fullName}</p>
                           <p className="text-xs text-[var(--text-secondary)]">{foundRunner.distance} &bull; #{foundRunner.bibNumber} &bull; Shirt {foundRunner.shirtSize || 'unset'}</p>
@@ -2934,8 +2958,8 @@ function ChipAssignmentPanel({ race, runnerProfiles, chipReads }: ChipAssignment
                             <p className="mt-1 text-xs text-amber-800 dark:text-amber-300">Emergency: {foundRunner.emergencyContactName} &bull; {foundRunner.emergencyContactPhone}</p>
                           )}
                         </div>
-                        <div className="flex flex-col items-end gap-1 shrink-0">
-                          <span className={`text-xs font-semibold uppercase tracking-wide px-3 py-1 rounded-full ${foundRunner.chipId ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border border-emerald-700/25' : 'bg-amber-500/10 text-amber-800 dark:text-amber-300 border border-amber-700/25'}`}>
+                        <div className="flex flex-col items-start sm:items-end gap-1 shrink-0 max-w-full">
+                          <span className={`text-xs font-semibold uppercase tracking-wide px-3 py-1 rounded-full max-w-full truncate ${foundRunner.chipId ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border border-emerald-700/25' : 'bg-amber-500/10 text-amber-800 dark:text-amber-300 border border-amber-700/25'}`}>
                             {foundRunner.chipId ? `Chip: ${foundRunner.chipId}` : 'No Chip Yet'}
                           </span>
                           <span className={`text-xs font-semibold uppercase tracking-wide ${foundRunner.kitClaimedAt ? 'text-emerald-700 dark:text-emerald-400' : 'text-[var(--text-secondary)]'}`}>
@@ -3224,9 +3248,9 @@ function StartRollCallPanel({ race, runnerProfiles, chipReads, startCheckpointId
   };
 
   return (
-    <div className="flex-1 min-h-0 flex flex-col lg:grid lg:grid-cols-[minmax(0,64fr)_minmax(0,36fr)] gap-3 lg:gap-4 lg:overflow-hidden">
+    <div className="flex flex-col lg:flex-1 lg:min-h-0 lg:grid lg:grid-cols-[minmax(0,64fr)_minmax(0,36fr)] gap-3 lg:gap-4 lg:overflow-hidden">
       {/* Left 64% Desktop / Bottom Mobile: Start Line Checklist */}
-      <section className="order-2 lg:order-1 min-h-0 flex-1 flex flex-col glass-panel p-4 gap-3">
+      <section className="order-2 lg:order-1 flex flex-col glass-panel p-4 gap-3 lg:min-h-0 lg:flex-1">
         <div className="flex flex-wrap items-center justify-between gap-2 shrink-0">
           <div>
             <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-primary)] flex items-center gap-2">
@@ -3244,7 +3268,7 @@ function StartRollCallPanel({ race, runnerProfiles, chipReads, startCheckpointId
               type="search"
               value={rollCallSearch}
               onChange={(event) => setRollCallSearch(event.target.value)}
-              placeholder="Search start checklist by name or bib"
+              placeholder="Search name or bib"
               className="w-full min-h-11 glass-inset pl-9 pr-3 py-2 text-xs font-mono text-[var(--text-primary)] placeholder-[var(--text-secondary)] focus:outline-none focus:ring-2 focus:ring-red-600/50"
             />
           </div>
@@ -3265,7 +3289,7 @@ function StartRollCallPanel({ race, runnerProfiles, chipReads, startCheckpointId
           )}
         </div>
 
-        <div className="flex-1 min-h-0 overflow-y-auto space-y-4 pr-1 max-h-96 lg:max-h-none">
+        <div className="space-y-4 max-h-[28rem] overflow-y-auto pr-1 lg:flex-1 lg:min-h-0 lg:max-h-none">
           {!startCheckpointId ? (
             <p className="text-xs font-semibold text-red-700 dark:text-red-400 py-2">This race has no Start checkpoint configured yet. Add one in Race Setup first.</p>
           ) : distanceGroups.length === 0 ? (
@@ -3288,7 +3312,7 @@ function StartRollCallPanel({ race, runnerProfiles, chipReads, startCheckpointId
                         <div key={r.uid} className={`flex items-center justify-between px-3 py-3 text-xs gap-2 rounded-xl border ${started ? 'bg-emerald-500/10 border-emerald-700/25' : 'glass-inset border-transparent'}`}>
                           {started ? <CheckCircle2 className="w-4 h-4 text-emerald-700 dark:text-emerald-400 shrink-0" aria-hidden="true" /> : <Circle className="w-4 h-4 text-[var(--text-secondary)] shrink-0" aria-hidden="true" />}
                           <span className="font-mono font-semibold text-[var(--text-primary)] w-16 shrink-0">#{r.bibNumber}</span>
-                          <span className="flex-1 truncate text-[var(--text-primary)] font-semibold">{runnerTimingName(r)}</span>
+                          <span className="min-w-0 flex-1 truncate text-[var(--text-primary)] font-semibold">{runnerTimingName(r)}</span>
                           <span className={`text-xs font-semibold uppercase tracking-wider shrink-0 ${started ? 'text-emerald-700 dark:text-emerald-400' : 'text-[var(--text-secondary)]'}`}>
                             {started ? 'Started' : 'Pending'}
                           </span>
@@ -3304,7 +3328,7 @@ function StartRollCallPanel({ race, runnerProfiles, chipReads, startCheckpointId
       </section>
 
       {/* Right 36% Desktop / Top Mobile: Distance Wave Start Controls */}
-      <section className="order-1 lg:order-2 glass-panel p-4 flex flex-col min-h-0 gap-3 lg:h-full">
+      <section className="order-1 lg:order-2 glass-panel p-4 flex flex-col gap-3 lg:min-h-0 lg:h-full">
         <div className="shrink-0">
           <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-primary)] flex items-center gap-2">
             <PlayCircle className="w-4 h-4 text-red-700 dark:text-red-400" aria-hidden="true" /> Distance Wave Starts
@@ -3312,7 +3336,7 @@ function StartRollCallPanel({ race, runnerProfiles, chipReads, startCheckpointId
           <p className="text-xs text-[var(--text-secondary)] mt-1">Fire each wave when runners leave the start line. Free Slots inherit their matching division's gun clock.</p>
         </div>
 
-        <div className="flex-1 min-h-0 overflow-y-auto space-y-3 pr-1">
+        <div className="space-y-3 lg:flex-1 lg:min-h-0 lg:overflow-y-auto lg:pr-1">
           {distanceGroups.length === 0 && <p className="text-xs text-[var(--text-secondary)]">Wave controls appear once runners are registered.</p>}
           {distanceGroups.map((group) => {
             const waveStartTime = getWaveStartTime(race, group.distance);
@@ -3320,7 +3344,7 @@ function StartRollCallPanel({ race, runnerProfiles, chipReads, startCheckpointId
             const editingThisWave = editingGunTimeDistance === group.distance;
             return (
               <div key={group.distance} className="glass-inset px-4 py-3 space-y-3">
-                <div className="flex items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-sm font-semibold font-display text-[var(--text-primary)]">{group.distance}</span>
                   {waveStartTime ? <LiveClock gunStartTime={waveStartTime} /> : <span className="text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">Not started</span>}
                 </div>
@@ -3485,8 +3509,8 @@ function PaymentListPanel({ race, runnerProfiles }: PaymentListPanelProps) {
   };
 
   return (
-    <section className="glass-panel flex-1 min-h-0 flex flex-col gap-4 p-4" aria-labelledby="payment-list-heading">
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+    <section className="glass-panel flex flex-col gap-4 p-4 lg:flex-1 lg:min-h-0" aria-labelledby="payment-list-heading">
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between shrink-0">
         <div>
           <h2 id="payment-list-heading" className="flex items-center gap-2 text-sm font-semibold text-[var(--text-primary)]">
             <CheckCircle2 className="h-5 w-5 text-red-700 dark:text-red-400" aria-hidden="true" /> Payment list
@@ -3496,7 +3520,7 @@ function PaymentListPanel({ race, runnerProfiles }: PaymentListPanelProps) {
         <span className="text-xs font-mono font-semibold tabular-nums text-[var(--text-secondary)]">{paymentRunners.length} payment records</span>
       </div>
 
-      <div className="grid grid-cols-1 gap-2 sm:grid-cols-3" aria-label="Payment totals">
+      <div className="grid grid-cols-1 gap-2 sm:grid-cols-3 shrink-0" aria-label="Payment totals">
         <div className="glass-inset px-3 py-3">
           <p className="text-xs text-[var(--text-secondary)]">Pending manual payments</p>
           <p className="mt-1 text-base font-semibold tabular-nums text-amber-800 dark:text-amber-300">{summary.pendingCount} <span className="text-xs font-normal">runner{summary.pendingCount === 1 ? '' : 's'}</span></p>
@@ -3514,14 +3538,14 @@ function PaymentListPanel({ race, runnerProfiles }: PaymentListPanelProps) {
         </div>
       </div>
 
-      <div className="flex flex-col gap-2 sm:flex-row">
+      <div className="flex flex-col gap-2 sm:flex-row shrink-0">
         <div className="relative min-w-0 flex-1">
           <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--text-muted)]" aria-hidden="true" />
           <input
             type="search"
             value={queryText}
             onChange={(event) => setQueryText(event.target.value)}
-            placeholder="Search name, bib, or reference number"
+            placeholder="Search name, bib, or ref"
             className="min-h-11 w-full glass-inset py-2 pl-9 pr-3 text-sm text-[var(--text-primary)] placeholder-[var(--text-muted)] focus:outline-none focus:ring-2 focus:ring-red-600/50"
           />
         </div>
@@ -3541,7 +3565,7 @@ function PaymentListPanel({ race, runnerProfiles }: PaymentListPanelProps) {
         )}
       </div>
 
-      <div className="flex flex-wrap gap-2" role="tablist" aria-label="Payment status filters">
+      <div className="flex flex-wrap gap-2 shrink-0" role="tablist" aria-label="Payment status filters">
         {([
           ['all', `All (${paymentRunners.length})`],
           ['pending', `Pending (${summary.pendingCount})`],
@@ -3564,7 +3588,7 @@ function PaymentListPanel({ race, runnerProfiles }: PaymentListPanelProps) {
         ))}
       </div>
 
-      <div className="min-h-0 flex-1 space-y-2 overflow-y-auto pr-1">
+      <div className="space-y-2 lg:min-h-0 lg:flex-1 lg:overflow-y-auto lg:pr-1">
         {paymentRunners.length === 0 ? (
           <div className="glass-inset px-4 py-8 text-center">
             <p className="text-sm font-semibold text-[var(--text-primary)]">No payment records yet</p>
@@ -3664,7 +3688,7 @@ export function RunnerRosterPanel({ race, runnerProfiles }: RunnerRosterPanelPro
   };
 
   return (
-    <div className="glass-panel p-4 flex-1 min-h-0 flex flex-col gap-3">
+    <div className="glass-panel p-4 flex flex-col gap-3 lg:flex-1 lg:min-h-0">
       <div className="flex flex-wrap items-center justify-between gap-3 shrink-0">
         <div>
           <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-primary)] flex items-center gap-2">
@@ -3691,7 +3715,7 @@ export function RunnerRosterPanel({ race, runnerProfiles }: RunnerRosterPanelPro
             type="search"
             value={rosterSearch}
             onChange={(event) => setRosterSearch(event.target.value)}
-            placeholder="Search roster by name or bib"
+            placeholder="Search name or bib"
             className="w-full min-h-11 glass-inset pl-9 pr-3 py-2 text-xs font-mono text-[var(--text-primary)] placeholder-[var(--text-secondary)] focus:outline-none focus:ring-2 focus:ring-red-600/50"
           />
         </div>
@@ -3735,7 +3759,7 @@ export function RunnerRosterPanel({ race, runnerProfiles }: RunnerRosterPanelPro
           ))}
         </div>
 
-        <div className="inline-flex items-center gap-1" role="group" aria-label="Sort direction">
+        <div className="flex flex-wrap items-center gap-2" role="group" aria-label="Sort direction">
           {([
             ['asc', 'Ascending', ArrowUp],
             ['desc', 'Descending', ArrowDown],
@@ -3761,7 +3785,7 @@ export function RunnerRosterPanel({ race, runnerProfiles }: RunnerRosterPanelPro
         </div>
       </div>
 
-      <div className="flex-1 min-h-0 overflow-y-auto space-y-4 pr-1 max-h-96 lg:max-h-none">
+      <div className="space-y-4 max-h-[28rem] overflow-y-auto pr-1 lg:flex-1 lg:min-h-0 lg:max-h-none">
         {distanceGroups.length === 0 ? (
           <p className="text-xs text-[var(--text-secondary)] py-2">No runners registered yet.</p>
         ) : visibleGroups.length === 0 ? (
@@ -3940,9 +3964,9 @@ export function RaceRankingsPanel({
     || (rankingFilter === 'all' && (isSearching ? (filteredDisqualified.length > 0 || filteredDequeued.length > 0) : invalidatedCount > 0));
 
   return (
-    <div className="flex-1 min-h-0 flex flex-col lg:grid lg:grid-cols-[minmax(0,64fr)_minmax(0,36fr)] gap-3 lg:gap-4 lg:overflow-hidden">
+    <div className="flex flex-col lg:flex-1 lg:min-h-0 lg:grid lg:grid-cols-[minmax(0,64fr)_minmax(0,36fr)] gap-3 lg:gap-4 lg:overflow-hidden">
       {/* Left 64% Desktop / Bottom Mobile: Ranked Folders & Results */}
-      <section className="order-2 lg:order-1 min-h-0 flex-1 flex flex-col glass-panel p-4 gap-3">
+      <section className="order-2 lg:order-1 flex flex-col glass-panel p-4 gap-3 lg:min-h-0 lg:flex-1">
         {(rankingFolders.length > 0 || invalidatedCount > 0) ? (
           <>
             <div className="flex flex-col sm:flex-row sm:items-center gap-2 shrink-0">
@@ -3954,7 +3978,7 @@ export function RaceRankingsPanel({
                   type="search"
                   value={rankingSearch}
                   onChange={(event) => setRankingSearch(event.target.value)}
-                  placeholder="Search name or bib number"
+                  placeholder="Search name or bib"
                   className="w-full min-h-11 glass-inset py-2 pl-9 pr-11 text-sm text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-red-600/50 [&::-webkit-search-cancel-button]:appearance-none"
                 />
                 {rankingSearch && (
@@ -3996,7 +4020,7 @@ export function RaceRankingsPanel({
               </div>
             </div>
 
-            <div className="flex-1 min-h-0 overflow-y-auto space-y-3 pr-1 max-h-96 lg:max-h-none">
+            <div className="space-y-3 lg:flex-1 lg:min-h-0 lg:overflow-y-auto lg:pr-1">
               {showRankedFolders && (
                 <div className="space-y-3">
                   <p role="status" className="text-xs text-[var(--text-secondary)]">
@@ -4069,7 +4093,7 @@ export function RaceRankingsPanel({
                                         )}
                                       </div>
                                     </div>
-                                    <div className="flex items-center justify-between sm:justify-end gap-2 shrink-0 pl-12 sm:pl-0">
+                                    <div className="flex flex-wrap items-center justify-between sm:justify-end gap-2 shrink-0 pl-0">
                                       <span className="font-mono font-semibold text-[var(--text-primary)] tabular-nums">{formatRaceTime(r.finishTime)}</span>
                                       {canManageFinishers && (
                                         <button
@@ -4284,7 +4308,7 @@ export function RaceRankingsPanel({
                         {item.keys}
                       </kbd>
                     </dt>
-                    <dd className="text-right text-[var(--text-secondary)]">{item.label}</dd>
+                    <dd className="min-w-0 text-right text-[var(--text-secondary)]">{item.label}</dd>
                   </div>
                 ))}
                 <div className="border-t border-[var(--border-subtle)] pt-1.5 space-y-1.5">
@@ -4295,7 +4319,7 @@ export function RaceRankingsPanel({
                           {item.keys}
                         </kbd>
                       </dt>
-                      <dd className="text-right text-[var(--text-secondary)]">{item.label}</dd>
+                      <dd className="min-w-0 text-right text-[var(--text-secondary)]">{item.label}</dd>
                     </div>
                   ))}
                 </div>
