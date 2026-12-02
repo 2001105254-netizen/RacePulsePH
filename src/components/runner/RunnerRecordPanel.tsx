@@ -3,18 +3,18 @@ import type { PluginListenerHandle } from '@capacitor/core';
 import {
   AlertTriangle,
   Check,
+  ChevronRight,
   Compass,
   Download,
   Flag,
   Info,
   LocateFixed,
   Lock,
-  MapPin,
-  Mountain,
   Play,
   Radio,
   RefreshCw,
   Scale,
+  SlidersHorizontal,
   Square,
   Trash2,
   UploadCloud,
@@ -103,9 +103,11 @@ import type {
   RecordedRunSummary,
 } from '../../lib/runs/types';
 import type { UserProfile } from '../../types';
+import DialogSurface from '../ui/DialogSurface';
 import { useFeedback } from '../ui/FeedbackProvider';
 import { Select, type SelectOption } from '../ui/Select';
 import type { ExploreCourseRunTarget } from './RunnerExplorePanel';
+import { SlideToStartControl } from './RunnerRecordControls';
 import {
   RecordCalorieInfoDialog,
   RecordLiveView,
@@ -149,11 +151,13 @@ export default function RunnerRecordPanel({
   const summaryTitleErrorId = `${baseId}-summary-title-error`;
   const calorieDialogTitleId = `${baseId}-calorie-dialog-title`;
   const calorieDialogDescId = `${baseId}-calorie-dialog-desc`;
+  const settingsSheetTitleId = `${baseId}-settings-sheet-title`;
 
   const { confirm, notify } = useFeedback();
   const geo = useRunnerGeolocation();
 
   const [phase, setPhase] = useState<RecordPhase>('setup');
+  const [settingsSheetOpen, setSettingsSheetOpen] = useState(false);
   const [publishedRoutes, setPublishedRoutes] = useState<RaceRouteCatalogEntry[]>([]);
   const [routesLoaded, setRoutesLoaded] = useState(false);
   const [selectedCourseKey, setSelectedCourseKey] = useState<string>(() =>
@@ -221,11 +225,19 @@ export default function RunnerRecordPanel({
   const drainCoordinatorRef = useRef(new BufferedFixCoordinator());
   const prevCorridorChainageRef = useRef<number | undefined>(undefined);
   const flyNonceRef = useRef(0);
+  const isMountedRef = useRef(true);
+  const handlePauseRunRef = useRef<((options?: { notifyUser?: boolean }) => Promise<void>) | null>(null);
+  const handleFinishRunRef = useRef<(() => Promise<void>) | null>(null);
+  const triggerWakeDrainRef = useRef<(() => void) | null>(null);
+  const geoPositionRef = useRef(geo.position);
+  geoPositionRef.current = geo.position;
 
   // Latest-wins serialized IndexedDB writer so concurrent ticks never overwrite newer snapshots.
   const pendingSnapshotRef = useRef<ActiveRunSession | null>(null);
   const writingSnapshotRef = useRef(false);
   const snapshotWritePromiseRef = useRef<Promise<void>>(Promise.resolve());
+  const lastSnapshotSavedAtRef = useRef(0);
+  const lastSnapshotPointCountRef = useRef(0);
 
   phaseRef.current = phase;
   profileWeightRef.current = profile.weightKg;
@@ -411,6 +423,8 @@ export default function RunnerRecordPanel({
         while (pendingSnapshotRef.current) {
           const nextToWrite = pendingSnapshotRef.current;
           pendingSnapshotRef.current = null;
+          lastSnapshotSavedAtRef.current = Date.now();
+          lastSnapshotPointCountRef.current = nextToWrite.points.length;
           await saveActiveRunSnapshot(nextToWrite).catch((err) => {
             console.warn('[RunnerRecordPanel] snapshot persist failed', err);
           });
@@ -455,7 +469,9 @@ export default function RunnerRecordPanel({
   }, [phase]);
 
   useEffect(() => {
+    isMountedRef.current = true;
     return () => {
+      isMountedRef.current = false;
       void stopNativeTracking();
       onRecordingStateChangeRef.current?.(false);
     };
@@ -587,6 +603,9 @@ export default function RunnerRecordPanel({
 
   const courseMarkers = useMemo(() => loadedCourse?.markers ?? [], [loadedCourse]);
 
+  const localLatKey = geo.position ? geo.position.lat.toFixed(2) : null;
+  const localLonKey = geo.position ? geo.position.lon.toFixed(2) : null;
+
   const offlineTarget = useMemo<{
     area: OfflineMapAreaSpec;
     scopeId: string;
@@ -599,18 +618,19 @@ export default function RunnerRecordPanel({
         label: `${loadedCourse.raceName} (${loadedCourse.distanceLabel})`,
       };
     }
-    if (geo.position) {
+    const pos = geoPositionRef.current;
+    if (localLatKey && localLonKey && pos) {
       return {
         area: {
-          center: { lat: geo.position.lat, lon: geo.position.lon },
+          center: { lat: pos.lat, lon: pos.lon },
           radiusKm: 2.5,
         },
-        scopeId: `local_${geo.position.lat.toFixed(2)}_${geo.position.lon.toFixed(2)}`,
+        scopeId: `local_${localLatKey}_${localLonKey}`,
         label: 'Current area (2.5 km + 3D relief)',
       };
     }
     return null;
-  }, [loadedCourse, courseRoute, geo.position]);
+  }, [loadedCourse, courseRoute, localLatKey, localLonKey]);
 
   useEffect(() => {
     if (!offlineTarget) {
@@ -625,16 +645,18 @@ export default function RunnerRecordPanel({
     if (phase !== 'setup' || !offlineTarget || offlineDownloading) return;
     if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
     if (findMatchingOfflinePack(offlineTarget.area, offlineTarget.scopeId)) return;
-    if (autoPrefetchedKeysRef.current.has(offlineTarget.scopeId)) return;
+    const scopeId = offlineTarget.scopeId;
+    if (autoPrefetchedKeysRef.current.has(scopeId)) return;
 
-    autoPrefetchedKeysRef.current.add(offlineTarget.scopeId);
+    autoPrefetchedKeysRef.current.add(scopeId);
     const ctrl = new AbortController();
+    let completed = false;
     const prefetchArea: OfflineMapAreaSpec = offlineTarget.area.bounds
       ? offlineTarget.area
       : { ...offlineTarget.area, radiusKm: 1.2 };
     void predownloadOfflineMapArea({
       area: prefetchArea,
-      scopeId: offlineTarget.scopeId,
+      scopeId,
       label: offlineTarget.label,
       include3DTerrain: true,
       maxVectorTiles: 36,
@@ -642,16 +664,20 @@ export default function RunnerRecordPanel({
       signal: ctrl.signal,
     })
       .then((summary) => {
+        completed = true;
         if (!ctrl.signal.aborted && summary.vectorTileCount + summary.demTileCount > 0) {
           setOfflinePack(summary);
         }
       })
       .catch(() => {
-        // Best-effort prefetch skips quietly when offline or aborted.
+        autoPrefetchedKeysRef.current.delete(scopeId);
       });
 
     return () => {
       ctrl.abort();
+      if (!completed) {
+        autoPrefetchedKeysRef.current.delete(scopeId);
+      }
     };
   }, [phase, offlineTarget, offlineDownloading]);
 
@@ -727,7 +753,15 @@ export default function RunnerRecordPanel({
       setLiveTrackingError(null);
 
       if (nextSession.points.length > baseSession.points.length) {
-        void persistSnapshotLatest(nextSession);
+        const nowMs = Date.now();
+        const pointsSinceSave = nextSession.points.length - lastSnapshotPointCountRef.current;
+        if (
+          baseSession.points.length === 0
+          || pointsSinceSave >= 5
+          || nowMs - lastSnapshotSavedAtRef.current >= 10_000
+        ) {
+          void persistSnapshotLatest(nextSession);
+        }
       }
 
       if (
@@ -747,9 +781,12 @@ export default function RunnerRecordPanel({
       const now = Date.now();
       if (now - lastNotificationAtRef.current >= 5000) {
         lastNotificationAtRef.current = now;
+        const elapsedMs = computeActiveElapsedTimeMs(nextSession, now);
         void RunTracking.updateNotification({
           title: buildNotificationTitle(nextSession.mode, nextSession.courseRef),
           subtitle: formatNotificationSubtitle(nextSession, now),
+          elapsedMs,
+          distanceM: nextSession.distanceM,
         }).catch((err) => {
           console.warn('[RunnerRecordPanel] updateNotification failed', err);
         });
@@ -830,16 +867,12 @@ export default function RunnerRecordPanel({
       const msg = err.message || 'Waiting for stronger GPS signal.';
       setLiveTrackingError(msg);
       if (err.code === 1 && sessionRef.current?.status === 'recording') {
-        void stopNativeTracking();
-        const latest = sessionRef.current;
-        if (!latest) return;
-        const paused = pauseActiveRun(latest, Date.now());
-        updateSession(paused);
-        void persistSnapshotLatest(paused);
-        notify({
-          tone: 'error',
-          title: 'Location permission denied',
-          message: 'Recording was paused. Enable location permission and tap Resume.',
+        void (handlePauseRunRef.current?.({ notifyUser: false }) ?? Promise.resolve()).then(() => {
+          notify({
+            tone: 'error',
+            title: 'Location permission denied',
+            message: 'Recording was paused. Enable location permission and tap Resume.',
+          });
         });
       } else if (isLocationDisabledMessage(msg) && sessionRef.current?.status === 'recording') {
         notify({
@@ -849,11 +882,12 @@ export default function RunnerRecordPanel({
         });
       }
     },
-    [notify, persistSnapshotLatest, stopNativeTracking, updateSession],
+    [notify],
   );
 
   const startNativeTracking = useCallback(
     async (activeSession: ActiveRunSession) => {
+      if (!isMountedRef.current) return;
       const gen = ++trackingGenerationRef.current;
       await Promise.all(
         listenerHandlesRef.current.map((h) =>
@@ -863,6 +897,7 @@ export default function RunnerRecordPanel({
         ),
       );
       listenerHandlesRef.current = [];
+      if (!isMountedRef.current || trackingGenerationRef.current !== gen) return;
 
       const detachPendingHandles = async (handles: PluginListenerHandle[]) => {
         await Promise.all(
@@ -882,7 +917,7 @@ export default function RunnerRecordPanel({
           if (trackingGenerationRef.current !== gen) return;
           handleIncomingFix(fix);
         });
-        if (trackingGenerationRef.current !== gen) {
+        if (!isMountedRef.current || trackingGenerationRef.current !== gen) {
           await detachPendingHandles([fixHandle]);
           return;
         }
@@ -892,21 +927,34 @@ export default function RunnerRecordPanel({
           if (trackingGenerationRef.current !== gen) return;
           handleTrackingError(err);
         });
-        if (trackingGenerationRef.current !== gen) {
+        if (!isMountedRef.current || trackingGenerationRef.current !== gen) {
           await detachPendingHandles([fixHandle, errHandle]);
           return;
         }
-
         ownHandles = [fixHandle, errHandle];
+
+        const wakeDrainHandle = await RunTracking.addListener('bufferedFixesAvailable', () => {
+          if (trackingGenerationRef.current !== gen) return;
+          triggerWakeDrainRef.current?.();
+        });
+        if (!isMountedRef.current || trackingGenerationRef.current !== gen) {
+          await detachPendingHandles([fixHandle, errHandle, wakeDrainHandle]);
+          return;
+        }
+
+        ownHandles = [fixHandle, errHandle, wakeDrainHandle];
         listenerHandlesRef.current = ownHandles;
         trackingStartedRef.current = true;
         ownStarted = true;
         await RunTracking.startTracking({
           title: buildNotificationTitle(activeSession.mode, activeSession.courseRef),
           subtitle: formatNotificationSubtitle(activeSession),
+          elapsedMs: computeActiveElapsedTimeMs(activeSession),
+          distanceM: activeSession.distanceM,
         });
 
         if (
+          !isMountedRef.current ||
           trackingGenerationRef.current !== gen ||
           phaseRef.current !== 'live' ||
           sessionRef.current?.status !== 'recording'
@@ -922,7 +970,7 @@ export default function RunnerRecordPanel({
         }
       } catch (err) {
         await detachPendingHandles(ownHandles);
-        if (trackingGenerationRef.current !== gen) return;
+        if (!isMountedRef.current || trackingGenerationRef.current !== gen) return;
         listenerHandlesRef.current = [];
         if (ownStarted) {
           trackingStartedRef.current = false;
@@ -955,54 +1003,95 @@ export default function RunnerRecordPanel({
       return;
     }
     const timer = window.setInterval(() => {
-      setNowTickMs(Date.now());
+      const now = Date.now();
+      setNowTickMs(now);
+      const current = sessionRef.current;
+      if (
+        current &&
+        current.status === 'recording' &&
+        now - lastNotificationAtRef.current >= 5000
+      ) {
+        lastNotificationAtRef.current = now;
+        void RunTracking.updateNotification({
+          title: buildNotificationTitle(current.mode, current.courseRef),
+          subtitle: formatNotificationSubtitle(current, now),
+          elapsedMs: computeActiveElapsedTimeMs(current, now),
+          distanceM: current.distanceM,
+        }).catch((err) => {
+          console.warn('[RunnerRecordPanel] timer updateNotification failed', err);
+        });
+      }
     }, 1000);
     return () => window.clearInterval(timer);
   }, [phase, session?.status]);
+
+  const triggerWakeDrain = useCallback(() => {
+    if (
+      phaseRef.current !== 'live' ||
+      sessionRef.current?.status !== 'recording' ||
+      drainCoordinatorRef.current.isDraining()
+    ) {
+      return;
+    }
+    void drainCoordinatorRef.current
+      .drainForWake(
+        fetchNativeBufferedFixes,
+        () => lastRawTimestampRef.current,
+        (err) => console.warn('[RunnerRecordPanel] buffered fix drain failed', err),
+      )
+      .then((batch) => {
+        if (!batch || batch.incomingFixes.length === 0) return;
+        const latestSession = sessionRef.current;
+        if (
+          !latestSession ||
+          latestSession.status !== 'recording' ||
+          phaseRef.current !== 'live'
+        ) {
+          return;
+        }
+        flushQueuedFixesIntoSession(
+          latestSession,
+          batch.incomingFixes,
+          batch.minLastTimestampMs,
+        );
+      });
+  }, [fetchNativeBufferedFixes, flushQueuedFixesIntoSession]);
+
+  triggerWakeDrainRef.current = triggerWakeDrain;
 
   useEffect(() => {
     if (phase !== 'live' || session?.status !== 'recording' || typeof document === 'undefined') {
       return;
     }
+    const flushActiveSnapshot = () => {
+      if (sessionRef.current) {
+        void persistSnapshotLatest(sessionRef.current);
+      }
+    };
     const handleVisibilityChange = () => {
-      if (document.visibilityState !== 'visible' || drainCoordinatorRef.current.isDraining()) {
+      if (document.visibilityState === 'hidden') {
+        flushActiveSnapshot();
         return;
       }
-      void drainCoordinatorRef.current
-        .drainForWake(
-          fetchNativeBufferedFixes,
-          () => lastRawTimestampRef.current,
-          (err) => console.warn('[RunnerRecordPanel] buffered fix drain failed', err),
-        )
-        .then((batch) => {
-          if (!batch || batch.incomingFixes.length === 0) return;
-          const latestSession = sessionRef.current;
-          if (
-            !latestSession ||
-            latestSession.status !== 'recording' ||
-            phaseRef.current !== 'live'
-          ) {
-            return;
-          }
-          flushQueuedFixesIntoSession(
-            latestSession,
-            batch.incomingFixes,
-            batch.minLastTimestampMs,
-          );
-        });
+      if (document.visibilityState !== 'visible') {
+        return;
+      }
+      triggerWakeDrain();
     };
 
     document.addEventListener('visibilitychange', handleVisibilityChange);
     if (typeof window !== 'undefined') {
       window.addEventListener('focus', handleVisibilityChange);
+      window.addEventListener('pagehide', flushActiveSnapshot);
     }
     return () => {
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       if (typeof window !== 'undefined') {
         window.removeEventListener('focus', handleVisibilityChange);
+        window.removeEventListener('pagehide', flushActiveSnapshot);
       }
     };
-  }, [phase, session?.status, fetchNativeBufferedFixes, flushQueuedFixesIntoSession]);
+  }, [phase, session?.status, persistSnapshotLatest, triggerWakeDrain]);
 
   const handleCourseChange = (nextKey: string) => {
     setSelectedCourseKey(nextKey);
@@ -1053,10 +1142,11 @@ export default function RunnerRecordPanel({
   }, [profile.uid, stopNativeTracking, updateSession]);
 
   const handleStartRun = async () => {
-    if (transitionLockRef.current) return;
+    if (transitionLockRef.current || !isMountedRef.current) return;
     transitionLockRef.current = true;
     try {
       const readyCheck = await ensureTrackingReadySafely(true);
+      if (!isMountedRef.current) return;
       if (!readyCheck.ready) {
         const msg =
           readyCheck.reason ||
@@ -1132,9 +1222,10 @@ export default function RunnerRecordPanel({
             confirmLabel: 'Start Free Run',
             cancelLabel: 'Cancel',
           });
-          if (!fallbackToFree) return;
+          if (!fallbackToFree || !isMountedRef.current) return;
         }
       }
+      if (!isMountedRef.current) return;
 
       const newSession = createActiveRunSession({
         sessionId: createRecordedRunId(),
@@ -1155,6 +1246,7 @@ export default function RunnerRecordPanel({
 
       await persistSnapshotLatest(newSession);
       if (
+        !isMountedRef.current ||
         sessionRef.current?.sessionId !== newSession.sessionId ||
         sessionRef.current?.status !== 'recording' ||
         phaseRef.current !== 'live'
@@ -1260,7 +1352,7 @@ export default function RunnerRecordPanel({
   );
 
   const handleResumeRun = useCallback(async () => {
-    if (transitionLockRef.current) return;
+    if (transitionLockRef.current || !isMountedRef.current) return;
     const current = sessionRef.current;
     if (!current || current.status === 'recording') return;
     transitionLockRef.current = true;
@@ -1280,6 +1372,7 @@ export default function RunnerRecordPanel({
       setLiveTrackingError(null);
       await persistSnapshotLatest(resumed);
       if (
+        !isMountedRef.current ||
         sessionRef.current?.sessionId !== resumed.sessionId ||
         sessionRef.current?.status !== 'recording' ||
         phaseRef.current !== 'live'
@@ -1291,6 +1384,8 @@ export default function RunnerRecordPanel({
       transitionLockRef.current = false;
     }
   }, [persistSnapshotLatest, startNativeTracking, updateSession]);
+
+  handlePauseRunRef.current = handlePauseRun;
 
   const handleDiscardLiveOrSummaryRun = useCallback(async () => {
     if (transitionLockRef.current) return;
@@ -1452,6 +1547,7 @@ export default function RunnerRecordPanel({
       transitionLockRef.current = false;
     }
   };
+  handleFinishRunRef.current = handleFinishRun;
 
   const handleResumeFromSummary = useCallback(() => {
     if (!sessionRef.current || savingRun) return;
@@ -1754,8 +1850,9 @@ export default function RunnerRecordPanel({
     [session?.points, liveGpsPosition],
   );
 
+  const sessionMode = session?.mode;
   const liveCorridor = useMemo(() => {
-    if (!session || session.mode !== 'course' || !courseRoute || !liveGpsPosition) {
+    if (sessionMode !== 'course' || !courseRoute || !liveGpsPosition) {
       return null;
     }
     return computeRunnerLocationRelativeToRoute(
@@ -1770,7 +1867,7 @@ export default function RunnerRecordPanel({
         headingDeg: liveGpsPosition.headingDeg,
       },
     );
-  }, [session?.mode, courseRoute, courseMarkers, liveGpsPosition]);
+  }, [sessionMode, courseRoute, courseMarkers, liveGpsPosition]);
 
   useEffect(() => {
     prevCorridorChainageRef.current = liveCorridor?.chainageM;
@@ -1858,6 +1955,75 @@ export default function RunnerRecordPanel({
   const hasWeight = !usedReferenceWeight;
   const weightLabel = hasWeight ? `${weightKgUsed} kg` : '65 kg reference';
 
+  const handleUserPanMap = useCallback(() => {
+    if (autoFollowLiveRef.current) {
+      autoFollowLiveRef.current = false;
+      setAutoFollowLive(false);
+    }
+  }, []);
+
+  const handleToggleSplits = useCallback(() => {
+    setSplitsOpen((open) => !open);
+  }, []);
+
+  const handleMapFirstCameraReady = useCallback(() => {
+    if (!mapReadyForFreeCenterRef.current) {
+      mapReadyForFreeCenterRef.current = true;
+      const cur = sessionRef.current;
+      if (cur?.gpsFilter.current && (autoFollowLiveRef.current || !hasAutoCenteredRef.current)) {
+        hasAutoCenteredRef.current = true;
+        centerMapOn(cur.gpsFilter.current.lat, cur.gpsFilter.current.lon, 17);
+      }
+    }
+  }, [centerMapOn]);
+
+  const handleLiveLocateMe = useCallback(() => {
+    autoFollowLiveRef.current = true;
+    setAutoFollowLive(true);
+    if (liveGpsPosition) {
+      centerMapOn(liveGpsPosition.lat, liveGpsPosition.lon, 17);
+    } else if (sessionRef.current?.status === 'paused') {
+      notify({
+        tone: 'info',
+        title: 'Run is paused',
+        message: 'Tap Resume to acquire your live GPS position.',
+      });
+    } else {
+      notify({
+        tone: 'info',
+        title: 'Acquiring GPS fix',
+        message: 'Waiting for your first accepted GPS location fix to center the map.',
+      });
+    }
+  }, [centerMapOn, liveGpsPosition, notify]);
+
+  const handleLiveCenterOnUser = useCallback(() => {
+    autoFollowLiveRef.current = true;
+    setAutoFollowLive(true);
+    if (!liveGpsPosition) return;
+    centerMapOn(liveGpsPosition.lat, liveGpsPosition.lon, 17);
+  }, [centerMapOn, liveGpsPosition]);
+
+  const handleEnableLocationLive = useCallback(() => {
+    void handleEnableLocation('live');
+  }, [handleEnableLocation]);
+
+  const handlePauseRunClick = useCallback(() => {
+    void handlePauseRun();
+  }, [handlePauseRun]);
+
+  const handleResumeRunClick = useCallback(() => {
+    void handleResumeRun();
+  }, [handleResumeRun]);
+
+  const handleFinishRunClick = useCallback(() => {
+    void handleFinishRunRef.current?.();
+  }, []);
+
+  const handleDiscardRunClick = useCallback(() => {
+    void handleDiscardLiveOrSummaryRun();
+  }, [handleDiscardLiveOrSummaryRun]);
+
   if (phase === 'live' && session) {
     return (
       <RecordLiveView
@@ -1883,12 +2049,7 @@ export default function RunnerRecordPanel({
         isAutoFollowing={autoFollowLive}
         is3DEnabled={is3DEnabled}
         onToggle3D={setIs3DEnabled}
-        onUserPanMap={() => {
-          if (autoFollowLiveRef.current) {
-            autoFollowLiveRef.current = false;
-            setAutoFollowLive(false);
-          }
-        }}
+        onUserPanMap={handleUserPanMap}
         liveCorridor={liveCorridor}
         liveTrackingError={liveTrackingError}
         liveElapsedMs={liveElapsedMs}
@@ -1896,48 +2057,16 @@ export default function RunnerRecordPanel({
         liveCurrentPaceSecPerKm={liveCurrentPaceSecPerKm}
         liveSplits={liveSplits}
         splitsOpen={splitsOpen}
-        onToggleSplits={() => setSplitsOpen((open) => !open)}
+        onToggleSplits={handleToggleSplits}
         flyToTrigger={flyToTrigger}
-        onMapFirstCameraReady={() => {
-          if (!mapReadyForFreeCenterRef.current) {
-            mapReadyForFreeCenterRef.current = true;
-            const cur = sessionRef.current;
-            if (cur?.gpsFilter.current && (autoFollowLiveRef.current || !hasAutoCenteredRef.current)) {
-              hasAutoCenteredRef.current = true;
-              centerMapOn(cur.gpsFilter.current.lat, cur.gpsFilter.current.lon, 17);
-            }
-          }
-        }}
-        onLocateMe={() => {
-          autoFollowLiveRef.current = true;
-          setAutoFollowLive(true);
-          if (liveGpsPosition) {
-            centerMapOn(liveGpsPosition.lat, liveGpsPosition.lon, 17);
-          } else if (session.status === 'paused') {
-            notify({
-              tone: 'info',
-              title: 'Run is paused',
-              message: 'Tap Resume to acquire your live GPS position.',
-            });
-          } else {
-            notify({
-              tone: 'info',
-              title: 'Acquiring GPS fix',
-              message: 'Waiting for your first accepted GPS location fix to center the map.',
-            });
-          }
-        }}
-        onCenterOnUser={() => {
-          autoFollowLiveRef.current = true;
-          setAutoFollowLive(true);
-          if (!liveGpsPosition) return;
-          centerMapOn(liveGpsPosition.lat, liveGpsPosition.lon, 17);
-        }}
-        onEnableLocation={() => void handleEnableLocation('live')}
-        onPauseRun={() => void handlePauseRun()}
-        onResumeRun={() => void handleResumeRun()}
-        onFinishRun={() => void handleFinishRun()}
-        onDiscardRun={() => void handleDiscardLiveOrSummaryRun()}
+        onMapFirstCameraReady={handleMapFirstCameraReady}
+        onLocateMe={handleLiveLocateMe}
+        onCenterOnUser={handleLiveCenterOnUser}
+        onEnableLocation={handleEnableLocationLive}
+        onPauseRun={handlePauseRunClick}
+        onResumeRun={handleResumeRunClick}
+        onFinishRun={handleFinishRunClick}
+        onDiscardRun={handleDiscardRunClick}
       />
     );
   }
@@ -1968,18 +2097,123 @@ export default function RunnerRecordPanel({
     );
   }
 
-  return (
-    <div className="w-full max-w-4xl mx-auto py-1 pb-[max(1.25rem,var(--rp-safe-bottom))] space-y-4">
-      {recoveryLoaded && recoveredDraft && (
-        <section
-          aria-labelledby={`${baseId}-recovery-heading`}
-          className="rounded-2xl border border-amber-600/45 bg-amber-500/10 p-4 space-y-3"
+  const setupGpsDotClass =
+    readiness && (!readiness.locationEnabled || readiness.locationPermission === 'denied')
+      ? 'bg-red-600 dark:bg-red-400'
+      : geo.position
+        ? 'bg-emerald-600 dark:bg-emerald-400'
+        : geo.status === 'locating'
+          ? 'bg-amber-500 dark:bg-amber-400'
+          : 'bg-zinc-400 dark:bg-zinc-500';
+
+  const setupGpsSummaryText =
+    readiness && !readiness.locationEnabled
+      ? 'GPS is off'
+      : readiness?.locationPermission === 'denied'
+        ? 'Permission needed'
+        : geo.position
+          ? `GPS Ready · ±${geo.position.accuracyM} m`
+          : geo.status === 'locating'
+            ? 'Acquiring GPS...'
+            : 'GPS standby';
+
+  const setupNeedsLocationEnable = Boolean(
+    (readiness && (!readiness.locationEnabled || readiness.locationPermission !== 'granted')) ||
+      (!readiness && !geo.position && geo.status !== 'locating'),
+  );
+
+  const setupMapTopOverlay = (
+    <div className="rounded-2xl border border-[var(--border-default)] bg-[var(--surface-card)]/95 px-3 py-2 shadow-sm flex items-center gap-2.5 max-w-full">
+      <span className={`size-2.5 rounded-full shrink-0 ${setupGpsDotClass}`} aria-hidden="true" />
+      <div className="min-w-0">
+        <p className="text-xs font-semibold text-[var(--text-primary)] truncate tabular-nums">
+          {setupGpsSummaryText}
+        </p>
+        {geo.position && (
+          <p className="font-mono text-[11px] text-[var(--text-secondary)] truncate tabular-nums">
+            {geo.position.lat.toFixed(4)}, {geo.position.lon.toFixed(4)}
+          </p>
+        )}
+      </div>
+      {setupNeedsLocationEnable && (
+        <button
+          type="button"
+          onClick={() => void handleEnableLocation('setup')}
+          disabled={readinessLoading}
+          className="min-h-9 shrink-0 rounded-xl bg-red-700 hover:bg-red-600 px-2.5 text-xs font-semibold text-white cursor-pointer disabled:opacity-60 transition-colors"
         >
-          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+          {readinessLoading
+            ? 'Checking...'
+            : readiness && !readiness.locationEnabled
+              ? 'Enable'
+              : 'Allow'}
+        </button>
+      )}
+    </div>
+  );
+
+  return (
+    <div className="flex-1 min-h-0 h-full w-full overflow-y-auto md:overflow-hidden overscroll-y-contain rp-runner-scroll md:grid md:grid-cols-[minmax(0,1fr)_370px] xl:grid-cols-[minmax(0,1fr)_420px] bg-[var(--surface-page)]">
+      {/* Full-bleed Map Canvas */}
+      <div className="relative w-full h-[clamp(9rem,21dvh,17rem)] md:h-full md:min-h-0 shrink-0">
+        <React.Suspense
+          fallback={
+            <div
+              role="status"
+              className="grid h-full w-full place-items-center bg-[var(--surface-inset)] text-sm text-[var(--text-secondary)]"
+            >
+              Loading course map...
+            </div>
+          }
+        >
+          <RouteMapCanvas
+            route={courseRoute ?? emptyFreeRunRoute}
+            routeIdentityKey={loadedCourse?.id ?? 'free-run-preview'}
+            markers={courseMarkers}
+            selection={mapSelection}
+            theme={theme}
+            heightClassName="h-full rounded-none! border-0!"
+            cursorVisible={false}
+            hideHud
+            is3DEnabled={is3DEnabled}
+            onToggle3D={setIs3DEnabled}
+            gpsLivePosition={geo.position}
+            locateStatus={geo.status}
+            compactControls
+            topLeftOverlay={setupMapTopOverlay}
+            flyToTrigger={geo.position ? flyToTrigger : null}
+            onLocateMe={() => {
+              if (geo.position) {
+                centerMapOn(geo.position.lat, geo.position.lon, 17);
+              } else {
+                pendingSetupLocateRef.current = true;
+                geo.startTracking();
+              }
+            }}
+            onCenterOnUser={
+              geo.position
+                ? () => centerMapOn(geo.position!.lat, geo.position!.lon, 17)
+                : undefined
+            }
+            provenance={loadedCourse?.mapLayerProvenance}
+            courseScopeId={
+              loadedCourse ? `${loadedCourse.raceId}_${loadedCourse.distanceId}` : undefined
+            }
+          />
+        </React.Suspense>
+      </div>
+
+      {/* Floating Setup Card + Bottom Action Bar */}
+      <div className="relative z-10 -mt-6 md:mt-0 px-3 pb-[max(0.75rem,var(--rp-safe-bottom))] md:p-4 md:border-l md:border-[var(--border-default)] md:bg-[var(--surface-page)] md:overflow-y-auto md:overscroll-y-contain rp-runner-scroll flex flex-col gap-2.5">
+        {recoveryLoaded && recoveredDraft && (
+          <section
+            aria-labelledby={`${baseId}-recovery-heading`}
+            className="rounded-[22px] border border-amber-600/45 bg-amber-500/12 p-3.5 space-y-2.5"
+          >
             <div className="space-y-1">
               <h2
                 id={`${baseId}-recovery-heading`}
-                className="font-display font-semibold text-base text-amber-950 dark:text-amber-200"
+                className="font-display font-semibold text-sm text-amber-950 dark:text-amber-200"
               >
                 Interrupted Run Found
               </h2>
@@ -1997,506 +2231,618 @@ export default function RunnerRecordPanel({
               <button
                 type="button"
                 onClick={() => void handleDiscardRecoveredDraft()}
-                className="min-h-11 px-3 rounded-xl border border-amber-700/35 bg-[var(--surface-card)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-primary)] inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                className="min-h-11 px-3 rounded-full border border-amber-700/35 bg-[var(--surface-card)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-primary)] inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
               >
                 <Trash2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                <span>Discard Draft</span>
+                <span>Discard</span>
               </button>
               <button
                 type="button"
                 onClick={() => void handleResumeRecoveredDraft()}
-                className="min-h-11 px-4 rounded-xl bg-red-700 hover:bg-red-600 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                className="min-h-11 flex-1 px-4 rounded-full bg-red-700 hover:bg-red-600 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
               >
                 <Play className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
                 <span>Resume Saved Run</span>
               </button>
             </div>
-          </div>
-        </section>
-      )}
+          </section>
+        )}
 
-      {recoveryLoaded && pendingUploads.length > 0 && (
-        <section
-          aria-labelledby={`${baseId}-pending-heading`}
-          className="rounded-2xl border border-[var(--border-default)] bg-[var(--surface-card)] p-4 space-y-3"
-        >
-          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5">
-            <div className="space-y-0.5">
-              <h2
-                id={`${baseId}-pending-heading`}
-                className="font-display font-semibold text-sm sm:text-base text-[var(--text-primary)] flex items-center gap-2"
-              >
-                <UploadCloud
-                  className="w-4 h-4 text-red-700 dark:text-red-400 shrink-0"
-                  aria-hidden="true"
-                />
-                <span>
-                  {pendingUploads.length === 1
-                    ? '1 Offline Run Waiting to Sync'
-                    : `${pendingUploads.length} Offline Runs Waiting to Sync`}
-                </span>
-              </h2>
-              <p className="text-xs text-[var(--text-secondary)]">
-                {pendingError || 'Runs recorded offline stay queued on this device until uploaded.'}
-              </p>
-            </div>
-
-            <button
-              type="button"
-              onClick={() => void handleRetryPendingSync()}
-              disabled={syncingPending}
-              className="min-h-11 px-4 rounded-xl bg-red-700 hover:bg-red-600 text-white text-xs font-semibold inline-flex items-center justify-center gap-2 shrink-0 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed transition-colors"
-            >
-              <RefreshCw
-                className={`w-3.5 h-3.5 shrink-0 ${syncingPending ? 'motion-safe:animate-spin' : ''}`}
-                aria-hidden="true"
-              />
-              <span>{syncingPending ? 'Syncing...' : 'Retry Sync Now'}</span>
-            </button>
-          </div>
-
-          <ul className="divide-y divide-[var(--border-subtle)] rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-inset)]">
-            {pendingUploads.map((item) => {
-              const itemTitle =
-                typeof item.payload.title === 'string' && item.payload.title.trim()
-                  ? item.payload.title.trim()
-                  : 'Recorded Run';
-              const distKm = (Number(item.payload.clientDistanceM ?? 0) / 1000).toFixed(2);
-              return (
-                <li
-                  key={item.requestId}
-                  className="px-3 py-2 flex items-center justify-between gap-2 text-xs"
+        {recoveryLoaded && pendingUploads.length > 0 && (
+          <section
+            aria-labelledby={`${baseId}-pending-heading`}
+            className="rounded-[22px] border border-[var(--border-default)] bg-[var(--surface-card)] p-3.5 space-y-2.5 shadow-sm"
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0 space-y-0.5">
+                <h2
+                  id={`${baseId}-pending-heading`}
+                  className="font-display font-semibold text-sm text-[var(--text-primary)] flex items-center gap-2"
                 >
-                  <div className="min-w-0">
-                    <p className="font-semibold text-[var(--text-primary)] truncate">{itemTitle}</p>
-                    <p className="font-mono tabular-nums text-[var(--text-secondary)]">
-                      {distKm} km · Attempts: {item.attempts}
-                      {item.lastError ? ` · ${item.lastError}` : ''}
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => void handleDeletePendingUpload(item)}
-                    disabled={syncingPending}
-                    aria-label={`Remove ${itemTitle} from upload queue`}
-                    className="min-h-11 min-w-11 px-2.5 rounded-lg text-[var(--text-secondary)] hover:text-red-700 dark:hover:text-red-400 hover:bg-[var(--surface-hover)] inline-flex items-center justify-center cursor-pointer disabled:opacity-50"
-                  >
-                    <Trash2 className="w-4 h-4" aria-hidden="true" />
-                  </button>
-                </li>
-              );
-            })}
-          </ul>
-        </section>
-      )}
+                  <UploadCloud
+                    className="w-4 h-4 text-red-700 dark:text-red-400 shrink-0"
+                    aria-hidden="true"
+                  />
+                  <span className="truncate">
+                    {pendingUploads.length === 1
+                      ? '1 Offline Run Queued'
+                      : `${pendingUploads.length} Offline Runs Queued`}
+                  </span>
+                </h2>
+                <p className="text-xs text-[var(--text-secondary)]">
+                  {pendingError || 'Runs recorded offline sync automatically when online.'}
+                </p>
+              </div>
 
-      <section aria-label="Run setup" className="overflow-clip rounded-2xl border border-[var(--border-default)] bg-[var(--surface-card)]">
-        <React.Suspense fallback={<div role="status" className="grid h-[clamp(16rem,42dvh,32rem)] place-items-center bg-[var(--surface-inset)] text-sm">Loading course map...</div>}>
-          <RouteMapCanvas
-            route={courseRoute ?? emptyFreeRunRoute}
-            routeIdentityKey={loadedCourse?.id ?? 'free-run-preview'}
-            markers={courseMarkers}
-            selection={mapSelection}
-            theme={theme}
-            heightClassName="h-[clamp(16rem,42dvh,32rem)] rounded-none!"
-            cursorVisible={false}
-            hideHud
-            is3DEnabled={is3DEnabled}
-            onToggle3D={setIs3DEnabled}
-            gpsLivePosition={geo.position}
-            locateStatus={geo.status}
-            compactControls
-            flyToTrigger={geo.position ? flyToTrigger : null}
-            onLocateMe={() => {
-              if (geo.position) {
-                centerMapOn(geo.position.lat, geo.position.lon, 17);
-              } else {
-                pendingSetupLocateRef.current = true;
-                geo.startTracking();
-              }
-            }}
-            onCenterOnUser={
-              geo.position
-                ? () => centerMapOn(geo.position!.lat, geo.position!.lon, 17)
-                : undefined
-            }
-            provenance={loadedCourse?.mapLayerProvenance}
-            courseScopeId={loadedCourse ? `${loadedCourse.raceId}_${loadedCourse.distanceId}` : undefined}
-          />
-        </React.Suspense>
-        <div className="space-y-3 p-4">
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-inset)] px-3 py-2">
-            <div className="min-w-0 flex flex-wrap items-center gap-2">
-              <span
-                role="status"
-                aria-live="polite"
-                className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-semibold tabular-nums ${
-                  readiness && !readiness.locationEnabled
-                    ? 'border-red-600/35 bg-red-500/10 text-red-800 dark:text-red-300'
-                    : readiness?.locationPermission === 'denied'
-                      ? 'border-red-600/35 bg-red-500/10 text-red-800 dark:text-red-300'
-                      : pillClasses
-                }`}
-              >
-                <Radio className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                <span>
-                  {readiness && !readiness.locationEnabled
-                    ? 'GPS is off'
-                    : readiness?.locationPermission === 'denied'
-                      ? 'Permission needed'
-                      : geo.position
-                        ? `GPS Ready · ±${geo.position.accuracyM} m`
-                        : geo.status === 'locating'
-                          ? 'Acquiring GPS...'
-                          : 'GPS standby'}
-                </span>
-              </span>
-              {geo.position && (
-                <span className="font-mono text-xs text-[var(--text-secondary)] tabular-nums">
-                  {geo.position.lat.toFixed(4)}, {geo.position.lon.toFixed(4)}
-                </span>
-              )}
-              {readinessError && (
-                <span className="text-xs font-semibold text-red-700 dark:text-red-300">
-                  {readinessError}
-                </span>
-              )}
-            </div>
-
-            {((readiness && (!readiness.locationEnabled || readiness.locationPermission !== 'granted')) ||
-              (!readiness && !geo.position && geo.status !== 'locating')) && (
               <button
                 type="button"
-                onClick={() => void handleEnableLocation('setup')}
-                disabled={readinessLoading}
-                className="min-h-11 shrink-0 rounded-xl border border-red-600/40 bg-red-600/10 px-3 text-xs font-semibold text-red-800 hover:bg-red-600/20 dark:text-red-300 inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                onClick={() => void handleRetryPendingSync()}
+                disabled={syncingPending}
+                className="min-h-11 px-3.5 rounded-full bg-red-700 hover:bg-red-600 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed transition-colors"
               >
-                <LocateFixed className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                <span>
-                  {readinessLoading
-                    ? 'Checking GPS...'
-                    : readiness && !readiness.locationEnabled
-                      ? 'Enable Location'
-                      : 'Allow GPS'}
-                </span>
+                <RefreshCw
+                  className={`w-3.5 h-3.5 shrink-0 ${syncingPending ? 'motion-safe:animate-spin' : ''}`}
+                  aria-hidden="true"
+                />
+                <span>{syncingPending ? 'Syncing...' : 'Sync'}</span>
               </button>
+            </div>
+
+            <ul className="divide-y divide-[var(--border-subtle)] rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-inset)]">
+              {pendingUploads.map((item) => {
+                const itemTitle =
+                  typeof item.payload.title === 'string' && item.payload.title.trim()
+                    ? item.payload.title.trim()
+                    : 'Recorded Run';
+                const distKm = (Number(item.payload.clientDistanceM ?? 0) / 1000).toFixed(2);
+                return (
+                  <li
+                    key={item.requestId}
+                    className="px-3 py-2 flex items-center justify-between gap-2 text-xs"
+                  >
+                    <div className="min-w-0">
+                      <p className="font-semibold text-[var(--text-primary)] truncate">{itemTitle}</p>
+                      <p className="font-mono tabular-nums text-[var(--text-secondary)]">
+                        {distKm} km · Attempts: {item.attempts}
+                        {item.lastError ? ` · ${item.lastError}` : ''}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void handleDeletePendingUpload(item)}
+                      disabled={syncingPending}
+                      aria-label={`Remove ${itemTitle} from upload queue`}
+                      className="min-h-11 min-w-11 px-2.5 rounded-lg text-[var(--text-secondary)] hover:text-red-700 dark:hover:text-red-400 hover:bg-[var(--surface-hover)] inline-flex items-center justify-center cursor-pointer disabled:opacity-50"
+                    >
+                      <Trash2 className="w-4 h-4" aria-hidden="true" />
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          </section>
+        )}
+
+        {/* Primary Floating Setup Card (Reference Screen 3 Layout) */}
+        <section
+          aria-label="Run setup"
+          className="rounded-[24px] border border-[var(--border-default)] bg-[var(--surface-card)] p-3.5 sm:p-4 shadow-sm space-y-2"
+        >
+          {/* Header Row */}
+          <div className="flex items-start justify-between gap-3">
+            <div className="min-w-0 flex-1">
+              <h2 className="font-display font-semibold text-lg leading-tight text-[var(--text-primary)] truncate">
+                {selectedCatalogEntry?.raceName ?? (selectedCourseKey ? 'Course Run' : 'Free Run')}
+              </h2>
+              <p className="mt-0.5 text-xs text-[var(--text-secondary)] truncate">
+                {selectedCatalogEntry
+                  ? `${selectedCatalogEntry.distanceLabel} · ${
+                      selectedCatalogEntry.mapLayerProvenance?.province ||
+                      selectedCatalogEntry.region
+                    }`
+                  : 'GPS tracking from your current location'}
+              </p>
+
+              <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                <span
+                  role="status"
+                  aria-live="polite"
+                  className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-semibold tabular-nums ${
+                    readiness &&
+                    (!readiness.locationEnabled || readiness.locationPermission === 'denied')
+                      ? 'border-red-600/35 bg-red-500/10 text-red-800 dark:text-red-300'
+                      : pillClasses
+                  }`}
+                >
+                  <Radio className="w-3 h-3 shrink-0" aria-hidden="true" />
+                  <span>{gnssBadge.label}</span>
+                </span>
+
+                {offlinePack && (
+                  <span className="inline-flex items-center gap-1 rounded-full border border-emerald-600/35 bg-emerald-500/10 px-2.5 py-0.5 text-xs font-semibold text-emerald-800 dark:text-emerald-300">
+                    <Check className="w-3 h-3 shrink-0" aria-hidden="true" />
+                    <span>Offline 3D Ready</span>
+                  </span>
+                )}
+              </div>
+            </div>
+
+            <div
+              aria-hidden="true"
+              className="size-11 shrink-0 rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-inset)] flex items-center justify-center text-red-700 dark:text-red-400"
+            >
+              {selectedCourseKey ? (
+                <Flag className="w-5 h-5" />
+              ) : (
+                <LocateFixed className="w-5 h-5" />
+              )}
+            </div>
+          </div>
+
+          {/* Recessed Context / Course Summary Box */}
+          <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-inset)] px-3 py-2 text-xs space-y-1.5">
+            {readinessError || setupNeedsLocationEnable ? (
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="text-red-800 dark:text-red-300 font-semibold min-w-0 flex-1">
+                  {readinessError || 'Turn on device Location (GPS) to lock your signal.'}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => void handleEnableLocation('setup')}
+                  disabled={readinessLoading}
+                  className="min-h-11 shrink-0 rounded-xl bg-red-700 hover:bg-red-600 px-3 text-xs font-semibold text-white inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60 transition-colors"
+                >
+                  <LocateFixed className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  <span>
+                    {readinessLoading
+                      ? 'Checking...'
+                      : readiness && !readiness.locationEnabled
+                        ? 'Enable Location'
+                        : 'Allow GPS'}
+                  </span>
+                </button>
+              </div>
+            ) : selectedCatalogEntry ? (
+              <div className="space-y-2">
+                <dl className="grid grid-cols-3 divide-x divide-[var(--border-subtle)] text-center font-mono tabular-nums">
+                  <div className="px-1">
+                    <dt className="font-sans text-[11px] text-[var(--text-secondary)]">Distance</dt>
+                    <dd className="text-xs font-semibold text-[var(--text-primary)]">
+                      {(
+                        (selectedCatalogEntry.measuredDistanceM > 0
+                          ? selectedCatalogEntry.measuredDistanceM
+                          : selectedCatalogEntry.advertisedKm * 1000) / 1000
+                      ).toFixed(2)}{' '}
+                      km
+                    </dd>
+                  </div>
+                  <div className="px-1">
+                    <dt className="font-sans text-[11px] text-[var(--text-secondary)]">Gain</dt>
+                    <dd className="text-xs font-semibold text-[var(--text-primary)]">
+                      {selectedCatalogEntry.elevationStatus === 'unavailable'
+                        ? 'N/A'
+                        : `+${Math.round(selectedCatalogEntry.elevationGainM)} m`}
+                    </dd>
+                  </div>
+                  <div className="px-1">
+                    <dt className="font-sans text-[11px] text-[var(--text-secondary)]">
+                      Checkpoints
+                    </dt>
+                    <dd className="text-xs font-semibold text-[var(--text-primary)]">
+                      {selectedCatalogEntry.checkpointCount}
+                    </dd>
+                  </div>
+                </dl>
+                <div className="flex items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-2">
+                  <span className="text-[var(--text-secondary)] truncate">
+                    {selectedCatalogEntry.raceDate}
+                  </span>
+                  <a
+                    href={buildRaceCoursePath(
+                      selectedCatalogEntry.raceId,
+                      selectedCatalogEntry.distanceId,
+                      selectedCatalogEntry.currentPublicationId,
+                    )}
+                    onClick={(e) => {
+                      const targetUrl = buildRaceCoursePath(
+                        selectedCatalogEntry.raceId,
+                        selectedCatalogEntry.distanceId,
+                        selectedCatalogEntry.currentPublicationId,
+                      );
+                      if (isClientNavigationClick(e)) {
+                        e.preventDefault();
+                        dispatchAppNavigate(targetUrl);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1 font-semibold text-red-700 hover:text-red-600 dark:text-red-400 shrink-0"
+                  >
+                    <span>Open Course Map</span>
+                    <ChevronRight className="w-3.5 h-3.5" aria-hidden="true" />
+                  </a>
+                </div>
+              </div>
+            ) : (
+              <p className="text-[var(--text-secondary)] leading-relaxed">
+                Records live GPS with an ongoing notification while your screen is locked. Stops
+                when you pause or finish.
+              </p>
+            )}
+
+            {courseLoadError && (
+              <p
+                role="alert"
+                className="font-semibold text-amber-900 dark:text-amber-300 flex items-start gap-1.5"
+              >
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" aria-hidden="true" />
+                <span>{courseLoadError}</span>
+              </p>
+            )}
+
+            {offlineError && (
+              <p role="alert" className="font-semibold text-red-700 dark:text-red-300">
+                {offlineError}
+              </p>
             )}
           </div>
 
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-inset)] px-3 py-2">
-            <div className="min-w-0 flex items-center gap-2 text-xs">
-              <Mountain className="w-4 h-4 text-[var(--text-secondary)] shrink-0" aria-hidden="true" />
-              {offlineDownloading && offlineProgress ? (
-                <span className="font-mono tabular-nums text-[var(--text-primary)] font-semibold">
-                  Downloading Map &amp; 3D... {offlineProgress.completed}/{offlineProgress.total}
+          {/* Key-Value Configuration Rows */}
+          <div className="divide-y divide-[var(--border-subtle)] text-xs">
+            <div className="flex items-center justify-between gap-3 py-0.5">
+              <span className="text-[var(--text-secondary)]">Route Mode</span>
+              <button
+                type="button"
+                onClick={() => setSettingsSheetOpen(true)}
+                className="min-h-11 inline-flex items-center gap-1 font-semibold text-[var(--text-primary)] hover:text-red-700 dark:hover:text-red-400 cursor-pointer transition-colors"
+              >
+                <span className="truncate max-w-[11rem]">
+                  {selectedCatalogEntry ? selectedCatalogEntry.distanceLabel : 'Free Run'}
                 </span>
-              ) : offlinePack ? (
-                <span className="inline-flex items-center gap-1.5 text-emerald-800 dark:text-emerald-300 font-semibold">
-                  <Check className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                  <span>
-                    Offline Map &amp; 3D Ready · {offlinePack.vectorTileCount + offlinePack.demTileCount} tiles (
-                    {Math.max(0.1, offlinePack.cachedBytes / (1024 * 1024)).toFixed(1)} MB)
+                <ChevronRight className="w-4 h-4 shrink-0" aria-hidden="true" />
+              </button>
+            </div>
+
+            <div className="flex items-center justify-between gap-3 py-0.5">
+              <span className="text-[var(--text-secondary)]">Offline Map &amp; 3D</span>
+              <div className="flex items-center gap-2 min-w-0">
+                {offlineDownloading && offlineProgress ? (
+                  <span className="font-mono tabular-nums text-[var(--text-primary)] font-semibold">
+                    {offlineProgress.completed}/{offlineProgress.total}
                   </span>
-                </span>
-              ) : (
-                <span className="text-[var(--text-secondary)]">
-                  {offlineError || 'Pre-download map and 3D terrain for offline trails.'}
-                </span>
-              )}
+                ) : offlinePack ? (
+                  <span className="font-mono tabular-nums text-[var(--text-primary)] font-semibold">
+                    {Math.max(0.1, offlinePack.cachedBytes / (1024 * 1024)).toFixed(1)} MB
+                  </span>
+                ) : (
+                  <span className="text-[var(--text-secondary)] font-medium">None</span>
+                )}
+                <button
+                  type="button"
+                  onClick={() => void handleDownloadOfflineMap()}
+                  disabled={!offlineDownloading && !offlineTarget}
+                  className="min-h-11 px-2.5 rounded-xl border border-[var(--border-button)] bg-[var(--surface-inset)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-primary)] inline-flex items-center gap-1 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+                >
+                  {offlineDownloading ? (
+                    <>
+                      <X className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                      <span>Cancel</span>
+                    </>
+                  ) : (
+                    <>
+                      <Download
+                        className="w-3.5 h-3.5 text-red-700 dark:text-red-400 shrink-0"
+                        aria-hidden="true"
+                      />
+                      <span>{offlinePack ? 'Refresh' : 'Download'}</span>
+                    </>
+                  )}
+                </button>
+              </div>
             </div>
 
-            <button
-              type="button"
-              onClick={() => void handleDownloadOfflineMap()}
-              disabled={!offlineDownloading && !offlineTarget}
-              className="min-h-11 shrink-0 rounded-xl border border-[var(--border-button)] bg-[var(--surface-card)] hover:bg-[var(--surface-hover)] px-3 text-xs font-semibold text-[var(--text-primary)] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
-            >
-              {offlineDownloading ? (
-                <>
-                  <X className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                  <span>Cancel</span>
-                </>
-              ) : (
-                <>
-                  <Download className="w-3.5 h-3.5 text-red-700 dark:text-red-400 shrink-0" aria-hidden="true" />
-                  <span>{offlinePack ? 'Refresh Map & 3D' : 'Download Map & 3D'}</span>
-                </>
-              )}
-            </button>
-          </div>
-
-          <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-            <div className="min-w-0">
-              <h2 className="text-xl font-semibold text-[var(--text-primary)]">
-                {selectedCatalogEntry?.raceName ?? (selectedCourseKey ? 'Course run' : 'Free Run')}
-              </h2>
-              <p className="text-sm text-[var(--text-secondary)]">
-                {selectedCatalogEntry?.distanceLabel ?? 'Record your route with GPS'}
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={() => void handleStartRun()}
-              disabled={Boolean(selectedCourseKey && courseLoading)}
-              className="inline-flex min-h-12 grow items-center justify-center gap-2 rounded-xl bg-red-700 px-6 text-sm font-semibold text-white hover:bg-red-600 focus-visible:outline-2 focus-visible:outline-offset-2 disabled:opacity-60 sm:grow-0 cursor-pointer"
-            >
-              <Play className="size-4" aria-hidden="true" />
-              {selectedCourseKey && courseLoading ? 'Loading Course...' : 'Start Run'}
-            </button>
-          </div>
-        </div>
-      </section>
-      <details className="space-y-3">
-        <summary className="min-h-12 cursor-pointer rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] px-4 py-3 text-sm font-semibold text-[var(--text-primary)]">Course, GPS and recording settings</summary>
-      <section
-        aria-labelledby={`${baseId}-gnss-heading`}
-        className="rounded-2xl border border-[var(--border-default)] bg-[var(--surface-card)] p-4 space-y-3"
-      >
-        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-          <div className="min-w-0 space-y-1">
-            <div className="flex flex-wrap items-center gap-2">
-              <h2
-                id={`${baseId}-gnss-heading`}
-                className="font-display font-semibold text-base sm:text-lg text-[var(--text-primary)]"
-              >
-                Live GNSS Signal Check
-              </h2>
+            <div className="flex items-center justify-between gap-3 py-0.5">
               <span
-                role="status"
-                aria-live="polite"
-                className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border text-xs font-semibold tabular-nums ${pillClasses}`}
+                id={`${baseId}-privacy-trim-label`}
+                className="text-[var(--text-secondary)] inline-flex items-center gap-1.5"
               >
-                <Radio className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                <span>{gnssBadge.label}</span>
+                <Lock className="w-3.5 h-3.5 text-red-700 dark:text-red-400 shrink-0" aria-hidden="true" />
+                <span>200 m Privacy Trim</span>
               </span>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={homePrivacyTrimEnabled}
+                aria-labelledby={`${baseId}-privacy-trim-label`}
+                onClick={() => setHomePrivacyTrimEnabled((v) => !v)}
+                className={`min-h-11 min-w-14 px-1 rounded-full border inline-flex items-center shrink-0 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400 ${
+                  homePrivacyTrimEnabled
+                    ? 'border-red-700 bg-red-700 justify-end'
+                    : 'border-[var(--border-control)] bg-[var(--surface-inset)] justify-start'
+                }`}
+              >
+                <span
+                  className={`w-6 h-6 rounded-full shadow-sm transition-transform ${
+                    homePrivacyTrimEnabled ? 'bg-white' : 'bg-[var(--text-secondary)]'
+                  }`}
+                  aria-hidden="true"
+                />
+              </button>
             </div>
-            <p className="text-xs font-normal text-[var(--text-secondary)]">
-              Run a pre-start satellite lock check before your session. Location starts only when
-              you press Test GPS Signal or Start Run.
-            </p>
+
+            <div className="flex items-center justify-between gap-3 py-0.5">
+              <span className="text-[var(--text-secondary)]">Calorie Weight</span>
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={onOpenProfile}
+                  className="min-h-11 px-2 rounded-xl hover:bg-[var(--surface-hover)] font-mono font-semibold tabular-nums text-[var(--text-primary)] inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+                >
+                  <span>{weightLabel}</span>
+                  <span className="font-sans text-red-700 dark:text-red-400">Edit</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCalorieInfoOpen(true)}
+                  aria-label="How calories are calculated"
+                  title="How calories are calculated"
+                  className="min-h-11 min-w-11 rounded-xl text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)] inline-flex items-center justify-center cursor-pointer transition-colors"
+                >
+                  <Info className="w-4 h-4" aria-hidden="true" />
+                </button>
+              </div>
+            </div>
           </div>
+
+          {/* Slide to Start Run Pill */}
+          <SlideToStartControl
+            label="Slide to start run"
+            loadingLabel="Loading course..."
+            loading={Boolean(selectedCourseKey && courseLoading)}
+            disabled={Boolean(selectedCourseKey && courseLoading)}
+            onComplete={() => void handleStartRun()}
+          />
+        </section>
+
+        {/* Bottom Floating Action Row (Dark Pill + Circular Action Buttons) */}
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setSettingsSheetOpen(true)}
+            className="flex-1 min-h-12 px-4 rounded-full bg-[#141416] hover:bg-[#23242a] dark:bg-[var(--surface-card)] dark:hover:bg-[var(--surface-hover)] dark:border dark:border-[var(--border-default)] text-white dark:text-[var(--text-primary)] text-xs font-semibold inline-flex items-center justify-center gap-2 cursor-pointer shadow-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
+          >
+            <Flag className="w-4 h-4 shrink-0 text-red-400" aria-hidden="true" />
+            <span className="truncate">
+              {selectedCourseKey ? 'Change Race Course' : 'Select Race Course'}
+            </span>
+            {routesLoaded && publishedRoutes.length > 0 && (
+              <span className="font-mono text-[11px] tabular-nums opacity-75 shrink-0">
+                ({publishedRoutes.length})
+              </span>
+            )}
+          </button>
 
           <button
             type="button"
             onClick={isCheckingGnss ? geo.stopTracking : geo.startTracking}
             aria-pressed={isCheckingGnss}
-            className="min-h-11 px-4 rounded-xl border border-[var(--border-button)] bg-[var(--surface-inset)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-primary)] inline-flex items-center justify-center gap-2 whitespace-nowrap shrink-0 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
+            aria-label={isCheckingGnss ? 'Stop GPS signal check' : 'Test GPS signal'}
+            title={isCheckingGnss ? 'Stop GPS Check' : 'Test GPS Signal'}
+            className={`size-12 shrink-0 rounded-full border inline-flex items-center justify-center cursor-pointer shadow-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400 ${
+              isCheckingGnss
+                ? 'border-red-700 bg-red-700 text-white hover:bg-red-600'
+                : 'border-[var(--border-default)] bg-[var(--surface-card)] text-[var(--text-primary)] hover:bg-[var(--surface-hover)]'
+            }`}
           >
             {isCheckingGnss ? (
-              <>
-                <Square className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                <span>Stop GPS Check</span>
-              </>
+              <Square className="w-4 h-4" aria-hidden="true" />
             ) : (
-              <>
-                <LocateFixed
-                  className="w-4 h-4 text-red-700 dark:text-red-400 shrink-0"
-                  aria-hidden="true"
-                />
-                <span>Test GPS Signal</span>
-              </>
+              <LocateFixed className="w-4 h-4" aria-hidden="true" />
             )}
           </button>
-        </div>
 
-        {geo.error && (
-          <div
-            role="alert"
-            className="rounded-xl border border-red-600/35 bg-red-500/10 px-3 py-2 text-xs font-semibold text-red-800 dark:text-red-300 flex items-start gap-2"
+          <button
+            type="button"
+            onClick={() => setSettingsSheetOpen(true)}
+            aria-label="Course, GPS and recording settings"
+            title="Course & GPS settings"
+            className="size-12 shrink-0 rounded-full border border-[var(--border-default)] bg-[var(--surface-card)] hover:bg-[var(--surface-hover)] text-[var(--text-primary)] inline-flex items-center justify-center cursor-pointer shadow-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
           >
-            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
-            <span>{geo.error}</span>
-          </div>
-        )}
+            <SlidersHorizontal className="w-4 h-4" aria-hidden="true" />
+          </button>
+        </div>
+      </div>
 
-        {geo.position && (
-          <dl className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-            <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-inset)] px-3 py-2 flex flex-col gap-0.5">
-              <dt className="text-xs font-normal text-[var(--text-secondary)]">Accuracy</dt>
-              <dd className="font-mono text-sm font-semibold tabular-nums text-[var(--text-primary)]">
-                ±{geo.position.accuracyM} m
-              </dd>
-            </div>
-            <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-inset)] px-3 py-2 flex flex-col gap-0.5">
-              <dt className="text-xs font-normal text-[var(--text-secondary)]">Coordinates</dt>
-              <dd className="font-mono text-xs font-semibold tabular-nums text-[var(--text-primary)] truncate">
-                {geo.position.lat.toFixed(5)}, {geo.position.lon.toFixed(5)}
-              </dd>
-            </div>
-            <div className="col-span-2 sm:col-span-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-inset)] px-3 py-2 flex flex-col gap-0.5">
-              <dt className="text-xs font-normal text-[var(--text-secondary)]">Signal Region</dt>
-              <dd className="text-xs font-semibold text-[var(--text-primary)]">
-                {geo.position.insidePhilippines === false
-                  ? 'Outside Philippines'
-                  : 'Philippines bounds OK'}
-              </dd>
-            </div>
-          </dl>
-        )}
-
-        <p className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-inset)] px-3 py-2 text-xs font-normal text-[var(--text-secondary)] flex items-start gap-2">
-          <Info className="w-4 h-4 text-[var(--text-secondary)] shrink-0 mt-0.5" aria-hidden="true" />
-          <span>Desktop browsers use Wi-Fi or IP geolocation without GNSS hardware.</span>
-        </p>
-      </section>
-
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-        <section
-          aria-labelledby={courseLabelId}
-          className="lg:col-span-2 rounded-2xl border border-[var(--border-default)] bg-[var(--surface-card)] p-4 space-y-3"
+      {/* Course, GPS & Recording Settings Bottom Sheet */}
+      {settingsSheetOpen && (
+        <DialogSurface
+          variant="sheet"
+          maxWidthCss="38rem"
+          titleId={settingsSheetTitleId}
+          onRequestClose={() => setSettingsSheetOpen(false)}
+          dismissOnBackdropClick
+          bodyClassName="p-4 sm:p-5 space-y-4"
         >
-          <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-start justify-between gap-3">
             <div>
               <h2
-                id={courseLabelId}
-                className="font-display font-semibold text-base text-[var(--text-primary)]"
+                id={settingsSheetTitleId}
+                className="font-display font-semibold text-lg text-[var(--text-primary)]"
               >
-                Course Selection
+                Course &amp; GPS Settings
               </h2>
-              <p className="text-xs font-normal text-[var(--text-secondary)]">
-                {routesLoaded
-                  ? `${publishedRoutes.length} published Philippine ${publishedRoutes.length === 1 ? 'course' : 'courses'} available.`
-                  : 'Loading published Philippine courses...'}
+              <p className="text-xs text-[var(--text-secondary)]">
+                Choose a published course, inspect satellite lock, and calibrate calorie tracking.
               </p>
             </div>
-
-            {onBrowseRoutes && (
-              <button
-                type="button"
-                onClick={onBrowseRoutes}
-                className="min-h-11 px-3 rounded-xl border border-[var(--border-button)] bg-[var(--surface-inset)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-primary)] inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
-              >
-                <Compass
-                  className="w-3.5 h-3.5 text-red-700 dark:text-red-400 shrink-0"
-                  aria-hidden="true"
-                />
-                <span>Browse Routes</span>
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={() => setSettingsSheetOpen(false)}
+              aria-label="Close course and GPS settings"
+              className="min-h-11 min-w-11 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center justify-center cursor-pointer shrink-0"
+            >
+              <X className="w-4 h-4" aria-hidden="true" />
+            </button>
           </div>
 
-          <Select
-            id={courseSelectId}
-            ariaLabelledBy={courseLabelId}
-            value={selectedCourseKey}
-            options={courseOptions}
-            onChange={handleCourseChange}
-            searchable
-            searchPlaceholder="Filter published courses..."
-            leadingIcon={<Flag className="w-4 h-4" />}
-            showSublabelInTrigger
-          />
-
-          {courseLoading && (
-            <p className="text-xs font-semibold text-[var(--text-secondary)]">
-              Loading course geometry and checkpoints...
-            </p>
-          )}
-
-          {courseLoadError && (
-            <div
-              role="alert"
-              className="rounded-xl border border-amber-600/40 bg-amber-500/10 px-3 py-2 text-xs font-semibold text-amber-900 dark:text-amber-300 flex items-start gap-2"
-            >
-              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
-              <span>{courseLoadError}</span>
-            </div>
-          )}
-
-          {selectedCatalogEntry ? (
-            <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-inset)] p-3 space-y-2.5">
-              <div className="flex flex-wrap items-start justify-between gap-2">
-                <div className="min-w-0 space-y-0.5">
-                  <p className="font-display font-semibold text-sm text-[var(--text-primary)]">
-                    {selectedCatalogEntry.raceName} ({selectedCatalogEntry.distanceLabel})
-                  </p>
-                  <p className="text-xs font-normal text-[var(--text-secondary)] flex items-center gap-1.5">
-                    <MapPin
-                      className="w-3.5 h-3.5 text-red-700 dark:text-red-400 shrink-0"
-                      aria-hidden="true"
-                    />
-                    <span className="truncate">
-                      {selectedCatalogEntry.mapLayerProvenance?.province ||
-                        selectedCatalogEntry.region}{' '}
-                      · {selectedCatalogEntry.raceDate}
-                    </span>
-                  </p>
-                </div>
-
-                <a
-                  href={buildRaceCoursePath(
-                    selectedCatalogEntry.raceId,
-                    selectedCatalogEntry.distanceId,
-                    selectedCatalogEntry.currentPublicationId,
-                  )}
-                  onClick={(e) => {
-                    const targetUrl = buildRaceCoursePath(
-                      selectedCatalogEntry.raceId,
-                      selectedCatalogEntry.distanceId,
-                      selectedCatalogEntry.currentPublicationId,
-                    );
-                    if (isClientNavigationClick(e)) {
-                      e.preventDefault();
-                      dispatchAppNavigate(targetUrl);
-                    }
-                  }}
-                  className="min-h-11 px-3 rounded-xl border border-[var(--border-button)] bg-[var(--surface-card)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-primary)] inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+          <section aria-labelledby={courseLabelId} className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3
+                  id={courseLabelId}
+                  className="font-display font-semibold text-sm text-[var(--text-primary)]"
                 >
-                  <Flag
+                  Course Selection
+                </h3>
+                <p className="text-xs text-[var(--text-secondary)]">
+                  {routesLoaded
+                    ? `${publishedRoutes.length} published Philippine ${
+                        publishedRoutes.length === 1 ? 'course' : 'courses'
+                      } available.`
+                    : 'Loading published Philippine courses...'}
+                </p>
+              </div>
+
+              {onBrowseRoutes && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSettingsSheetOpen(false);
+                    onBrowseRoutes();
+                  }}
+                  className="min-h-11 px-3 rounded-xl border border-[var(--border-button)] bg-[var(--surface-inset)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-primary)] inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                >
+                  <Compass
                     className="w-3.5 h-3.5 text-red-700 dark:text-red-400 shrink-0"
                     aria-hidden="true"
                   />
-                  <span>Open Course Map</span>
-                </a>
+                  <span>Browse Routes</span>
+                </button>
+              )}
+            </div>
+
+            <Select
+              id={courseSelectId}
+              ariaLabelledBy={courseLabelId}
+              value={selectedCourseKey}
+              options={courseOptions}
+              onChange={handleCourseChange}
+              searchable
+              searchPlaceholder="Filter published courses..."
+              leadingIcon={<Flag className="w-4 h-4" />}
+              showSublabelInTrigger
+            />
+
+            {courseLoading && (
+              <p className="text-xs font-semibold text-[var(--text-secondary)]">
+                Loading course geometry and checkpoints...
+              </p>
+            )}
+
+            {courseLoadError && (
+              <div
+                role="alert"
+                className="rounded-xl border border-amber-600/40 bg-amber-500/10 px-3 py-2 text-xs font-semibold text-amber-900 dark:text-amber-300 flex items-start gap-2"
+              >
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+                <span>{courseLoadError}</span>
+              </div>
+            )}
+          </section>
+
+          <section
+            aria-labelledby={`${baseId}-gnss-heading`}
+            className="rounded-2xl border border-[var(--border-default)] bg-[var(--surface-inset)] p-3.5 space-y-3"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="min-w-0 space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3
+                    id={`${baseId}-gnss-heading`}
+                    className="font-display font-semibold text-sm text-[var(--text-primary)]"
+                  >
+                    Live GNSS Signal Check
+                  </h3>
+                  <span
+                    role="status"
+                    aria-live="polite"
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border text-xs font-semibold tabular-nums ${pillClasses}`}
+                  >
+                    <Radio className="w-3 h-3 shrink-0" aria-hidden="true" />
+                    <span>{gnssBadge.label}</span>
+                  </span>
+                </div>
+                <p className="text-xs text-[var(--text-secondary)]">
+                  Checks satellite lock automatically when location permission is granted.
+                </p>
               </div>
 
-              <dl className="grid grid-cols-3 divide-x divide-[var(--border-subtle)] rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-card)] py-2 text-center font-mono tabular-nums">
-                <div className="px-2">
-                  <dt className="font-sans text-xs font-normal text-[var(--text-secondary)]">
-                    Distance
-                  </dt>
-                  <dd className="text-xs font-semibold text-[var(--text-primary)]">
-                    {(
-                      (selectedCatalogEntry.measuredDistanceM > 0
-                        ? selectedCatalogEntry.measuredDistanceM
-                        : selectedCatalogEntry.advertisedKm * 1000) / 1000
-                    ).toFixed(2)}{' '}
-                    km
+              <button
+                type="button"
+                onClick={isCheckingGnss ? geo.stopTracking : geo.startTracking}
+                aria-pressed={isCheckingGnss}
+                className="min-h-11 px-3.5 rounded-xl border border-[var(--border-button)] bg-[var(--surface-card)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-primary)] inline-flex items-center justify-center gap-1.5 shrink-0 cursor-pointer transition-colors"
+              >
+                {isCheckingGnss ? (
+                  <>
+                    <Square className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                    <span>Stop GPS Check</span>
+                  </>
+                ) : (
+                  <>
+                    <LocateFixed
+                      className="w-3.5 h-3.5 text-red-700 dark:text-red-400 shrink-0"
+                      aria-hidden="true"
+                    />
+                    <span>Test GPS Signal</span>
+                  </>
+                )}
+              </button>
+            </div>
+
+            {geo.error && (
+              <div
+                role="alert"
+                className="rounded-xl border border-red-600/35 bg-red-500/10 px-3 py-2 text-xs font-semibold text-red-800 dark:text-red-300 flex items-start gap-2"
+              >
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+                <span>{geo.error}</span>
+              </div>
+            )}
+
+            {geo.position && (
+              <dl className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-card)] px-3 py-2">
+                  <dt className="text-[11px] text-[var(--text-secondary)]">Accuracy</dt>
+                  <dd className="font-mono text-xs font-semibold tabular-nums text-[var(--text-primary)]">
+                    ±{geo.position.accuracyM} m
                   </dd>
                 </div>
-                <div className="px-2">
-                  <dt className="font-sans text-xs font-normal text-[var(--text-secondary)] inline-flex items-center gap-1">
-                    <Mountain className="w-3 h-3 shrink-0" aria-hidden="true" />
-                    <span>Gain</span>
-                  </dt>
-                  <dd className="text-xs font-semibold text-[var(--text-primary)]">
-                    {selectedCatalogEntry.elevationStatus === 'unavailable'
-                      ? 'N/A'
-                      : `+${Math.round(selectedCatalogEntry.elevationGainM)} m`}
+                <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-card)] px-3 py-2">
+                  <dt className="text-[11px] text-[var(--text-secondary)]">Coordinates</dt>
+                  <dd className="font-mono text-xs font-semibold tabular-nums text-[var(--text-primary)] truncate">
+                    {geo.position.lat.toFixed(5)}, {geo.position.lon.toFixed(5)}
                   </dd>
                 </div>
-                <div className="px-2">
-                  <dt className="font-sans text-xs font-normal text-[var(--text-secondary)]">
-                    Checkpoints
-                  </dt>
+                <div className="col-span-2 sm:col-span-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-card)] px-3 py-2">
+                  <dt className="text-[11px] text-[var(--text-secondary)]">Signal Region</dt>
                   <dd className="text-xs font-semibold text-[var(--text-primary)]">
-                    {selectedCatalogEntry.checkpointCount}
+                    {geo.position.insidePhilippines === false
+                      ? 'Outside Philippines'
+                      : 'Philippines bounds OK'}
                   </dd>
                 </div>
               </dl>
-            </div>
-          ) : (
-            <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-inset)] p-3 text-xs font-normal text-[var(--text-secondary)]">
-              <strong className="font-semibold text-[var(--text-primary)]">
-                {preselectedCourse && selectedCourseKey
-                  ? preselectedCourse.label
-                  : 'Free Run (from current location)'}
-              </strong>{' '}
-              is selected. Tap Start Run when you are ready outdoors.
-            </div>
-          )}
+            )}
 
-          <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-inset)] p-3 flex items-start justify-between gap-3">
+            <p className="text-xs text-[var(--text-secondary)] flex items-start gap-2">
+              <Info className="w-4 h-4 text-[var(--text-secondary)] shrink-0 mt-0.5" aria-hidden="true" />
+              <span>Desktop browsers use Wi-Fi or IP geolocation without GNSS hardware.</span>
+            </p>
+          </section>
+
+          <section
+            aria-labelledby={`${baseId}-privacy-trim-sheet-label`}
+            className="rounded-2xl border border-[var(--border-default)] bg-[var(--surface-inset)] p-3.5 flex items-start justify-between gap-3"
+          >
             <div className="min-w-0 space-y-1">
               <div className="flex items-center gap-1.5">
                 <Lock
@@ -2504,16 +2850,13 @@ export default function RunnerRecordPanel({
                   aria-hidden="true"
                 />
                 <span
-                  id={`${baseId}-privacy-trim-label`}
+                  id={`${baseId}-privacy-trim-sheet-label`}
                   className="text-xs font-semibold text-[var(--text-primary)]"
                 >
                   200 m Home Privacy Trim
                 </span>
               </div>
-              <p
-                id={`${baseId}-privacy-trim-desc`}
-                className="text-xs font-normal text-[var(--text-secondary)] leading-relaxed"
-              >
+              <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
                 Removes points within 200 m of your start and finish locations before upload or GPX
                 export. Runs under 450 m store summary metrics without GPS coordinates.
               </p>
@@ -2523,10 +2866,9 @@ export default function RunnerRecordPanel({
               type="button"
               role="switch"
               aria-checked={homePrivacyTrimEnabled}
-              aria-labelledby={`${baseId}-privacy-trim-label`}
-              aria-describedby={`${baseId}-privacy-trim-desc`}
+              aria-labelledby={`${baseId}-privacy-trim-sheet-label`}
               onClick={() => setHomePrivacyTrimEnabled((v) => !v)}
-              className={`min-h-11 min-w-14 px-1 rounded-full border inline-flex items-center shrink-0 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400 ${
+              className={`min-h-11 min-w-14 px-1 rounded-full border inline-flex items-center shrink-0 cursor-pointer transition-colors ${
                 homePrivacyTrimEnabled
                   ? 'border-red-700 bg-red-700 justify-end'
                   : 'border-[var(--border-control)] bg-[var(--surface-card)] justify-start'
@@ -2539,62 +2881,72 @@ export default function RunnerRecordPanel({
                 aria-hidden="true"
               />
             </button>
-          </div>
-        </section>
+          </section>
 
-        <section
-          aria-labelledby={`${baseId}-weight-heading`}
-          className="rounded-2xl border border-[var(--border-default)] bg-[var(--surface-card)] p-4 flex flex-col justify-between gap-4"
-        >
-          <div className="space-y-2">
-            <h2
-              id={`${baseId}-weight-heading`}
-              className="font-display font-semibold text-base text-[var(--text-primary)]"
-            >
-              Calorie Calibration
-            </h2>
-            <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)]">
-              <Scale
-                className="w-4 h-4 text-red-700 dark:text-red-400 shrink-0"
-                aria-hidden="true"
-              />
-              <span className="font-mono text-sm font-semibold tabular-nums text-[var(--text-primary)]">
+          <section
+            aria-labelledby={`${baseId}-weight-heading`}
+            className="rounded-2xl border border-[var(--border-default)] bg-[var(--surface-inset)] p-3.5 space-y-2.5"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <h3
+                id={`${baseId}-weight-heading`}
+                className="font-display font-semibold text-sm text-[var(--text-primary)]"
+              >
+                Calorie Calibration
+              </h3>
+              <span className="font-mono text-xs font-semibold tabular-nums text-[var(--text-primary)] inline-flex items-center gap-1.5">
+                <Scale
+                  className="w-3.5 h-3.5 text-red-700 dark:text-red-400 shrink-0"
+                  aria-hidden="true"
+                />
                 {weightLabel}
               </span>
             </div>
-            <p className="text-xs font-normal text-[var(--text-secondary)] leading-relaxed">
+            <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
               {hasWeight
                 ? 'Your saved body weight calibrates grade-adjusted calorie expenditure during live runs.'
                 : 'Add your body weight in Profile settings to replace the 65 kg reference value for calorie estimates.'}
             </p>
-          </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setSettingsSheetOpen(false);
+                  onOpenProfile();
+                }}
+                className="min-h-11 w-full px-3 rounded-xl border border-[var(--border-button)] bg-[var(--surface-card)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-primary)] inline-flex items-center justify-center gap-2 cursor-pointer transition-colors"
+              >
+                <Scale
+                  className="w-4 h-4 text-red-700 dark:text-red-400 shrink-0"
+                  aria-hidden="true"
+                />
+                <span>Edit Weight in Profile</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setSettingsSheetOpen(false);
+                  setCalorieInfoOpen(true);
+                }}
+                className="min-h-11 w-full px-3 rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center justify-center gap-2 cursor-pointer transition-colors"
+              >
+                <Info className="w-4 h-4 shrink-0" aria-hidden="true" />
+                <span>How Calories Are Calculated</span>
+              </button>
+            </div>
+          </section>
 
-          <div className="space-y-2">
+          <div className="pt-1">
             <button
               type="button"
-              onClick={onOpenProfile}
-              className="min-h-11 w-full px-3 rounded-xl border border-[var(--border-button)] bg-[var(--surface-inset)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-primary)] inline-flex items-center justify-center gap-2 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
+              onClick={() => setSettingsSheetOpen(false)}
+              className="min-h-11 w-full rounded-full bg-red-700 hover:bg-red-600 text-white text-xs font-semibold cursor-pointer transition-colors"
             >
-              <Scale
-                className="w-4 h-4 text-red-700 dark:text-red-400 shrink-0"
-                aria-hidden="true"
-              />
-              <span>Edit Weight in Profile</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setCalorieInfoOpen(true)}
-              className="min-h-11 w-full px-3 rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center justify-center gap-2 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
-            >
-              <Info className="w-4 h-4 shrink-0" aria-hidden="true" />
-              <span>How Calories Are Calculated</span>
+              Done
             </button>
           </div>
-        </section>
-      </div>
-
-      </details>
+        </DialogSurface>
+      )}
 
       {calorieInfoOpen && (
         <RecordCalorieInfoDialog

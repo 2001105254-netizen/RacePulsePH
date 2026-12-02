@@ -40,6 +40,7 @@ import {
 } from 'lucide-react';
 import { auth, changeAccountPassword, db, signOutUser, updateAccountDisplayName } from '../firebase';
 import { updateMarketingPreference } from '../lib/accountSecurity';
+import { mapProfileCreationError } from '../lib/authProfileErrors';
 import { useAndroidBackHandler } from '../lib/capacitorAndroid';
 import { resizeImageToDataUrl } from '../lib/image';
 import {
@@ -894,7 +895,7 @@ export default function AccountPrivacyModal({ profile, runnerProfiles: providedR
       }
       setStatusMessage('Profile changes saved.');
     } catch (err: unknown) {
-      setErrorMessage(err instanceof Error ? err.message : 'Failed to save your profile.');
+      setErrorMessage(err ? mapProfileCreationError(err) : 'Failed to save your profile.');
     } finally {
       setSaving(false);
     }

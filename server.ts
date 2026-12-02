@@ -1,5 +1,5 @@
 import { formatRaceTime } from './src/lib/preciseTime';
-import { DEV_FUNCTIONS_PROXY_PREFIX, resolveDevProxyUpstreamUrl } from './src/lib/devFunctionsProxy';
+import { DEV_FUNCTIONS_PROXY_PREFIX, resolveDevProxyUpstreamUrl } from './src/lib/devFunctionsProxyCore';
 import express from "express";
 import path from "path";
 import fs from "fs";
@@ -61,10 +61,12 @@ interface RfidBridgeEvent {
   timestamp: string;
   receivedAt: string;
   receivedAtMs?: number;
+  serverSeq?: number;
 }
 
 const PORT = Number(process.env.PORT || 3000);
-const VALID_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+const VALID_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
+const VALID_ORDER_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 const FORBIDDEN_IDS = new Set([
   '__proto__',
   'prototype',
@@ -89,8 +91,9 @@ const DEFAULT_ALLOWED_ORIGINS = new Set([
   'capacitor://localhost',
 ]);
 
-function isValidRecordId(value: unknown): value is string {
-  return typeof value === 'string' && VALID_ID_RE.test(value) && !FORBIDDEN_IDS.has(value);
+function isValidRecordId(value: unknown, maxLen = 128): value is string {
+  if (typeof value !== 'string' || FORBIDDEN_IDS.has(value)) return false;
+  return maxLen <= 64 ? VALID_ORDER_ID_RE.test(value) : VALID_ID_RE.test(value);
 }
 
 function ownRecord<T>(store: Record<string, T>, id: unknown): T | undefined {
@@ -159,6 +162,36 @@ try {
 const DB_FILE = path.join(DATA_DIRECTORY, "local_orders.json");
 const CHIP_READS_DB_FILE = path.join(DATA_DIRECTORY, "local_chip_reads.json");
 const RFID_EVENTS_DB_FILE = path.join(DATA_DIRECTORY, "local_rfid_events.json");
+const RFID_EVENTS_WAL_FILE = path.join(DATA_DIRECTORY, "local_rfid_events.ndjson");
+const WAVE_STARTS_DB_FILE = path.join(DATA_DIRECTORY, "local_wave_starts.json");
+const LAN_LEASE_KEY_FILE = path.join(DATA_DIRECTORY, ".lan_lease.key");
+
+function loadOrCreateLanLeaseSecret(): Buffer {
+  const configured = (process.env.RACEPULSE_LAN_LEASE_SECRET || '').trim();
+  if (configured.length >= 32) {
+    return crypto.createHash('sha256').update(configured, 'utf8').digest();
+  }
+  try {
+    if (fs.existsSync(LAN_LEASE_KEY_FILE)) {
+      const hex = fs.readFileSync(LAN_LEASE_KEY_FILE, 'utf8').trim();
+      if (/^[0-9a-f]{64}$/i.test(hex)) {
+        return Buffer.from(hex, 'hex');
+      }
+    }
+  } catch {
+    // Fall through to generate a fresh local lease key.
+  }
+  const secret = crypto.randomBytes(32);
+  try {
+    fs.writeFileSync(LAN_LEASE_KEY_FILE, secret.toString('hex'), { encoding: 'utf8', mode: 0o600 });
+  } catch {
+    // Process-local secret remains valid for this run even on read-only fallback dirs.
+  }
+  return secret;
+}
+
+const LAN_LEASE_SECRET = loadOrCreateLanLeaseSecret();
+const OFFLINE_SESSION_GRACE_MS = Math.max(0, Number(process.env.RACEPULSE_OFFLINE_SESSION_GRACE_MS ?? 12 * 60 * 60 * 1000) || 0);
 
 // Load initial orders from a local JSON db file (handles on-site server restarts)
 let orders: Record<string, EngravingOrder> = loadJsonStore<EngravingOrder>(DB_FILE, "[Local Server DB Orders]");
@@ -206,17 +239,44 @@ async function writeSerializedAtomicAsync(filePath: string, serialized: string):
   }
 }
 
-function createSerializedStorePersister(filePath: string, getData: () => unknown): () => Promise<void> {
+function createAsyncMutex(): <T>(fn: () => Promise<T>) => Promise<T> {
+  let tail: Promise<void> = Promise.resolve();
+  return <T>(fn: () => Promise<T>): Promise<T> => {
+    const run = tail.then(() => fn());
+    tail = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  };
+}
+
+const withOrdersLock = createAsyncMutex();
+const withChipReadsLock = createAsyncMutex();
+const withRfidEventsLock = createAsyncMutex();
+const withWaveStartsLock = createAsyncMutex();
+
+let waveStarts: Record<string, Record<string, string>> = loadJsonStore<Record<string, string>>(WAVE_STARTS_DB_FILE, "[Local Server DB WaveStarts]");
+const persistWaveStarts = createSerializedStorePersister(WAVE_STARTS_DB_FILE, () => waveStarts, true);
+async function saveWaveStartsDB(): Promise<void> {
+  await persistWaveStarts();
+}
+
+function createSerializedStorePersister(
+  filePath: string,
+  getData: () => unknown,
+  pretty = false,
+): () => Promise<void> {
   let queue: Promise<void> = Promise.resolve();
   return () => {
-    const serialized = JSON.stringify(getData(), null, 2);
+    const serialized = pretty ? JSON.stringify(getData(), null, 2) : JSON.stringify(getData());
     const next = queue.then(() => writeSerializedAtomicAsync(filePath, serialized));
     queue = next.catch(() => undefined);
     return next;
   };
 }
 
-const persistOrders = createSerializedStorePersister(DB_FILE, () => orders);
+const persistOrders = createSerializedStorePersister(DB_FILE, () => orders, true);
 async function saveDB(): Promise<void> {
   try {
     await persistOrders();
@@ -229,7 +289,7 @@ async function saveDB(): Promise<void> {
 // Load initial chip reads (timing checkpoint scans - manual today, RFID bridge later)
 let chipReads: Record<string, ChipRead> = loadJsonStore<ChipRead>(CHIP_READS_DB_FILE, "[Local Server DB ChipReads]");
 
-const persistChipReads = createSerializedStorePersister(CHIP_READS_DB_FILE, () => chipReads);
+const persistChipReads = createSerializedStorePersister(CHIP_READS_DB_FILE, () => chipReads, false);
 async function saveChipReadsDB(): Promise<void> {
   try {
     await persistChipReads();
@@ -243,10 +303,44 @@ async function saveChipReadsDB(): Promise<void> {
 // the signed-in browser.  Events are pruned regularly so old race-day traffic
 // cannot be replayed on a later race.
 let rfidEvents: Record<string, RfidBridgeEvent> = loadJsonStore<RfidBridgeEvent>(RFID_EVENTS_DB_FILE, "[RFID Bridge]");
+if (fs.existsSync(RFID_EVENTS_WAL_FILE)) {
+  try {
+    const walRaw = fs.readFileSync(RFID_EVENTS_WAL_FILE, 'utf8');
+    let recoveredFromWal = 0;
+    for (const line of walRaw.split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      try {
+        const parsed = JSON.parse(line) as unknown;
+        if (isPlainRecord(parsed) && isValidRecordId(parsed.id)) {
+          rfidEvents[parsed.id] = stripPrototypeKeys(parsed) as unknown as RfidBridgeEvent;
+          recoveredFromWal += 1;
+        }
+      } catch {
+        // Ignore partial trailing WAL line after an unexpected power loss.
+      }
+    }
+    if (recoveredFromWal > 0) {
+      console.log(`[RFID Bridge] Replayed ${recoveredFromWal} event(s) from WAL.`);
+    }
+  } catch (err) {
+    console.warn("[RFID Bridge] Failed reading WAL:", err);
+  }
+}
+
+let nextRfidServerSeq = 1;
 for (const event of Object.values(rfidEvents)) {
   if (typeof event.receivedAtMs !== 'number' || !Number.isFinite(event.receivedAtMs)) {
     const parsed = Date.parse(event.receivedAt);
     event.receivedAtMs = Number.isNaN(parsed) ? 0 : parsed;
+  }
+  if (typeof event.serverSeq === 'number' && Number.isSafeInteger(event.serverSeq) && event.serverSeq >= nextRfidServerSeq) {
+    nextRfidServerSeq = event.serverSeq + 1;
+  }
+}
+for (const event of Object.values(rfidEvents)) {
+  if (typeof event.serverSeq !== 'number' || !Number.isSafeInteger(event.serverSeq) || event.serverSeq <= 0) {
+    event.serverSeq = nextRfidServerSeq;
+    nextRfidServerSeq += 1;
   }
 }
 
@@ -258,8 +352,16 @@ function eventReceivedMs(event: RfidBridgeEvent): number {
   return Number.isNaN(parsed) ? 0 : parsed;
 }
 
-function pruneRfidEvents(): void {
-  const oldestAllowed = Date.now() - 12 * 60 * 60 * 1000;
+const RFID_PRUNE_INTERVAL_MS = 30_000;
+let lastRfidPruneAtMs = 0;
+
+function pruneRfidEvents(force = false): void {
+  const now = Date.now();
+  if (!force && now - lastRfidPruneAtMs < RFID_PRUNE_INTERVAL_MS) {
+    return;
+  }
+  lastRfidPruneAtMs = now;
+  const oldestAllowed = now - 12 * 60 * 60 * 1000;
   for (const [id, event] of Object.entries(rfidEvents)) {
     const ms = eventReceivedMs(event);
     if (ms <= 0 || ms < oldestAllowed) {
@@ -268,88 +370,259 @@ function pruneRfidEvents(): void {
   }
 }
 
-const persistRfidEvents = createSerializedStorePersister(RFID_EVENTS_DB_FILE, () => rfidEvents);
-let rfidEventsFlushTimer: NodeJS.Timeout | null = null;
-let rfidEventsDirty = false;
+const persistRfidEvents = createSerializedStorePersister(RFID_EVENTS_DB_FILE, () => rfidEvents, false);
+let rfidWalUncompactedCount = 0;
+let rfidCompactTimer: NodeJS.Timeout | null = null;
 
 function saveRfidEventsDBNowSync(): void {
-  if (rfidEventsFlushTimer) {
-    clearTimeout(rfidEventsFlushTimer);
-    rfidEventsFlushTimer = null;
+  if (rfidCompactTimer) {
+    clearTimeout(rfidCompactTimer);
+    rfidCompactTimer = null;
   }
-  rfidEventsDirty = false;
   try {
-    pruneRfidEvents();
-    writeJsonAtomicSync(RFID_EVENTS_DB_FILE, JSON.stringify(rfidEvents, null, 2));
+    pruneRfidEvents(true);
+    writeJsonAtomicSync(RFID_EVENTS_DB_FILE, JSON.stringify(rfidEvents));
+    if (fs.existsSync(RFID_EVENTS_WAL_FILE)) {
+      fs.writeFileSync(RFID_EVENTS_WAL_FILE, '', 'utf8');
+    }
+    rfidWalUncompactedCount = 0;
   } catch (err) {
     console.error("[RFID Bridge] Event queue shutdown write failed:", err);
   }
 }
 
-function saveRfidEventsDB(): void {
-  rfidEventsDirty = true;
-  if (rfidEventsFlushTimer) return;
-  rfidEventsFlushTimer = setTimeout(() => {
-    rfidEventsFlushTimer = null;
-    if (rfidEventsDirty) {
-      rfidEventsDirty = false;
-      pruneRfidEvents();
-      void persistRfidEvents().catch((err) => {
-        console.error("[RFID Bridge] Event queue write failed:", err);
-      });
+function appendRfidEventsWalLocked(newEvents: RfidBridgeEvent[]): Promise<void> {
+  if (newEvents.length === 0) return Promise.resolve();
+  const payload = newEvents.map((ev) => JSON.stringify(ev)).join('\n') + '\n';
+  return fs.promises.appendFile(RFID_EVENTS_WAL_FILE, payload, 'utf8').then(() => {
+    rfidWalUncompactedCount += newEvents.length;
+    if (rfidWalUncompactedCount >= 250) {
+      void compactRfidEventsStore();
+    } else if (!rfidCompactTimer) {
+      rfidCompactTimer = setTimeout(() => {
+        rfidCompactTimer = null;
+        void compactRfidEventsStore();
+      }, 30_000);
+      rfidCompactTimer.unref?.();
     }
-  }, 120);
-  rfidEventsFlushTimer.unref?.();
+  });
+}
+
+async function compactRfidEventsStore(): Promise<void> {
+  try {
+    await withRfidEventsLock(async () => {
+      pruneRfidEvents(true);
+      await persistRfidEvents();
+      await fs.promises.writeFile(RFID_EVENTS_WAL_FILE, '', 'utf8');
+      rfidWalUncompactedCount = 0;
+    });
+  } catch (err) {
+    console.error("[RFID Bridge] Event queue compaction failed:", err);
+  }
 }
 
 const SESSION_CACHE_TTL_MS = Math.max(0, Number(process.env.RACEPULSE_SESSION_CACHE_MS ?? 5000) || 0);
+const UPSTREAM_OUTAGE_WINDOW_MS = 15_000;
+let lastUpstreamOutageAtMs = 0;
 const sessionCache = new Map<string, { expiresAt: number; session: Record<string, unknown> }>();
-const sessionInFlight = new Map<string, Promise<{ status: number; ok: boolean; session?: Record<string, unknown> }>>();
+const offlineSessionGraceCache = new Map<string, { expiresAt: number; session: Record<string, unknown> }>();
+const revokedUids = new Map<string, number>();
+const sessionInFlight = new Map<string, Promise<{ status: number; ok: boolean; session?: Record<string, unknown>; authMode?: 'online' | 'offline-lease'; leaseToken?: string }>>();
 
-async function resolveAccessSession(endpoint: string, bearer: string, scanningRaceId?: string) {
-  const key = crypto
-    .createHash('sha256')
-    .update(`${bearer}|${scanningRaceId || ''}`)
-    .digest('hex');
+function isUidRevoked(uid: unknown): boolean {
+  if (typeof uid !== 'string' || !uid) return true;
+  const revokedAt = revokedUids.get(uid);
+  if (!revokedAt) return false;
+  if (Date.now() - revokedAt > OFFLINE_SESSION_GRACE_MS) {
+    revokedUids.delete(uid);
+    return false;
+  }
+  return true;
+}
 
-  if (SESSION_CACHE_TTL_MS > 0) {
+function signLanLease(session: Record<string, unknown>): { token: string; expiresAt: number } | null {
+  if (OFFLINE_SESSION_GRACE_MS <= 0 || typeof session.uid !== 'string' || !session.uid) return null;
+  const nowMs = Date.now();
+  const exp = nowMs + OFFLINE_SESSION_GRACE_MS;
+  const claims = {
+    uid: session.uid,
+    permissions: isPlainRecord(session.permissions) ? session.permissions : {},
+    scope: typeof session.scope === 'string' ? session.scope : 'owned-assigned',
+    allowedRaceIds: Array.isArray(session.allowedRaceIds) ? session.allowedRaceIds : [],
+    authority: session.authority === true,
+    ownSplits: Array.isArray(session.ownSplits) ? session.ownSplits : undefined,
+    iat: nowMs,
+    exp,
+  };
+  const payloadB64 = Buffer.from(JSON.stringify(claims), 'utf8').toString('base64url');
+  const sigB64 = crypto.createHmac('sha256', LAN_LEASE_SECRET).update(payloadB64).digest('base64url');
+  return { token: `${payloadB64}.${sigB64}`, expiresAt: exp };
+}
+
+function verifyLanLease(token: string | undefined): Record<string, unknown> | null {
+  if (!token || typeof token !== 'string' || OFFLINE_SESSION_GRACE_MS <= 0) return null;
+  const parts = token.trim().split('.');
+  if (parts.length !== 2) return null;
+  const [payloadB64, sigB64] = parts;
+  if (!payloadB64 || !sigB64 || payloadB64.length > 16384) return null;
+  const expectedSig = crypto.createHmac('sha256', LAN_LEASE_SECRET).update(payloadB64).digest('base64url');
+  const a = Buffer.from(sigB64, 'utf8');
+  const b = Buffer.from(expectedSig, 'utf8');
+  if (a.byteLength !== b.byteLength || !crypto.timingSafeEqual(a, b)) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as unknown;
+    if (!isPlainRecord(parsed) || typeof parsed.uid !== 'string' || !parsed.uid) return null;
+    if (typeof parsed.exp !== 'number' || !Number.isFinite(parsed.exp) || parsed.exp <= Date.now()) return null;
+    const iat = typeof parsed.iat === 'number' ? parsed.iat : 0;
+    const revokedAt = revokedUids.get(parsed.uid);
+    if (revokedAt && iat <= revokedAt) return null;
+    return stripPrototypeKeys(parsed);
+  } catch {
+    return null;
+  }
+}
+
+function evictSessionsForBearerAndLease(bearerHash: string | null, leaseSession: Record<string, unknown> | null, sessionFromGrace: Record<string, unknown> | null): void {
+  if (bearerHash) {
+    offlineSessionGraceCache.delete(bearerHash);
+  }
+  const uidsToRevoke = new Set<string>();
+  if (typeof leaseSession?.uid === 'string') uidsToRevoke.add(leaseSession.uid);
+  if (typeof sessionFromGrace?.uid === 'string') uidsToRevoke.add(sessionFromGrace.uid);
+  if (uidsToRevoke.size > 0) {
+    const nowMs = Date.now();
+    for (const uid of uidsToRevoke) {
+      revokedUids.set(uid, nowMs);
+    }
+    for (const [k, v] of sessionCache) {
+      if (typeof v.session?.uid === 'string' && uidsToRevoke.has(v.session.uid)) sessionCache.delete(k);
+    }
+    for (const [k, v] of offlineSessionGraceCache) {
+      if (typeof v.session?.uid === 'string' && uidsToRevoke.has(v.session.uid)) offlineSessionGraceCache.delete(k);
+    }
+  }
+}
+
+async function resolveAccessSession(
+  endpoint: string,
+  bearer: string | undefined,
+  scanningRaceId?: string,
+  lanLeaseToken?: string,
+) {
+  const bearerHash = bearer ? crypto.createHash('sha256').update(bearer).digest('hex') : null;
+  const key = bearer ? crypto.createHash('sha256').update(`${bearer}|${scanningRaceId || ''}`).digest('hex') : null;
+  const parsedLease = verifyLanLease(lanLeaseToken);
+
+  if (key && SESSION_CACHE_TTL_MS > 0) {
     const cached = sessionCache.get(key);
-    if (cached && cached.expiresAt > Date.now()) {
-      return { status: 200, ok: true, session: cached.session };
+    if (cached && cached.expiresAt > Date.now() && !isUidRevoked(cached.session.uid)) {
+      const minted = signLanLease(cached.session);
+      return { status: 200, ok: true, session: cached.session, authMode: 'online' as const, leaseToken: minted?.token };
     }
     if (cached) sessionCache.delete(key);
   }
 
-  const existingFlight = sessionInFlight.get(key);
+  if (!bearer) {
+    if (!parsedLease || isUidRevoked(parsedLease.uid)) {
+      return { status: 401, ok: false };
+    }
+    const nowMs = Date.now();
+    if (nowMs - lastUpstreamOutageAtMs <= UPSTREAM_OUTAGE_WINDOW_MS) {
+      return { status: 200, ok: true, session: parsedLease, authMode: 'offline-lease' as const };
+    }
+    // Probe upstream reachability before trusting an offline-only LAN lease so a
+    // revoked actor cannot skip online ID-token revocation by omitting Bearer.
+    try {
+      const probe = await fetch(`${endpoint}/session`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+        signal: AbortSignal.timeout(2500),
+      });
+      if (probe.status < 500) {
+        lastUpstreamOutageAtMs = 0;
+        return { status: 401, ok: false };
+      }
+      lastUpstreamOutageAtMs = Date.now();
+      return { status: 200, ok: true, session: parsedLease, authMode: 'offline-lease' as const };
+    } catch {
+      lastUpstreamOutageAtMs = Date.now();
+      return { status: 200, ok: true, session: parsedLease, authMode: 'offline-lease' as const };
+    }
+  }
+
+  const existingFlight = key ? sessionInFlight.get(key) : undefined;
   if (existingFlight) return existingFlight;
 
   const promise = (async () => {
-    const response = await fetch(`${endpoint}/session`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: bearer },
-      body: JSON.stringify(scanningRaceId ? { scanningRaceId } : {}),
-      signal: AbortSignal.timeout(8000),
-    });
-    if (!response.ok) {
-      return { status: response.status, ok: false };
-    }
-    const session = (await response.json()) as Record<string, unknown>;
-    if (SESSION_CACHE_TTL_MS > 0) {
-      if (sessionCache.size > 2000) {
-        const nowMs = Date.now();
-        for (const [k, v] of sessionCache) {
-          if (v.expiresAt <= nowMs) sessionCache.delete(k);
-        }
-        if (sessionCache.size > 2000) sessionCache.clear();
+    let upstreamStatus = 0;
+    try {
+      const response = await fetch(`${endpoint}/session`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: bearer },
+        body: JSON.stringify(scanningRaceId ? { scanningRaceId } : {}),
+        signal: AbortSignal.timeout(4500),
+      });
+      upstreamStatus = response.status;
+      if (response.status < 500) {
+        lastUpstreamOutageAtMs = 0;
+      } else {
+        lastUpstreamOutageAtMs = Date.now();
       }
-      sessionCache.set(key, { expiresAt: Date.now() + SESSION_CACHE_TTL_MS, session });
+      if (response.ok) {
+        const session = (await response.json()) as Record<string, unknown>;
+        if (typeof session.uid === 'string') {
+          revokedUids.delete(session.uid);
+        }
+        const nowMs = Date.now();
+        if (key && SESSION_CACHE_TTL_MS > 0) {
+          if (sessionCache.size > 2000) {
+            for (const [k, v] of sessionCache) {
+              if (v.expiresAt <= nowMs) sessionCache.delete(k);
+            }
+            if (sessionCache.size > 2000) sessionCache.clear();
+          }
+          sessionCache.set(key, { expiresAt: nowMs + SESSION_CACHE_TTL_MS, session });
+        }
+        if (bearerHash && OFFLINE_SESSION_GRACE_MS > 0) {
+          if (offlineSessionGraceCache.size > 2000) {
+            for (const [k, v] of offlineSessionGraceCache) {
+              if (v.expiresAt <= nowMs) offlineSessionGraceCache.delete(k);
+            }
+            if (offlineSessionGraceCache.size > 2000) offlineSessionGraceCache.clear();
+          }
+          offlineSessionGraceCache.set(bearerHash, { expiresAt: nowMs + OFFLINE_SESSION_GRACE_MS, session });
+        }
+        const minted = signLanLease(session);
+        return { status: 200, ok: true, session, authMode: 'online' as const, leaseToken: minted?.token };
+      }
+      if (response.status === 401 || response.status === 403) {
+        const prevGrace = bearerHash ? offlineSessionGraceCache.get(bearerHash)?.session || null : null;
+        evictSessionsForBearerAndLease(bearerHash, parsedLease, prevGrace);
+        return { status: response.status, ok: false };
+      }
+    } catch {
+      upstreamStatus = 503;
+      lastUpstreamOutageAtMs = Date.now();
     }
-    return { status: 200, ok: true, session };
+
+    // Upstream cloud authorization unreachable or 5xx: fall back to previously verified LAN grace/lease.
+    if (bearerHash && OFFLINE_SESSION_GRACE_MS > 0) {
+      const grace = offlineSessionGraceCache.get(bearerHash);
+      if (grace && grace.expiresAt > Date.now() && !isUidRevoked(grace.session.uid)) {
+        const minted = signLanLease(grace.session);
+        return { status: 200, ok: true, session: grace.session, authMode: 'offline-lease' as const, leaseToken: minted?.token };
+      }
+    }
+    if (parsedLease) {
+      return { status: 200, ok: true, session: parsedLease, authMode: 'offline-lease' as const };
+    }
+    return { status: upstreamStatus >= 500 ? 503 : (upstreamStatus || 503), ok: false };
   })().finally(() => {
-    sessionInFlight.delete(key);
+    if (key) sessionInFlight.delete(key);
   });
 
-  sessionInFlight.set(key, promise);
+  if (key) sessionInFlight.set(key, promise);
   return promise;
 }
 
@@ -383,7 +656,7 @@ async function startServer() {
     res.setHeader("Permissions-Policy", "camera=(self), microphone=(), geolocation=(self), payment=(self), usb=()");
     res.setHeader("Cross-Origin-Opener-Policy", "same-origin-allow-popups");
     res.setHeader("X-XSS-Protection", "0");
-    if (req.secure || req.get('x-forwarded-proto') === 'https') {
+    if (req.secure) {
       res.setHeader("Strict-Transport-Security", "max-age=31536000; includeSubDomains; preload");
     }
     if (req.path.startsWith("/api")) {
@@ -414,20 +687,28 @@ async function startServer() {
     }
     const origJson = res.json.bind(res);
     res.json = ((body: unknown) => {
-      const payload = Buffer.from(JSON.stringify(body), 'utf-8');
-      if (payload.byteLength < 1024 || res.headersSent) {
+      const json = JSON.stringify(body);
+      if (json === undefined) {
+        return origJson(body);
+      }
+      const payload = Buffer.from(json, 'utf-8');
+      if (payload.byteLength < 1024 || res.headersSent || res.writableEnded || res.destroyed) {
+        if (!res.headersSent && !res.writableEnded && !res.destroyed) {
+          res.setHeader('Content-Type', 'application/json; charset=utf-8');
+          return res.send(payload);
+        }
         return origJson(body);
       }
       void gzipAsync(payload)
         .then((compressed) => {
-          if (res.headersSent) return;
+          if (res.headersSent || res.writableEnded || res.destroyed) return;
           res.setHeader('Content-Encoding', 'gzip');
-          res.setHeader('Vary', 'Accept-Encoding');
+          res.vary('Accept-Encoding');
           res.setHeader('Content-Type', 'application/json; charset=utf-8');
           res.send(compressed);
         })
         .catch(() => {
-          if (!res.headersSent) origJson(body);
+          if (!res.headersSent && !res.writableEnded && !res.destroyed) origJson(body);
         });
       return res;
     }) as express.Response['json'];
@@ -440,10 +721,11 @@ async function startServer() {
       next();
       return;
     }
-    const isBridgePost = req.path === '/api/rfid-events' && req.method === 'POST';
+    const isBridgePost = (req.path === '/api/rfid-events' || req.path === '/api/rfid-events/batch') && req.method === 'POST';
     const ip = clientIpOf(req);
-    const limitCheck = lanLimiter.consume(`global:${ip}`, {
-      limit: isBridgePost ? 10_000 : 600,
+    const globalKey = isBridgePost ? `global_bridge:${ip}` : `global:${ip}`;
+    const limitCheck = lanLimiter.consume(globalKey, {
+      limit: isBridgePost ? 10_000 : 3_000,
       windowMs: 60 * 1000,
       penaltyMultiplier: 1.5,
     });
@@ -468,9 +750,19 @@ async function startServer() {
       (req as express.Request & { rawBody?: string }).rawBody = buf.toString('utf8');
     },
   });
+  const batchJsonParser = express.json({
+    limit: "256kb",
+    verify: (req, _res, buf) => {
+      (req as express.Request & { rawBody?: string }).rawBody = buf.toString('utf8');
+    },
+  });
   app.use((req, res, next) => {
     if (process.env.NODE_ENV !== "production" && req.path.startsWith(`${DEV_FUNCTIONS_PROXY_PREFIX}/communityApi/`)) {
       next();
+      return;
+    }
+    if (req.path === '/api/rfid-events/batch' || req.path === '/api/chip-reads/batch') {
+      batchJsonParser(req, res, next);
       return;
     }
     defaultJsonParser(req, res, next);
@@ -502,10 +794,10 @@ async function startServer() {
         return;
       }
       res.setHeader("Access-Control-Allow-Origin", origin);
-      res.setHeader("Vary", "Origin");
+      res.vary("Origin");
       res.setHeader("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
-      res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, X-RacePulse-Bridge-Key, X-RacePulse-Bridge-Timestamp, X-RacePulse-Bridge-Nonce, X-RacePulse-Bridge-Signature, X-Firebase-AppCheck, X-Turnstile-Token, Idempotency-Key, X-Request-Id");
-      res.setHeader("Access-Control-Expose-Headers", "Retry-After, X-Request-Id");
+      res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, X-RacePulse-Bridge-Key, X-RacePulse-Bridge-Timestamp, X-RacePulse-Bridge-Nonce, X-RacePulse-Bridge-Signature, X-RacePulse-Lan-Lease, X-Firebase-AppCheck, X-Turnstile-Token, Idempotency-Key, X-Request-Id");
+      res.setHeader("Access-Control-Expose-Headers", "Retry-After, X-Request-Id, X-RacePulse-Lan-Lease, X-RacePulse-Auth-Mode");
     }
     if (req.method === "OPTIONS") {
       res.sendStatus(204);
@@ -514,12 +806,16 @@ async function startServer() {
     next();
   });
 
+  let runtimeBridgeRaceId = '';
+  const getEffectiveBridgeRaceId = () => (process.env.RACEPULSE_BRIDGE_RACE_ID || runtimeBridgeRaceId || '').trim();
+
   app.get('/api/health', (_req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     res.json({
       status: 'ok',
       service: 'racepulse-lan-hub',
-      bridgeConfigured: Boolean((process.env.RACEPULSE_BRIDGE_KEY || '').length >= 32 && process.env.RACEPULSE_BRIDGE_RACE_ID),
+      bridgeConfigured: Boolean((process.env.RACEPULSE_BRIDGE_KEY || '').length >= 32 && getEffectiveBridgeRaceId()),
+      bridgeRaceId: getEffectiveBridgeRaceId() || undefined,
       timestamp: new Date().toISOString(),
     });
   });
@@ -596,13 +892,14 @@ async function startServer() {
         return res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid JSON payload.' });
       }
     }
-    if (route === '/api/rfid-events' && req.method === 'POST') {
+    if ((route === '/api/rfid-events' || route === '/api/rfid-events/batch') && req.method === 'POST') {
       const expected = process.env.RACEPULSE_BRIDGE_KEY || '';
       const requireHmac = process.env.RACEPULSE_BRIDGE_REQUIRE_HMAC === 'true';
       const hasHmacHeader = Boolean(req.get('X-RacePulse-Bridge-Signature'));
       const rawBody = (req as express.Request & { rawBody?: string }).rawBody ?? JSON.stringify(req.body);
       let bridgeOk = false;
       let bridgeReason = 'bridge_auth_required';
+      const activeBridgeRace = getEffectiveBridgeRaceId();
       if (hasHmacHeader || requireHmac) {
         const hmacRes = bridgeHmacVerifier.verify({
           secret: expected,
@@ -611,14 +908,16 @@ async function startServer() {
           nonceHeader: req.get('X-RacePulse-Bridge-Nonce'),
           signatureHeader: req.get('X-RacePulse-Bridge-Signature'),
         });
-        bridgeOk = Boolean(hmacRes.ok && process.env.RACEPULSE_BRIDGE_RACE_ID);
+        bridgeOk = Boolean(hmacRes.ok && activeBridgeRace);
         bridgeReason = hmacRes.reason || 'bridge_race_unset';
       } else {
         const supplied = req.get('X-RacePulse-Bridge-Key') || '';
-        bridgeOk = expected.length >= 32
-          && supplied.length === expected.length
-          && crypto.timingSafeEqual(Buffer.from(supplied), Buffer.from(expected))
-          && Boolean(process.env.RACEPULSE_BRIDGE_RACE_ID);
+        const expectedBuf = Buffer.from(expected, 'utf8');
+        const suppliedBuf = Buffer.from(supplied, 'utf8');
+        bridgeOk = expectedBuf.byteLength >= 32
+          && suppliedBuf.byteLength === expectedBuf.byteLength
+          && crypto.timingSafeEqual(suppliedBuf, expectedBuf)
+          && Boolean(activeBridgeRace);
       }
       if (!bridgeOk) {
         requestGuard.logSecurityEvent({
@@ -628,7 +927,7 @@ async function startServer() {
           requestId: String(res.locals.requestId || ''),
           status: 401,
           code: bridgeReason,
-          ipBucket: clientIp,
+          ipBucket: clientIpOf(req),
         });
         const badBridge = lanLimiter.consume(`bad_bridge:${clientIp}`, { limit: 15, windowMs: 5 * 60 * 1000, penaltyMultiplier: 2 });
         if (!badBridge.allowed) {
@@ -639,8 +938,15 @@ async function startServer() {
       return next();
     }
 
-    const apiBucket = route === '/api/rfid-events' ? 'rfid_get' : req.method === 'GET' ? 'api_read' : 'api_write';
-    const apiLimit = route === '/api/rfid-events' ? 300 : req.method === 'GET' ? 240 : 120;
+    const isTimingWrite = (route === '/api/chip-reads' || route === '/api/chip-reads/batch' || route === '/api/wave-starts') && req.method === 'POST';
+    const apiBucket = (route === '/api/rfid-events' || route === '/api/rfid-events/stream')
+      ? 'rfid_get'
+      : isTimingWrite
+        ? 'timing_write'
+        : req.method === 'GET'
+          ? 'api_read'
+          : 'api_write';
+    const apiLimit = apiBucket === 'rfid_get' ? 600 : apiBucket === 'timing_write' ? 3000 : req.method === 'GET' ? 600 : 300;
     const rateRes = lanLimiter.consume(`${apiBucket}:${clientIp}`, {
       limit: apiLimit,
       windowMs: 60 * 1000,
@@ -651,8 +957,10 @@ async function startServer() {
     }
 
     try {
-      const bearer = req.get('Authorization');
-      if (!bearer?.startsWith('Bearer ')) {
+      const rawBearer = req.get('Authorization');
+      const bearer = rawBearer?.startsWith('Bearer ') ? rawBearer : undefined;
+      const lanLeaseHeader = req.get('X-RacePulse-Lan-Lease');
+      if (!bearer && !lanLeaseHeader) {
         const badBearer = lanLimiter.consume(`bad_auth:${clientIp}`, { limit: 30, windowMs: 5 * 60 * 1000, penaltyMultiplier: 2 });
         if (!badBearer.allowed) {
           return sendRateLimitExceeded(res, badBearer.retryAfter, 'Too many unauthenticated requests. Please wait.');
@@ -677,8 +985,10 @@ async function startServer() {
       }
       const scanningRaceId = route === '/api/chip-reads' && req.method === 'POST' && typeof req.body?.raceId === 'string'
         ? req.body.raceId
-        : undefined;
-      const authResult = await resolveAccessSession(endpoint, bearer, scanningRaceId);
+        : route === '/api/chip-reads/batch' && req.method === 'POST' && Array.isArray(req.body?.chipReads) && typeof req.body.chipReads[0]?.raceId === 'string'
+          ? req.body.chipReads[0].raceId
+          : undefined;
+      const authResult = await resolveAccessSession(endpoint, bearer, scanningRaceId, lanLeaseHeader);
       if (!authResult.ok || !authResult.session) {
         if (authResult.status === 401 || authResult.status === 403) {
           const badAuth = lanLimiter.consume(`bad_auth:${clientIp}`, { limit: 30, windowMs: 5 * 60 * 1000, penaltyMultiplier: 2 });
@@ -689,22 +999,80 @@ async function startServer() {
         return res.status(authResult.status).json({ error: 'Current authorization could not be confirmed. Work remains queued.' });
       }
       const session = authResult.session;
+      const resolvedAuthMode = authResult.authMode || 'online';
+      res.setHeader('X-RacePulse-Auth-Mode', resolvedAuthMode);
+      if (authResult.leaseToken) {
+        res.setHeader('X-RacePulse-Lan-Lease', authResult.leaseToken);
+      }
+
       const id = route.split('/').at(-1);
       const bodyId = typeof req.body?.id === 'string' ? req.body.id : undefined;
       if (req.method !== 'GET' && !route.endsWith('/reset')) {
         const candidateId = req.method === 'DELETE' ? id : bodyId;
-        if (candidateId !== undefined && !isValidRecordId(candidateId)) {
+        const maxIdLen = route.startsWith('/api/orders') ? 64 : 128;
+        if (candidateId !== undefined && !isValidRecordId(candidateId, maxIdLen)) {
           return res.status(400).json({ error: 'Invalid record identifier.' });
         }
       }
+
+      if (route === '/api/chip-reads/batch' && req.method === 'POST') {
+        const batch = req.body?.chipReads;
+        if (!Array.isArray(batch) || batch.length === 0 || batch.length > 100) {
+          return res.status(400).json({ error: 'Expected chipReads array with 1 to 100 items.' });
+        }
+        for (const item of batch) {
+          if (!isPlainRecord(item) || !isValidRecordId(item.id, 128)) {
+            return res.status(400).json({ error: 'Invalid chip read record in batch.' });
+          }
+          const existingItem = ownRecord(chipReads, item.id);
+          if (!lanPolicy.authorize(session, 'POST', route, item, existingItem)) {
+            return res.status(403).json({ error: 'This action is disabled for your account or race.' });
+          }
+        }
+        res.locals.accessSession = session;
+        res.locals.authMode = resolvedAuthMode;
+        return next();
+      }
+
+      const queryRaceId = typeof req.query.raceId === 'string' ? req.query.raceId : undefined;
+      const bodyRaceId = typeof req.body?.raceId === 'string' ? req.body.raceId : undefined;
       const existing = route.startsWith('/api/orders')
         ? ownRecord(orders, id) || ownRecord(orders, bodyId)
-        : ownRecord(chipReads, id) || ownRecord(chipReads, bodyId);
-      const queryRaceId = typeof req.query.raceId === 'string' ? req.query.raceId : undefined;
+        : route === '/api/wave-starts'
+          ? ownRecord(waveStarts, queryRaceId || bodyRaceId)
+          : ownRecord(chipReads, id) || ownRecord(chipReads, bodyId);
       if (!lanPolicy.authorize(session, req.method, route, { ...(isPlainRecord(req.body) ? req.body : {}), raceId: queryRaceId || req.body?.raceId }, existing)) return res.status(403).json({ error: 'This action is disabled for your account or race.' });
       res.locals.accessSession = session;
+      res.locals.authMode = resolvedAuthMode;
       next();
     } catch { return res.status(503).json({ error: 'Authorization is unavailable. Captured scans remain queued.' }); }
+  });
+
+  app.post('/api/lan-session', (req, res) => {
+    if (res.locals.authMode !== 'online') {
+      res.status(503).json({ error: 'Online verification is required to issue or renew a LAN lease.' });
+      return;
+    }
+    const session = res.locals.accessSession as Record<string, unknown>;
+    const minted = signLanLease(session);
+    if (!minted) {
+      res.status(503).json({ error: 'Offline LAN lease is unavailable.' });
+      return;
+    }
+    res.setHeader('X-RacePulse-Lan-Lease', minted.token);
+    res.json({ leaseToken: minted.token, expiresAt: minted.expiresAt, uid: session.uid });
+  });
+
+  app.post('/api/bridge/bind-race', (req, res) => {
+    const raceId = typeof req.body?.raceId === 'string' ? req.body.raceId.trim() : '';
+    if (!isValidRecordId(raceId, 128)) {
+      res.status(400).json({ error: 'Valid raceId is required.' });
+      return;
+    }
+    if (!process.env.RACEPULSE_BRIDGE_RACE_ID) {
+      runtimeBridgeRaceId = raceId;
+    }
+    res.json({ success: true, bridgeRaceId: getEffectiveBridgeRaceId() });
   });
 
   // ========== LOCAL SYNC APIS ==========
@@ -719,7 +1087,7 @@ async function startServer() {
   app.post("/api/orders", async (req, res) => {
     const orderData = req.body as Partial<EngravingOrder>;
     if (
-      !isValidRecordId(orderData.id) ||
+      !isValidRecordId(orderData.id, 64) ||
       typeof orderData.runnerName !== "string" || !orderData.runnerName.trim() || orderData.runnerName.trim().length > 100 ||
       typeof orderData.bibNumber !== "string" || !orderData.bibNumber.trim() || orderData.bibNumber.trim().length > 20 ||
       (orderData.distance !== undefined && (typeof orderData.distance !== "string" || orderData.distance.trim().length > 50)) ||
@@ -735,38 +1103,44 @@ async function startServer() {
     }
 
     const orderId = orderData.id;
-    const existing = ownRecord(orders, orderId);
-    if (!existing && Object.keys(orders).length >= MAX_LOCAL_ORDERS) {
-      res.status(507).json({ error: "Local order queue capacity reached." });
+    const outcome = await withOrdersLock(async () => {
+      const existing = ownRecord(orders, orderId);
+      if (!existing && Object.keys(orders).length >= MAX_LOCAL_ORDERS) {
+        return { ok: false as const, status: 507, error: "Local order queue capacity reached." };
+      }
+      const timestamp = new Date().toISOString();
+
+      const merged: EngravingOrder = {
+        id: orderId,
+        runnerName: orderData.runnerName!.trim(),
+        bibNumber: orderData.bibNumber!.trim(),
+        distance: orderData.distance?.trim() || (existing ? existing.distance : "Marathon"),
+        finishingTime: formatRaceTime(orderData.finishingTime || (existing ? existing.finishingTime : "00:00:0000000")),
+        status: orderData.status || (existing ? existing.status : "queued"),
+        createdAt: existing ? existing.createdAt : (orderData.createdAt || timestamp),
+        updatedAt: timestamp,
+        rank: orderData.rank?.trim() || (existing ? existing.rank : undefined),
+        customInscription: orderData.customInscription?.trim() || (existing ? existing.customInscription : undefined),
+        ownerUid: existing?.ownerUid || orderData.ownerUid,
+      };
+
+      orders[orderId] = merged;
+      try {
+        await saveDB();
+      } catch {
+        if (existing) orders[orderId] = existing;
+        else delete orders[orderId];
+        return { ok: false as const, status: 503, error: "Failed to persist order locally." };
+      }
+      return { ok: true as const, order: merged };
+    });
+
+    if (!outcome.ok) {
+      res.status(outcome.status).json({ error: outcome.error });
       return;
     }
-    const timestamp = new Date().toISOString();
 
-    const merged: EngravingOrder = {
-      id: orderId,
-      runnerName: orderData.runnerName.trim(),
-      bibNumber: orderData.bibNumber.trim(),
-      distance: orderData.distance?.trim() || (existing ? existing.distance : "Marathon"),
-      finishingTime: formatRaceTime(orderData.finishingTime || (existing ? existing.finishingTime : "00:00:0000000")),
-      status: orderData.status || (existing ? existing.status : "queued"),
-      createdAt: existing ? existing.createdAt : (orderData.createdAt || timestamp),
-      updatedAt: timestamp,
-      rank: orderData.rank?.trim() || (existing ? existing.rank : undefined),
-      customInscription: orderData.customInscription?.trim() || (existing ? existing.customInscription : undefined),
-      ownerUid: existing?.ownerUid || orderData.ownerUid,
-    };
-
-    orders[orderId] = merged;
-    try {
-      await saveDB();
-    } catch {
-      if (existing) orders[orderId] = existing;
-      else delete orders[orderId];
-      res.status(503).json({ error: "Failed to persist order locally." });
-      return;
-    }
-
-    res.json({ success: true, order: merged });
+    res.json({ success: true, order: outcome.order });
   });
 
   // DELETE single order
@@ -776,34 +1150,37 @@ async function startServer() {
       res.status(400).json({ error: "Invalid order ID." });
       return;
     }
-    const existing = ownRecord(orders, orderId);
-    if (existing) {
+    const outcome = await withOrdersLock(async () => {
+      const existing = ownRecord(orders, orderId);
+      if (!existing) {
+        return { status: 404 as const, body: { error: "Order not found." } };
+      }
       delete orders[orderId];
       try {
         await saveDB();
       } catch {
         orders[orderId] = existing;
-        res.status(503).json({ error: "Failed to persist order deletion locally." });
-        return;
+        return { status: 503 as const, body: { error: "Failed to persist order deletion locally." } };
       }
-      res.json({ success: true, message: `Order ${orderId} deleted.` });
-    } else {
-      res.status(404).json({ error: "Order not found." });
-    }
+      return { status: 200 as const, body: { success: true, message: `Order ${orderId} deleted.` } };
+    });
+    res.status(outcome.status).json(outcome.body);
   });
 
   // DELETE ALL (Reset Queue)
   app.post("/api/orders/reset", async (_req, res) => {
-    const prevOrders = orders;
-    orders = {};
-    try {
-      await saveDB();
-    } catch {
-      orders = prevOrders;
-      res.status(503).json({ error: "Failed to persist order reset locally." });
-      return;
-    }
-    res.json({ success: true, message: "Local queue completely cleared." });
+    const outcome = await withOrdersLock(async () => {
+      const prevOrders = orders;
+      orders = {};
+      try {
+        await saveDB();
+      } catch {
+        orders = prevOrders;
+        return { status: 503 as const, body: { error: "Failed to persist order reset locally." } };
+      }
+      return { status: 200 as const, body: { success: true, message: "Local queue completely cleared." } };
+    });
+    res.status(outcome.status).json(outcome.body);
   });
 
   // ========== TIMING CHIP READ APIS ==========
@@ -821,59 +1198,186 @@ async function startServer() {
     res.json({ chipReads: filtered });
   });
 
-  // POST/Create a new chip read
-  app.post("/api/chip-reads", async (req, res) => {
-    const readData = req.body as Partial<ChipRead>;
-    if (
-      !isValidRecordId(readData.id) ||
-      !isValidRecordId(readData.raceId) ||
+  function validateChipReadPayload(readData: Partial<ChipRead>): boolean {
+    return !(
+      !isValidRecordId(readData.id, 128) ||
+      !isValidRecordId(readData.raceId, 128) ||
       typeof readData.bibNumber !== "string" || !readData.bibNumber.trim() || readData.bibNumber.trim().length > 20 ||
       typeof readData.checkpointId !== "string" || !readData.checkpointId.trim() || readData.checkpointId.trim().length > 64 ||
       typeof readData.timestamp !== "string" || !readData.timestamp.trim() || readData.timestamp.length > 64 ||
       (readData.chipId !== undefined && (typeof readData.chipId !== "string" || readData.chipId.trim().length > 128)) ||
-      (readData.bridgeEventId !== undefined && !isValidRecordId(readData.bridgeEventId)) ||
+      (readData.bridgeEventId !== undefined && !isValidRecordId(readData.bridgeEventId, 128)) ||
       (readData.antenna !== undefined && (!Number.isInteger(readData.antenna) || readData.antenna < 1 || readData.antenna > 8)) ||
       (readData.readerSequence !== undefined && (!Number.isSafeInteger(readData.readerSequence) || readData.readerSequence < 0)) ||
       (readData.monotonicTicks !== undefined && (typeof readData.monotonicTicks !== "string" || readData.monotonicTicks.length > 32)) ||
       (readData.monotonicFrequency !== undefined && (typeof readData.monotonicFrequency !== "string" || readData.monotonicFrequency.length > 32)) ||
       (readData.clockSource !== undefined && (typeof readData.clockSource !== "string" || readData.clockSource.length > 64)) ||
       (readData.source !== undefined && readData.source !== "manual" && readData.source !== "rfid-bridge")
-    ) {
+    );
+  }
+
+  function buildChipReadRecord(readData: Partial<ChipRead>, createdAt: string): ChipRead {
+    return {
+      id: readData.id!,
+      raceId: readData.raceId!,
+      bibNumber: readData.bibNumber!.trim(),
+      chipId: readData.chipId?.trim() || undefined,
+      checkpointId: readData.checkpointId!.trim(),
+      timestamp: readData.timestamp!,
+      ...(readData.bridgeEventId ? { bridgeEventId: readData.bridgeEventId, antenna: readData.antenna, readerSequence: readData.readerSequence, monotonicTicks: readData.monotonicTicks, monotonicFrequency: readData.monotonicFrequency, clockSource: readData.clockSource } : {}),
+      source: readData.source || 'manual',
+      recordedBy: readData.recordedBy || 'unknown',
+      createdAt,
+    };
+  }
+
+  // POST/Create a new chip read
+  app.post("/api/chip-reads", async (req, res) => {
+    const readData = req.body as Partial<ChipRead>;
+    if (!validateChipReadPayload(readData)) {
       res.status(400).json({ error: "Missing or invalid required fields (id, raceId, bibNumber, checkpointId, timestamp)" });
       return;
     }
 
-    const previous = ownRecord(chipReads, readData.id);
-    if (!previous && Object.keys(chipReads).length >= MAX_LOCAL_CHIP_READS) {
-      res.status(507).json({ error: "Local chip-reads capacity reached." });
+    const outcome = await withChipReadsLock(async () => {
+      const previous = ownRecord(chipReads, readData.id);
+      if (!previous && Object.keys(chipReads).length >= MAX_LOCAL_CHIP_READS) {
+        return { ok: false as const, status: 507, error: "Local chip-reads capacity reached." };
+      }
+
+      const timestamp = new Date().toISOString();
+      const record = buildChipReadRecord(readData, timestamp);
+
+      chipReads[record.id] = record;
+      try {
+        await saveChipReadsDB();
+      } catch {
+        if (previous) chipReads[record.id] = previous;
+        else delete chipReads[record.id];
+        return { ok: false as const, status: 503, error: "Failed to persist chip read locally." };
+      }
+      return { ok: true as const, chipRead: record };
+    });
+
+    if (!outcome.ok) {
+      res.status(outcome.status).json({ error: outcome.error });
       return;
     }
 
-    const timestamp = new Date().toISOString();
-    const record: ChipRead = {
-      id: readData.id,
-      raceId: readData.raceId,
-      bibNumber: readData.bibNumber.trim(),
-      chipId: readData.chipId?.trim() || undefined,
-      checkpointId: readData.checkpointId.trim(),
-      timestamp: readData.timestamp,
-      ...(readData.bridgeEventId ? { bridgeEventId: readData.bridgeEventId, antenna: readData.antenna, readerSequence: readData.readerSequence, monotonicTicks: readData.monotonicTicks, monotonicFrequency: readData.monotonicFrequency, clockSource: readData.clockSource } : {}),
-      source: readData.source || 'manual',
-      recordedBy: readData.recordedBy || 'unknown',
-      createdAt: timestamp,
-    };
+    res.json({ success: true, chipRead: outcome.chipRead });
+  });
 
-    chipReads[record.id] = record;
-    try {
-      await saveChipReadsDB();
-    } catch {
-      if (previous) chipReads[record.id] = previous;
-      else delete chipReads[record.id];
-      res.status(503).json({ error: "Failed to persist chip read locally." });
+  // POST/Batch create chip reads in one atomic local write
+  app.post("/api/chip-reads/batch", async (req, res) => {
+    const rawList = (req.body as { chipReads?: Partial<ChipRead>[] })?.chipReads;
+    if (!Array.isArray(rawList) || rawList.length === 0 || rawList.length > 100) {
+      res.status(400).json({ error: "Expected chipReads array with 1 to 100 items." });
+      return;
+    }
+    for (const item of rawList) {
+      if (!isPlainRecord(item) || !validateChipReadPayload(item)) {
+        res.status(400).json({ error: "Invalid chip read record in batch." });
+        return;
+      }
+    }
+
+    const outcome = await withChipReadsLock(async () => {
+      const snapshots: Array<{ id: string; prev: ChipRead | undefined }> = [];
+      const saved: ChipRead[] = [];
+      const nowIso = new Date().toISOString();
+      let newCount = 0;
+
+      for (const item of rawList) {
+        const id = item.id!;
+        const prev = ownRecord(chipReads, id);
+        if (!prev) newCount += 1;
+        snapshots.push({ id, prev });
+      }
+      if (Object.keys(chipReads).length + newCount > MAX_LOCAL_CHIP_READS) {
+        return { ok: false as const, status: 507, error: "Local chip-reads capacity reached." };
+      }
+      for (const item of rawList) {
+        const record = buildChipReadRecord(item, nowIso);
+        chipReads[record.id] = record;
+        saved.push(record);
+      }
+      try {
+        await saveChipReadsDB();
+      } catch {
+        for (const snap of snapshots) {
+          if (snap.prev) chipReads[snap.id] = snap.prev;
+          else delete chipReads[snap.id];
+        }
+        return { ok: false as const, status: 503, error: "Failed to persist chip reads batch locally." };
+      }
+      return { ok: true as const, chipReads: saved };
+    });
+
+    if (!outcome.ok) {
+      res.status(outcome.status).json({ error: outcome.error });
+      return;
+    }
+    res.json({ success: true, chipReads: outcome.chipReads, count: outcome.chipReads.length });
+  });
+
+  // ========== LOCAL WAVE STARTS (OFFLINE GUN START) ==========
+  app.get("/api/wave-starts", (req, res) => {
+    const raceId = typeof req.query.raceId === 'string' ? req.query.raceId.trim() : '';
+    if (!isValidRecordId(raceId, 128)) {
+      res.status(400).json({ error: "Valid raceId is required." });
+      return;
+    }
+    const map = ownRecord(waveStarts, raceId) || {};
+    res.json({ raceId, waveStartTimes: map });
+  });
+
+  const MAX_WAVE_START_RACES = 500;
+  const MAX_WAVE_DISTANCES_PER_RACE = 100;
+  app.post("/api/wave-starts", async (req, res) => {
+    const body = req.body as { raceId?: unknown; distance?: unknown; startedAt?: unknown; action?: unknown };
+    const raceId = typeof body.raceId === 'string' ? body.raceId.trim() : '';
+    const distance = typeof body.distance === 'string' ? body.distance.trim() : '';
+    const action = body.action === 'reset' ? 'reset' : 'start';
+    const startedAt = typeof body.startedAt === 'string' ? body.startedAt.trim() : '';
+    if (!isValidRecordId(raceId, 128) || !distance || distance.length > 80 || FORBIDDEN_IDS.has(distance)) {
+      res.status(400).json({ error: "Valid raceId and distance are required." });
+      return;
+    }
+    if (action === 'start' && (!startedAt || startedAt.length > 64 || Number.isNaN(Date.parse(startedAt)))) {
+      res.status(400).json({ error: "Valid ISO startedAt timestamp is required." });
       return;
     }
 
-    res.json({ success: true, chipRead: record });
+    const outcome = await withWaveStartsLock(async () => {
+      const prevMap = ownRecord(waveStarts, raceId);
+      if (!prevMap && Object.keys(waveStarts).length >= MAX_WAVE_START_RACES) {
+        return { ok: false as const, status: 507, error: "Wave starts race capacity reached." };
+      }
+      const nextMap = { ...(prevMap || {}) };
+      if (action === 'reset') {
+        delete nextMap[distance];
+      } else {
+        if (!Object.prototype.hasOwnProperty.call(nextMap, distance) && Object.keys(nextMap).length >= MAX_WAVE_DISTANCES_PER_RACE) {
+          return { ok: false as const, status: 507, error: "Wave distance limit per race reached." };
+        }
+        nextMap[distance] = startedAt;
+      }
+      waveStarts[raceId] = nextMap;
+      try {
+        await saveWaveStartsDB();
+      } catch {
+        if (prevMap) waveStarts[raceId] = prevMap;
+        else delete waveStarts[raceId];
+        return { ok: false as const, status: 503, error: "Failed to persist wave start locally." };
+      }
+      return { ok: true as const, waveStartTimes: nextMap };
+    });
+
+    if (!outcome.ok) {
+      res.status(outcome.status).json({ error: outcome.error });
+      return;
+    }
+    res.json({ success: true, raceId, waveStartTimes: outcome.waveStartTimes });
   });
 
   // DELETE single chip read
@@ -883,95 +1387,298 @@ async function startServer() {
       res.status(400).json({ error: "Invalid chip read ID." });
       return;
     }
-    const existing = ownRecord(chipReads, readId);
-    if (existing) {
+    const outcome = await withChipReadsLock(async () => {
+      const existing = ownRecord(chipReads, readId);
+      if (!existing) {
+        return { status: 404 as const, body: { error: "Chip read not found." } };
+      }
       delete chipReads[readId];
       try {
         await saveChipReadsDB();
       } catch {
         chipReads[readId] = existing;
-        res.status(503).json({ error: "Failed to persist chip read deletion locally." });
-        return;
+        return { status: 503 as const, body: { error: "Failed to persist chip read deletion locally." } };
       }
-      res.json({ success: true, message: `Chip read ${readId} deleted.` });
-    } else {
-      res.status(404).json({ error: "Chip read not found." });
-    }
+      return { status: 200 as const, body: { success: true, message: `Chip read ${readId} deleted.` } };
+    });
+    res.status(outcome.status).json(outcome.body);
   });
 
   // DELETE ALL (Reset timing data)
   app.post("/api/chip-reads/reset", async (_req, res) => {
-    const prevReads = chipReads;
-    chipReads = {};
-    try {
-      await saveChipReadsDB();
-    } catch {
-      chipReads = prevReads;
-      res.status(503).json({ error: "Failed to persist chip reads reset locally." });
-      return;
-    }
-    res.json({ success: true, message: "Local chip reads completely cleared." });
+    const outcome = await withChipReadsLock(async () => {
+      const prevReads = chipReads;
+      chipReads = {};
+      try {
+        await saveChipReadsDB();
+      } catch {
+        chipReads = prevReads;
+        return { status: 503 as const, body: { error: "Failed to persist chip reads reset locally." } };
+      }
+      return { status: 200 as const, body: { success: true, message: "Local chip reads completely cleared." } };
+    });
+    res.status(outcome.status).json(outcome.body);
   });
 
   // ========== RAW RFID BRIDGE HAND-OFF ==========
   // The VF-787P Windows bridge is the only process that POSTs here.  The web
-  // app polls this queue while the operator is in Record Splits mode, then
-  // applies its normal runner/chip validation and offline-safe persistence.
-  app.get("/api/rfid-events", (req, res) => {
-    pruneRfidEvents();
-    const raceId = typeof req.query.raceId === 'string' ? req.query.raceId : '';
-    const afterRaw = typeof req.query.after === 'string' ? req.query.after : '';
-    const after = Date.parse(afterRaw);
-    const events = Object.values(rfidEvents)
-      .filter((event) => event.raceId === raceId && (Number.isNaN(after) || eventReceivedMs(event) >= after))
-      .sort((a, b) => eventReceivedMs(a) - eventReceivedMs(b) || a.id.localeCompare(b.id));
-    res.json({ events });
-  });
+  // app polls or streams this queue while the operator is in Record Splits mode,
+  // then applies its normal runner/chip validation and offline-safe persistence.
+  const MAX_RFID_STREAM_CLIENTS = 64;
+  const MAX_RFID_STREAM_TTL_MS = 30 * 60 * 1000;
+  const rfidStreamClients = new Set<{ raceId: string; uid: string; expiresAt: number; res: express.Response; cleanup: () => void }>();
 
-  app.post("/api/rfid-events", (req, res) => {
-    const eventData = req.body as Partial<RfidBridgeEvent>;
+  function broadcastRfidEventsToStreams(events: RfidBridgeEvent[]): void {
+    if (events.length === 0 || rfidStreamClients.size === 0) return;
+    const nowMs = Date.now();
+    for (const client of rfidStreamClients) {
+      if (nowMs >= client.expiresAt || isUidRevoked(client.uid)) {
+        client.cleanup();
+        try { client.res.end(); } catch {}
+        continue;
+      }
+      const matching = events.filter((ev) => ev.raceId === client.raceId);
+      if (matching.length === 0) continue;
+      try {
+        client.res.write(`event: rfid\ndata: ${JSON.stringify({ events: matching, latestSeq: nextRfidServerSeq - 1 })}\n\n`);
+      } catch {
+        client.cleanup();
+      }
+    }
+  }
+
+  function parseRfidBridgeInput(eventData: Partial<RfidBridgeEvent>): { ok: true; value: { id: string; epc: string; antenna: number; timestamp: string; readerSequence?: number; monotonicTicks?: string; monotonicFrequency?: string; clockSource?: string } } | { ok: false; error: string } {
     const id = typeof eventData.id === 'string' ? eventData.id.trim() : '';
     const epc = typeof eventData.epc === 'string' ? eventData.epc.trim().toUpperCase() : '';
     const antenna = Number(eventData.antenna);
     const timestamp = typeof eventData.timestamp === 'string' ? eventData.timestamp : '';
 
     if (
-      !isValidRecordId(id) ||
+      !isValidRecordId(id, 128) ||
       !/^[0-9A-F]{8,128}$/.test(epc) ||
       !Number.isInteger(antenna) || antenna < 1 || antenna > 8 ||
       timestamp.length > 64 || Number.isNaN(Date.parse(timestamp)) ||
       (eventData.readerSequence !== undefined && (!Number.isSafeInteger(eventData.readerSequence) || eventData.readerSequence < 0)) ||
       (eventData.monotonicTicks !== undefined && (typeof eventData.monotonicTicks !== 'string' || !/^\d{1,30}$/.test(eventData.monotonicTicks))) ||
-      (eventData.monotonicFrequency !== undefined && (typeof eventData.monotonicFrequency !== 'string' || !/^\d{1,30}$/.test(eventData.monotonicFrequency)))
+      (eventData.monotonicFrequency !== undefined && (typeof eventData.monotonicFrequency !== 'string' || !/^\d{1,30}$/.test(eventData.monotonicFrequency))) ||
+      (eventData.clockSource !== undefined && (typeof eventData.clockSource !== 'string' || eventData.clockSource.length > 64))
     ) {
-      res.status(400).json({ error: 'Expected valid id, hexadecimal EPC, antenna (1-8), and ISO timestamp.' });
+      return { ok: false, error: 'Expected valid id, hexadecimal EPC, antenna (1-8), and ISO timestamp.' };
+    }
+    return {
+      ok: true,
+      value: {
+        id,
+        epc,
+        antenna,
+        timestamp,
+        ...(Number.isSafeInteger(eventData.readerSequence) ? { readerSequence: eventData.readerSequence } : {}),
+        ...(typeof eventData.monotonicTicks === 'string' ? { monotonicTicks: eventData.monotonicTicks } : {}),
+        ...(typeof eventData.monotonicFrequency === 'string' ? { monotonicFrequency: eventData.monotonicFrequency } : {}),
+        ...(typeof eventData.clockSource === 'string' && eventData.clockSource.trim() ? { clockSource: eventData.clockSource.trim() } : {}),
+      },
+    };
+  }
+
+  app.get("/api/rfid-events", (req, res) => {
+    pruneRfidEvents();
+    const raceId = typeof req.query.raceId === 'string' ? req.query.raceId : '';
+    const headOnly = req.query.headOnly === '1' || req.query.headOnly === 'true';
+    const latestSeq = Math.max(0, nextRfidServerSeq - 1);
+    const serverNow = new Date().toISOString();
+    if (headOnly) {
+      res.json({ events: [], latestSeq, serverNow });
+      return;
+    }
+    const afterSeqRaw = typeof req.query.afterSeq === 'string' ? Number.parseInt(req.query.afterSeq, 10) : Number.NaN;
+    const hasAfterSeq = Number.isInteger(afterSeqRaw) && afterSeqRaw >= 0;
+    const afterRaw = typeof req.query.after === 'string' ? req.query.after : '';
+    const after = Date.parse(afterRaw);
+    const events = Object.values(rfidEvents)
+      .filter((event) => {
+        if (event.raceId !== raceId) return false;
+        if (hasAfterSeq) return (event.serverSeq ?? 0) > afterSeqRaw;
+        return Number.isNaN(after) || eventReceivedMs(event) >= after;
+      })
+      .sort((a, b) => (a.serverSeq ?? 0) - (b.serverSeq ?? 0) || eventReceivedMs(a) - eventReceivedMs(b) || a.id.localeCompare(b.id));
+    res.json({ events, latestSeq, serverNow });
+  });
+
+  app.get("/api/rfid-events/stream", (req, res) => {
+    if (rfidStreamClients.size >= MAX_RFID_STREAM_CLIENTS) {
+      res.status(503).json({ error: 'Too many active RFID stream connections.' });
+      return;
+    }
+    const session = res.locals.accessSession as { uid?: unknown; exp?: unknown } | undefined;
+    const uid = typeof session?.uid === 'string' ? session.uid : '';
+    const sessionExp = typeof session?.exp === 'number' && Number.isFinite(session.exp) ? session.exp : Number.POSITIVE_INFINITY;
+    const expiresAt = Math.min(sessionExp, Date.now() + MAX_RFID_STREAM_TTL_MS);
+    const raceId = typeof req.query.raceId === 'string' ? req.query.raceId : '';
+    const afterSeqRaw = typeof req.query.afterSeq === 'string' ? Number.parseInt(req.query.afterSeq, 10) : 0;
+    const afterSeq = Number.isInteger(afterSeqRaw) && afterSeqRaw >= 0 ? afterSeqRaw : 0;
+
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+
+    const backlog = Object.values(rfidEvents)
+      .filter((event) => event.raceId === raceId && (event.serverSeq ?? 0) > afterSeq)
+      .sort((a, b) => (a.serverSeq ?? 0) - (b.serverSeq ?? 0));
+    if (backlog.length > 0) {
+      res.write(`event: rfid\ndata: ${JSON.stringify({ events: backlog, latestSeq: nextRfidServerSeq - 1 })}\n\n`);
+    } else {
+      res.write(`event: ready\ndata: ${JSON.stringify({ latestSeq: nextRfidServerSeq - 1 })}\n\n`);
+    }
+
+    const client = {
+      raceId,
+      uid,
+      expiresAt,
+      res,
+      cleanup: () => {
+        clearInterval(keepalive);
+        rfidStreamClients.delete(client);
+      },
+    };
+    const keepalive = setInterval(() => {
+      if (Date.now() >= client.expiresAt || isUidRevoked(client.uid)) {
+        client.cleanup();
+        try { res.end(); } catch {}
+        return;
+      }
+      try {
+        res.write(': keepalive\n\n');
+      } catch {
+        client.cleanup();
+      }
+    }, 15_000);
+    rfidStreamClients.add(client);
+    req.on('close', client.cleanup);
+  });
+
+  app.post("/api/rfid-events", async (req, res) => {
+    const parsed = parseRfidBridgeInput(req.body as Partial<RfidBridgeEvent>);
+    if (!parsed.ok) {
+      res.status(400).json({ error: parsed.error });
+      return;
+    }
+    const data = parsed.value;
+    const outcome = await withRfidEventsLock(async () => {
+      const existingEvent = ownRecord(rfidEvents, data.id);
+      if (existingEvent) {
+        return { ok: true as const, status: 200, event: existingEvent, isNew: false };
+      }
+      pruneRfidEvents();
+      if (Object.keys(rfidEvents).length >= MAX_RFID_EVENTS) {
+        return { ok: false as const, status: 507, error: 'RFID event queue capacity reached.' };
+      }
+      const receivedAtMs = Date.now();
+      const serverSeq = nextRfidServerSeq;
+      nextRfidServerSeq += 1;
+      const event: RfidBridgeEvent = {
+        ...(data.readerSequence !== undefined ? { readerSequence: data.readerSequence } : {}),
+        ...(data.monotonicTicks ? { monotonicTicks: data.monotonicTicks } : {}),
+        ...(data.monotonicFrequency ? { monotonicFrequency: data.monotonicFrequency } : {}),
+        clockSource: data.clockSource || 'bridge-receipt',
+        raceId: getEffectiveBridgeRaceId(),
+        id: data.id,
+        epc: data.epc,
+        antenna: data.antenna,
+        timestamp: data.timestamp,
+        receivedAt: new Date(receivedAtMs).toISOString(),
+        receivedAtMs,
+        serverSeq,
+      };
+      rfidEvents[data.id] = event;
+      try {
+        await appendRfidEventsWalLocked([event]);
+      } catch {
+        delete rfidEvents[data.id];
+        return { ok: false as const, status: 503, error: 'Failed to persist RFID event locally.' };
+      }
+      return { ok: true as const, status: 201, event, isNew: true };
+    });
+    if (!outcome.ok) {
+      res.status(outcome.status).json({ error: outcome.error });
+      return;
+    }
+    if (outcome.isNew) {
+      broadcastRfidEventsToStreams([outcome.event]);
+    }
+    res.status(outcome.status).json({ success: true, event: outcome.event });
+  });
+
+  app.post("/api/rfid-events/batch", async (req, res) => {
+    const rawEvents = (req.body as { events?: Partial<RfidBridgeEvent>[] })?.events;
+    if (!Array.isArray(rawEvents) || rawEvents.length === 0 || rawEvents.length > 100) {
+      res.status(400).json({ error: 'Expected events array with 1 to 100 items.' });
+      return;
+    }
+    const parsedItems = rawEvents.map((item) => isPlainRecord(item) ? parseRfidBridgeInput(item) : ({ ok: false as const, error: 'Invalid event object.' }));
+    const invalid = parsedItems.find((item) => !item.ok);
+    if (invalid && !invalid.ok) {
+      res.status(400).json({ error: invalid.error });
       return;
     }
 
-    const existingEvent = ownRecord(rfidEvents, id);
-    if (existingEvent) { res.json({ success: true, event: existingEvent }); return; }
-    pruneRfidEvents();
-    if (Object.keys(rfidEvents).length >= MAX_RFID_EVENTS) {
-      res.status(507).json({ error: 'RFID event queue capacity reached.' });
+    const outcome = await withRfidEventsLock(async () => {
+      pruneRfidEvents();
+      const activeRaceId = getEffectiveBridgeRaceId();
+      const newlyAdded: RfidBridgeEvent[] = [];
+      const results: RfidBridgeEvent[] = [];
+      const receivedAtMs = Date.now();
+
+      for (const entry of parsedItems) {
+        if (!entry.ok) continue;
+        const data = entry.value;
+        const existing = ownRecord(rfidEvents, data.id);
+        if (existing) {
+          results.push(existing);
+          continue;
+        }
+        if (Object.keys(rfidEvents).length + newlyAdded.length >= MAX_RFID_EVENTS) {
+          for (const ev of newlyAdded) delete rfidEvents[ev.id];
+          return { ok: false as const, status: 507, error: 'RFID event queue capacity reached.' };
+        }
+        const serverSeq = nextRfidServerSeq;
+        nextRfidServerSeq += 1;
+        const event: RfidBridgeEvent = {
+          ...(data.readerSequence !== undefined ? { readerSequence: data.readerSequence } : {}),
+          ...(data.monotonicTicks ? { monotonicTicks: data.monotonicTicks } : {}),
+          ...(data.monotonicFrequency ? { monotonicFrequency: data.monotonicFrequency } : {}),
+          clockSource: data.clockSource || 'bridge-receipt',
+          raceId: activeRaceId,
+          id: data.id,
+          epc: data.epc,
+          antenna: data.antenna,
+          timestamp: data.timestamp,
+          receivedAt: new Date(receivedAtMs).toISOString(),
+          receivedAtMs,
+          serverSeq,
+        };
+        rfidEvents[data.id] = event;
+        newlyAdded.push(event);
+        results.push(event);
+      }
+
+      try {
+        await appendRfidEventsWalLocked(newlyAdded);
+      } catch {
+        for (const ev of newlyAdded) delete rfidEvents[ev.id];
+        return { ok: false as const, status: 503, error: 'Failed to persist RFID event batch locally.' };
+      }
+      return { ok: true as const, newlyAdded, results };
+    });
+
+    if (!outcome.ok) {
+      res.status(outcome.status).json({ error: outcome.error });
       return;
     }
-    const receivedAtMs = Date.now();
-    const event: RfidBridgeEvent = {
-      ...(Number.isSafeInteger(eventData.readerSequence) ? { readerSequence: eventData.readerSequence } : {}),
-      ...(typeof eventData.monotonicTicks === 'string' ? { monotonicTicks: eventData.monotonicTicks } : {}),
-      ...(typeof eventData.monotonicFrequency === 'string' ? { monotonicFrequency: eventData.monotonicFrequency } : {}),
-      clockSource: 'bridge-receipt',
-      raceId: process.env.RACEPULSE_BRIDGE_RACE_ID,
-      id,
-      epc,
-      antenna,
-      timestamp,
-      receivedAt: new Date(receivedAtMs).toISOString(),
-      receivedAtMs,
-    };
-    rfidEvents[id] = event;
-    saveRfidEventsDB();
-    res.status(201).json({ success: true, event });
+    if (outcome.newlyAdded.length > 0) {
+      broadcastRfidEventsToStreams(outcome.newlyAdded);
+    }
+    res.status(201).json({ success: true, accepted: outcome.results.length, newCount: outcome.newlyAdded.length, events: outcome.results });
   });
 
   // ========== VITE / STATIC WEB FILES SERVING ==========
@@ -1063,7 +1770,11 @@ async function startServer() {
   const shutdownGracefully = () => {
     if (shuttingDown) return;
     shuttingDown = true;
-    if (rfidEventsDirty) saveRfidEventsDBNowSync();
+    saveRfidEventsDBNowSync();
+    for (const client of rfidStreamClients) {
+      try { client.res.end(); } catch {}
+    }
+    rfidStreamClients.clear();
     const forceTimer = setTimeout(() => process.exit(0), 5000);
     forceTimer.unref?.();
     server.close(() => process.exit(0));

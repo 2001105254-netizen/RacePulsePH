@@ -35,6 +35,8 @@ export default function QrScannerModal({
   const [manualValue, setManualValue] = useState('');
   const [submittingManual, setSubmittingManual] = useState(false);
   const html5QrCodeRef = useRef<Html5Qrcode | null>(null);
+  const inFlightRef = useRef(false);
+  const lastScannedRef = useRef<{ code: string; at: number } | null>(null);
 
   useEffect(() => {
     let stopped = false;
@@ -73,8 +75,20 @@ export default function QrScannerModal({
             }
           },
           async (decodedText) => {
-            if (stopped) return;
-            await onScanSuccess(decodedText);
+            if (stopped || inFlightRef.current) return;
+            const normalized = decodedText.trim();
+            if (!normalized) return;
+            const now = Date.now();
+            if (lastScannedRef.current && lastScannedRef.current.code === normalized && now - lastScannedRef.current.at < 2500) {
+              return;
+            }
+            inFlightRef.current = true;
+            lastScannedRef.current = { code: normalized, at: now };
+            try {
+              await onScanSuccess(decodedText);
+            } finally {
+              inFlightRef.current = false;
+            }
           },
           () => {
             // Silence verbose camera tracking errors in log console

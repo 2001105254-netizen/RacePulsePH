@@ -1,7 +1,7 @@
 {
   "name": "racepulseph",
   "private": true,
-  "version": "1.0.88",
+  "version": "1.0.89",
   "type": "module",
   "scripts": {
     "prepare": "node scripts/setup-git-hooks.cjs",
@@ -15,10 +15,14 @@
     "generate:access": "node scripts/build-access-rules.cjs",
     "security:check": "node scripts/security-audit.cjs",
     "security:audit": "node scripts/security-audit.cjs --audit-deps",
+    "skills:check": "node .agents/skills/racepulse-skill-maker/scripts/validate-skill-library.cjs --strict && node .agents/skills/racepulse-agent-maker/scripts/validate-agent-library.cjs --strict",
+    "audit:removed-accounts": "node scripts/audit-removed-accounts.cjs",
     "dev": "tsx server.ts",
     "build": "vite build && esbuild server.ts --bundle --platform=node --format=cjs --packages=external --sourcemap --outfile=dist/server.cjs",
     "start": "node dist/server.cjs",
-    "test": "node --test tests/access-policy.test.cjs tests/account-client.test.cjs tests/account-security.test.cjs tests/all-screen-audit.test.cjs tests/badge-engine.test.cjs tests/club-engine.test.cjs tests/community-badges.test.cjs tests/community-clubs.test.cjs tests/community-runs.test.cjs tests/community-social-inbox.test.cjs tests/friend-search.test.cjs tests/lan-access.test.cjs tests/payments-api.test.cjs tests/race-bib-claim.test.cjs tests/release-version.test.cjs tests/request-guard.test.cjs tests/resilient-fetch.test.cjs tests/route-service.test.cjs tests/security-audit.test.cjs tests/security-client.test.cjs tests/social-engine.test.cjs tests/telemetry-engine.test.cjs tests/telemetry-service.test.cjs tests/timing-sequence.test.cjs tests/zero-trust-access.test.cjs && npx tsx --test tests/access-draft.test.ts tests/admin-nav.test.ts tests/android-guide.test.ts tests/app-routing.test.ts tests/badge-presets.test.ts tests/dev-functions-proxy.test.ts tests/event-analytics.test.ts tests/gpx-route-foundation.test.ts tests/highlights.test.ts tests/live-trail-track.test.ts tests/m4-client-validators.test.ts tests/m4-club-studio.test.ts tests/m4-inbox-client.test.ts tests/m4-runner-social-clubs.test.ts tests/m5-telemetry-client.test.ts tests/native-google-auth.test.ts tests/offline-map-cache.test.ts tests/person-name.test.ts tests/public-landing-stats.test.ts tests/run-recorder.test.ts tests/runner-registration-guide.test.ts tests/runner-report.test.ts tests/runner-shell.test.ts tests/spreadsheet.test.ts tests/workspace-modes.test.ts",
+    "test": "node --test tests/access-policy.test.cjs tests/account-client.test.cjs tests/account-security.test.cjs tests/all-screen-audit.test.cjs tests/audit-removed-accounts.test.cjs tests/badge-engine.test.cjs tests/club-engine.test.cjs tests/community-badges.test.cjs tests/community-clubs.test.cjs tests/community-runs.test.cjs tests/community-social-inbox.test.cjs tests/friend-search.test.cjs tests/lan-access.test.cjs tests/payments-api.test.cjs tests/race-bib-claim.test.cjs tests/release-version.test.cjs tests/request-guard.test.cjs tests/resilient-fetch.test.cjs tests/route-service.test.cjs tests/security-audit.test.cjs tests/security-client.test.cjs tests/skill-library-validator.test.cjs tests/social-engine.test.cjs tests/telemetry-engine.test.cjs tests/telemetry-service.test.cjs tests/test-impact-map.test.cjs tests/timing-sequence.test.cjs tests/zero-trust-access.test.cjs && npx tsx --test tests/access-draft.test.ts tests/admin-nav.test.ts tests/android-guide.test.ts tests/app-routing.test.ts tests/auth-lifecycle-audit.test.ts tests/auth-profile-errors.test.ts tests/badge-presets.test.ts tests/dev-functions-proxy.test.ts tests/event-analytics.test.ts tests/gpx-route-foundation.test.ts tests/highlights.test.ts tests/live-trail-track.test.ts tests/m4-client-validators.test.ts tests/m4-club-studio.test.ts tests/m4-inbox-client.test.ts tests/m4-runner-social-clubs.test.ts tests/m5-telemetry-client.test.ts tests/native-google-auth.test.ts tests/offline-map-cache.test.ts tests/person-name.test.ts tests/public-landing-stats.test.ts tests/run-recorder.test.ts tests/runner-registration-guide.test.ts tests/runner-report.test.ts tests/runner-shell.test.ts tests/spreadsheet.test.ts tests/workspace-modes.test.ts",
+    "test:map": "node scripts/test-affected.cjs --map",
+    "test:affected": "node scripts/test-affected.cjs",
     "android:sync": "npm run build && npx cap sync android && node scripts/clean-android-web-assets.cjs",
     "android:open": "npx cap open android",
     "release:android": "node scripts/build-android-release.cjs",
@@ -69,5 +73,8 @@
     "tsx": "^4.21.0",
     "typescript": "~5.8.2",
     "vite": "^6.2.3"
+  },
+  "overrides": {
+    "@grpc/grpc-js": "^1.13.6"
   }
 }

@@ -3,6 +3,13 @@ import { Race, RunnerResult } from '../types';
 import { runnerDivisionLabel, runnerEntryCategory } from './raceEntry';
 import { orderFemaleOverallResults } from './timing';
 
+type JsPdfWithAutoTable = JsPDFInstance & { lastAutoTable?: { finalY?: number } };
+
+function nextAutoTableY(pdf: JsPDFInstance, fallback: number, offset: number): number {
+  const finalY = (pdf as JsPdfWithAutoTable).lastAutoTable?.finalY;
+  return (typeof finalY === 'number' && Number.isFinite(finalY) ? finalY : fallback) + offset;
+}
+
 function runnerName(result: RunnerResult): string {
   return result.runnerProfile?.isFreeSlot ? 'FREE SLOT' : (result.runnerProfile?.fullName || `Bib ${result.bibNumber}`);
 }
@@ -89,7 +96,7 @@ export async function generateRankingsReportPdf(race: Race, results: RunnerResul
         columnStyles: { 0: { halign: 'center', cellWidth: 17 }, 1: { halign: 'center', cellWidth: 28 }, 3: { halign: 'center', cellWidth: 28 }, 4: { halign: 'center', cellWidth: 25 } },
         margin: { left: 14, right: 14 },
       });
-      cursorY = (pdf as any).lastAutoTable.finalY + 10;
+      cursorY = nextAutoTableY(pdf, cursorY, 10);
     });
 
   const ageGroups = new Map<string, RunnerResult[]>();
@@ -137,7 +144,7 @@ export async function generateRankingsReportPdf(race: Race, results: RunnerResul
           columnStyles: { 0: { halign: 'center', cellWidth: 28 }, 1: { halign: 'center', cellWidth: 19 }, 2: { halign: 'center', cellWidth: 28 }, 4: { halign: 'center', cellWidth: 28 } },
           margin: { left: 14, right: 14 },
         });
-        cursorY = (pdf as any).lastAutoTable.finalY + 10;
+        cursorY = nextAutoTableY(pdf, cursorY, 10);
       });
   }
 
@@ -177,7 +184,7 @@ export async function generateRankingsReportPdf(race: Race, results: RunnerResul
           columnStyles: { 0: { cellWidth: 40 }, 1: { halign: 'center', cellWidth: 18 }, 2: { halign: 'center', cellWidth: 28 }, 4: { halign: 'center', cellWidth: 28 } },
           margin: { left: 14, right: 14 },
         });
-        cursorY = (pdf as any).lastAutoTable.finalY + 10;
+        cursorY = nextAutoTableY(pdf, cursorY, 10);
       });
   }
 
@@ -224,7 +231,7 @@ export async function generateRankingsReportPdf(race: Race, results: RunnerResul
           columnStyles: { 0: { halign: 'center', cellWidth: 27 }, 1: { halign: 'center', cellWidth: 19 }, 2: { halign: 'center', cellWidth: 28 }, 4: { halign: 'center', cellWidth: 28 } },
           margin: { left: 14, right: 14 },
         });
-        cursorY = (pdf as any).lastAutoTable.finalY + 10;
+        cursorY = nextAutoTableY(pdf, cursorY, 10);
       });
   }
 

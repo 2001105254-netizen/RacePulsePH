@@ -29,6 +29,11 @@ import {
   trimRunTrackEndpoints,
   computeTrackElevationTotals,
 } from '../src/lib/runs/runRecorderEngine';
+import { geodesicDistanceM } from '../src/lib/routes/geometry';
+import {
+  createGpsFilterState,
+  ingestGpsFix,
+} from '../src/lib/routes/gpsFilter';
 import {
   clearActiveRunSnapshot,
   listPendingRunUploads,
@@ -59,7 +64,9 @@ import {
   previewPolylineToTrackPoints,
 } from '../src/lib/runs/communityRunsClient';
 import {
+  buildNotificationTitle,
   buildSummaryComputation,
+  formatNotificationSubtitle,
   mergeAndFilterRunFixes,
 } from '../src/lib/runs/runLiveHelpers';
 import { BufferedFixCoordinator } from '../src/lib/runs/bufferedFixCoordinator';
@@ -2302,4 +2309,207 @@ test('RunTrackingWeb: checkDeviceReadiness and ensureTrackingReady reflect grant
       Object.defineProperty(globalThis, 'navigator', navDesc);
     }
   }
+});
+
+test('buildNotificationTitle and formatNotificationSubtitle format Free Run and Course Run copy', () => {
+  assert.equal(buildNotificationTitle('free'), 'RacePulsePH Live Run');
+  assert.equal(
+    buildNotificationTitle('course', {
+      raceId: 'cebu-1',
+      distanceId: '21k',
+      publicationId: 'pub-1',
+      raceName: 'Cebu City Marathon',
+      distanceLabel: '21K',
+      advertisedKm: 21,
+    }),
+    'Cebu City Marathon (21K)',
+  );
+
+  const startedAtMs = 1_764_000_000_000;
+  const session = createActiveRunSession({
+    sessionId: 'notif-test-1',
+    uid: 'runner-1',
+    mode: 'free',
+    startedAtMs,
+    homePrivacyTrimEnabled: true,
+  });
+  session.distanceM = 1250;
+  session.totalKcal = 84.4;
+
+  assert.equal(
+    formatNotificationSubtitle(session, startedAtMs + 65_000),
+    '1.25 km · 01:05 · 84 kcal',
+  );
+});
+
+test('RunTrackingWeb.startTracking and updateNotification accept elapsedMs and distanceM options cleanly', async () => {
+  const navDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    writable: true,
+    value: {
+      geolocation: {
+        watchPosition: () => 42,
+        clearWatch: () => {},
+        getCurrentPosition: () => {},
+      },
+      permissions: { query: async () => ({ state: 'granted' }) },
+    },
+  });
+
+  try {
+    const plugin = new RunTrackingWeb();
+    const startRes = await plugin.startTracking({
+      title: 'RacePulsePH Live Run',
+      subtitle: '0.00 km · 00:00 · 0 kcal',
+      elapsedMs: 0,
+      distanceM: 0,
+    });
+    assert.equal(startRes.active, true);
+    assert.equal(startRes.mode, 'web-wake-lock');
+
+    await plugin.updateNotification({
+      title: 'RacePulsePH Live Run',
+      subtitle: '0.50 km · 02:30 · 32 kcal',
+      elapsedMs: 150_000,
+      distanceM: 500,
+    });
+
+    const stopRes = await plugin.stopTracking();
+    assert.equal(stopRes.active, false);
+  } finally {
+    if (navDesc) {
+      Object.defineProperty(globalThis, 'navigator', navDesc);
+    }
+  }
+});
+
+test('RunTrackingWeb drops non-finite lat/lon fixes and normalizes invalid timestamps', async () => {
+  const navDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  const holder: { onSuccess?: (pos: GeolocationPosition) => void } = {};
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    writable: true,
+    value: {
+      geolocation: {
+        watchPosition: (onSuccess: (pos: GeolocationPosition) => void) => {
+          holder.onSuccess = onSuccess;
+          return 77;
+        },
+        clearWatch: () => {},
+        getCurrentPosition: () => {},
+      },
+      permissions: { query: async () => ({ state: 'granted' }) },
+    },
+  });
+
+  try {
+    const plugin = new RunTrackingWeb();
+    const emitted: NativeRunFix[] = [];
+    const handle = await plugin.addListener('locationFix', (fix) => {
+      emitted.push(fix);
+    });
+
+    await plugin.startTracking();
+    assert.ok(holder.onSuccess);
+
+    // NaN / Infinity coordinates must be filtered out cleanly.
+    holder.onSuccess({
+      coords: { latitude: Number.NaN, longitude: 121.0244, accuracy: 5, altitude: null, altitudeAccuracy: null, heading: null, speed: null },
+      timestamp: Date.now(),
+    } as GeolocationPosition);
+    holder.onSuccess({
+      coords: { latitude: 14.5547, longitude: Number.POSITIVE_INFINITY, accuracy: 5, altitude: null, altitudeAccuracy: null, heading: null, speed: null },
+      timestamp: Date.now(),
+    } as GeolocationPosition);
+
+    // Valid coordinates with invalid timestamp (0 / NaN) must fall back to a finite positive timestamp.
+    holder.onSuccess({
+      coords: { latitude: 14.5547, longitude: 121.0244, accuracy: 4, altitude: 18, altitudeAccuracy: null, heading: 90, speed: 3.1 },
+      timestamp: 0,
+    } as GeolocationPosition);
+
+    assert.equal(emitted.length, 1);
+    assert.equal(emitted[0].latitude, 14.5547);
+    assert.equal(emitted[0].longitude, 121.0244);
+    assert.ok(Number.isFinite(emitted[0].timestamp) && emitted[0].timestamp > 0);
+
+    await handle.remove();
+    await plugin.stopTracking();
+  } finally {
+    if (navDesc) {
+      Object.defineProperty(globalThis, 'navigator', navDesc);
+    }
+  }
+});
+
+test('gpsFilter: slow uphill speed after clamp, accuracy degradation, stale fix rejection, and confirmed jump snap', () => {
+  const t0 = 1_764_100_000_000;
+  const lat0 = 14.55;
+  const lon0 = 121.05;
+  const metersToLat = (m: number) => m / 111_132;
+
+  // 1. Slow 0.6 m/s uphill hiking crossing stationary jitter clamp
+  let slowState = createGpsFilterState();
+  slowState = ingestGpsFix(slowState, { lat: lat0, lon: lon0, accuracyM: 12, timestampMs: t0 });
+  for (let s = 1; s <= 6; s += 1) {
+    slowState = ingestGpsFix(slowState, {
+      lat: lat0 + metersToLat(s * 0.6),
+      lon: lon0,
+      accuracyM: 12,
+      timestampMs: t0 + s * 1000,
+    });
+  }
+  assert.ok((slowState.current?.speedMps ?? 0) <= 1.0, `Expected realistic slow speed <= 1.0 m/s, got ${slowState.current?.speedMps}`);
+
+  // 2. Stationary degraded accuracy reflects degradation instead of staying stuck low
+  let accState = createGpsFilterState();
+  accState = ingestGpsFix(accState, { lat: lat0, lon: lon0, accuracyM: 6, timestampMs: t0 });
+  accState = ingestGpsFix(accState, { lat: lat0 + metersToLat(0.5), lon: lon0, accuracyM: 32, timestampMs: t0 + 1000 });
+  assert.ok((accState.current?.accuracyM ?? 0) >= 15, `Expected accuracyM to reflect degradation >= 15m, got ${accState.current?.accuracyM}`);
+
+  // 3. Stale out-of-order fix rejected cleanly
+  const prevUpdated = accState.current!.updatedAtMs;
+  const staleState = ingestGpsFix(accState, { lat: lat0 + metersToLat(20), lon: lon0, accuracyM: 5, timestampMs: t0 + 500 });
+  assert.equal(staleState.rejectedCount, accState.rejectedCount + 1);
+  assert.equal(staleState.current?.updatedAtMs, prevUpdated);
+
+  // 4. Confirmed 2-fix jump snaps cleanly within 5m instead of lagging halfway
+  let jumpState = createGpsFilterState({ maxSpeedMps: 15 });
+  jumpState = ingestGpsFix(jumpState, { lat: lat0, lon: lon0, accuracyM: 6, timestampMs: t0 });
+  const farLat = lat0 + metersToLat(300);
+  jumpState = ingestGpsFix(jumpState, { lat: farLat, lon: lon0, accuracyM: 6, timestampMs: t0 + 2000 });
+  assert.equal(jumpState.rejectedCount, 1);
+  jumpState = ingestGpsFix(jumpState, { lat: farLat + metersToLat(2), lon: lon0, accuracyM: 6, timestampMs: t0 + 3000 });
+  const distFromConfirmed = geodesicDistanceM(
+    { latitude: jumpState.current!.lat, longitude: jumpState.current!.lon },
+    { latitude: farLat + metersToLat(2), longitude: lon0 },
+  );
+  assert.ok(distFromConfirmed <= 5, `Expected confirmed jump to snap <= 5m, got ${distFromConfirmed}m`);
+});
+
+test('communityRunsClient: capServerTrackPoints uses segment-aware RDP to preserve sharp turns and segmentBreaks', () => {
+  const baseTs = 1_764_200_000_000;
+  const lat0 = 14.55;
+  const lon0 = 121.05;
+  const points: RecordedTrackPoint[] = [];
+  // Build 300 points along straight north leg, put a sharp 350m east corner peak at idx 73 (not aligned to uniform grid),
+  // add a segmentBreak at idx 150, then another 150 collinear points.
+  for (let i = 0; i < 300; i += 1) {
+    const isApex = i === 73;
+    points.push({
+      lat: lat0 + (i * 2) / 111_132,
+      lon: isApex ? lon0 + 350 / 107_600 : lon0,
+      accuracyM: 5,
+      ele: 10,
+      timestampMs: baseTs + i * 1000,
+      ...(i === 150 ? { segmentBreak: true } : {}),
+    });
+  }
+
+  const capped = capServerTrackPoints(points, 30);
+  assert.ok(capped.length <= 30);
+  assert.ok(capped.some((pt) => pt.segmentBreak === true));
+  const preservedApex = capped.some((pt) => pt.lon > lon0 + 0.002);
+  assert.ok(preservedApex, 'Expected RDP downsampling to preserve sharp off-axis corner apex');
 });

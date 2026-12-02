@@ -490,3 +490,94 @@ test('compareReadOrder and compareResultFinishOrder break ties using 7-digit sub
   ].sort(compareResultFinishOrder);
   assert.deepEqual(order.map((r) => r.bibNumber), ['Z', 'A']);
 });
+
+test('buildChipReadId creates deterministic <= 64-char safe IDs for long RFID bridge events and special bibs', () => {
+  const { buildChipReadId } = loadTs(path.join(root, 'src/lib/chipReadId.ts'));
+  const raceId = 'A9bC8dE7fG6hJ5kL4mN3'; // 20-char Firestore race ID
+  const checkpointId = 'cp_1764680000000';
+  const bridgeEventId = 'e1a2b3c4d5e6f708192a3b4c5d6e7f80'; // 32-char .NET Guid("N")
+  const id1 = buildChipReadId({ raceId, bibNumber: '10 / 209', checkpointId, uniqueSuffix: bridgeEventId });
+  const id2 = buildChipReadId({ raceId, bibNumber: '10 / 209', checkpointId, uniqueSuffix: bridgeEventId });
+  const id3 = buildChipReadId({ raceId, bibNumber: '10 / 209', checkpointId, uniqueSuffix: 'f1a2b3c4d5e6f708192a3b4c5d6e7f80' });
+  assert.equal(id1, id2);
+  assert.notEqual(id1, id3);
+  assert.ok(id1.length >= 16 && id1.length <= 64, `Expected <= 64 chars, got ${id1.length}`);
+  assert.match(id1, /^[a-zA-Z0-9_-]{1,64}$/);
+});
+
+test('timestampTicks, elapsedTicks, and formatElapsedTicks handle 9-digit fractions, lowercase z, and BigInt exactness', () => {
+  const { timestampTicks, elapsedTicks, formatElapsedTicks, formatElapsed } = loadTs(path.join(root, 'src/lib/preciseTime.ts'));
+  assert.equal(typeof elapsedTicks, 'function');
+  assert.equal(typeof formatElapsedTicks, 'function');
+
+  const tStart = timestampTicks('2026-10-26T00:00:00.000000100z');
+  const tFinish = timestampTicks('2026-10-26T00:30:00.123456789Z');
+  assert.notEqual(tStart, undefined);
+  assert.notEqual(tFinish, undefined);
+
+  const delta = elapsedTicks('2026-10-26T00:00:00.000000100z', '2026-10-26T00:30:00.123456789Z');
+  assert.equal(delta, tFinish - tStart);
+  assert.equal(formatElapsedTicks(delta), '00:30:0012345');
+  assert.equal(formatElapsed(-5), '00:00:0000000');
+  assert.equal(formatElapsed(Number.NaN), '00:00:0000000');
+});
+
+test('timing engine handles monotonic sequence ties, case-insensitive bibs, pre-start finish reads, implausible pace, and tied overall podium exclusions', () => {
+  const { computeResults, compareReadOrder } = loadTs(path.join(root, 'src/lib/timing.ts'));
+  const checkpoints = [
+    { id: 'start', label: 'Start', order: 1, type: 'start' },
+    { id: 'finish', label: 'Finish', order: 2, type: 'finish' },
+  ];
+  const baseRace = {
+    id: 'race_p2',
+    checkpoints,
+    waveStartTimes: { '10K': '2026-10-26T00:00:00.0000000Z' },
+    distances: ['10K'],
+    ageCategories: [{ id: 'open', label: 'Open', minAge: 18, maxAge: 99, gender: 'male' }],
+  };
+
+  // 1. Monotonic + readerSequence breaks ties when wall-clock ISO timestamps match.
+  const order = [
+    { id: 'r_late_id_but_earlier_seq', bibNumber: '101', checkpointId: 'finish', timestamp: '2026-10-26T00:35:00.0000000Z', monotonicTicks: '2000', readerSequence: 2, source: 'rfid-bridge', recordedBy: 'system', raceId: 'race_p2', createdAt: '2026-10-26T00:35:01Z' },
+    { id: 'z_early_seq', bibNumber: '101', checkpointId: 'finish', timestamp: '2026-10-26T00:35:00.0000000Z', monotonicTicks: '1000', readerSequence: 1, source: 'rfid-bridge', recordedBy: 'system', raceId: 'race_p2', createdAt: '2026-10-26T00:35:01Z' },
+  ].sort(compareReadOrder);
+  assert.equal(order[0].id, 'z_early_seq');
+
+  // 2. Case-insensitive bib matching + pre-start finish scan ignored + implausible pace flagged.
+  const runners = [
+    { uid: 'u1', raceId: 'race_p2', fullName: 'Runner One', bibNumber: 'A-101', distance: '10K', gender: 'male', age: 25, entryCategory: 'solo', createdAt: '2026-10-26T00:00:00Z' },
+    { uid: 'u2', raceId: 'race_p2', fullName: 'Runner Two', bibNumber: 'A-102', distance: '10K', gender: 'male', age: 25, entryCategory: 'solo', createdAt: '2026-10-26T00:00:00Z' },
+    { uid: 'u3', raceId: 'race_p2', fullName: 'Runner Three', bibNumber: 'A-103', distance: '10K', gender: 'male', age: 25, entryCategory: 'solo', createdAt: '2026-10-26T00:00:00Z' },
+    { uid: 'u4', raceId: 'race_p2', fullName: 'Runner Four', bibNumber: 'A-104', distance: '10K', gender: 'male', age: 25, entryCategory: 'solo', createdAt: '2026-10-26T00:00:00Z' },
+    { uid: 'u5', raceId: 'race_p2', fullName: 'Runner Five', bibNumber: 'A-105', distance: '10K', gender: 'male', age: 25, entryCategory: 'solo', createdAt: '2026-10-26T00:00:00Z' },
+  ];
+  const reads = [
+    // A-101 crossed finish mat during warmup at 23:55Z before 00:00Z gun, then finished at 00:40Z using lowercase bib
+    { id: 'c_pre', raceId: 'race_p2', bibNumber: 'a-101', checkpointId: 'finish', timestamp: '2026-10-25T23:55:00.0000000Z', source: 'rfid-bridge', recordedBy: 'system', createdAt: '2026-10-25T23:55:01Z' },
+    { id: 'c_real', raceId: 'race_p2', bibNumber: 'a-101', checkpointId: 'finish', timestamp: '2026-10-26T00:40:00.0000000Z', source: 'rfid-bridge', recordedBy: 'system', createdAt: '2026-10-26T00:40:01Z' },
+    // A-102 impossibly fast 10K finish (5 minutes = 30s/km < 120s/km) -> flagged implausible + finishReviewRequired
+    { id: 'c_fast', raceId: 'race_p2', bibNumber: 'A-102', checkpointId: 'finish', timestamp: '2026-10-26T00:05:00.0000000Z', source: 'manual', recordedBy: 'op1', createdAt: '2026-10-26T00:05:01Z' },
+    // A-103 and A-104 tie at exact 3rd overall (after A-102 1st, A-101 2nd) -> BOTH excluded from age-category awards, A-105 wins Open 1st
+    { id: 'c_3a', raceId: 'race_p2', bibNumber: 'A-103', checkpointId: 'finish', timestamp: '2026-10-26T00:45:00.0000000Z', source: 'manual', recordedBy: 'op1', createdAt: '2026-10-26T00:45:01Z' },
+    { id: 'c_3b', raceId: 'race_p2', bibNumber: 'A-104', checkpointId: 'finish', timestamp: '2026-10-26T00:45:00.0000000Z', source: 'manual', recordedBy: 'op1', createdAt: '2026-10-26T00:45:01Z' },
+    { id: 'c_5', raceId: 'race_p2', bibNumber: 'A-105', checkpointId: 'finish', timestamp: '2026-10-26T00:50:00.0000000Z', source: 'manual', recordedBy: 'op1', createdAt: '2026-10-26T00:50:01Z' },
+  ];
+
+  const results = computeResults(checkpoints, reads, runners, baseRace.ageCategories, baseRace);
+  const r101 = results.find((r) => r.bibNumber === 'A-101');
+  assert.equal(r101.finishTime, '00:40:0000000');
+  assert.equal(r101.ignoredPreStartFinishReads, 1);
+
+  const r102 = results.find((r) => r.bibNumber === 'A-102');
+  assert.equal(r102.implausibleFinishFlag, true);
+  assert.equal(r102.finishReviewRequired, true);
+
+  const r103 = results.find((r) => r.bibNumber === 'A-103');
+  const r104 = results.find((r) => r.bibNumber === 'A-104');
+  const r105 = results.find((r) => r.bibNumber === 'A-105');
+  assert.equal(r103.overallRank, 3);
+  assert.equal(r104.overallRank, 3);
+  assert.equal(r103.categoryRank, undefined);
+  assert.equal(r104.categoryRank, undefined);
+  assert.equal(r105.categoryRank, 1);
+});

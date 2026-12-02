@@ -153,7 +153,7 @@ block('match /races/{raceId}',`match /races/{raceId} {
         && (!changed(['liveBroadcastEnabled']) || permission('hub.publish'))
         && (!changed(['livestreamUrl','routeMapUrl']) || permission('hub.manage'))
         && (!changed(['completedAt']) || (request.resource.data.get('completedAt', null) == null ? permission('timing.reopen') : permission('timing.finish') && getAfter(/databases/$(database)/documents/liveResults/$(raceId)).data.updatedAt == request.resource.data.completedAt))
-        && (!changed(['gunStartTime','waveStartTimes']) || permission('timing.reset') || (permission('timing.start') && !resource.data.get('waveStartTimes', {}).diff(request.resource.data.get('waveStartTimes', {})).affectedKeys().hasAny(resource.data.get('waveStartTimes', {}).keys()) && resource.data.get('gunStartTime', null) == null));
+        && (!changed(['gunStartTime','waveStartTimes']) || permission('timing.reset') || (permission('timing.start') && !resource.data.get('waveStartTimes', {}).diff(request.resource.data.get('waveStartTimes', {})).affectedKeys().hasAny(resource.data.get('waveStartTimes', {}).keys()) && (!changed(['gunStartTime']) || resource.data.get('gunStartTime', null) == null)));
       allow delete: if isSuperAdmin() && raceScope(raceId);
     }`);
 source=source.replace("return organizerConfirmsManualPaymentWithPerm(managesRace(resource.data.raceId));", "return organizerConfirmsManualPaymentWithPerm(racePermission('payment.confirm', resource.data.raceId));");

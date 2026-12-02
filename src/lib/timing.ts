@@ -1,4 +1,4 @@
-import { elapsedSeconds, formatElapsed, timestampTicks } from './preciseTime';
+import { elapsedSeconds, elapsedTicks, formatElapsed, formatElapsedTicks, timestampTicks } from './preciseTime';
 import { AgeCategory, Checkpoint, CheckpointType, ChipRead, Race, RaceEntryCategory, RunnerProfile, RunnerResult, RunnerSplit } from '../types';
 import { entryCategoryLabels, runnerDivisionLabel, runnerEntryCategory } from './raceEntry';
 
@@ -67,9 +67,63 @@ function compareOptionalTimestamps(a?: string, b?: string): number {
   return 0;
 }
 
-function compareReadOrder(a: ChipRead, b: ChipRead): number {
+function normalizeBibKey(bibNumber?: string): string {
+  return (bibNumber || '').trim().toUpperCase();
+}
+
+function parseDistanceKm(distance?: string): number | undefined {
+  if (!distance) return undefined;
+  const match = /(\d+(?:\.\d+)?)\s*(?:k|km)\b/i.exec(distance.trim());
+  if (!match) return undefined;
+  const parsed = Number(match[1]);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+function compareMonotonicReads(a: ChipRead, b: ChipRead): number {
+  if (
+    a.monotonicTicks && b.monotonicTicks
+    && (a.monotonicFrequency ?? '') === (b.monotonicFrequency ?? '')
+    && (a.clockSource ?? '') === (b.clockSource ?? '')
+  ) {
+    try {
+      const ma = BigInt(a.monotonicTicks);
+      const mb = BigInt(b.monotonicTicks);
+      if (ma !== mb) return ma < mb ? -1 : 1;
+    } catch {
+      // Ignore malformed monotonic counters and fall through to sequence/createdAt.
+    }
+  }
+  if (typeof a.readerSequence === 'number' && Number.isFinite(a.readerSequence)
+    && typeof b.readerSequence === 'number' && Number.isFinite(b.readerSequence)
+    && a.readerSequence !== b.readerSequence) {
+    return a.readerSequence - b.readerSequence;
+  }
+  return 0;
+}
+
+function compareFinishMeasurements(a: RunnerResult, b: RunnerResult): number {
+  if (a.finishTicks !== undefined && b.finishTicks !== undefined) {
+    if (a.finishTicks !== b.finishTicks) return a.finishTicks < b.finishTicks ? -1 : 1;
+    return 0;
+  }
+  if (a.finishSeconds !== undefined && b.finishSeconds !== undefined) {
+    return a.finishSeconds - b.finishSeconds;
+  }
+  return 0;
+}
+
+function sameFinishMeasurement(a?: RunnerResult, b?: RunnerResult): boolean {
+  if (!a || !b) return false;
+  if (a.finishTicks !== undefined && b.finishTicks !== undefined) {
+    return a.finishTicks === b.finishTicks;
+  }
+  return a.finishSeconds !== undefined && a.finishSeconds === b.finishSeconds;
+}
+
+export function compareReadOrder(a: ChipRead, b: ChipRead): number {
   return (
     compareOptionalTimestamps(a.timestamp, b.timestamp)
+    || compareMonotonicReads(a, b)
     || compareOptionalTimestamps(a.createdAt, b.createdAt)
     || (a.id || '').localeCompare(b.id || '')
     || (a.bibNumber || '').localeCompare(b.bibNumber || '')
@@ -98,7 +152,7 @@ export function orderFemaleOverallResults(
       && !result.runnerProfile!.isFreeSlot
       && runnerEntryCategory(result.runnerProfile!) === 'solo'
       && result.runnerProfile!.gender === 'female')
-    .sort((a, b) => a.finishSeconds! - b.finishSeconds! || compareResultFinishOrder(a, b));
+    .sort((a, b) => compareFinishMeasurements(a, b) || compareResultFinishOrder(a, b));
   const byBib = new Map(automatic.map((result) => [result.bibNumber.toUpperCase(), result]));
   const placed = new Set<string>();
   const manual = (race?.femaleOverallRankOverrides?.[division] || [])
@@ -135,10 +189,12 @@ export function computeResults(
   const controlByBib = new Map<string, Map<string, ChipRead>>();
   for (const read of chipReads) {
     if (!controlMarkers.has(read.checkpointId) || timestampTicks(read.timestamp) === undefined) continue;
-    let map = controlByBib.get(read.bibNumber);
+    const bibKey = normalizeBibKey(read.bibNumber);
+    if (!bibKey) continue;
+    let map = controlByBib.get(bibKey);
     if (!map) {
       map = new Map();
-      controlByBib.set(read.bibNumber, map);
+      controlByBib.set(bibKey, map);
     }
     const existing = map.get(read.checkpointId);
     if (!existing || compareReadOrder(read, existing) > 0) {
@@ -146,8 +202,8 @@ export function computeResults(
     }
   }
 
-  const activeDequeueForBib = (bibNumber: string): ChipRead | undefined => {
-    const controls = controlByBib.get(bibNumber);
+  const activeDequeueForBib = (bibKey: string): ChipRead | undefined => {
+    const controls = controlByBib.get(bibKey);
     const dequeueRead = controls?.get('__dequeue__');
     const restoreRead = controls?.get('__restore__');
     if (!dequeueRead) return undefined;
@@ -155,26 +211,42 @@ export function computeResults(
     return dequeueRead;
   };
 
-  // bib -> checkpointId -> earliest actual scan (guards against duplicates).
+  // bibKey -> checkpointId -> earliest valid scan; finish scans are ordered so pre-start warmup reads can be skipped once start time is known.
   const readsByBib = new Map<string, Map<string, ChipRead>>();
+  const finishReadsByBib = new Map<string, ChipRead[]>();
   for (const read of chipReads) {
     if (controlMarkers.has(read.checkpointId) || timestampTicks(read.timestamp) === undefined) continue;
-    const activeDequeueRead = activeDequeueForBib(read.bibNumber);
-    if (finishCheckpoint && read.checkpointId === finishCheckpoint.id && activeDequeueRead && compareReadOrder(read, activeDequeueRead) <= 0) {
+    const bibKey = normalizeBibKey(read.bibNumber);
+    if (!bibKey) continue;
+    const activeDequeueRead = activeDequeueForBib(bibKey);
+    if (finishCheckpoint && read.checkpointId === finishCheckpoint.id) {
+      if (activeDequeueRead && compareReadOrder(read, activeDequeueRead) <= 0) continue;
+      const list = finishReadsByBib.get(bibKey) ?? [];
+      list.push(read);
+      finishReadsByBib.set(bibKey, list);
       continue;
     }
-    let checkpointMap = readsByBib.get(read.bibNumber);
+    let checkpointMap = readsByBib.get(bibKey);
     if (!checkpointMap) {
       checkpointMap = new Map();
-      readsByBib.set(read.bibNumber, checkpointMap);
+      readsByBib.set(bibKey, checkpointMap);
     }
     const existing = checkpointMap.get(read.checkpointId);
     if (!existing || compareReadOrder(read, existing) < 0) {
       checkpointMap.set(read.checkpointId, read);
     }
   }
+  for (const list of finishReadsByBib.values()) {
+    list.sort(compareReadOrder);
+  }
 
-  const profilesByBib = new Map(runnerProfiles.map((runner) => [runner.bibNumber, runner]));
+  const profilesByBib = new Map<string, RunnerProfile>();
+  for (const runner of runnerProfiles) {
+    const key = normalizeBibKey(runner.bibNumber);
+    if (key && !profilesByBib.has(key)) {
+      profilesByBib.set(key, runner);
+    }
+  }
   const computed = new Map<string, RunnerResult>();
   const computing = new Set<string>();
   // A timing read without a current roster record is useful audit data, but
@@ -184,59 +256,91 @@ export function computeResults(
   // their existing reads are automatically picked up on the next calculation.
   const computeEntry = (runnerProfile: RunnerProfile): RunnerResult | undefined => {
     const bibNumber = runnerProfile.bibNumber;
-    if (computed.has(bibNumber)) return computed.get(bibNumber);
-    if (computing.has(bibNumber)) return undefined;
-    computing.add(bibNumber);
-    const checkpointMap = readsByBib.get(bibNumber) || new Map<string, ChipRead>();
-    const splits: RunnerSplit[] = orderedCheckpoints
-      .filter((cp) => checkpointMap.has(cp.id))
-      .map((cp) => ({ checkpointId: cp.id, timestamp: checkpointMap.get(cp.id)!.timestamp }));
+    const bibKey = normalizeBibKey(bibNumber);
+    if (computed.has(bibKey)) return computed.get(bibKey);
+    if (computing.has(bibKey)) return undefined;
+    computing.add(bibKey);
+    const checkpointMap = new Map(readsByBib.get(bibKey) || []);
 
     let finishTime: string | undefined;
     let finishSeconds: number | undefined;
+    let finishTicks: bigint | undefined;
     let chipTime: string | undefined;
     let chipSeconds: number | undefined;
     let gunTime: string | undefined;
     let gunSeconds: number | undefined;
     let sequenceStartTime: string | undefined;
+    let ignoredPreStartFinishReads = 0;
+    let implausibleFinishFlag = false;
     if (runnerProfile.startsAfterBib) {
-      const previous = profilesByBib.get(runnerProfile.startsAfterBib);
+      const previous = profilesByBib.get(normalizeBibKey(runnerProfile.startsAfterBib));
       const previousResult = previous ? computeEntry(previous) : undefined;
       if (previousResult?.finishTime && !previousResult.disqualified && finishCheckpoint) {
         sequenceStartTime = previousResult.splits.find((split) => split.checkpointId === finishCheckpoint.id)?.timestamp;
       }
     }
 
-    if (startCheckpoint && finishCheckpoint && startCheckpoint.id !== finishCheckpoint.id && checkpointMap.has(finishCheckpoint.id)) {
-      const chipStart = checkpointMap.get(startCheckpoint.id)?.timestamp;
+    if (finishCheckpoint) {
+      const candidateFinishReads = finishReadsByBib.get(bibKey) ?? [];
+      const chipStart = startCheckpoint ? checkpointMap.get(startCheckpoint.id)?.timestamp : undefined;
       // The Roll Call gun time is official for normal divisions. A linked
       // sequence begins at its predecessor's finish, while chip time remains
       // available only for older races with no saved gun start.
       const gunStart = runnerProfile && raceTiming
         ? getWaveStartTime(raceTiming, runnerProfile.distance, runnerEntryCategory(runnerProfile))
         : undefined;
-      const finishRead = checkpointMap.get(finishCheckpoint.id)!;
-      const elapsedFrom = (start: string | undefined) => elapsedSeconds(start, finishRead.timestamp);
+      const effectiveBasisStart = runnerProfile.startsAfterBib ? sequenceStartTime : (gunStart ?? chipStart);
+      const effectiveStartTicks = effectiveBasisStart ? preciseTimestampTicks(effectiveBasisStart) : undefined;
+      let validFinishRead: ChipRead | undefined;
+      for (const candidate of candidateFinishReads) {
+        const readTicks = preciseTimestampTicks(candidate.timestamp);
+        if (effectiveStartTicks !== undefined && readTicks !== undefined && readTicks < effectiveStartTicks) {
+          ignoredPreStartFinishReads += 1;
+          continue;
+        }
+        validFinishRead = candidate;
+        break;
+      }
+      if (validFinishRead) {
+        checkpointMap.set(finishCheckpoint.id, validFinishRead);
+      }
 
-      chipSeconds = elapsedFrom(chipStart);
-      gunSeconds = elapsedFrom(gunStart);
-      chipTime = chipSeconds === undefined ? undefined : formatElapsed(chipSeconds);
-      gunTime = gunSeconds === undefined ? undefined : formatElapsed(gunSeconds);
-      // A linked entry waits for its predecessor's official finish. Never
-      // substitute the division gun or a later chip scan for that handoff.
-      finishSeconds = runnerProfile.startsAfterBib ? elapsedFrom(sequenceStartTime) : gunSeconds ?? chipSeconds;
-      finishTime = finishSeconds === undefined ? undefined : formatElapsed(finishSeconds);
+      if (startCheckpoint && startCheckpoint.id !== finishCheckpoint.id && validFinishRead) {
+        const chipTicks = elapsedTicks(chipStart, validFinishRead.timestamp);
+        const gunTicks = elapsedTicks(gunStart, validFinishRead.timestamp);
+        chipSeconds = chipTicks !== undefined && chipTicks <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(chipTicks) / 10000000 : undefined;
+        gunSeconds = gunTicks !== undefined && gunTicks <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(gunTicks) / 10000000 : undefined;
+        chipTime = chipTicks === undefined ? undefined : formatElapsedTicks(chipTicks);
+        gunTime = gunTicks === undefined ? undefined : formatElapsedTicks(gunTicks);
+        // A linked entry waits for its predecessor's official finish. Never
+        // substitute the division gun or a later chip scan for that handoff.
+        finishTicks = runnerProfile.startsAfterBib
+          ? elapsedTicks(sequenceStartTime, validFinishRead.timestamp)
+          : (gunTicks ?? chipTicks);
+        if (finishTicks !== undefined) {
+          finishSeconds = finishTicks <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(finishTicks) / 10000000 : undefined;
+          finishTime = formatElapsedTicks(finishTicks);
+          const distanceKm = parseDistanceKm(runnerProfile.distance);
+          if (distanceKm !== undefined && distanceKm >= 3 && finishSeconds !== undefined && finishSeconds > 0 && (finishSeconds / distanceKm) < 120) {
+            implausibleFinishFlag = true;
+          }
+        }
+      }
     }
 
-    const controls = controlByBib.get(bibNumber);
+    const splits: RunnerSplit[] = orderedCheckpoints
+      .filter((cp) => checkpointMap.has(cp.id))
+      .map((cp) => ({ checkpointId: cp.id, timestamp: checkpointMap.get(cp.id)!.timestamp }));
+
+    const controls = controlByBib.get(bibKey);
     const dqRead = controls?.get('__dq__');
     const reinstateRead = controls?.get('__reinstate__');
-    const activeDequeueRead = activeDequeueForBib(bibNumber);
+    const activeDequeueRead = activeDequeueForBib(bibKey);
     const dqReadActive = !!dqRead
       && (!reinstateRead || compareReadOrder(dqRead, reinstateRead) > 0)
       && (!activeDequeueRead || compareReadOrder(dqRead, activeDequeueRead) > 0);
     const raceDqReason = raceTiming?.disqualifiedBibs?.[bibNumber]
-      ?? raceTiming?.disqualifiedBibs?.[bibNumber.toUpperCase()];
+      ?? raceTiming?.disqualifiedBibs?.[bibKey];
     const disqualified = Boolean(raceDqReason !== undefined || dqReadActive);
     const dqReason = disqualified
       ? (raceDqReason || dqRead?.chipId || 'Invalidated by race official').trim()
@@ -254,6 +358,9 @@ export function computeResults(
       splits,
       finishTime,
       finishSeconds,
+      ...(finishTicks !== undefined ? { finishTicks } : {}),
+      ...(implausibleFinishFlag ? { implausibleFinishFlag: true, finishReviewRequired: true } : {}),
+      ...(ignoredPreStartFinishReads > 0 ? { ignoredPreStartFinishReads } : {}),
       ...(disqualified ? { disqualified: true, dqReason } : {}),
       ...(missingStartScan ? { missingStartScan: true } : {}),
       ...(missingIntermediateLabels.length > 0 ? { missingIntermediateLabels } : {}),
@@ -261,13 +368,13 @@ export function computeResults(
       ...(gunTime ? { gunTime, gunSeconds } : {}),
       ...(sequenceStartTime ? { sequenceStartTime } : {}),
       ...(finishTime ? { timingMethod: runnerProfile.startsAfterBib ? 'transition' as const : gunTime ? 'gun' as const : 'chip' as const } : {}),
-      ...(checkpointMap.get(finishCheckpoint.id) ? {
+      ...(finishCheckpoint && checkpointMap.get(finishCheckpoint.id) ? {
         finishReadAt: checkpointMap.get(finishCheckpoint.id)!.timestamp,
         finishReadRecordedAt: checkpointMap.get(finishCheckpoint.id)!.createdAt,
       } : {}),
     };
-    computing.delete(bibNumber);
-    computed.set(bibNumber, result);
+    computing.delete(bibKey);
+    computed.set(bibKey, result);
     return result;
   };
   const results = runnerProfiles.map(computeEntry).filter((result): result is RunnerResult => !!result);
@@ -281,29 +388,51 @@ export function computeResults(
     list.push(result);
     byDivision.set(division, list);
   }
+  const thresholdTicks = BigInt(Math.max(0, Math.round((raceTiming?.finishReviewWindowMs ?? 0) * 10000)));
   for (const list of byDivision.values()) {
     const ranked = list.filter(r => r.finishSeconds !== undefined && !r.disqualified)
-      .sort((a, b) => a.finishSeconds! - b.finishSeconds! || compareResultFinishOrder(a, b));
+      .sort((a, b) => compareFinishMeasurements(a, b) || compareResultFinishOrder(a, b));
     ranked.forEach((r, idx) => {
       const previous = ranked[idx - 1];
-      r.overallRank = previous?.finishSeconds === r.finishSeconds ? previous.overallRank : idx + 1;
+      r.overallRank = sameFinishMeasurement(previous, r) ? previous.overallRank : idx + 1;
       r.rank = r.overallRank;
-      const threshold = Math.max(0, raceTiming?.finishReviewWindowMs ?? 0) / 1000;
-      if ([previous, ranked[idx + 1]].some(other => other && Math.abs(Math.round(other.finishSeconds! * 10000000) - Math.round(r.finishSeconds! * 10000000)) <= Math.round(threshold * 10000000))) r.finishReviewRequired = true;
+      const isCloseFinish = [previous, ranked[idx + 1]].some((other) => {
+        if (!other) return false;
+        if (other.finishTicks !== undefined && r.finishTicks !== undefined) {
+          const diff = other.finishTicks >= r.finishTicks ? other.finishTicks - r.finishTicks : r.finishTicks - other.finishTicks;
+          return diff <= thresholdTicks;
+        }
+        return Math.abs(Math.round(other.finishSeconds! * 10000000) - Math.round(r.finishSeconds! * 10000000)) <= Number(thresholdTicks);
+      });
+      if (isCloseFinish) r.finishReviewRequired = true;
     });
   }
 
   // Overall top-three and Female Overall top-three do not also receive an age
-  // category award. The following eligible finisher advances to that place.
+  // category award. Tied top-3 overall finishers are all excluded so none double-dip.
   const ageCategoryAwardExclusions = new Set<string>();
   for (const [division, list] of byDivision.entries()) {
-    list
+    const eligibleSolo = list
       .filter((result) => result.finishSeconds !== undefined && !result.disqualified && !result.runnerProfile?.isFreeSlot && runnerEntryCategory(result.runnerProfile) === 'solo')
-      .sort((a, b) => a.finishSeconds! - b.finishSeconds! || compareResultFinishOrder(a, b))
-      .slice(0, 3)
-      .forEach((result) => ageCategoryAwardExclusions.add(result.bibNumber));
-    orderFemaleOverallResults(list, division, raceTiming).slice(0, 3)
-      .forEach((result) => ageCategoryAwardExclusions.add(result.bibNumber));
+      .sort((a, b) => compareFinishMeasurements(a, b) || compareResultFinishOrder(a, b));
+    let soloRank = 0;
+    eligibleSolo.forEach((result, idx) => {
+      const prev = eligibleSolo[idx - 1];
+      soloRank = sameFinishMeasurement(prev, result) ? soloRank : idx + 1;
+      if (soloRank <= 3 || (result.overallRank !== undefined && result.overallRank <= 3)) {
+        ageCategoryAwardExclusions.add(normalizeBibKey(result.bibNumber));
+      }
+    });
+    const femaleOrdered = orderFemaleOverallResults(list, division, raceTiming);
+    const hasFemaleOverrides = Boolean(raceTiming?.femaleOverallRankOverrides?.[division]?.length);
+    let femaleRank = 0;
+    femaleOrdered.forEach((result, idx) => {
+      const prev = femaleOrdered[idx - 1];
+      femaleRank = (!hasFemaleOverrides && sameFinishMeasurement(prev, result)) ? femaleRank : idx + 1;
+      if (femaleRank <= 3) {
+        ageCategoryAwardExclusions.add(normalizeBibKey(result.bibNumber));
+      }
+    });
   }
 
   // Age-category places are only calculated when the organizer configured
@@ -319,7 +448,7 @@ export function computeResults(
     // not decide the team's ranking. They receive their own overall division
     // rank only (e.g. 10K Duo #1), while age categories stay Solo-only.
     if (runnerEntryCategory(result.runnerProfile) !== 'solo') continue;
-    if (ageCategoryAwardExclusions.has(result.bibNumber)) continue;
+    if (ageCategoryAwardExclusions.has(normalizeBibKey(result.bibNumber))) continue;
     const category = findRunnerAgeCategory(ageCategories, result.runnerProfile);
     if (!category) continue;
     result.categoryLabel = category.label;
@@ -330,10 +459,10 @@ export function computeResults(
   }
   for (const list of byAgeCategory.values()) {
     list
-      .sort((a, b) => a.finishSeconds! - b.finishSeconds! || compareResultFinishOrder(a, b))
+      .sort((a, b) => compareFinishMeasurements(a, b) || compareResultFinishOrder(a, b))
       .forEach((result, index) => {
         const previous = list[index - 1];
-        result.categoryRank = previous?.finishSeconds === result.finishSeconds ? previous.categoryRank : index + 1;
+        result.categoryRank = sameFinishMeasurement(previous, result) ? previous.categoryRank : index + 1;
       });
   }
 
@@ -358,7 +487,7 @@ export function computeResults(
     for (const list of candidatesByDivisionAndGender.values()) {
       const winner = list.sort((a, b) => {
         const ageDifference = (a.runnerProfile!.age - b.runnerProfile!.age) * award.direction;
-        return ageDifference || a.finishSeconds! - b.finishSeconds! || compareResultFinishOrder(a, b);
+        return ageDifference || compareFinishMeasurements(a, b) || compareResultFinishOrder(a, b);
       })[0];
       if (!winner) continue;
       const genderLabel = winner.runnerProfile!.gender === 'female' ? 'Female' : 'Male';
@@ -369,10 +498,10 @@ export function computeResults(
   return results.sort((a, b) => {
     const aValid = a.finishSeconds !== undefined && !a.disqualified;
     const bValid = b.finishSeconds !== undefined && !b.disqualified;
-    if (aValid && bValid) return a.finishSeconds! - b.finishSeconds! || compareResultFinishOrder(a, b);
+    if (aValid && bValid) return compareFinishMeasurements(a, b) || compareResultFinishOrder(a, b);
     if (aValid) return -1;
     if (bValid) return 1;
-    if (a.finishSeconds !== undefined && b.finishSeconds !== undefined) return a.finishSeconds - b.finishSeconds || compareResultFinishOrder(a, b);
+    if (a.finishSeconds !== undefined && b.finishSeconds !== undefined) return compareFinishMeasurements(a, b) || compareResultFinishOrder(a, b);
     if (a.finishSeconds !== undefined) return -1;
     if (b.finishSeconds !== undefined) return 1;
     return b.splits.length - a.splits.length;
@@ -387,5 +516,6 @@ export function getResultForBib(
   ageCategories: AgeCategory[] = [],
   raceTiming?: Pick<Race, 'gunStartTime' | 'waveStartTimes' | 'finishReviewWindowMs' | 'femaleOverallRankOverrides' | 'youngestRunnerAwardEnabled' | 'oldestRunnerAwardEnabled' | 'disqualifiedBibs'>
 ): RunnerResult | undefined {
-  return computeResults(checkpoints, chipReads, runnerProfiles, ageCategories, raceTiming).find((r) => r.bibNumber === bibNumber);
+  const targetKey = normalizeBibKey(bibNumber);
+  return computeResults(checkpoints, chipReads, runnerProfiles, ageCategories, raceTiming).find((r) => normalizeBibKey(r.bibNumber) === targetKey);
 }

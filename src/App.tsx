@@ -5,9 +5,7 @@ import { AnimatePresence, LazyMotion, LayoutGroup, MotionConfig, domMax, m } fro
 import { auth, db, signOutUser } from './firebase';
 import ErrorBoundary from './components/ui/ErrorBoundary';
 import PublicRaceLanding from './components/PublicRaceLanding';
-import { PublicLegalPage, PublicNotFoundView } from './components/PublicInfoPages';
 import CookieConsentBanner from './components/CookieConsentBanner';
-import UnsubscribePage from './components/UnsubscribePage';
 import { LEGAL_CONFIG, LEGAL_DOCUMENTS, type LegalDocKey } from './lib/legalConfig';
 import {
   guestScreenFromLocation,
@@ -17,6 +15,7 @@ import {
   normalizedPathname,
   pathForGuestScreen,
   registrationRaceIdFromUrl,
+  resolveNextProfileOnAuthTokenChange,
   resolveSignedInViewPriority,
   utilityViewFromPath,
   type GuestScreen,
@@ -34,6 +33,13 @@ import { PulseDivider, RedTribalPatternBackdrop } from './components/ui/KineticT
 // Lazy-load signed-in workspaces and authentication screens so public landing
 // visitors do not download admin/operator consoles, QR scanners, or spreadsheet libraries.
 const AuthGate = lazy(() => import('./components/AuthGate'));
+const PublicLegalPage = lazy(() =>
+  import('./components/PublicInfoPages').then((mod) => ({ default: mod.PublicLegalPage }))
+);
+const PublicNotFoundView = lazy(() =>
+  import('./components/PublicInfoPages').then((mod) => ({ default: mod.PublicNotFoundView }))
+);
+const UnsubscribePage = lazy(() => import('./components/UnsubscribePage'));
 const AuthorizedSession = lazy(async () => {
   const [{ AccessProvider }, { default: AuthorizedWorkspace }] = await Promise.all([
     import('./lib/access'),
@@ -255,6 +261,10 @@ function AppContent() {
   );
   const [navDirection, setNavDirection] = useState<NavDirection>('forward');
   const wasSignedInRef = React.useRef<boolean | null>(null);
+  const authUidRef = React.useRef<string | null>(authUser?.uid ?? null);
+  authUidRef.current = authUser?.uid ?? null;
+  const emailVerifiedRef = React.useRef<boolean>(emailVerified);
+  emailVerifiedRef.current = emailVerified;
   const [currentPathname, setCurrentPathname] = useState<string>(() => window.location.pathname);
   const [currentSearch, setCurrentSearch] = useState<string>(() => window.location.search);
   const routeMatch = React.useMemo(
@@ -733,16 +743,33 @@ function AppContent() {
       auth,
       (user) => {
         window.clearTimeout(initialAuthTimer);
+        const prevUid = authUidRef.current;
+        const prevEmailVerified = emailVerifiedRef.current;
+        const nextUid = user?.uid ?? null;
+        const nextEmailVerified = Boolean(user?.emailVerified);
+        const authIdentityChanged = prevUid !== nextUid || prevEmailVerified !== nextEmailVerified;
+        authUidRef.current = nextUid;
+        emailVerifiedRef.current = nextEmailVerified;
         const wasSignedIn = wasSignedInRef.current;
         wasSignedInRef.current = Boolean(user);
         if (wasSignedIn === false && user) setNavDirection('forward');
         else if (wasSignedIn === true && !user) setNavDirection('back');
         setAuthError(false);
-        setProfileError(false);
+        if (authIdentityChanged || !user) {
+          setProfileError(false);
+        }
         setAuthUser(user);
-        setEmailVerified(!!user?.emailVerified);
+        setEmailVerified(nextEmailVerified);
         if (user) {
-          setProfile((current) => (current?.uid === user.uid ? current : undefined));
+          setProfile((current) =>
+            resolveNextProfileOnAuthTokenChange({
+              previousUid: prevUid,
+              previousEmailVerified: prevEmailVerified,
+              nextUid: user.uid,
+              nextEmailVerified,
+              currentProfile: current,
+            })
+          );
           const p = normalizedPathname();
           if (p === '/login' || p === '/signin' || p === '/register' || p === '/signup') {
             const url = new URL(window.location.href);
@@ -757,6 +784,8 @@ function AppContent() {
         if (!user) {
           const e2e = import.meta.env.DEV ? getE2eProfile() : null;
           if (e2e) {
+            authUidRef.current = e2e.uid;
+            emailVerifiedRef.current = true;
             setAuthUser({
               uid: e2e.uid,
               email: e2e.email || 'admin@racepulse.ph',
@@ -935,19 +964,21 @@ function AppContent() {
   } else if (signedInPriority === 'utility' && signedInUtilityView) {
     content = (
       <main id="main-content" tabIndex={-1} className="w-full max-w-[1600px] mx-auto px-4 sm:px-6 py-4 sm:py-6 flex-grow focus:outline-none">
-        {signedInUtilityView === 'unsubscribe' ? (
-          <UnsubscribePage onBack={closeSignedInUtility} />
-        ) : (
-          <PublicLegalPage
-            doc={signedInUtilityView}
-            onBack={closeSignedInUtility}
-            onSwitchDoc={(nextDoc) => openUtilityView(nextDoc)}
-            onOpenAuth={closeSignedInUtility}
-            authActionLabel={profile ? 'Return to workspace' : 'Return to registration'}
-            onOpenCookiePreferences={() => setCookiePreferencesNonce((n) => n + 1)}
-            onOpenUnsubscribe={() => openUtilityView('unsubscribe')}
-          />
-        )}
+        <Suspense fallback={suspenseFallback}>
+          {signedInUtilityView === 'unsubscribe' ? (
+            <UnsubscribePage onBack={closeSignedInUtility} />
+          ) : (
+            <PublicLegalPage
+              doc={signedInUtilityView}
+              onBack={closeSignedInUtility}
+              onSwitchDoc={(nextDoc) => openUtilityView(nextDoc)}
+              onOpenAuth={closeSignedInUtility}
+              authActionLabel={profile ? 'Return to workspace' : 'Return to registration'}
+              onOpenCookiePreferences={() => setCookiePreferencesNonce((n) => n + 1)}
+              onOpenUnsubscribe={() => openUtilityView('unsubscribe')}
+            />
+          )}
+        </Suspense>
       </main>
     );
   } else if (authUser && !emailVerified) {
@@ -1064,31 +1095,37 @@ function AppContent() {
     ) {
       content = (
         <main id="main-content" tabIndex={-1} className="w-full max-w-[1600px] mx-auto px-4 sm:px-6 py-4 sm:py-6 flex-grow focus:outline-none">
-          <PublicLegalPage
-            doc={guestScreen}
-            onBack={closeGuestUtility}
-            onSwitchDoc={(nextDoc) => navigateGuest(nextDoc)}
-            onOpenAuth={() => (legalReturnOrigin === 'signup' ? closeGuestUtility() : navigateGuest('login'))}
-            authActionLabel={legalReturnOrigin === 'signup' ? 'Return to create account' : undefined}
-            onOpenCookiePreferences={() => setCookiePreferencesNonce((n) => n + 1)}
-            onOpenUnsubscribe={() => navigateGuest('unsubscribe')}
-          />
+          <Suspense fallback={suspenseFallback}>
+            <PublicLegalPage
+              doc={guestScreen}
+              onBack={closeGuestUtility}
+              onSwitchDoc={(nextDoc) => navigateGuest(nextDoc)}
+              onOpenAuth={() => (legalReturnOrigin === 'signup' ? closeGuestUtility() : navigateGuest('login'))}
+              authActionLabel={legalReturnOrigin === 'signup' ? 'Return to create account' : undefined}
+              onOpenCookiePreferences={() => setCookiePreferencesNonce((n) => n + 1)}
+              onOpenUnsubscribe={() => navigateGuest('unsubscribe')}
+            />
+          </Suspense>
         </main>
       );
     } else if (guestScreen === 'unsubscribe') {
       content = (
         <main id="main-content" tabIndex={-1} className="w-full max-w-[1600px] mx-auto px-4 sm:px-6 py-4 sm:py-6 flex-grow focus:outline-none">
-          <UnsubscribePage onBack={closeGuestUtility} />
+          <Suspense fallback={suspenseFallback}>
+            <UnsubscribePage onBack={closeGuestUtility} />
+          </Suspense>
         </main>
       );
     } else if (guestScreen === 'not-found') {
       content = (
         <main id="main-content" tabIndex={-1} className="w-full max-w-[1600px] mx-auto px-4 sm:px-6 py-4 sm:py-6 flex-grow flex items-center justify-center focus:outline-none">
-          <PublicNotFoundView
-            pathname={currentPathname}
-            onGoHome={() => navigateGuest('landing')}
-            onGoLogin={() => navigateGuest('login')}
-          />
+          <Suspense fallback={suspenseFallback}>
+            <PublicNotFoundView
+              pathname={currentPathname}
+              onGoHome={() => navigateGuest('landing')}
+              onGoLogin={() => navigateGuest('login')}
+            />
+          </Suspense>
         </main>
       );
     } else {

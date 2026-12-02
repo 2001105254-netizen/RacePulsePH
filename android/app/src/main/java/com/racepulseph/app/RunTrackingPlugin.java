@@ -57,6 +57,7 @@ public class RunTrackingPlugin extends Plugin {
 
     private static final String EVENT_LOCATION_FIX = "locationFix";
     private static final String EVENT_TRACKING_ERROR = "trackingError";
+    private static final String EVENT_BUFFERED_FIXES_AVAILABLE = "bufferedFixesAvailable";
     private static final String MODE_NATIVE = "native-foreground-service";
     private static final String DEFAULT_TITLE = "RacePulsePH Run Recording";
     private static final String DEFAULT_SUBTITLE = "Tracking live GPS pace and distance";
@@ -182,13 +183,21 @@ public class RunTrackingPlugin extends Plugin {
         LocationServices.getSettingsClient(activity)
             .checkLocationSettings(settingsRequest)
             .addOnSuccessListener(response -> {
-                if (!RunTrackingForegroundService.isDeviceLocationEnabled(context)) {
+                Context ctx = getContext();
+                if (ctx == null || getBridge() == null) {
+                    return;
+                }
+                if (!RunTrackingForegroundService.isDeviceLocationEnabled(ctx)) {
                     call.reject(LOCATION_DISABLED_SETTINGS_ERR);
                     return;
                 }
                 completeReadinessOrStart(call, shouldStart);
             })
             .addOnFailureListener(err -> {
+                Context ctx = getContext();
+                if (ctx == null || getBridge() == null) {
+                    return;
+                }
                 if (err instanceof ResolvableApiException && locationSettingsLauncher != null) {
                     ResolvableApiException resolvable = (ResolvableApiException) err;
                     if (pendingSettingsCall != null && pendingSettingsCall != call) {
@@ -207,7 +216,7 @@ public class RunTrackingPlugin extends Plugin {
                         return;
                     }
                 }
-                if (!RunTrackingForegroundService.isDeviceLocationEnabled(context)) {
+                if (!RunTrackingForegroundService.isDeviceLocationEnabled(ctx)) {
                     call.reject(LOCATION_DISABLED_SETTINGS_ERR);
                 } else {
                     completeReadinessOrStart(call, shouldStart);
@@ -223,8 +232,13 @@ public class RunTrackingPlugin extends Plugin {
         if (call == null) {
             return;
         }
-        boolean enabled = RunTrackingForegroundService.isDeviceLocationEnabled(getContext());
-        if ((result != null && result.getResultCode() == Activity.RESULT_OK && enabled) || enabled) {
+        Context ctx = getContext();
+        if (ctx == null || getBridge() == null) {
+            call.reject("Plugin unavailable before location settings resolved.");
+            return;
+        }
+        boolean enabled = RunTrackingForegroundService.isDeviceLocationEnabled(ctx);
+        if (enabled) {
             completeReadinessOrStart(call, shouldStart);
         } else {
             call.reject(LOCATION_DISABLED_PROMPT_ERR);
@@ -283,17 +297,17 @@ public class RunTrackingPlugin extends Plugin {
         }
         String title = call.getString("title", DEFAULT_TITLE);
         String subtitle = call.getString("subtitle", DEFAULT_SUBTITLE);
+        Double elapsedObj = call.getDouble("elapsedMs");
+        long elapsedMs = elapsedObj != null && Double.isFinite(elapsedObj) ? Math.max(0L, elapsedObj.longValue()) : -1L;
+        Double distanceObj = call.getDouble("distanceM");
+        double distanceM = distanceObj != null && Double.isFinite(distanceObj) ? Math.max(0.0, distanceObj) : -1.0;
 
-        Context context = getContext();
-        Intent updateIntent = new Intent(context, RunTrackingForegroundService.class);
-        updateIntent.setAction(RunTrackingForegroundService.ACTION_UPDATE_NOTIFICATION);
-        updateIntent.putExtra(RunTrackingForegroundService.EXTRA_TITLE, title);
-        updateIntent.putExtra(RunTrackingForegroundService.EXTRA_SUBTITLE, subtitle);
-        try {
-            context.startService(updateIntent);
-        } catch (RuntimeException ignored) {
-            // Optional notification refresh should not crash if OS restricts background service calls.
-        }
+        RunTrackingForegroundService.updateNotificationInProcess(
+            title != null ? title : DEFAULT_TITLE,
+            subtitle != null ? subtitle : DEFAULT_SUBTITLE,
+            elapsedMs,
+            distanceM
+        );
         call.resolve();
     }
 
@@ -344,6 +358,12 @@ public class RunTrackingPlugin extends Plugin {
         if (RunTrackingForegroundService.isRunning()) {
             RunTrackingForegroundService.setFixListener(fixListener);
             RunTrackingForegroundService.setErrorListener(errorListener);
+            int bufferedCount = RunTrackingForegroundService.getBufferedCount();
+            if (bufferedCount > 0) {
+                JSObject payload = new JSObject();
+                payload.put("bufferedCount", bufferedCount);
+                notifyListeners(EVENT_BUFFERED_FIXES_AVAILABLE, payload);
+            }
         }
     }
 
@@ -394,8 +414,10 @@ public class RunTrackingPlugin extends Plugin {
         }
         boolean askedOnce = getPrefs().getBoolean(askedKey, false);
         Activity activity = getActivity();
-        boolean showRationale = activity != null
-            && ActivityCompat.shouldShowRequestPermissionRationale(activity, permission);
+        if (activity == null) {
+            return "prompt";
+        }
+        boolean showRationale = ActivityCompat.shouldShowRequestPermissionRationale(activity, permission);
         if (askedOnce && !showRationale) {
             return "denied";
         }
@@ -433,6 +455,17 @@ public class RunTrackingPlugin extends Plugin {
         getPrefs().edit().putBoolean(key, true).apply();
     }
 
+    private void attachNotificationMetrics(@NonNull Intent intent, @NonNull PluginCall call) {
+        Double elapsedObj = call.getDouble("elapsedMs");
+        if (elapsedObj != null && Double.isFinite(elapsedObj)) {
+            intent.putExtra(RunTrackingForegroundService.EXTRA_ELAPSED_MS, Math.max(0L, elapsedObj.longValue()));
+        }
+        Double distanceObj = call.getDouble("distanceM");
+        if (distanceObj != null && Double.isFinite(distanceObj)) {
+            intent.putExtra(RunTrackingForegroundService.EXTRA_DISTANCE_M, Math.max(0.0, distanceObj));
+        }
+    }
+
     private void launchForegroundServiceAndResolve(@NonNull PluginCall call) {
         if (!hasFineLocationPermission()) {
             call.reject("Precise location permission is required for background run tracking.");
@@ -455,6 +488,7 @@ public class RunTrackingPlugin extends Plugin {
         startIntent.setAction(RunTrackingForegroundService.ACTION_START);
         startIntent.putExtra(RunTrackingForegroundService.EXTRA_TITLE, title);
         startIntent.putExtra(RunTrackingForegroundService.EXTRA_SUBTITLE, subtitle);
+        attachNotificationMetrics(startIntent, call);
         try {
             ContextCompat.startForegroundService(context, startIntent);
         } catch (RuntimeException ex) {

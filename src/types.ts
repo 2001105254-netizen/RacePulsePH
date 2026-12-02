@@ -430,6 +430,7 @@ export interface PublicLiveResults {
   // Every completed finisher, ordered by distance and official rank. This is
   // the public result feed; checkpoint scans remain private.
   officialResults: PublicLeaderboardEntry[];
+  officialResultsTruncated?: boolean;
   // Optional non-financial, non-PII aggregate telemetry snapshot.
   publicStats?: PublicRaceStats;
 }
@@ -526,6 +527,9 @@ export interface RunnerResult {
   missingIntermediateLabels?: string[];
   finishTime?: string; // formatted HH:MM:SSfffff elapsed from 'start' checkpoint to 'finish'
   finishSeconds?: number;
+  finishTicks?: bigint;
+  implausibleFinishFlag?: boolean;
+  ignoredPreStartFinishReads?: number;
   // Preserve the actual crossing order when results have the same displayed
   // elapsed second. This is used only as a deterministic ranking tie-break.
   finishReadAt?: string;

@@ -1,6 +1,6 @@
 ---
 name: racepulse-feedback
-description: Add consistent RacePulsePH in-app confirmations, success and error notifications, and unsaved-change handling using the shared accessible feedback components.
+description: Add consistent RacePulsePH in-app confirmations, success and error notifications, and unsaved-change handling using the shared accessible feedback components. Use when adding or editing toast notifications, action confirmations, or unsaved-change dialogs.
 ---
 
 # RacePulse feedback

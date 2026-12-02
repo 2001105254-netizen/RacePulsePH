@@ -1,6 +1,6 @@
 ---
 name: racepulse-access-validation
-description: Validate RacePulsePH access policies and plan staged deployment of cloud rules, Functions, Storage and local race-day authorization.
+description: Validate RacePulsePH access policies and plan staged deployment of cloud rules, Functions, Storage and local race-day authorization. Use when auditing or deploying Firestore/Storage rules or permission matrices.
 ---
 
 # Validate RacePulse access changes

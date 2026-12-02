@@ -6,6 +6,7 @@ import { RedTribalPatternBackdrop } from './ui/KineticTelemetry';
 import { db, auth, signUpWithEmail, signInWithEmail, signInWithGoogle, signOutUser } from '../firebase';
 import { clearSignupDraft, getSignupDraft, resolveUsernameForLogin, saveSignupDraft } from '../lib/accountSecurity';
 import { isClientNavigationClick } from '../lib/appRouting';
+import { mapGoogleSignInError, mapProfileCreationError } from '../lib/authProfileErrors';
 import {
   formatFullName,
   isValidMiddleInitialInput,
@@ -196,44 +197,48 @@ async function createUserProfileForRole(
     marketingOptIn: consentMeta.marketingOptIn,
   };
 
-  await runTransaction(db, async (transaction) => {
-    const usernameRef = doc(db, 'usernameIndex', username);
-    let existingUsername;
-    try {
-      existingUsername = await transaction.get(usernameRef);
-    } catch (err: any) {
-      if (err?.code === 'permission-denied') {
-        throw new Error('That username is already taken. Please choose another one.');
+  try {
+    await runTransaction(db, async (transaction) => {
+      const usernameRef = doc(db, 'usernameIndex', username);
+      let existingUsername;
+      try {
+        existingUsername = await transaction.get(usernameRef);
+      } catch (err: any) {
+        if (err?.code === 'permission-denied') {
+          throw new Error('That username is already taken. Please choose another one.');
+        }
+        throw err;
       }
-      throw err;
-    }
-    if (existingUsername.exists()) throw new Error('That username is already taken. Please choose another one.');
+      if (existingUsername.exists()) throw new Error('That username is already taken. Please choose another one.');
 
-    transaction.set(doc(db, 'users', currentUser.uid), profile);
-    transaction.set(doc(db, 'friendDirectory', username), {
-      uid: currentUser.uid,
-      username,
-      displayName: profile.displayName,
-      ...(currentUser.photoURL || user.photoURL ? { photoURL: currentUser.photoURL || user.photoURL } : {}),
-      updatedAt: profile.createdAt,
+      transaction.set(doc(db, 'users', currentUser.uid), profile);
+      transaction.set(doc(db, 'friendDirectory', username), {
+        uid: currentUser.uid,
+        username,
+        displayName: profile.displayName,
+        ...(currentUser.photoURL || user.photoURL ? { photoURL: currentUser.photoURL || user.photoURL } : {}),
+        updatedAt: profile.createdAt,
+      });
+      transaction.set(doc(db, 'friendProfiles', currentUser.uid), {
+        uid: currentUser.uid,
+        username,
+        displayName: profile.displayName,
+        ...(currentUser.photoURL || user.photoURL ? { photoURL: currentUser.photoURL || user.photoURL } : {}),
+        updatedAt: profile.createdAt,
+      });
+      transaction.set(usernameRef, {
+        username,
+        uid: currentUser.uid,
+        email: normalizedEmail,
+        createdAt: profile.createdAt,
+      });
+      if (assignedRole === 'superadmin') {
+        transaction.set(doc(db, 'system', 'meta'), { superAdminClaimed: true }, { merge: true });
+      }
     });
-    transaction.set(doc(db, 'friendProfiles', currentUser.uid), {
-      uid: currentUser.uid,
-      username,
-      displayName: profile.displayName,
-      ...(currentUser.photoURL || user.photoURL ? { photoURL: currentUser.photoURL || user.photoURL } : {}),
-      updatedAt: profile.createdAt,
-    });
-    transaction.set(usernameRef, {
-      username,
-      uid: currentUser.uid,
-      email: normalizedEmail,
-      createdAt: profile.createdAt,
-    });
-    if (assignedRole === 'superadmin') {
-      transaction.set(doc(db, 'system', 'meta'), { superAdminClaimed: true }, { merge: true });
-    }
-  });
+  } catch (err: unknown) {
+    throw new Error(mapProfileCreationError(err));
+  }
 }
 
 interface AuthGateProps {
@@ -521,13 +526,16 @@ export default function AuthGate({
   };
 
   const handleGoogleSignIn = async () => {
+    if (submitLockRef.current) return;
+    submitLockRef.current = true;
     setError('');
     setSubmitting(true);
     try {
       await signInWithGoogle();
-    } catch (err: any) {
-      triggerFormError(err.message?.replace('Firebase: ', '') || 'Failed to sign in with Google.');
+    } catch (err: unknown) {
+      triggerFormError(mapGoogleSignInError(err));
     } finally {
+      submitLockRef.current = false;
       setSubmitting(false);
     }
   };
@@ -1215,6 +1223,7 @@ function CompleteProfileForm({
   const [marketingOptIn, setMarketingOptIn] = useState(restored?.marketingOptIn ?? Boolean(draft?.marketingOptIn));
   const [error, setError] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const submitLockRef = useRef(false);
 
   useEffect(() => {
     pendingCompleteProfileDraft = {
@@ -1247,6 +1256,7 @@ function CompleteProfileForm({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitLockRef.current) return;
     setError('');
     const validatedName = validatePersonNameParts({ firstName, middleInitial, lastName });
     if (!validatedName.ok) {
@@ -1272,6 +1282,7 @@ function CompleteProfileForm({
       setError('Please accept the Terms of Service, Privacy Policy, Refund Policy, and Cookie Policy.');
       return;
     }
+    submitLockRef.current = true;
     setSubmitting(true);
     try {
       await createUserProfileForRole(
@@ -1287,9 +1298,10 @@ function CompleteProfileForm({
       );
       clearSignupDraft(userEmail);
       pendingCompleteProfileDraft = null;
-    } catch (err: any) {
-      setError(err.message?.replace('Firebase: ', '') || 'Failed to finish setting up your account.');
+    } catch (err: unknown) {
+      setError(mapProfileCreationError(err));
     } finally {
+      submitLockRef.current = false;
       setSubmitting(false);
     }
   };
@@ -1429,8 +1441,11 @@ function CompleteProfileForm({
           />
 
           {error && (
-            <p className={`text-xs font-semibold flex items-start gap-2 ${accentText}`} role="alert">
-              <AlertTriangle className="w-4 h-4 shrink-0" aria-hidden="true" /> <span>{error}</span>
+            <p
+              className={`animate-error-nudge text-xs font-semibold flex items-start gap-2 rounded-xl border border-red-600/30 bg-red-50 dark:bg-red-950/35 px-3 py-2 ${accentText}`}
+              role="alert"
+            >
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-1" aria-hidden="true" /> <span>{error}</span>
             </p>
           )}
 
@@ -1451,6 +1466,7 @@ function CompleteProfileForm({
           <button
             type="button"
             onClick={() => {
+              clearSignupDraft(userEmail);
               pendingCompleteProfileDraft = null;
               void signOutUser();
             }}

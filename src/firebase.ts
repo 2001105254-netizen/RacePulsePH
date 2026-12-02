@@ -5,7 +5,6 @@ import {
   persistentMultipleTabManager,
   persistentSingleTabManager,
 } from 'firebase/firestore';
-import { getStorage } from 'firebase/storage';
 import {
   getAuth,
   setPersistence,
@@ -24,7 +23,6 @@ import {
   type User,
 } from 'firebase/auth';
 import { Capacitor } from '@capacitor/core';
-import { SocialLogin } from '@capgo/capacitor-social-login';
 import { initFirebaseAppCheck } from './lib/botProtection';
 import { NATIVE_GOOGLE_LOGIN_OPTIONS, mapNativeGoogleSignInError } from './lib/nativeGoogleAuth';
 
@@ -38,7 +36,7 @@ const firebaseConfig = {
   appId: "1:720035436658:web:fb5ffae560bccb70208aeb"
 };
 
-const app = initializeApp(firebaseConfig);
+export const app = initializeApp(firebaseConfig);
 initFirebaseAppCheck(app);
 
 // Initialize Firestore on the default database with resilient persistent cache.
@@ -53,7 +51,6 @@ export const db = typeof window !== 'undefined'
       }),
     })
   : initializeFirestore(app, {});
-export const storage = getStorage(app);
 export const auth = getAuth(app);
 
 // Auth setup - individual accounts for Admin / Organizer / Runner roles
@@ -128,18 +125,27 @@ const GOOGLE_WEB_CLIENT_ID = '720035436658-3e4k16l8op866qja6updrf2dlptg89t9.apps
 export const googleProvider = new GoogleAuthProvider();
 let socialLoginInitPromise: Promise<void> | null = null;
 
+async function getSocialLogin() {
+  const mod = await import('@capgo/capacitor-social-login');
+  return mod.SocialLogin;
+}
+
 async function ensureNativeGoogleLogin(): Promise<void> {
   if (!socialLoginInitPromise) {
-    socialLoginInitPromise = SocialLogin.initialize({
-      google: {
-        webClientId: GOOGLE_WEB_CLIENT_ID,
-        mode: 'online',
-        skipAuthOnlyAuthorizationAfterSignIn: true,
-      },
-    }).catch((err) => {
-      socialLoginInitPromise = null;
-      throw err;
-    });
+    socialLoginInitPromise = getSocialLogin()
+      .then((SocialLogin) =>
+        SocialLogin.initialize({
+          google: {
+            webClientId: GOOGLE_WEB_CLIENT_ID,
+            mode: 'online',
+            skipAuthOnlyAuthorizationAfterSignIn: true,
+          },
+        }),
+      )
+      .catch((err) => {
+        socialLoginInitPromise = null;
+        throw err;
+      });
   }
   await socialLoginInitPromise;
 }
@@ -151,6 +157,7 @@ async function ensureNativeGoogleLogin(): Promise<void> {
 async function getNativeGoogleAuthCredential() {
   await ensureNativeGoogleLogin();
   try {
+    const SocialLogin = await getSocialLogin();
     const response = await SocialLogin.login({
       provider: 'google',
       options: NATIVE_GOOGLE_LOGIN_OPTIONS,
@@ -188,8 +195,21 @@ export async function reauthenticateWithGoogle(user: User): Promise<void> {
 }
 
 export async function signOutUser(): Promise<void> {
+  if (typeof sessionStorage !== 'undefined') {
+    try {
+      for (let i = sessionStorage.length - 1; i >= 0; i -= 1) {
+        const k = sessionStorage.key(i);
+        if (k && k.startsWith('racepulse_lan_lease_v1:')) {
+          sessionStorage.removeItem(k);
+        }
+      }
+    } catch {
+      // Ignore storage cleanup restrictions.
+    }
+  }
   await firebaseSignOut(auth);
   if (Capacitor.isNativePlatform()) {
+    const SocialLogin = await getSocialLogin();
     await SocialLogin.logout({ provider: 'google' }).catch(() => {});
   }
 }

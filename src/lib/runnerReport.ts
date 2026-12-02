@@ -1,7 +1,15 @@
+import type { jsPDF as JsPDFInstance } from 'jspdf';
 import { formatDateTime } from './preciseTime';
 import { AgeCategory, Gender, Race, RunnerProfile } from '../types';
 import { runnerDivisionLabel, runnerEntryCategory } from './raceEntry';
 import { findRunnerAgeCategory } from './timing';
+
+type JsPdfWithAutoTable = JsPDFInstance & { lastAutoTable?: { finalY?: number } };
+
+function nextAutoTableY(pdf: JsPDFInstance, fallback: number, offset: number): number {
+  const finalY = (pdf as JsPdfWithAutoTable).lastAutoTable?.finalY;
+  return (typeof finalY === 'number' && Number.isFinite(finalY) ? finalY : fallback) + offset;
+}
 
 export function findAgeCategory(ageCategories: AgeCategory[], gender: Gender, age: number): AgeCategory | undefined {
   return ageCategories.find((c) => c.gender === gender && age >= c.minAge && age <= c.maxAge);
@@ -197,7 +205,7 @@ export async function generateRunnerRosterPdf(race: Race, runners: RunnerProfile
     margin: { left: 14, right: 14 },
   });
 
-  let cursorY = (pdf as any).lastAutoTable.finalY + 12;
+  let cursorY = nextAutoTableY(pdf, 38, 12);
   let currentDistance = '';
 
   groups.forEach((group) => {
@@ -228,7 +236,7 @@ export async function generateRunnerRosterPdf(race: Race, runners: RunnerProfile
       alternateRowStyles: { fillColor: [248, 248, 250] },
       margin: { left: 14, right: 14 },
     });
-    cursorY = (pdf as any).lastAutoTable.finalY + 8;
+    cursorY = nextAutoTableY(pdf, cursorY, 8);
   });
 
   const sanitizedName = race.name.trim().replace(/[^a-zA-Z0-9_-]/g, '_') || 'Race';

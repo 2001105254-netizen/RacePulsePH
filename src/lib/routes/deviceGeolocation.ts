@@ -35,6 +35,33 @@ export function isGeolocationAvailable(): boolean {
 }
 
 /**
+ * Checks location permission status without triggering an active OS permission prompt.
+ */
+export async function checkDeviceLocationPermission(): Promise<'granted' | 'denied' | 'prompt'> {
+  if (Capacitor.isNativePlatform()) {
+    try {
+      const check = await Geolocation.checkPermissions();
+      if (check.location === 'granted') return 'granted';
+      if (check.location === 'denied') return 'denied';
+      return 'prompt';
+    } catch {
+      return 'prompt';
+    }
+  }
+
+  if (typeof navigator !== 'undefined' && 'permissions' in navigator && navigator.permissions?.query) {
+    try {
+      const result = await navigator.permissions.query({ name: 'geolocation' });
+      return result.state;
+    } catch {
+      return 'prompt';
+    }
+  }
+
+  return 'prompt';
+}
+
+/**
  * Requests fine GNSS location permission across Capacitor Android and modern Web browsers.
  */
 export async function requestDeviceLocationPermission(): Promise<'granted' | 'denied' | 'prompt'> {
@@ -160,6 +187,12 @@ export function watchDeviceLocation(options: WatchDeviceLocationOptions): () => 
             }
           },
         );
+        if (isCancelled && nativeWatchId) {
+          const watchToClear = nativeWatchId;
+          nativeWatchId = null;
+          void Geolocation.clearWatch({ id: watchToClear }).catch(() => {});
+          return;
+        }
       } catch (err: unknown) {
         if (!isCancelled) {
           const message = err instanceof Error ? err.message : 'Failed to initialize native GNSS';

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { doc, getDocFromServer, setDoc } from 'firebase/firestore';
+import { doc, setDoc, writeBatch } from 'firebase/firestore';
 import { auth, db } from '../firebase';
 import { ChipRead } from '../types';
 import { authenticatedFetch, useAccess } from './access';
@@ -7,24 +7,96 @@ import { resolveCloudFunctionBaseUrl } from './devFunctionsProxy';
 import { computeBackoffMs, parseRetryAfterSeconds } from './resilientFetch';
 
 const MAX_AUTO_RETRIES_PER_SCAN = 8;
-const key = (uid: string, raceId: string) => `racepulse_pending_chip_reads_v2:${uid}:${raceId}`;
-const retryKey = (uid: string, raceId: string) => `racepulse_pending_chip_retry_v1:${uid}:${raceId}`;
+const FIRESTORE_BATCH_LIMIT = 50;
+const LAN_BATCH_LIMIT = 50;
+const DB_NAME = 'racepulse_offline_scans_v3';
+const DB_VERSION = 1;
+const STORE_NAME = 'scans';
+
+const legacyV1Key = () => 'racepulse_pending_chip_reads_v1';
+const legacyV2Key = (uid: string, raceId: string) => `racepulse_pending_chip_reads_v2:${uid}:${raceId}`;
+const legacyRetryKey = (uid: string, raceId: string) => `racepulse_pending_chip_retry_v1:${uid}:${raceId}`;
+const lsFallbackKey = (uid: string, raceId: string) => `racepulse_pending_chip_reads_v3_ls:${uid}:${raceId}`;
 
 interface RetryMeta {
   attempts: number;
   nextRetryAt: number;
 }
 
-function readQueue(storageKey: string): ChipRead[] {
+export interface QueuedScanEntry {
+  storageKey: string;
+  uid: string;
+  raceId: string;
+  record: ChipRead;
+  lanSynced: boolean;
+  cloudSynced: boolean;
+  attempts: number;
+  nextRetryAt: number;
+}
+
+let cachedDbPromise: Promise<IDBDatabase> | null = null;
+let cachedIdbFactory: IDBFactory | null = null;
+
+function invalidateScanDb(dbToClose?: IDBDatabase | null): void {
+  cachedDbPromise = null;
+  cachedIdbFactory = null;
+  if (dbToClose) {
+    try {
+      dbToClose.close();
+    } catch {
+      // Ignore close failures on invalidated handles.
+    }
+  }
+}
+
+function getScanDb(): Promise<IDBDatabase> {
+  if (typeof indexedDB === 'undefined') {
+    return Promise.reject(new Error('IndexedDB is unavailable.'));
+  }
+  if (cachedDbPromise && cachedIdbFactory === indexedDB) {
+    return cachedDbPromise;
+  }
+  cachedIdbFactory = indexedDB;
+  cachedDbPromise = new Promise<IDBDatabase>((resolve, reject) => {
+    const req = indexedDB.open(DB_NAME, DB_VERSION);
+    req.onupgradeneeded = () => {
+      const database = req.result;
+      if (!database.objectStoreNames.contains(STORE_NAME)) {
+        database.createObjectStore(STORE_NAME, { keyPath: 'storageKey' });
+      }
+    };
+    req.onsuccess = () => {
+      const database = req.result;
+      database.onclose = () => invalidateScanDb(null);
+      database.onversionchange = () => invalidateScanDb(database);
+      resolve(database);
+    };
+    req.onerror = () => {
+      invalidateScanDb(null);
+      reject(req.error || new Error('Failed to open offline scan IndexedDB store.'));
+    };
+    req.onblocked = () => {
+      invalidateScanDb(null);
+      reject(new Error('IndexedDB open blocked by another tab.'));
+    };
+  });
+  return cachedDbPromise;
+}
+
+function makeStorageKey(uid: string, raceId: string, id: string): string {
+  return `${uid}:${raceId}:${id}`;
+}
+
+function readLegacyArray(storageKey: string): ChipRead[] {
   try {
     const value = JSON.parse(localStorage.getItem(storageKey) || '[]');
-    return Array.isArray(value) ? value : [];
+    return Array.isArray(value) ? (value as ChipRead[]) : [];
   } catch {
     return [];
   }
 }
 
-function readRetryMap(storageKey: string): Record<string, RetryMeta> {
+function readLegacyRetryMap(storageKey: string): Record<string, RetryMeta> {
   try {
     const value = JSON.parse(localStorage.getItem(storageKey) || '{}');
     return value && typeof value === 'object' && !Array.isArray(value)
@@ -35,12 +107,23 @@ function readRetryMap(storageKey: string): Record<string, RetryMeta> {
   }
 }
 
-function writeQueue(storageKey: string, records: ChipRead[]): boolean {
+function readLsFallback(uid: string, raceId: string): QueuedScanEntry[] {
+  if (!uid || !raceId) return [];
   try {
-    if (records.length === 0) {
-      localStorage.removeItem(storageKey);
+    const value = JSON.parse(localStorage.getItem(lsFallbackKey(uid, raceId)) || '[]');
+    return Array.isArray(value) ? (value as QueuedScanEntry[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeLsFallback(uid: string, raceId: string, entries: QueuedScanEntry[]): boolean {
+  if (!uid || !raceId) return false;
+  try {
+    if (entries.length === 0) {
+      localStorage.removeItem(lsFallbackKey(uid, raceId));
     } else {
-      localStorage.setItem(storageKey, JSON.stringify(records));
+      localStorage.setItem(lsFallbackKey(uid, raceId), JSON.stringify(entries));
     }
     return true;
   } catch {
@@ -48,79 +131,299 @@ function writeQueue(storageKey: string, records: ChipRead[]): boolean {
   }
 }
 
-function writeRetryMap(storageKey: string, map: Record<string, RetryMeta>) {
-  try {
-    if (Object.keys(map).length === 0) {
-      localStorage.removeItem(storageKey);
-    } else {
-      localStorage.setItem(storageKey, JSON.stringify(map));
+async function idbLoadEntries(uid: string, raceId: string): Promise<QueuedScanEntry[]> {
+  const database = await getScanDb();
+  return new Promise<QueuedScanEntry[]>((resolve, reject) => {
+    let settled = false;
+    const fail = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      invalidateScanDb(database);
+      reject(err instanceof Error ? err : new Error('Failed reading offline scans.'));
+    };
+    const tx = database.transaction(STORE_NAME, 'readonly');
+    const req = tx.objectStore(STORE_NAME).getAll();
+    req.onsuccess = () => {
+      if (settled) return;
+      settled = true;
+      const all = Array.isArray(req.result) ? (req.result as QueuedScanEntry[]) : [];
+      resolve(all.filter((entry) => entry.uid === uid && entry.raceId === raceId));
+    };
+    req.onerror = () => fail(req.error);
+    tx.onerror = () => fail(tx.error);
+    tx.onabort = () => fail(tx.error);
+  });
+}
+
+async function idbPutEntries(entries: QueuedScanEntry[]): Promise<void> {
+  if (entries.length === 0) return;
+  const database = await getScanDb();
+  return new Promise<void>((resolve, reject) => {
+    let settled = false;
+    const fail = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      invalidateScanDb(database);
+      reject(err instanceof Error ? err : new Error('Failed writing offline scans.'));
+    };
+    const tx = database.transaction(STORE_NAME, 'readwrite');
+    const store = tx.objectStore(STORE_NAME);
+    for (const entry of entries) {
+      store.put(entry);
     }
-  } catch {
-    // Ignore storage limits; queue items stay safe in localStorage.
-  }
+    tx.oncomplete = () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
+    tx.onerror = () => fail(tx.error);
+    tx.onabort = () => fail(tx.error);
+  });
+}
+
+async function idbDeleteKeys(storageKeys: string[]): Promise<void> {
+  if (storageKeys.length === 0) return;
+  const database = await getScanDb();
+  return new Promise<void>((resolve, reject) => {
+    let settled = false;
+    const fail = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      invalidateScanDb(database);
+      reject(err instanceof Error ? err : new Error('Failed deleting synced offline scans.'));
+    };
+    const tx = database.transaction(STORE_NAME, 'readwrite');
+    const store = tx.objectStore(STORE_NAME);
+    for (const k of storageKeys) {
+      store.delete(k);
+    }
+    tx.oncomplete = () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
+    tx.onerror = () => fail(tx.error);
+    tx.onabort = () => fail(tx.error);
+  });
 }
 
 export function useOfflineScanQueue(raceId: string) {
   const { can, version } = useAccess();
   const uid = auth.currentUser?.uid || '';
-  const storageKey = key(uid, raceId);
-  const retryStorageKey = retryKey(uid, raceId);
-  const [pendingCount, setPendingCount] = useState(0);
+  const [entries, setEntries] = useState<QueuedScanEntry[]>([]);
   const [queueError, setQueueError] = useState('');
+  const entriesRef = useRef<QueuedScanEntry[]>([]);
   const flushing = useRef(false);
   const batchCooldownUntilRef = useRef(0);
 
-  const refresh = useCallback(() => {
-    setPendingCount(readQueue(storageKey).length);
-  }, [storageKey]);
+  const commitState = useCallback((nextEntries: QueuedScanEntry[]) => {
+    entriesRef.current = nextEntries;
+    setEntries(nextEntries);
+  }, []);
+
+  const persistUpsert = useCallback(
+    async (upserts: QueuedScanEntry[]) => {
+      if (!uid || !raceId || upserts.length === 0) return;
+      const byKey = new Map(entriesRef.current.map((e) => [e.storageKey, e]));
+      for (const entry of upserts) {
+        byKey.set(entry.storageKey, entry);
+      }
+      const next = [...byKey.values()];
+      commitState(next);
+      try {
+        await idbPutEntries(upserts);
+        writeLsFallback(uid, raceId, []);
+      } catch {
+        const mergedLs = new Map(readLsFallback(uid, raceId).map((e) => [e.storageKey, e]));
+        for (const entry of upserts) mergedLs.set(entry.storageKey, entry);
+        if (!writeLsFallback(uid, raceId, [...mergedLs.values()])) {
+          setQueueError('Device storage is full. Sync pending scans or free browser space.');
+          throw new Error('Could not persist offline scan because local storage is full.');
+        }
+      }
+    },
+    [uid, raceId, commitState],
+  );
+
+  const persistRemoveByIds = useCallback(
+    async (ids: string[]) => {
+      if (!uid || !raceId || ids.length === 0) return;
+      const idSet = new Set(ids);
+      const next = entriesRef.current.filter((e) => !idSet.has(e.record.id));
+      commitState(next);
+      const keysToDelete = ids.map((id) => makeStorageKey(uid, raceId, id));
+      try {
+        await idbDeleteKeys(keysToDelete);
+      } catch {
+        // Fallback cleanup handled below.
+      }
+      const existingLs = readLsFallback(uid, raceId);
+      if (existingLs.length > 0) {
+        writeLsFallback(uid, raceId, existingLs.filter((e) => !idSet.has(e.record.id)));
+      }
+    },
+    [uid, raceId, commitState],
+  );
+
+  const reloadFromStorage = useCallback(async () => {
+    if (!uid || !raceId) {
+      commitState([]);
+      return;
+    }
+    const merged = new Map<string, QueuedScanEntry>();
+    try {
+      const idbEntries = await idbLoadEntries(uid, raceId);
+      for (const entry of idbEntries) {
+        merged.set(entry.storageKey, entry);
+      }
+    } catch {
+      // IndexedDB unavailable; read localStorage fallback only.
+    }
+    for (const entry of readLsFallback(uid, raceId)) {
+      if (!merged.has(entry.storageKey)) {
+        merged.set(entry.storageKey, entry);
+      }
+    }
+
+    // Migrate any legacy v1/v2 localStorage queue items for this actor and race.
+    const v1Key = legacyV1Key();
+    const v2Key = legacyV2Key(uid, raceId);
+    const rKey = legacyRetryKey(uid, raceId);
+    const v1All = readLegacyArray(v1Key);
+    const v1Mine = v1All.filter((r) => r.recordedBy === uid && r.raceId === raceId);
+    const v2Mine = readLegacyArray(v2Key);
+    const retryMap = readLegacyRetryMap(rKey);
+    const migrated: QueuedScanEntry[] = [];
+
+    for (const record of [...v1Mine, ...v2Mine]) {
+      if (record.recordedBy !== uid || record.raceId !== raceId || !record.id) continue;
+      const storageKey = makeStorageKey(uid, raceId, record.id);
+      if (!merged.has(storageKey)) {
+        const meta = retryMap[record.id];
+        const entry: QueuedScanEntry = {
+          storageKey,
+          uid,
+          raceId,
+          record,
+          lanSynced: false,
+          cloudSynced: false,
+          attempts: meta?.attempts || 0,
+          nextRetryAt: meta?.nextRetryAt || 0,
+        };
+        merged.set(storageKey, entry);
+        migrated.push(entry);
+      }
+    }
+
+    const combined = [...merged.values()];
+    commitState(combined);
+    if (migrated.length > 0) {
+      try {
+        await idbPutEntries(migrated);
+      } catch {
+        writeLsFallback(uid, raceId, combined);
+      }
+    }
+    if (v1Mine.length > 0) {
+      try {
+        const remaining = v1All.filter((r) => !(r.recordedBy === uid && r.raceId === raceId));
+        if (remaining.length === 0) localStorage.removeItem(v1Key);
+        else localStorage.setItem(v1Key, JSON.stringify(remaining));
+      } catch {
+        // Ignore storage cleanup error.
+      }
+    }
+    if (v2Mine.length > 0 || Object.keys(retryMap).length > 0) {
+      try {
+        localStorage.removeItem(v2Key);
+        localStorage.removeItem(rKey);
+      } catch {
+        // Ignore storage cleanup error.
+      }
+    }
+  }, [uid, raceId, commitState]);
 
   const discard = useCallback(
     (id: string) => {
-      if (!writeQueue(storageKey, readQueue(storageKey).filter((r) => r.id !== id))) {
-        setQueueError('Could not update offline queue storage.');
-      }
-      const map = readRetryMap(retryStorageKey);
-      if (id in map) {
-        delete map[id];
-        writeRetryMap(retryStorageKey, map);
-      }
-      refresh();
+      void persistRemoveByIds([id]);
     },
-    [storageKey, retryStorageKey, refresh],
+    [persistRemoveByIds],
+  );
+
+  const syncLanSubset = useCallback(
+    async (targets: QueuedScanEntry[]): Promise<Set<string>> => {
+      const syncedIds = new Set<string>();
+      for (let i = 0; i < targets.length; i += LAN_BATCH_LIMIT) {
+        const chunk = targets.slice(i, i + LAN_BATCH_LIMIT);
+        try {
+          const res = await authenticatedFetch('/api/chip-reads/batch', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ chipReads: chunk.map((c) => c.record) }),
+          });
+          if (res.ok) {
+            for (const c of chunk) syncedIds.add(c.record.id);
+            continue;
+          }
+          if (res.status === 404) {
+            for (const c of chunk) {
+              try {
+                const single = await authenticatedFetch('/api/chip-reads', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify(c.record),
+                });
+                if (single.ok) syncedIds.add(c.record.id);
+              } catch {
+                // LAN endpoint unreachable; keep entry for cloud sync / next LAN poll.
+              }
+            }
+          }
+        } catch {
+          // Local timing station unreachable (expected for cloud-only sessions).
+          break;
+        }
+      }
+      return syncedIds;
+    },
+    [],
   );
 
   const flush = useCallback(
     async (manualTrigger = false) => {
-      if (flushing.current || !uid || auth.currentUser?.uid !== uid || !navigator.onLine || !can('timing.scan')) {
+      if (flushing.current || !uid || auth.currentUser?.uid !== uid || !can('timing.scan')) {
         return;
       }
-      const queued = readQueue(storageKey);
-      if (queued.length === 0) return;
+      const snapshot = entriesRef.current.filter((e) => e.uid === uid && e.raceId === raceId);
+      if (snapshot.length === 0) return;
 
       const nowMs = Date.now();
       if (!manualTrigger && nowMs < batchCooldownUntilRef.current) {
         return;
       }
 
-      const retryMap = readRetryMap(retryStorageKey);
       if (manualTrigger) {
         batchCooldownUntilRef.current = 0;
-        for (const id of Object.keys(retryMap)) {
-          retryMap[id] = { attempts: 0, nextRetryAt: 0 };
+        const resetEntries = snapshot.map((entry) => ({ ...entry, attempts: 0, nextRetryAt: 0 }));
+        try {
+          await persistUpsert(resetEntries);
+        } catch {
+          // Continue with in-memory copy if write failed.
         }
-        writeRetryMap(retryStorageKey, retryMap);
       }
 
-      const dueRecords = queued.filter((record) => {
-        if (record.recordedBy !== uid || record.raceId !== raceId) return false;
-        const meta = retryMap[record.id];
-        if (!meta) return true;
-        if (meta.attempts >= MAX_AUTO_RETRIES_PER_SCAN) return false;
-        return nowMs >= meta.nextRetryAt;
+      const activeList = manualTrigger
+        ? entriesRef.current.filter((e) => e.uid === uid && e.raceId === raceId)
+        : snapshot;
+
+      const dueRecords = activeList.filter((entry) => {
+        if (entry.record.recordedBy !== uid || entry.raceId !== raceId) return false;
+        if (!manualTrigger && entry.attempts >= MAX_AUTO_RETRIES_PER_SCAN) return false;
+        return manualTrigger || nowMs >= entry.nextRetryAt;
       });
 
       if (dueRecords.length === 0) {
-        const hasPaused = queued.some((r) => (retryMap[r.id]?.attempts || 0) >= MAX_AUTO_RETRIES_PER_SCAN);
+        const hasPaused = activeList.some((e) => e.attempts >= MAX_AUTO_RETRIES_PER_SCAN);
         if (hasPaused) {
           setQueueError('Queued scans paused after repeated failures. Review authorization or tap Retry.');
         }
@@ -129,14 +432,36 @@ export function useOfflineScanQueue(raceId: string) {
 
       flushing.current = true;
       try {
-        // Verify authorization ONCE per batch rather than per queued scan.
+        // 1. Best-effort LAN catch-up (works even when WAN internet is down).
+        const lanTargets = dueRecords.filter((e) => !e.lanSynced);
+        if (lanTargets.length > 0) {
+          const lanSyncedIds = await syncLanSubset(lanTargets);
+          if (lanSyncedIds.size > 0) {
+            const updated = lanTargets
+              .filter((e) => lanSyncedIds.has(e.record.id))
+              .map((e) => ({ ...e, lanSynced: true }));
+            await persistUpsert(updated).catch(() => undefined);
+          }
+        }
+
+        // 2. Cloud Firestore catch-up via writeBatch (up to 50 writes per commit).
+        if (!navigator.onLine) return;
+
+        const cloudTargets = entriesRef.current.filter(
+          (e) =>
+            e.uid === uid &&
+            e.raceId === raceId &&
+            !e.cloudSynced &&
+            (manualTrigger || (e.attempts < MAX_AUTO_RETRIES_PER_SCAN && Date.now() >= e.nextRetryAt)),
+        );
+        if (cloudTargets.length === 0) return;
+
         const accessBaseUrl = resolveCloudFunctionBaseUrl({
           configuredUrl: import.meta.env.VITE_ACCESS_API_URL as string | undefined,
           defaultUrl: 'https://asia-southeast1-racepulseph.cloudfunctions.net/accessApi',
           functionName: 'accessApi',
         });
-        const sessionUrl = `${accessBaseUrl}/session`;
-        const session = await authenticatedFetch(sessionUrl, {
+        const session = await authenticatedFetch(`${accessBaseUrl}/session`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: '{}',
@@ -165,42 +490,63 @@ export function useOfflineScanQueue(raceId: string) {
           return;
         }
 
-        for (const record of dueRecords) {
-          if (auth.currentUser?.uid !== uid || record.recordedBy !== uid || record.raceId !== raceId) continue;
+        for (let i = 0; i < cloudTargets.length; i += FIRESTORE_BATCH_LIMIT) {
+          if (auth.currentUser?.uid !== uid) break;
+          const chunk = cloudTargets.slice(i, i + FIRESTORE_BATCH_LIMIT);
           try {
-            await setDoc(doc(db, 'chipReads', record.id), record);
-            await getDocFromServer(doc(db, 'chipReads', record.id));
-            void authenticatedFetch('/api/chip-reads', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify(record),
-            }).catch(() => undefined);
-            discard(record.id);
+            const batch = writeBatch(db);
+            for (const entry of chunk) {
+              batch.set(doc(db, 'chipReads', entry.record.id), entry.record);
+            }
+            await batch.commit();
+            await persistRemoveByIds(chunk.map((entry) => entry.record.id));
             setQueueError('');
-          } catch (error: unknown) {
-            const prev = retryMap[record.id] || { attempts: 0, nextRetryAt: 0 };
-            const attempts = prev.attempts + 1;
-            const delayMs = computeBackoffMs(attempts, { baseMs: 12_000, maxMs: 300_000 });
-            retryMap[record.id] = { attempts, nextRetryAt: Date.now() + delayMs };
-            writeRetryMap(retryStorageKey, retryMap);
-            const message = error instanceof Error && error.message ? error.message : 'Scan remains queued for review.';
-            setQueueError(
-              attempts >= MAX_AUTO_RETRIES_PER_SCAN
-                ? `Scan paused after ${MAX_AUTO_RETRIES_PER_SCAN} failed retries: ${message}`
-                : message,
-            );
+          } catch {
+            // Fall back to individual writes so one bad record does not block valid scans in the chunk.
+            const succeededIds: string[] = [];
+            const failedUpdates: QueuedScanEntry[] = [];
+            let lastErrMessage = 'Scan remains queued for review.';
+            for (const entry of chunk) {
+              try {
+                await setDoc(doc(db, 'chipReads', entry.record.id), entry.record);
+                succeededIds.push(entry.record.id);
+              } catch (err: unknown) {
+                const attempts = entry.attempts + 1;
+                const delayMs = computeBackoffMs(attempts, { baseMs: 12_000, maxMs: 300_000 });
+                failedUpdates.push({
+                  ...entry,
+                  attempts,
+                  nextRetryAt: Date.now() + delayMs,
+                });
+                lastErrMessage = err instanceof Error && err.message ? err.message : lastErrMessage;
+              }
+            }
+            if (succeededIds.length > 0) {
+              await persistRemoveByIds(succeededIds);
+            }
+            if (failedUpdates.length > 0) {
+              await persistUpsert(failedUpdates).catch(() => undefined);
+              const maxAttempts = Math.max(...failedUpdates.map((u) => u.attempts));
+              setQueueError(
+                maxAttempts >= MAX_AUTO_RETRIES_PER_SCAN
+                  ? `Scan paused after ${MAX_AUTO_RETRIES_PER_SCAN} failed retries: ${lastErrMessage}`
+                  : lastErrMessage,
+              );
+            } else {
+              setQueueError('');
+            }
           }
         }
       } catch (error: unknown) {
-        const message = error instanceof Error && error.message ? error.message : 'Authorization is unavailable. Scans remain queued.';
+        const message =
+          error instanceof Error && error.message ? error.message : 'Authorization is unavailable. Scans remain queued.';
         batchCooldownUntilRef.current = Date.now() + 20_000;
         setQueueError(message);
       } finally {
         flushing.current = false;
-        refresh();
       }
     },
-    [uid, storageKey, retryStorageKey, raceId, version, can, discard, refresh],
+    [uid, raceId, version, can, persistUpsert, persistRemoveByIds, syncLanSubset],
   );
 
   const enqueue = useCallback(
@@ -208,32 +554,47 @@ export function useOfflineScanQueue(raceId: string) {
       if (!can('timing.scan') || record.recordedBy !== uid || auth.currentUser?.uid !== uid) {
         throw new Error('Timing access is unavailable.');
       }
-      const records = readQueue(storageKey);
-      if (!records.some((r) => r.id === record.id)) {
-        if (!writeQueue(storageKey, [...records, record])) {
-          setQueueError('Device storage is full. Sync pending scans or free browser space.');
-          throw new Error('Could not persist offline scan because local storage is full.');
-        }
+      const storageKey = makeStorageKey(uid, raceId, record.id);
+      if (entriesRef.current.some((e) => e.storageKey === storageKey || e.record.id === record.id)) {
+        return;
       }
-      refresh();
+      const entry: QueuedScanEntry = {
+        storageKey,
+        uid,
+        raceId,
+        record,
+        lanSynced: false,
+        cloudSynced: false,
+        attempts: 0,
+        nextRetryAt: 0,
+      };
+      // Synchronously reflect in state & ref before async IndexedDB flush so concurrent scans dedupe immediately.
+      commitState([...entriesRef.current, entry]);
+      void persistUpsert([entry]).catch(() => undefined);
+
+      // Deliver immediately to local LAN timing server even when WAN internet is down.
+      void authenticatedFetch('/api/chip-reads', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(record),
+      })
+        .then((res) => {
+          if (res.ok && entriesRef.current.some((e) => e.storageKey === storageKey)) {
+            const current = entriesRef.current.find((e) => e.storageKey === storageKey);
+            if (current && !current.lanSynced) {
+              void persistUpsert([{ ...current, lanSynced: true }]).catch(() => undefined);
+            }
+          }
+        })
+        .catch(() => undefined);
+
       void flush(false);
     },
-    [uid, storageKey, can, refresh, flush],
+    [uid, raceId, can, commitState, persistUpsert, flush],
   );
 
   useEffect(() => {
-    // Migrate only this actor's old items; keep every other actor's legacy work intact.
-    const legacyKey = 'racepulse_pending_chip_reads_v1';
-    const legacy = readQueue(legacyKey);
-    const mine = legacy.filter((r) => r.recordedBy === uid && r.raceId === raceId);
-    if (mine.length) {
-      const merged = new Map([...readQueue(storageKey), ...mine].map((r) => [r.id, r]));
-      if (writeQueue(storageKey, [...merged.values()])) {
-        writeQueue(legacyKey, legacy.filter((r) => !mine.includes(r)));
-      }
-    }
-    refresh();
-    void flush(false);
+    void reloadFromStorage().then(() => flush(false));
 
     const onOnline = () => {
       batchCooldownUntilRef.current = 0;
@@ -246,7 +607,6 @@ export function useOfflineScanQueue(raceId: string) {
     };
     const onTimer = () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-      if (!navigator.onLine) return;
       void flush(false);
     };
 
@@ -258,9 +618,17 @@ export function useOfflineScanQueue(raceId: string) {
       window.removeEventListener('focus', onFocus);
       window.clearInterval(timer);
     };
-  }, [uid, raceId, storageKey, refresh, flush]);
+  }, [uid, raceId, reloadFromStorage, flush]);
 
   const manualFlush = useCallback(() => flush(true), [flush]);
+  const pendingReads = entries.map((e) => e.record);
 
-  return { pendingCount, enqueue, flush: manualFlush, discard, queueError };
+  return {
+    pendingCount: entries.length,
+    pendingReads,
+    enqueue,
+    flush: manualFlush,
+    discard,
+    queueError,
+  };
 }

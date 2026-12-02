@@ -1,6 +1,6 @@
 ---
 name: racepulse-skill-maker
-description: Create, extend, register and validate RacePulsePH agent skills so they follow AGENTS.md, the frontend rule file, the antislop R-01 to R-40 rules and the skills-library.json registry. Use when adding or revising a skill, or turning a checklist or screenshot into one.
+description: Author, register, mirror, and lint RacePulsePH SKILL.md modules against skills-library.json and workspace rules. Use when adding or revising a skill, or turning a checklist or screenshot into one.
 allowed-tools: Bash(node *) Read Write Edit Glob Grep
 ---
 
@@ -19,9 +19,12 @@ Rule precedence: `AGENTS.md`, then `.agents/rules/frontend.md`, then the `antisl
 ## Author
 
 - Folder `.agents/skills/<name>/`. The name is lowercase, hyphenated, starts with `racepulse-`, and equals the frontmatter `name`.
-- Frontmatter holds `name`, `description`, and `allowed-tools` only when the skill runs scripts. The description states what the skill does, then "Use when ...", in 20 to 400 characters.
+- Frontmatter holds `name`, `description` ("<What it does>. Use when ..."), and `allowed-tools` only when the skill runs scripts, in 20 to 400 characters.
 - Keep `SKILL.md` under 120 lines. Move detail into `references/*.md`, one level deep, linked with relative paths.
-- Write imperatives. Cite real repo paths and confirm each exists with Glob before naming it.
+- State explicit upfront Gotchas/Guardrails and a concrete Verify section with runnable checks (`NVS`/`BG` smells).
+- Mark code or config snippets explicitly as non-binding examples so agents never copy example values as required task inputs.
+- Write imperatives. Cite real repo paths and confirm each exists on disk (`validate-skill-library.cjs` fails on missing repo paths).
+- Promote repeated bug patterns caught in regression post-mortems (`SkillTriage`) into executable `scripts/` and `tests/` guards.
 - Give every checklist item an action, a one-line reason (C-1) and the evidence that proves it (R-35). When a check cannot be automated, say what to inspect by hand.
 - State thresholds and claims only with a source in the repo or its docs. Otherwise write "verify against current vendor docs" (R-36, C-5).
 - Cite core rules as `R-XX` or `C-X`. Do not copy, renumber or reword them.
@@ -52,10 +55,10 @@ Start from [skill template](references/skill-template.md).
 Run from the repository root:
 
 ```
-node .agents/skills/racepulse-skill-maker/scripts/validate-skill-library.cjs
+node .agents/skills/racepulse-skill-maker/scripts/validate-skill-library.cjs --strict
 ```
 
-Exit `0` is clean, `1` means a check failed, `2` means a usage or registry load error. Add `--json` for machine output. Fix failures and re-run until the exit code is `0`.
+Exit `0` is clean, `1` means a check or strict warning failed, `2` means a usage or registry load error. Add `--json` for machine output. Fix failures and re-run until the exit code is `0`.
 
 Deliver with a PASS/FAIL report:
 

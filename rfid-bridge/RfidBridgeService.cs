@@ -4,7 +4,10 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Net;
 using System.Net.Http;
+using System.Net.NetworkInformation;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -17,35 +20,89 @@ using Vup.utils;
 namespace RacePulseRfidBridge
 {
     /// <summary>
-    /// Read-only VF-787P inventory bridge. This is shared by the command-line
-    /// utility and Timing Station so both use the same EPC and duplicate rules.
+    /// Read-only VF-787P inventory bridge. Shared by the CLI host and Timing Station
+    /// so both enforce identical EPC validation, cross-antenna dedupe, monotonic
+    /// sub-millisecond timestamp anchoring, durable WAL spooling, and reconnect logic.
     /// </summary>
     public sealed class RfidBridgeService : IDisposable
     {
         private const int MaxSpoolQueuedEvents = 25000;
-        private readonly JavaScriptSerializer _json = new JavaScriptSerializer();
-        private readonly HttpClient _http = new HttpClient { Timeout = TimeSpan.FromSeconds(4) };
+        private const int DeliveryBatchSize = 50;
+        private const int AckCompactionThreshold = 250;
+
+        static RfidBridgeService()
+        {
+            ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+            if (ServicePointManager.DefaultConnectionLimit < 16)
+                ServicePointManager.DefaultConnectionLimit = 16;
+        }
+
+        [DllImport("kernel32.dll", ExactSpelling = true)]
+        private static extern void GetSystemTimePreciseAsFileTime(out long filetime);
+
+        private static long GetPreciseUtcFileTime()
+        {
+            try
+            {
+                long ft;
+                GetSystemTimePreciseAsFileTime(out ft);
+                return ft;
+            }
+            catch (EntryPointNotFoundException)
+            {
+                return DateTime.UtcNow.ToFileTimeUtc();
+            }
+            catch (DllNotFoundException)
+            {
+                return DateTime.UtcNow.ToFileTimeUtc();
+            }
+        }
+
+        private static JavaScriptSerializer NewJson()
+        {
+            return new JavaScriptSerializer { MaxJsonLength = 4 * 1024 * 1024 };
+        }
+
+        private readonly HttpClient _http = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
         private readonly object _queueLock = new object();
         private readonly Queue<BridgeEvent> _pendingEvents = new Queue<BridgeEvent>();
         private readonly object _spoolFileLock = new object();
+        private readonly object _readerLock = new object();
         private readonly AutoResetEvent _queueSignal = new AutoResetEvent(false);
         private readonly object _dedupeLock = new object();
         private readonly Dictionary<string, long> _lastSeen = new Dictionary<string, long>();
         private readonly Random _jitter = new Random();
 
         private long _readSequence;
+        private long _anchorUtcFileTime;
+        private long _anchorStopwatchTicks;
+        private long _lastDriftWarnTick;
+        private int _ackedSinceCompaction;
+        private int _deadLetterCount;
+        private bool _batchEndpointUnsupported;
         private BridgeConfig _config;
         private string _spoolPath;
+        private string _ackPath;
         private string _deadLetterPath;
         private VupReader _reader;
         private CancellationTokenSource _stopSource;
         private Task _senderTask;
-        private bool _isRunning;
+        private Task _watchdogTask;
+        private volatile bool _isRunning;
+        private volatile BridgeHealthState _healthState = BridgeHealthState.Stopped;
 
         public event EventHandler<BridgeLogEventArgs> LogReceived;
         public event EventHandler<TagReadEventArgs> TagRead;
+        public event EventHandler<BridgeHealthEventArgs> HealthChanged;
 
         public bool IsRunning { get { return _isRunning; } }
+
+        public int PendingCount
+        {
+            get { lock (_queueLock) { return _pendingEvents.Count; } }
+        }
+
+        public int DeadLetterCount { get { return Volatile.Read(ref _deadLetterCount); } }
 
         public ReaderConnectionTestResult TestConnection(BridgeConfig config)
         {
@@ -88,34 +145,21 @@ namespace RacePulseRfidBridge
 
             BridgeConfig.ValidateForDelivery(config);
             _config = config;
+            _batchEndpointUnsupported = false;
             InitializeSpoolPaths(config);
             LoadPendingSpoolEvents();
+            RefreshDeadLetterCount();
+            AnchorMonotonicClock();
             _stopSource = new CancellationTokenSource();
+            SetHealth(BridgeHealthState.Connecting, "Connecting to VF-787P…");
+
             try
             {
-                _reader = new NetVupReader(_config.ReaderIp, _config.ReaderPort, transport_protocol.tcp);
-                var connectionResult = _reader.Connect();
-                if (!connectionResult.Success)
-                    throw new InvalidOperationException("Could not connect to VF-787P: " + connectionResult.Message);
-
-                var commandModeResult = _reader.SetWorkMode(work_mode.command_mode);
-                if (!commandModeResult.Success)
-                    throw new InvalidOperationException("Could not enter command mode: " + commandModeResult.Message);
-
-                var antennaResult = _reader.SetInventoryAnts(_config.Antennas);
-                if (!antennaResult.Success)
-                    throw new InvalidOperationException("Could not select antennas: " + antennaResult.Message);
-
-                var modeResult = _reader.SetWorkMode(work_mode.auto_mode);
-                if (!modeResult.Success)
-                    throw new InvalidOperationException("Could not enter inventory mode: " + modeResult.Message);
-
-                var listenerResult = _reader.ListenAutoOutput(item => OnTagRead(item.Epc, item.Ant));
-                if (!listenerResult.Success)
-                    throw new InvalidOperationException("Could not listen for reader output: " + listenerResult.Message);
-
+                ConnectReaderPipeline();
                 _isRunning = true;
+                SetHealth(BridgeHealthState.Connected, "Listening on " + _config.ReaderIp + ":" + _config.ReaderPort);
                 _senderTask = Task.Run(() => SendLoop(_stopSource.Token));
+                _watchdogTask = Task.Run(() => WatchdogLoop(_stopSource.Token));
                 _queueSignal.Set();
                 WriteLog("Listening on " + _config.ReaderIp + ":" + _config.ReaderPort + " | ANT " + string.Join(", ", _config.Antennas));
             }
@@ -126,6 +170,89 @@ namespace RacePulseRfidBridge
             }
         }
 
+        private void AnchorMonotonicClock()
+        {
+            _anchorStopwatchTicks = Stopwatch.GetTimestamp();
+            _anchorUtcFileTime = GetPreciseUtcFileTime();
+            _lastDriftWarnTick = _anchorStopwatchTicks;
+        }
+
+        private void ConnectReaderPipeline()
+        {
+            lock (_readerLock)
+            {
+                DisconnectReaderLocked();
+                var reader = new NetVupReader(_config.ReaderIp, _config.ReaderPort, transport_protocol.tcp);
+                var connectionResult = reader.Connect();
+                if (!connectionResult.Success)
+                {
+                    TryDisconnect(reader);
+                    throw new InvalidOperationException("Could not connect to VF-787P: " + connectionResult.Message);
+                }
+
+                var commandModeResult = reader.SetWorkMode(work_mode.command_mode);
+                if (!commandModeResult.Success)
+                {
+                    TryDisconnect(reader);
+                    throw new InvalidOperationException("Could not enter command mode: " + commandModeResult.Message);
+                }
+
+                var antennaResult = reader.SetInventoryAnts(_config.Antennas);
+                if (!antennaResult.Success)
+                {
+                    TryDisconnect(reader);
+                    throw new InvalidOperationException("Could not select antennas: " + antennaResult.Message);
+                }
+
+                var modeResult = reader.SetWorkMode(work_mode.auto_mode);
+                if (!modeResult.Success)
+                {
+                    TryDisconnect(reader);
+                    throw new InvalidOperationException("Could not enter inventory mode: " + modeResult.Message);
+                }
+
+                var listenerResult = reader.ListenAutoOutput(item =>
+                {
+                    try
+                    {
+                        if (item == null) return;
+                        OnTagRead(item.Epc, item.Ant);
+                    }
+                    catch (Exception ex)
+                    {
+                        WriteLog("Reader callback error: " + ex.Message, true);
+                    }
+                });
+                if (!listenerResult.Success)
+                {
+                    TryDisconnect(reader);
+                    throw new InvalidOperationException("Could not listen for reader output: " + listenerResult.Message);
+                }
+
+                _reader = reader;
+            }
+        }
+
+        private static void TryDisconnect(VupReader reader)
+        {
+            if (reader == null) return;
+            try { reader.StopListenAutoOutput(); } catch { }
+            try { reader.SetWorkMode(work_mode.command_mode); } catch { }
+            try { reader.Disconnect(); } catch { }
+        }
+
+        private void DisconnectReaderLocked()
+        {
+            if (_reader == null) return;
+            try { _reader.StopListenAutoOutput(); }
+            catch (Exception ex) { WriteLog("Reader stop warning: " + ex.Message, true); }
+            try { _reader.SetWorkMode(work_mode.command_mode); }
+            catch (Exception ex) { WriteLog("Reader mode reset warning: " + ex.Message, true); }
+            try { _reader.Disconnect(); }
+            catch (Exception ex) { WriteLog("Reader disconnect warning: " + ex.Message, true); }
+            _reader = null;
+        }
+
         public void Stop()
         {
             var wasRunning = _isRunning;
@@ -133,15 +260,9 @@ namespace RacePulseRfidBridge
             if (_stopSource != null) _stopSource.Cancel();
             _queueSignal.Set();
 
-            if (_reader != null)
+            lock (_readerLock)
             {
-                try { _reader.StopListenAutoOutput(); }
-                catch (Exception ex) { WriteLog("Reader stop warning: " + ex.Message, true); }
-                try { _reader.SetWorkMode(work_mode.command_mode); }
-                catch (Exception ex) { WriteLog("Reader mode reset warning: " + ex.Message, true); }
-                try { _reader.Disconnect(); }
-                catch (Exception ex) { WriteLog("Reader disconnect warning: " + ex.Message, true); }
-                _reader = null;
+                DisconnectReaderLocked();
             }
             if (_senderTask != null)
             {
@@ -150,12 +271,84 @@ namespace RacePulseRfidBridge
                 catch (Exception ex) { WriteLog("Sender drain warning: " + ex.Message, true); }
                 _senderTask = null;
             }
+            if (_watchdogTask != null)
+            {
+                try { _watchdogTask.Wait(TimeSpan.FromSeconds(2)); }
+                catch (AggregateException) { }
+                catch (Exception) { }
+                _watchdogTask = null;
+            }
             if (_stopSource != null)
             {
                 _stopSource.Dispose();
                 _stopSource = null;
             }
+            SetHealth(BridgeHealthState.Stopped, "Bridge stopped.");
             if (wasRunning) WriteLog("Bridge stopped.");
+        }
+
+        private void WatchdogLoop(CancellationToken stopToken)
+        {
+            var missedPings = 0;
+            while (!stopToken.IsCancellationRequested && _isRunning)
+            {
+                if (stopToken.WaitHandle.WaitOne(8000)) break;
+                if (!_isRunning || stopToken.IsCancellationRequested) break;
+
+                bool reachable = PingReader(_config.ReaderIp, 1500);
+                if (reachable && missedPings == 0)
+                    continue;
+
+                if (!reachable)
+                {
+                    missedPings += 1;
+                    if (missedPings < 2) continue;
+
+                    SetHealth(BridgeHealthState.Reconnecting, "Reader connection lost. Waiting for Ethernet link…");
+                    WriteLog("VF-787P unreachable at " + _config.ReaderIp + "; attempting automatic reconnect…", true);
+                    lock (_readerLock) { DisconnectReaderLocked(); }
+                }
+
+                var attempt = 0;
+                while (_isRunning && !stopToken.IsCancellationRequested)
+                {
+                    attempt += 1;
+                    var delayMs = Math.Min(15000, 1000 * (1 << Math.Min(4, attempt - 1)));
+                    if (PingReader(_config.ReaderIp, 1500))
+                    {
+                        try
+                        {
+                            ConnectReaderPipeline();
+                            missedPings = 0;
+                            SetHealth(BridgeHealthState.Connected, "Reconnected to VF-787P at " + _config.ReaderIp + ":" + _config.ReaderPort);
+                            WriteLog("Reconnected to VF-787P reader.");
+                            break;
+                        }
+                        catch (Exception ex)
+                        {
+                            WriteLog("Reconnect attempt " + attempt + " failed: " + ex.Message, true);
+                        }
+                    }
+                    if (stopToken.WaitHandle.WaitOne(delayMs)) break;
+                }
+            }
+        }
+
+        private static bool PingReader(string hostOrIp, int timeoutMs)
+        {
+            if (string.IsNullOrWhiteSpace(hostOrIp)) return false;
+            try
+            {
+                using (var ping = new Ping())
+                {
+                    var reply = ping.Send(hostOrIp.Trim(), timeoutMs);
+                    return reply != null && reply.Status == IPStatus.Success;
+                }
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         private void OnTagRead(string rawEpc, int antenna)
@@ -164,9 +357,21 @@ namespace RacePulseRfidBridge
             if (!Regex.IsMatch(epc, "^[0-9A-F]{8,128}$")) return;
 
             var monotonic = Stopwatch.GetTimestamp();
-            var now = DateTime.UtcNow;
+            var elapsed100Ns = (long)Math.Round(((double)(monotonic - _anchorStopwatchTicks) * 10_000_000.0) / Stopwatch.Frequency);
+            var monotonicFileTime = _anchorUtcFileTime + elapsed100Ns;
+            var monotonicUtc = DateTime.FromFileTimeUtc(monotonicFileTime);
+
+            // Diagnostic clock-drift check without ever stepping race crossing timestamps backward.
+            var wallFileTime = GetPreciseUtcFileTime();
+            var driftMs = Math.Abs((wallFileTime - monotonicFileTime) / 10000.0);
+            if (driftMs > 250.0 && (monotonic - _lastDriftWarnTick) / (double)Stopwatch.Frequency >= 60.0)
+            {
+                _lastDriftWarnTick = monotonic;
+                WriteLog("Warning: Windows system clock drifted by " + Math.Round(driftMs) + " ms; monotonic bridge clock retained.", true);
+            }
+
             var sequence = Interlocked.Increment(ref _readSequence);
-            var key = epc + "|" + antenna;
+            var key = (_config == null || _config.DedupeAcrossAntennas) ? epc : (epc + "|" + antenna);
             lock (_dedupeLock)
             {
                 long last;
@@ -181,11 +386,13 @@ namespace RacePulseRfidBridge
                 Id = Guid.NewGuid().ToString("N"),
                 Epc = epc,
                 Antenna = antenna,
-                Timestamp = now.ToString("O"),
+                Timestamp = monotonicUtc.ToString("O"),
                 ReaderSequence = sequence,
                 MonotonicTicks = monotonic.ToString(CultureInfo.InvariantCulture),
-                MonotonicFrequency = Stopwatch.Frequency.ToString(CultureInfo.InvariantCulture)
+                MonotonicFrequency = Stopwatch.Frequency.ToString(CultureInfo.InvariantCulture),
+                ClockSource = "bridge-monotonic-precise"
             };
+
             lock (_queueLock)
             {
                 if (_pendingEvents.Count >= MaxSpoolQueuedEvents)
@@ -194,8 +401,9 @@ namespace RacePulseRfidBridge
                     AppendDeadLetterLine(dropped, "spool_capacity_overflow");
                 }
                 _pendingEvents.Enqueue(read);
+                AppendSpoolLineLocked(read);
             }
-            AppendSpoolLine(read);
+
             _queueSignal.Set();
             WriteLog("ANT" + antenna + "  " + epc);
             RaiseTagRead(read);
@@ -207,12 +415,21 @@ namespace RacePulseRfidBridge
             var lastPruneTick = Stopwatch.GetTimestamp();
             while (!stopToken.IsCancellationRequested)
             {
-                BridgeEvent read;
+                List<BridgeEvent> batch;
                 lock (_queueLock)
                 {
-                    read = _pendingEvents.Count > 0 ? _pendingEvents.Peek() : null;
+                    if (_pendingEvents.Count == 0)
+                    {
+                        batch = null;
+                    }
+                    else
+                    {
+                        var take = _batchEndpointUnsupported ? 1 : Math.Min(DeliveryBatchSize, _pendingEvents.Count);
+                        batch = _pendingEvents.Take(take).ToList();
+                    }
                 }
-                if (read == null)
+
+                if (batch == null || batch.Count == 0)
                 {
                     _queueSignal.WaitOne(500);
                     var nowTick = Stopwatch.GetTimestamp();
@@ -226,57 +443,86 @@ namespace RacePulseRfidBridge
 
                 try
                 {
-                    var payload = _json.Serialize(new
-                    {
-                        id = read.Id,
-                        epc = read.Epc,
-                        antenna = read.Antenna,
-                        timestamp = read.Timestamp,
-                        readerSequence = read.ReaderSequence,
-                        monotonicTicks = read.MonotonicTicks,
-                        monotonicFrequency = read.MonotonicFrequency,
-                        clockSource = read.ClockSource
-                    });
+                    var useBatch = !_batchEndpointUnsupported && batch.Count > 1 && TryResolveBatchEndpoint(_config.RacePulseEndpoint, out var batchUrl);
+                    var targetUrl = useBatch ? batchUrl : _config.RacePulseEndpoint;
+                    var json = NewJson();
+                    var payload = useBatch
+                        ? json.Serialize(new { events = batch.Select(ToWireEvent).ToArray() })
+                        : json.Serialize(ToWireEvent(batch[0]));
 
                     int statusCode;
                     string responseBody;
-                    var ts = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture);
-                    var nonce = Guid.NewGuid().ToString("N");
-                    var sigInput = ts + "." + nonce + "." + payload;
-                    string signature;
-                    using (var hmac = new HMACSHA256(Encoding.UTF8.GetBytes(_config.BridgeKey)))
-                    {
-                        var hashBytes = hmac.ComputeHash(Encoding.UTF8.GetBytes(sigInput));
-                        signature = BitConverter.ToString(hashBytes).Replace("-", string.Empty).ToLowerInvariant();
-                    }
-                    using (var content = new StringContent(payload, Encoding.UTF8, "application/json"))
-                    using (var message = new HttpRequestMessage(HttpMethod.Post, _config.RacePulseEndpoint) { Content = content })
-                    {
-                        message.Headers.Add("X-RacePulse-Bridge-Timestamp", ts);
-                        message.Headers.Add("X-RacePulse-Bridge-Nonce", nonce);
-                        message.Headers.Add("X-RacePulse-Bridge-Signature", signature);
-                        using (var response = _http.SendAsync(message, stopToken).GetAwaiter().GetResult())
-                        {
-                            statusCode = (int)response.StatusCode;
-                            responseBody = response.IsSuccessStatusCode ? string.Empty : response.Content.ReadAsStringAsync().GetAwaiter().GetResult();
-                        }
-                    }
+                    PostSignedPayload(targetUrl, payload, stopToken, out statusCode, out responseBody);
 
                     if (statusCode >= 200 && statusCode < 300)
                     {
                         consecutiveFailures = 0;
-                        DequeueHeadAndCompactSpool(read.Id);
-                        WriteLog("  -> delivered to RacePulse");
+                        var delivered = useBatch ? batch : new List<BridgeEvent> { batch[0] };
+                        MarkDeliveredAndCompactIfNeeded(delivered);
+                        SetHealth(BridgeHealthState.Connected, "Connected");
+                        WriteLog(delivered.Count > 1
+                            ? "  -> delivered " + delivered.Count + " reads to RacePulse"
+                            : "  -> delivered to RacePulse");
                         continue;
                     }
 
-                    // Non-transient client rejections (bad EPC/payload/auth) are quarantined in dead-letter so FIFO queue stays unblocked.
-                    if (statusCode >= 400 && statusCode < 500 && statusCode != 408 && statusCode != 429)
+                    if (useBatch && statusCode == 404)
+                    {
+                        _batchEndpointUnsupported = true;
+                        WriteLog("Server does not expose /api/rfid-events/batch; falling back to single-event delivery.");
+                        continue;
+                    }
+
+                    // Auth/race-binding errors must NEVER dead-letter runner crossings!
+                    if (statusCode == 401 || statusCode == 403 || statusCode == 404)
+                    {
+                        consecutiveFailures += 1;
+                        var hint = statusCode == 401 || statusCode == 403
+                            ? "Bridge auth/race binding rejected (HTTP " + statusCode + "). Check Bridge Key, Race ID, and clock sync. Scans kept in spool."
+                            : "Endpoint not found (HTTP 404). Check RacePulse API URL. Scans kept in spool.";
+                        SetHealth(statusCode == 404 ? BridgeHealthState.EndpointError : BridgeHealthState.AuthError, hint);
+                        WriteLog("  -> " + hint, true);
+                        var authDelayMs = Math.Min(30000, 1500 * (1 << Math.Min(4, consecutiveFailures - 1)));
+                        stopToken.WaitHandle.WaitOne(authDelayMs);
+                        continue;
+                    }
+
+                    // Bad payload (400/422): if batch had multiple items, isolate to single-event mode before dead-lettering.
+                    if ((statusCode == 400 || statusCode == 422) && useBatch)
+                    {
+                        var singleFailed = 0;
+                        foreach (var item in batch)
+                        {
+                            int singleStatus;
+                            string singleBody;
+                            PostSignedPayload(_config.RacePulseEndpoint, json.Serialize(ToWireEvent(item)), stopToken, out singleStatus, out singleBody);
+                            if (singleStatus >= 200 && singleStatus < 300)
+                            {
+                                MarkDeliveredAndCompactIfNeeded(new List<BridgeEvent> { item });
+                            }
+                            else if (singleStatus == 400 || singleStatus == 422)
+                            {
+                                singleFailed += 1;
+                                MarkDeliveredAndCompactIfNeeded(new List<BridgeEvent> { item });
+                                AppendDeadLetterLine(item, "HTTP_" + singleStatus + (string.IsNullOrWhiteSpace(singleBody) ? "" : ": " + singleBody.Trim()));
+                            }
+                            else
+                            {
+                                throw new InvalidOperationException("RacePulse returned HTTP " + singleStatus);
+                            }
+                        }
+                        if (singleFailed > 0)
+                            WriteLog("  -> quarantined " + singleFailed + " malformed scan(s) to dead-letter", true);
+                        consecutiveFailures = 0;
+                        continue;
+                    }
+
+                    if (statusCode == 400 || statusCode == 422)
                     {
                         consecutiveFailures = 0;
-                        DequeueHeadAndCompactSpool(read.Id);
-                        AppendDeadLetterLine(read, "HTTP_" + statusCode + (string.IsNullOrWhiteSpace(responseBody) ? "" : ": " + responseBody.Trim()));
-                        WriteLog("  -> moved rejected scan to dead-letter (HTTP " + statusCode + ")", true);
+                        MarkDeliveredAndCompactIfNeeded(new List<BridgeEvent> { batch[0] });
+                        AppendDeadLetterLine(batch[0], "HTTP_" + statusCode + (string.IsNullOrWhiteSpace(responseBody) ? "" : ": " + responseBody.Trim()));
+                        WriteLog("  -> moved malformed scan to dead-letter (HTTP " + statusCode + ")", true);
                         continue;
                     }
 
@@ -292,10 +538,125 @@ namespace RacePulseRfidBridge
                     var baseDelayMs = Math.Min(30000, 1000 * (1 << Math.Min(5, consecutiveFailures - 1)));
                     int jitterMs;
                     lock (_jitter) { jitterMs = _jitter.Next(0, 350); }
+                    SetHealth(BridgeHealthState.EndpointError, "Waiting to deliver: " + ex.Message);
                     WriteLog("  -> waiting to deliver: " + ex.Message, true);
                     stopToken.WaitHandle.WaitOne(baseDelayMs + jitterMs);
                 }
             }
+        }
+
+        private static object ToWireEvent(BridgeEvent read)
+        {
+            return new
+            {
+                id = read.Id,
+                epc = read.Epc,
+                antenna = read.Antenna,
+                timestamp = read.Timestamp,
+                readerSequence = read.ReaderSequence,
+                monotonicTicks = read.MonotonicTicks,
+                monotonicFrequency = read.MonotonicFrequency,
+                clockSource = read.ClockSource
+            };
+        }
+
+        private static bool TryResolveBatchEndpoint(string endpoint, out string batchEndpoint)
+        {
+            batchEndpoint = null;
+            if (string.IsNullOrWhiteSpace(endpoint)) return false;
+            var trimmed = endpoint.Trim().TrimEnd('/');
+            if (trimmed.EndsWith("/api/rfid-events", StringComparison.OrdinalIgnoreCase))
+            {
+                batchEndpoint = trimmed + "/batch";
+                return true;
+            }
+            return false;
+        }
+
+        private void PostSignedPayload(string url, string payload, CancellationToken stopToken, out int statusCode, out string responseBody)
+        {
+            var ts = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture);
+            var nonce = Guid.NewGuid().ToString("N");
+            var sigInput = ts + "." + nonce + "." + payload;
+            string signature;
+            using (var hmac = new HMACSHA256(Encoding.UTF8.GetBytes(_config.BridgeKey)))
+            {
+                var hashBytes = hmac.ComputeHash(Encoding.UTF8.GetBytes(sigInput));
+                signature = BitConverter.ToString(hashBytes).Replace("-", string.Empty).ToLowerInvariant();
+            }
+            using (var content = new StringContent(payload, Encoding.UTF8, "application/json"))
+            using (var message = new HttpRequestMessage(HttpMethod.Post, url) { Content = content })
+            {
+                message.Headers.Add("X-RacePulse-Bridge-Timestamp", ts);
+                message.Headers.Add("X-RacePulse-Bridge-Nonce", nonce);
+                message.Headers.Add("X-RacePulse-Bridge-Signature", signature);
+                using (var response = _http.SendAsync(message, stopToken).GetAwaiter().GetResult())
+                {
+                    statusCode = (int)response.StatusCode;
+                    responseBody = response.IsSuccessStatusCode ? string.Empty : response.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+                }
+            }
+        }
+
+        public int ReplayDeadLetter()
+        {
+            if (string.IsNullOrEmpty(_deadLetterPath) || !File.Exists(_deadLetterPath)) return 0;
+            var replayed = new List<BridgeEvent>();
+            var json = NewJson();
+
+            lock (_queueLock)
+            {
+                lock (_spoolFileLock)
+                {
+                    try
+                    {
+                        var lines = File.ReadAllLines(_deadLetterPath, Encoding.UTF8);
+                        foreach (var line in lines)
+                        {
+                            if (string.IsNullOrWhiteSpace(line)) continue;
+                            try
+                            {
+                                var wrapper = json.Deserialize<Dictionary<string, object>>(line);
+                                if (wrapper == null || !wrapper.ContainsKey("ev")) continue;
+                                var evJson = json.Serialize(wrapper["ev"]);
+                                var ev = json.Deserialize<BridgeEvent>(evJson);
+                                if (ev != null && !string.IsNullOrWhiteSpace(ev.Epc))
+                                {
+                                    if (string.IsNullOrWhiteSpace(ev.Id)) ev.Id = Guid.NewGuid().ToString("N");
+                                    replayed.Add(ev);
+                                }
+                            }
+                            catch (Exception ex)
+                            {
+                                WriteLog("Skipped corrupt dead-letter record: " + ex.Message, true);
+                            }
+                        }
+                        if (replayed.Count > 0)
+                        {
+                            foreach (var ev in replayed)
+                            {
+                                _pendingEvents.Enqueue(ev);
+                                AppendLineDurable(_spoolPath, json.Serialize(ev));
+                            }
+                            File.WriteAllText(_deadLetterPath, string.Empty, Encoding.UTF8);
+                            Volatile.Write(ref _deadLetterCount, 0);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        WriteLog("Dead-letter replay failed: " + ex.Message, true);
+                        return 0;
+                    }
+                }
+            }
+
+            if (replayed.Count > 0)
+            {
+                _queueSignal.Set();
+                WriteLog("Re-queued " + replayed.Count + " scan(s) from dead-letter.");
+                NotifyHealth();
+            }
+            return replayed.Count;
         }
 
         private void PruneDedupeCacheLocked(long monotonicNow)
@@ -311,30 +672,52 @@ namespace RacePulseRfidBridge
                 : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "RacePulseRfidBridge", "spool");
             Directory.CreateDirectory(baseDir);
             _spoolPath = Path.Combine(baseDir, "spool.ndjson");
+            _ackPath = Path.Combine(baseDir, "spool.ack");
             _deadLetterPath = Path.Combine(baseDir, "dead-letter.ndjson");
         }
 
         private void LoadPendingSpoolEvents()
         {
             if (string.IsNullOrEmpty(_spoolPath) || !File.Exists(_spoolPath)) return;
+            var json = NewJson();
             lock (_queueLock)
             {
                 _pendingEvents.Clear();
                 lock (_spoolFileLock)
                 {
+                    var ackedIds = new HashSet<string>(StringComparer.Ordinal);
+                    if (!string.IsNullOrEmpty(_ackPath) && File.Exists(_ackPath))
+                    {
+                        foreach (var ackLine in File.ReadAllLines(_ackPath, Encoding.UTF8))
+                        {
+                            var trimmed = ackLine.Trim();
+                            if (!string.IsNullOrEmpty(trimmed)) ackedIds.Add(trimmed);
+                        }
+                    }
+
+                    long maxSeq = 0;
                     foreach (var line in File.ReadAllLines(_spoolPath, Encoding.UTF8))
                     {
                         if (string.IsNullOrWhiteSpace(line)) continue;
                         try
                         {
-                            var ev = _json.Deserialize<BridgeEvent>(line);
+                            var ev = json.Deserialize<BridgeEvent>(line);
                             if (ev != null && !string.IsNullOrWhiteSpace(ev.Epc))
+                            {
+                                if (ev.ReaderSequence > maxSeq) maxSeq = ev.ReaderSequence;
+                                if (!string.IsNullOrEmpty(ev.Id) && ackedIds.Contains(ev.Id)) continue;
                                 _pendingEvents.Enqueue(ev);
+                            }
                         }
                         catch (Exception ex)
                         {
                             WriteLog("Skipped corrupt spool record: " + ex.Message, true);
                         }
+                    }
+                    _readSequence = Math.Max(_readSequence, maxSeq);
+                    if (ackedIds.Count > 0)
+                    {
+                        CompactSpoolLocked(json);
                     }
                 }
                 if (_pendingEvents.Count > 0)
@@ -342,14 +725,36 @@ namespace RacePulseRfidBridge
             }
         }
 
-        private void AppendSpoolLine(BridgeEvent read)
+        private void RefreshDeadLetterCount()
         {
-            if (string.IsNullOrEmpty(_spoolPath)) return;
+            if (string.IsNullOrEmpty(_deadLetterPath) || !File.Exists(_deadLetterPath))
+            {
+                Volatile.Write(ref _deadLetterCount, 0);
+                return;
+            }
             lock (_spoolFileLock)
             {
                 try
                 {
-                    File.AppendAllText(_spoolPath, _json.Serialize(read) + Environment.NewLine, Encoding.UTF8);
+                    var count = File.ReadLines(_deadLetterPath, Encoding.UTF8).Count(l => !string.IsNullOrWhiteSpace(l));
+                    Volatile.Write(ref _deadLetterCount, count);
+                }
+                catch
+                {
+                    Volatile.Write(ref _deadLetterCount, 0);
+                }
+            }
+        }
+
+        private void AppendSpoolLineLocked(BridgeEvent read)
+        {
+            if (string.IsNullOrEmpty(_spoolPath)) return;
+            var serialized = NewJson().Serialize(read);
+            lock (_spoolFileLock)
+            {
+                try
+                {
+                    AppendLineDurable(_spoolPath, serialized);
                 }
                 catch (Exception ex)
                 {
@@ -361,44 +766,100 @@ namespace RacePulseRfidBridge
         private void AppendDeadLetterLine(BridgeEvent read, string reason)
         {
             if (string.IsNullOrEmpty(_deadLetterPath)) return;
+            var serialized = NewJson().Serialize(new { failedAt = DateTime.UtcNow.ToString("O"), reason = reason, ev = read });
             lock (_spoolFileLock)
             {
                 try
                 {
-                    var line = _json.Serialize(new { failedAt = DateTime.UtcNow.ToString("O"), reason = reason, ev = read });
-                    File.AppendAllText(_deadLetterPath, line + Environment.NewLine, Encoding.UTF8);
+                    AppendLineDurable(_deadLetterPath, serialized);
+                    Interlocked.Increment(ref _deadLetterCount);
                 }
                 catch (Exception ex)
                 {
                     WriteLog("Could not persist dead-letter scan: " + ex.Message, true);
                 }
             }
+            NotifyHealth();
         }
 
-        private void DequeueHeadAndCompactSpool(string expectedId)
+        private static void AppendLineDurable(string filePath, string line)
         {
-            BridgeEvent[] snapshot;
+            var bytes = Encoding.UTF8.GetBytes(line + Environment.NewLine);
+            using (var fs = new FileStream(filePath, FileMode.Append, FileAccess.Write, FileShare.Read))
+            {
+                fs.Write(bytes, 0, bytes.Length);
+                fs.Flush(true);
+            }
+        }
+
+        private void MarkDeliveredAndCompactIfNeeded(List<BridgeEvent> delivered)
+        {
+            if (delivered == null || delivered.Count == 0) return;
+            var deliveredIds = new HashSet<string>(delivered.Select(d => d.Id), StringComparer.Ordinal);
+            var json = NewJson();
+
+            // Strict lock order: _queueLock -> _spoolFileLock so compaction never races OnTagRead.
             lock (_queueLock)
             {
-                if (_pendingEvents.Count > 0 && string.Equals(_pendingEvents.Peek().Id, expectedId, StringComparison.Ordinal))
+                while (_pendingEvents.Count > 0 && deliveredIds.Contains(_pendingEvents.Peek().Id))
+                {
                     _pendingEvents.Dequeue();
-                snapshot = _pendingEvents.ToArray();
+                }
+
+                if (string.IsNullOrEmpty(_spoolPath)) return;
+                lock (_spoolFileLock)
+                {
+                    try
+                    {
+                        if (!string.IsNullOrEmpty(_ackPath))
+                        {
+                            var ackPayload = string.Join(Environment.NewLine, delivered.Select(d => d.Id)) + Environment.NewLine;
+                            var ackBytes = Encoding.UTF8.GetBytes(ackPayload);
+                            using (var fs = new FileStream(_ackPath, FileMode.Append, FileAccess.Write, FileShare.Read))
+                            {
+                                fs.Write(ackBytes, 0, ackBytes.Length);
+                                fs.Flush(true);
+                            }
+                        }
+                        _ackedSinceCompaction += delivered.Count;
+                        if (_ackedSinceCompaction >= AckCompactionThreshold || _pendingEvents.Count == 0)
+                        {
+                            CompactSpoolLocked(json);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        WriteLog("Could not update spool state: " + ex.Message, true);
+                    }
+                }
             }
-            if (string.IsNullOrEmpty(_spoolPath)) return;
-            lock (_spoolFileLock)
+        }
+
+        private void CompactSpoolLocked(JavaScriptSerializer json)
+        {
+            var snapshot = _pendingEvents.ToArray();
+            var tmpPath = _spoolPath + ".tmp";
+            var lines = snapshot.Select(ev => json.Serialize(ev));
+            File.WriteAllLines(tmpPath, lines, Encoding.UTF8);
+            File.Copy(tmpPath, _spoolPath, true);
+            File.Delete(tmpPath);
+            if (!string.IsNullOrEmpty(_ackPath))
+                File.WriteAllText(_ackPath, string.Empty, Encoding.UTF8);
+            _ackedSinceCompaction = 0;
+        }
+
+        private void SetHealth(BridgeHealthState state, string detail)
+        {
+            _healthState = state;
+            NotifyHealth(detail);
+        }
+
+        private void NotifyHealth(string detail = "")
+        {
+            var handler = HealthChanged;
+            if (handler != null)
             {
-                try
-                {
-                    var tmpPath = _spoolPath + ".tmp";
-                    var lines = snapshot.Select(ev => _json.Serialize(ev));
-                    File.WriteAllLines(tmpPath, lines, Encoding.UTF8);
-                    File.Copy(tmpPath, _spoolPath, true);
-                    File.Delete(tmpPath);
-                }
-                catch (Exception ex)
-                {
-                    WriteLog("Could not compact spool file: " + ex.Message, true);
-                }
+                handler(this, new BridgeHealthEventArgs(_healthState, detail, PendingCount, DeadLetterCount));
             }
         }
 

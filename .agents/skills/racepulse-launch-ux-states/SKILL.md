@@ -18,6 +18,8 @@ Load with: `antislop`, `antislop-layoutmobile`, `antislop-human`, `racepulse-fee
 | Keep sticky mobile navigation or action bars compact and non-overlapping with form inputs and footers | Fixed bars that cover submit buttons block completion on small screens | Inspect `src/components/BottomNav.tsx` and persistent workspace footers in `src/components/AccessWorkspace.tsx` |
 | Render explicit loading states (`src/components/RunningLoader.tsx` or disabled button spinners) during async fetches and submits | Prevents double submissions and blank screens while Firestore or Functions respond (R-27) | Trigger initial load, race filtering and checkout creation and confirm visible loading feedback |
 | Show field-level or form-adjacent error messages and preserve draft values when validation or network calls fail | Clearing a runner's form on error forces re-entry on mobile keyboards (R-27) | Submit invalid registration or engraving data and confirm the error message appears and inputs stay populated |
+| Preserve settled `null` or loaded auth profiles across same-user `onIdTokenChanged` refreshes and guard `AccessProvider` with a watchdog and `Sign out` action | Re-locking `profile` to `undefined` on `getIdToken(true)` traps failed profile completions on `ViewLoadingSkeleton` with no escape hatch (R-27, C-4) | Inspect `resolveNextProfileOnAuthTokenChange` in `src/lib/appRouting.ts`, `src/App.tsx` and `src/lib/access.tsx` |
+| Route all Google sign-in and reauth calls through `src/firebase.ts`, map errors via `src/lib/authProfileErrors.ts`, lock submits, and clear stale drafts on sign-out | Direct `signInWithPopup` / `reauthenticateWithPopup` calls bypass native Credential Manager and leak raw Firebase strings (R-27) | Inspect `src/components/AuthGate.tsx`, `src/components/DeleteAccountModal.tsx`, `src/components/AccountPrivacyModal.tsx` and `tests/auth-lifecycle-audit.test.ts` |
 | Render a clear post-action confirmation state or return view for registrations, PayMongo returns (`?payment=pay_...`) and engraving orders | Users need verifiable confirmation of their bib, pending webhook status or order queue state | Test free registration, `?payment=` return handling in `src/lib/payments.ts` and order submission in `src/components/CustomerForm.tsx` |
 
 ## Stack mapping
@@ -33,5 +35,5 @@ Load with: `antislop`, `antislop-layoutmobile`, `antislop-human`, `racepulse-fee
 
 ## Verify
 
-1. Run `npm run lint` and `npm run build`.
+1. Run `npm run lint`, `npm run build` and `npx tsx --test tests/app-routing.test.ts tests/auth-profile-errors.test.ts tests/auth-lifecycle-audit.test.ts`.
 2. Test empty, loading, error and completion states across `375px` and `1280px` viewports and output the PASS/FAIL report with a purpose log.

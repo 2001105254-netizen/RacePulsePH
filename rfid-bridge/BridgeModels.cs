@@ -2,6 +2,8 @@ using System;
 using System.Linq;
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.RegularExpressions;
 
 namespace RacePulseRfidBridge
@@ -14,12 +16,26 @@ namespace RacePulseRfidBridge
     {
         public string ReaderIp { get; set; } = "192.168.0.128";
         public int ReaderPort { get; set; } = 1969;
-        public int[] Antennas { get; set; } = new[] { 1 };
-        public string RacePulseEndpoint { get; set; } = "http://localhost:3000/api/rfid-events";
+        public int[] Antennas { get; set; } = new[] { 1, 2 };
+        public string RacePulseEndpoint { get; set; } = "http://127.0.0.1:3000/api/rfid-events";
         public int DedupeMilliseconds { get; set; } = 4000;
+        public bool DedupeAcrossAntennas { get; set; } = true;
         public string BridgeKey { get; set; } = "";
         public string RaceId { get; set; } = "";
         public string SpoolDirectory { get; set; } = "";
+
+        public static string GenerateSecureBridgeKey()
+        {
+            var bytes = new byte[32];
+            using (var rng = RandomNumberGenerator.Create())
+            {
+                rng.GetBytes(bytes);
+            }
+            var sb = new StringBuilder(64);
+            foreach (var b in bytes)
+                sb.Append(b.ToString("x2"));
+            return sb.ToString();
+        }
 
         public static void Validate(BridgeConfig config)
         {
@@ -101,5 +117,31 @@ namespace RacePulseRfidBridge
     {
         public bool Success { get; set; }
         public string Message { get; set; }
+    }
+
+    public enum BridgeHealthState
+    {
+        Stopped,
+        Connecting,
+        Connected,
+        Reconnecting,
+        AuthError,
+        EndpointError
+    }
+
+    public sealed class BridgeHealthEventArgs : EventArgs
+    {
+        public BridgeHealthEventArgs(BridgeHealthState state, string detail, int pendingCount, int deadLetterCount)
+        {
+            State = state;
+            Detail = detail ?? string.Empty;
+            PendingCount = pendingCount;
+            DeadLetterCount = deadLetterCount;
+        }
+
+        public BridgeHealthState State { get; private set; }
+        public string Detail { get; private set; }
+        public int PendingCount { get; private set; }
+        public int DeadLetterCount { get; private set; }
     }
 }

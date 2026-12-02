@@ -100,6 +100,7 @@ interface RouteMapCanvasProps {
   isFullscreen?: boolean;
   onToggleFullscreen?: () => void;
   studioOverlaySlot?: React.ReactNode;
+  topLeftOverlay?: React.ReactNode;
   gpsLivePosition?: { lat: number; lon: number; accuracyM: number; headingDeg?: number | null; isStale?: boolean } | null;
   gpsBreadcrumbPoints?: Array<{ lat: number; lon: number }>;
   gpsBreadcrumbSegments?: LiveTrailSegment[];
@@ -490,6 +491,7 @@ export default function RouteMapCanvas({
   isFullscreen,
   onToggleFullscreen,
   studioOverlaySlot,
+  topLeftOverlay,
   gpsLivePosition,
   gpsBreadcrumbPoints,
   gpsBreadcrumbSegments,
@@ -1136,6 +1138,11 @@ export default function RouteMapCanvas({
       cursorModeRef.current = null;
       gpsLiveMarkerRef.current?.remove();
       gpsLiveMarkerRef.current = null;
+      try {
+        map?.setTerrain(null);
+      } catch {
+        // Ignore teardown terrain errors
+      }
       map?.remove();
       mapRef.current = null;
       appliedStyleKeyRef.current = '';
@@ -1147,11 +1154,19 @@ export default function RouteMapCanvas({
     const map = mapRef.current;
     if (!map) return;
     let cancelled = false;
+    const clearTerrainBeforeStyleSwap = () => {
+      try {
+        map.setTerrain(null);
+      } catch {
+        // Ignore if style is still initializing
+      }
+    };
     const applyStyle = async () => {
       if (providerId === 'local-fallback' || !providerConfig.styleUrl) {
         const nextKey = `local-fallback:${theme}`;
-        if (appliedStyleKeyRef.current === nextKey) return;
+        if (appliedStyleKeyRef.current === nextKey || cancelled || mapRef.current !== map) return;
         appliedStyleKeyRef.current = nextKey;
+        clearTerrainBeforeStyleSwap();
         map.setStyle(providerConfig.fallbackStyle, { diff: false });
         return;
       }
@@ -1161,16 +1176,18 @@ export default function RouteMapCanvas({
           theme,
           AbortSignal.timeout(6000),
         );
-        if (!cancelled) {
+        if (!cancelled && mapRef.current === map) {
           setBasemapNotice('');
           appliedStyleKeyRef.current = `${providerId}:${theme}`;
+          clearTerrainBeforeStyleSwap();
           map.setStyle(json, { diff: false });
         }
       } catch {
-        if (!cancelled) {
+        if (!cancelled && mapRef.current === map) {
           setProviderId('local-fallback');
           setBasemapNotice('Live map tiles unavailable. Showing Philippine archipelago grid.');
           appliedStyleKeyRef.current = `local-fallback:${theme}`;
+          clearTerrainBeforeStyleSwap();
           map.setStyle(providerConfig.fallbackStyle, { diff: false });
         }
       }
@@ -2358,22 +2375,31 @@ export default function RouteMapCanvas({
           </div>
         )}
 
-        {/* Top-left basemap, tile error, or terrain recovery banner */}
-        {(tileErrorNotice || basemapNotice || terrainNotice) && (
-          <div
-            role="status"
-            className="pointer-events-auto absolute left-3 top-3 z-10 flex max-w-[calc(100%-8rem)] flex-wrap items-center gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)]/95 px-3 py-2 text-xs text-[var(--text-primary)] shadow-sm"
-          >
-            <span>{tileErrorNotice || terrainNotice || (compactControls ? 'Map tiles unavailable. Showing an offline map.' : basemapNotice)}</span>
-            {providerId === 'local-fallback' && !tileErrorNotice && (
-              <button
-                type="button"
-                onClick={() => setProviderId('openfreemap')}
-                className="inline-flex min-h-8 items-center gap-1 rounded-lg border border-[var(--border-default)] px-2 font-semibold text-red-700 hover:bg-[var(--surface-hover)] dark:text-red-400"
+        {/* Top-left custom overlay and basemap, tile error, or terrain recovery banner */}
+        {(topLeftOverlay || tileErrorNotice || basemapNotice || terrainNotice) && (
+          <div className="pointer-events-none absolute left-3 top-3 z-10 flex max-w-[calc(100%-7.5rem)] flex-col items-start gap-2">
+            {topLeftOverlay && (
+              <div className="pointer-events-auto max-w-full">
+                {topLeftOverlay}
+              </div>
+            )}
+            {(tileErrorNotice || basemapNotice || terrainNotice) && (
+              <div
+                role="status"
+                className="pointer-events-auto flex flex-wrap items-center gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)]/95 px-3 py-2 text-xs text-[var(--text-primary)] shadow-sm"
               >
-                <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-                Retry basemap
-              </button>
+                <span>{tileErrorNotice || terrainNotice || (compactControls ? 'Map tiles unavailable. Showing an offline map.' : basemapNotice)}</span>
+                {providerId === 'local-fallback' && !tileErrorNotice && (
+                  <button
+                    type="button"
+                    onClick={() => setProviderId('openfreemap')}
+                    className="inline-flex min-h-8 items-center gap-1 rounded-lg border border-[var(--border-default)] px-2 font-semibold text-red-700 hover:bg-[var(--surface-hover)] dark:text-red-400"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                    Retry basemap
+                  </button>
+                )}
+              </div>
             )}
           </div>
         )}

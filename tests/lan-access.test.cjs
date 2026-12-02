@@ -60,3 +60,21 @@ test('LAN enforces default-deny and explicit read permissions for GET routes', (
  assert.equal(authorize(runner, 'GET', '/api/orders', {}), true);
  assert.equal(authorize(runner, 'GET', '/api/chip-reads', {}), false);
 });
+
+test('LAN authorizes batch chip reads, wave starts, and lan-session with strict scope and actor checks', () => {
+ assert.equal(authorize(operator, 'POST', '/api/lan-session', {}), true);
+ assert.equal(authorize(null, 'POST', '/api/lan-session', {}), false);
+ assert.equal(authorize(operator, 'POST', '/api/chip-reads/batch', { raceId: 'race_a', recordedBy: 'operator' }), true);
+ assert.equal(authorize(operator, 'POST', '/api/chip-reads/batch', { raceId: 'race_b', recordedBy: 'operator' }), false);
+ assert.equal(authorize(operator, 'POST', '/api/chip-reads/batch', { raceId: 'race_a', recordedBy: 'someone_else' }), false);
+
+ const starter = { uid: 'starter', permissions: { 'timing.start': true, 'timing.view': true }, scope: 'selected', allowedRaceIds: ['race_a'] };
+ assert.equal(authorize(starter, 'GET', '/api/wave-starts', { raceId: 'race_a' }), true);
+ assert.equal(authorize(starter, 'GET', '/api/wave-starts', { raceId: 'race_b' }), false);
+ assert.equal(authorize(starter, 'POST', '/api/wave-starts', { raceId: 'race_a', distance: '10K Solo' }, {}), true);
+ assert.equal(authorize(starter, 'POST', '/api/wave-starts', { raceId: 'race_a', distance: '10K Solo' }, { '10K Solo': '2026-10-28T00:00:00.000Z' }), false);
+ assert.equal(authorize(operator, 'POST', '/api/wave-starts', { raceId: 'race_a', distance: '10K Solo' }), false);
+ assert.equal(authorize(starter, 'POST', '/api/wave-starts', { raceId: 'race_a', action: 'reset', distance: '10K Solo' }), false);
+ assert.equal(authorize({ ...starter, permissions: { ...starter.permissions, 'timing.reset': true } }, 'POST', '/api/wave-starts', { raceId: 'race_a', action: 'reset', distance: '10K Solo' }), true);
+ assert.equal(authorize({ ...starter, permissions: { ...starter.permissions, 'timing.reset': true } }, 'POST', '/api/wave-starts', { raceId: 'race_a', distance: '10K Solo' }, { '10K Solo': '2026-10-28T00:00:00.000Z' }), true);
+});

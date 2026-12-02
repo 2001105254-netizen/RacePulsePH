@@ -15,7 +15,8 @@ Load with: `racepulse-data-integrity`, `racepulse-delivery-performance`. Rules u
 | --- | --- | --- |
 | Always return the `unsubscribe()` cleanup function and `clearInterval` timer from every `useEffect` that opens `onSnapshot` or a LAN poller | Unclosed listeners leak memory and multiply Firestore billable reads when operators switch tabs | Inspect cleanup returns in `src/lib/dualSync.ts` lines 78 and 105 to 108 |
 | Gate `onSnapshot` and LAN polling behind an explicit `enabled` flag and re-subscribe on access `version` changes | Prevents unauthorized or backgrounded panels from polling endpoints they do not need | Inspect `enabled` and `version` handling in `src/lib/dualSync.ts` lines 32 to 34 and 68 to 80 |
-| Provide an error callback on every `onSnapshot` subscription so offline or permission errors degrade gracefully instead of throwing unhandled rejections | Unhandled `onSnapshot` errors crash the listener when Firestore rules deny a query or the network drops | Inspect the error handler in `src/lib/dualSync.ts` lines 75 to 77 |
+| Provide an error callback on every `onSnapshot` subscription so offline or permission errors degrade gracefully instead of throwing unhandled rejections | Unhandled `onSnapshot` errors crash the listener when Firestore rules deny a query or the network drops | Inspect the error handler in `src/lib/dualSync.ts` lines 75 to 77 and run `tests/auth-lifecycle-audit.test.ts` |
+| Preserve settled state on same-user token refreshes and guard `onSnapshot` follow-up fetches with `active` and dedupe flags (`src/App.tsx`, `src/lib/access.tsx`) | Resetting settled state to `undefined` or firing duplicate async `/session` commands traps users on loading skeletons when listeners do not re-emit | Inspect `resolveNextProfileOnAuthTokenChange` in `src/lib/appRouting.ts` and `AccessProvider` in `src/lib/access.tsx` |
 | Use `useDualSync` (`onSnapshot` + `2000ms` LAN poll) for hybrid cloud/LAN collections (`orders`, `chipReads`) rather than inventing ad-hoc WebSockets | Reuses the tested conflict-resolution and LAN health indicator across all operational screens | Inspect `src/lib/dualSync.ts` and its callers in `src/components/` |
 | Keep public live rankings and broadcast screens on scoped Firestore snapshots with in-memory sorting (`src/lib/liveRankings.ts`, `src/lib/liveBroadcast.ts`) | Spectators outside the venue LAN reach only Firebase cloud endpoints | Inspect `src/lib/liveRankings.ts`, `src/lib/liveBroadcast.ts` and `src/components/LiveRankingsScreen.tsx` |
 
@@ -30,5 +31,5 @@ Load with: `racepulse-data-integrity`, `racepulse-delivery-performance`. Rules u
 
 ## Verify
 
-1. Run `npm run lint` and `node --test tests/timing-sequence.test.cjs`.
-2. Inspect every `onSnapshot` and `setInterval` in `src/` to confirm cleanup functions and error callbacks are present, then output the PASS/FAIL report.
+1. Run `npm run lint`, `node --test tests/timing-sequence.test.cjs` and `npx tsx --test tests/auth-lifecycle-audit.test.ts`.
+2. Inspect every `onSnapshot` and `setInterval` in `src/` to confirm cleanup functions, error callbacks and settled-state preservation are present, then output the PASS/FAIL report.

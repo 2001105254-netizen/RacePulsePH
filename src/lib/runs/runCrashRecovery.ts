@@ -32,12 +32,30 @@ function shouldUseIndexedDb(storageOverride?: StorageLike): boolean {
   return !storageOverride && typeof indexedDB !== 'undefined';
 }
 
-function openRecoveryDb(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
-    if (typeof indexedDB === 'undefined') {
-      reject(new Error('IndexedDB is unavailable.'));
-      return;
+let cachedRecoveryDbPromise: Promise<IDBDatabase> | null = null;
+let cachedRecoveryIdbFactory: unknown = null;
+
+function invalidateRecoveryDb(dbToClose?: IDBDatabase | null): void {
+  cachedRecoveryDbPromise = null;
+  cachedRecoveryIdbFactory = null;
+  if (dbToClose) {
+    try {
+      dbToClose.close?.();
+    } catch {
+      // Ignore close failures on mock or already-closed handles.
     }
+  }
+}
+
+function openRecoveryDb(): Promise<IDBDatabase> {
+  if (typeof indexedDB === 'undefined') {
+    return Promise.reject(new Error('IndexedDB is unavailable.'));
+  }
+  if (cachedRecoveryDbPromise && cachedRecoveryIdbFactory === indexedDB) {
+    return cachedRecoveryDbPromise;
+  }
+  cachedRecoveryIdbFactory = indexedDB;
+  cachedRecoveryDbPromise = new Promise((resolve, reject) => {
     const req = indexedDB.open(DB_NAME, DB_VERSION);
     req.onupgradeneeded = () => {
       const db = req.result;
@@ -48,10 +66,22 @@ function openRecoveryDb(): Promise<IDBDatabase> {
         db.createObjectStore(PENDING_STORE, { keyPath: 'id' });
       }
     };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error || new Error('Failed to open run recovery database.'));
-    req.onblocked = () => reject(new Error('IndexedDB open blocked by another tab'));
+    req.onsuccess = () => {
+      const db = req.result;
+      db.onclose = () => invalidateRecoveryDb(null);
+      db.onversionchange = () => invalidateRecoveryDb(db);
+      resolve(db);
+    };
+    req.onerror = () => {
+      invalidateRecoveryDb(null);
+      reject(req.error || new Error('Failed to open run recovery database.'));
+    };
+    req.onblocked = () => {
+      invalidateRecoveryDb(null);
+      reject(new Error('IndexedDB open blocked by another tab'));
+    };
   });
+  return cachedRecoveryDbPromise;
 }
 
 function runWriteTx(
@@ -65,6 +95,7 @@ function runWriteTx(
     const fail = (err: unknown) => {
       if (settled) return;
       settled = true;
+      invalidateRecoveryDb(db);
       reject(err instanceof Error ? err : new Error(errorMessage));
     };
     const tx = db.transaction(storeName, 'readwrite');
@@ -91,6 +122,7 @@ function runReadTx<T>(
     const fail = (err: unknown) => {
       if (settled) return;
       settled = true;
+      invalidateRecoveryDb(db);
       reject(err instanceof Error ? err : new Error(errorMessage));
     };
     const tx = db.transaction(storeName, 'readonly');
@@ -152,17 +184,13 @@ export async function saveActiveRunSnapshot(
   if (shouldUseIndexedDb(storageOverride)) {
     try {
       const db = await openRecoveryDb();
-      try {
-        await runWriteTx(
-          db,
-          ACTIVE_STORE,
-          (store) => store.put(session),
-          'Failed saving active run snapshot.',
-        );
-        return;
-      } finally {
-        db.close();
-      }
+      await runWriteTx(
+        db,
+        ACTIVE_STORE,
+        (store) => store.put(session),
+        'Failed saving active run snapshot.',
+      );
+      return;
     } catch (err) {
       console.warn('[runCrashRecovery] IndexedDB active run save failed; falling back', err);
     }
@@ -183,18 +211,14 @@ export async function loadActiveRunSnapshot(
   if (shouldUseIndexedDb(storageOverride)) {
     try {
       const db = await openRecoveryDb();
-      try {
-        const record = await runReadTx(
-          db,
-          ACTIVE_STORE,
-          (store) => store.get(uid),
-          (result) => result ?? null,
-          'Failed loading active run snapshot.',
-        );
-        return isValidSessionShape(record, uid) ? record : null;
-      } finally {
-        db.close();
-      }
+      const record = await runReadTx(
+        db,
+        ACTIVE_STORE,
+        (store) => store.get(uid),
+        (result) => result ?? null,
+        'Failed loading active run snapshot.',
+      );
+      return isValidSessionShape(record, uid) ? record : null;
     } catch (err) {
       console.warn('[runCrashRecovery] IndexedDB active run load failed; falling back', err);
     }
@@ -215,17 +239,13 @@ export async function clearActiveRunSnapshot(
   if (shouldUseIndexedDb(storageOverride)) {
     try {
       const db = await openRecoveryDb();
-      try {
-        await runWriteTx(
-          db,
-          ACTIVE_STORE,
-          (store) => store.delete(uid),
-          'Failed clearing active run snapshot.',
-        );
-        return;
-      } finally {
-        db.close();
-      }
+      await runWriteTx(
+        db,
+        ACTIVE_STORE,
+        (store) => store.delete(uid),
+        'Failed clearing active run snapshot.',
+      );
+      return;
     } catch (err) {
       console.warn('[runCrashRecovery] IndexedDB active run clear failed; falling back', err);
     }
@@ -256,21 +276,17 @@ export async function savePendingRunUpload(
   if (shouldUseIndexedDb(storageOverride)) {
     try {
       const db = await openRecoveryDb();
-      try {
-        const record: StoredPendingUploadRecord = {
-          ...entry,
-          id: `${entry.uid}::${entry.requestId}`,
-        };
-        await runWriteTx(
-          db,
-          PENDING_STORE,
-          (store) => store.put(record),
-          'Failed saving pending run upload.',
-        );
-        return;
-      } finally {
-        db.close();
-      }
+      const record: StoredPendingUploadRecord = {
+        ...entry,
+        id: `${entry.uid}::${entry.requestId}`,
+      };
+      await runWriteTx(
+        db,
+        PENDING_STORE,
+        (store) => store.put(record),
+        'Failed saving pending run upload.',
+      );
+      return;
     } catch (err) {
       console.warn('[runCrashRecovery] IndexedDB pending upload save failed; falling back', err);
     }
@@ -297,21 +313,17 @@ export async function listPendingRunUploads(
   if (shouldUseIndexedDb(storageOverride)) {
     try {
       const db = await openRecoveryDb();
-      try {
-        const records = await runReadTx(
-          db,
-          PENDING_STORE,
-          (store) => store.getAll(),
-          (result) => (Array.isArray(result) ? result : []),
-          'Failed listing pending uploads.',
-        );
-        const filtered = records
-          .filter((item): item is StoredPendingUploadRecord => isValidPendingUpload(item, uid))
-          .map(({ id: _id, ...rest }) => rest as PendingRunUpload);
-        return sortPendingUploads(filtered);
-      } finally {
-        db.close();
-      }
+      const records = await runReadTx(
+        db,
+        PENDING_STORE,
+        (store) => store.getAll(),
+        (result) => (Array.isArray(result) ? result : []),
+        'Failed listing pending uploads.',
+      );
+      const filtered = records
+        .filter((item): item is StoredPendingUploadRecord => isValidPendingUpload(item, uid))
+        .map(({ id: _id, ...rest }) => rest as PendingRunUpload);
+      return sortPendingUploads(filtered);
     } catch (err) {
       console.warn('[runCrashRecovery] IndexedDB pending upload list failed; falling back', err);
     }
@@ -337,17 +349,13 @@ export async function removePendingRunUpload(
   if (shouldUseIndexedDb(storageOverride)) {
     try {
       const db = await openRecoveryDb();
-      try {
-        await runWriteTx(
-          db,
-          PENDING_STORE,
-          (store) => store.delete(`${uid}::${requestId}`),
-          'Failed removing pending upload.',
-        );
-        return;
-      } finally {
-        db.close();
-      }
+      await runWriteTx(
+        db,
+        PENDING_STORE,
+        (store) => store.delete(`${uid}::${requestId}`),
+        'Failed removing pending upload.',
+      );
+      return;
     } catch (err) {
       console.warn('[runCrashRecovery] IndexedDB pending upload delete failed; falling back', err);
     }

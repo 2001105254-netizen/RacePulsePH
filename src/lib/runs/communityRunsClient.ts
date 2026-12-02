@@ -7,7 +7,8 @@ import {
   where,
 } from 'firebase/firestore';
 import { getBytes, ref, uploadBytes } from 'firebase/storage';
-import { auth, db, storage } from '../../firebase';
+import { auth, db } from '../../firebase';
+import { storage } from '../../firebaseStorage';
 import { authenticatedFetch } from '../access';
 import { resolveCloudFunctionBaseUrl } from '../devFunctionsProxy';
 import { CircuitOpenError, parseRetryAfterSeconds } from '../resilientFetch';
@@ -120,9 +121,35 @@ export function createRecordedRunId(): string {
   return `run_${createCommunityRequestId().replace(/-/g, '').slice(0, 28)}`;
 }
 
+function perpendicularDistanceM(
+  point: RecordedTrackPoint,
+  lineStart: RecordedTrackPoint,
+  lineEnd: RecordedTrackPoint,
+): number {
+  const meanLatRad = (((lineStart.lat + lineEnd.lat + point.lat) / 3) * Math.PI) / 180;
+  const xScale = Math.max(0.1, Math.cos(meanLatRad)) * 111_320;
+  const yScale = 111_132;
+  const ax = lineStart.lon * xScale;
+  const ay = lineStart.lat * yScale;
+  const bx = lineEnd.lon * xScale;
+  const by = lineEnd.lat * yScale;
+  const px = point.lon * xScale;
+  const py = point.lat * yScale;
+  const dx = bx - ax;
+  const dy = by - ay;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq <= 1e-6) {
+    return Math.hypot(px - ax, py - ay);
+  }
+  const t = Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / lenSq));
+  const projX = ax + t * dx;
+  const projY = ay + t * dy;
+  return Math.hypot(px - projX, py - projY);
+}
+
 /**
- * Downsamples a track to at most `maxPoints` while retaining start, finish,
- * pause/resume `segmentBreak` markers, and original chronological ordering.
+ * Downsamples a track to at most `maxPoints` using segment-aware Ramer-Douglas-Peucker
+ * while retaining start, finish, pause/resume `segmentBreak` markers, and chronological order.
  */
 export function capServerTrackPoints(
   points: RecordedTrackPoint[],
@@ -163,20 +190,51 @@ export function capServerTrackPoints(
   }
 
   const chosen = new Set<number>(mandatorySorted);
-  const remainingSlots = maxPoints - chosen.size;
-  const candidates: number[] = [];
-  for (let i = 1; i < lastIdx; i += 1) {
-    if (!chosen.has(i)) {
-      candidates.push(i);
+  interface SegmentSplit {
+    startIdx: number;
+    endIdx: number;
+    maxIdx: number;
+    maxDistM: number;
+  }
+  const evalSegment = (startIdx: number, endIdx: number): SegmentSplit | null => {
+    if (endIdx - startIdx <= 1) return null;
+    let maxDistM = -1;
+    let maxIdx = Math.floor((startIdx + endIdx) / 2);
+    const a = points[startIdx];
+    const b = points[endIdx];
+    for (let i = startIdx + 1; i < endIdx; i += 1) {
+      const d = perpendicularDistanceM(points[i], a, b);
+      if (d > maxDistM) {
+        maxDistM = d;
+        maxIdx = i;
+      }
     }
+    return { startIdx, endIdx, maxIdx, maxDistM: Math.max(0, maxDistM) };
+  };
+
+  const intervals: SegmentSplit[] = [];
+  for (let s = 0; s < mandatorySorted.length - 1; s += 1) {
+    const evaluated = evalSegment(mandatorySorted[s], mandatorySorted[s + 1]);
+    if (evaluated) intervals.push(evaluated);
   }
 
-  for (let k = 0; k < remainingSlots; k += 1) {
-    const pos =
-      remainingSlots === 1
-        ? Math.floor(candidates.length / 2)
-        : Math.round((k / (remainingSlots - 1)) * (candidates.length - 1));
-    chosen.add(candidates[pos]);
+  while (chosen.size < maxPoints && intervals.length > 0) {
+    let bestPos = 0;
+    for (let k = 1; k < intervals.length; k += 1) {
+      if (
+        intervals[k].maxDistM > intervals[bestPos].maxDistM
+        || (intervals[k].maxDistM === intervals[bestPos].maxDistM
+          && intervals[k].endIdx - intervals[k].startIdx > intervals[bestPos].endIdx - intervals[bestPos].startIdx)
+      ) {
+        bestPos = k;
+      }
+    }
+    const [picked] = intervals.splice(bestPos, 1);
+    chosen.add(picked.maxIdx);
+    const left = evalSegment(picked.startIdx, picked.maxIdx);
+    const right = evalSegment(picked.maxIdx, picked.endIdx);
+    if (left) intervals.push(left);
+    if (right) intervals.push(right);
   }
 
   return Array.from(chosen)

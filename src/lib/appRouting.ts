@@ -114,3 +114,22 @@ export function pathForGuestScreen(screen: GuestScreen): string {
       return '/';
   }
 }
+
+/**
+ * Preserves an already-settled profile (including `null` while completing signup)
+ * across same-user ID token refreshes so `onIdTokenChanged` does not re-lock the UI
+ * behind a loading skeleton.
+ */
+export function resolveNextProfileOnAuthTokenChange<T extends { uid: string }>(params: {
+  previousUid: string | null;
+  previousEmailVerified: boolean;
+  nextUid: string | null;
+  nextEmailVerified: boolean;
+  currentProfile: T | null | undefined;
+}): T | null | undefined {
+  if (!params.nextUid || !params.nextEmailVerified) return null;
+  if (params.previousUid !== params.nextUid || !params.previousEmailVerified) {
+    return params.currentProfile?.uid === params.nextUid ? params.currentProfile : undefined;
+  }
+  return params.currentProfile;
+}

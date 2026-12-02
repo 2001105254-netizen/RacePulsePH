@@ -1,23 +1,42 @@
 // Keep the seven fractional digits emitted by .NET. Epoch ticks must never
 // pass through Number or Date, which would discard sub-millisecond precision.
 export function timestampTicks(timestamp: string): bigint | undefined {
-  const match = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,7}))?(Z|[+-]\d{2}:\d{2})$/.exec(timestamp);
+  const match = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?([Zz]|[+-]\d{2}:\d{2})$/.exec(timestamp);
   if (!match) return undefined;
-  const seconds = Date.parse(`${match[1]}${match[3]}`);
+  const tz = match[3] === 'z' ? 'Z' : match[3];
+  const seconds = Date.parse(`${match[1]}${tz}`);
   if (!Number.isFinite(seconds)) return undefined;
-  return BigInt(seconds) * 10000n + BigInt((match[2] || '').padEnd(7, '0'));
+  const sevenDigits = (match[2] || '').padEnd(7, '0').slice(0, 7);
+  return BigInt(seconds) * 10000n + BigInt(sevenDigits);
 }
 
-export function elapsedSeconds(start: string | undefined, finish: string): number | undefined {
+export function elapsedTicks(start: string | undefined, finish: string): bigint | undefined {
   const a = start ? timestampTicks(start) : undefined;
   const b = timestampTicks(finish);
   if (a === undefined || b === undefined || b < a) return undefined;
-  const ticks = b - a;
-  if (ticks > BigInt(Number.MAX_SAFE_INTEGER)) return undefined;
+  return b - a;
+}
+
+export function elapsedSeconds(start: string | undefined, finish: string): number | undefined {
+  const ticks = elapsedTicks(start, finish);
+  if (ticks === undefined || ticks > BigInt(Number.MAX_SAFE_INTEGER)) return undefined;
   return Number(ticks) / 10000000;
 }
 
+export function formatElapsedTicks(totalTicks: bigint): string {
+  if (totalTicks < 0n) return '00:00:0000000';
+  // Truncate 7-digit 100ns ticks to 5 fractional digits (10us units) using exact integer math.
+  const units = totalTicks / 100n;
+  const totalSeconds = units / 100000n;
+  const hours = totalSeconds / 3600n;
+  const minutes = (totalSeconds / 60n) % 60n;
+  const secs = totalSeconds % 60n;
+  const frac = units % 100000n;
+  return `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}:${String(secs).padStart(2, '0')}${String(frac).padStart(5, '0')}`;
+}
+
 export function formatElapsed(totalSeconds: number): string {
+  if (!Number.isFinite(totalSeconds) || totalSeconds <= 0) return '00:00:0000000';
   // Seven digits after the final colon: two seconds plus five fractional
   // digits. Ranking retains all seven fractional source digits.
   const units = Math.floor(Math.round(totalSeconds * 10000000) / 100);

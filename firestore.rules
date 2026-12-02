@@ -484,7 +484,7 @@ service cloud.firestore {
         && (!fields.hasAny(['liveBroadcastEnabled']) || permBase('hub.publish', role, approved, p, o))
         && (!fields.hasAny(['livestreamUrl','routeMapUrl']) || permBase('hub.manage', role, approved, p, o))
         && (!fields.hasAny(['completedAt']) || (request.resource.data.get('completedAt', null) == null ? permBase('timing.reopen', role, approved, p, o) : permBase('timing.finish', role, approved, p, o) && getAfter(/databases/$(database)/documents/liveResults/$(raceId)).data.updatedAt == request.resource.data.completedAt))
-        && (!fields.hasAny(['gunStartTime','waveStartTimes']) || permBase('timing.reset', role, approved, p, o) || (permBase('timing.start', role, approved, p, o) && !resource.data.get('waveStartTimes', {}).diff(request.resource.data.get('waveStartTimes', {})).affectedKeys().hasAny(resource.data.get('waveStartTimes', {}).keys()) && resource.data.get('gunStartTime', null) == null));
+        && (!fields.hasAny(['gunStartTime','waveStartTimes']) || permBase('timing.reset', role, approved, p, o) || (permBase('timing.start', role, approved, p, o) && !resource.data.get('waveStartTimes', {}).diff(request.resource.data.get('waveStartTimes', {})).affectedKeys().hasAny(resource.data.get('waveStartTimes', {}).keys()) && (!fields.hasAny(['gunStartTime']) || resource.data.get('gunStartTime', null) == null)));
     }
     match /races/{raceId} {
       allow read: if true;

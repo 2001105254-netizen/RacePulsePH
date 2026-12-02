@@ -1,7 +1,7 @@
 import React, { createContext, useContext, useEffect, useMemo, useState } from 'react';
 import { doc, onSnapshot } from 'firebase/firestore';
 import { subscribeSharedRaces } from './racesStore';
-import { auth, db } from '../firebase';
+import { auth, db, signOutUser } from '../firebase';
 import { Race, UserProfile } from '../types';
 import { defaults } from './accessPolicy';
 import { getAppCheckHeaders } from './botProtection';
@@ -62,17 +62,40 @@ export function AccessProvider({ profile, children, onLoadState }: { profile: Us
       setReady(true);
       return;
     }
+    let active = true;
+    let settled = false;
+    let sessionRequested = false;
     let syncedMissingPerms = false;
-    return onSnapshot(
+    const watchdogTimer = window.setTimeout(() => {
+      if (active && !settled) {
+        setError('Could not load your account access settings in time. Check your connection and try again.');
+        setReady(false);
+      }
+    }, 12000);
+
+    const unsubscribe = onSnapshot(
       doc(db, 'userAccess', profile.uid),
       (snap) => {
+        if (!active) return;
         const data = (snap.data() || {}) as AccessState;
         setState(data);
-        setReady(snap.exists());
         if (!snap.exists()) {
-          void accessCommand('session', {}).catch((e) => setError(e.message));
+          setReady(false);
+          if (!sessionRequested) {
+            sessionRequested = true;
+            void accessCommand('session', {}).catch((e) => {
+              if (!active) return;
+              settled = true;
+              window.clearTimeout(watchdogTimer);
+              setError(e instanceof Error && e.message ? e.message : 'Could not load your account access settings.');
+            });
+          }
           return;
         }
+        settled = true;
+        window.clearTimeout(watchdogTimer);
+        setError('');
+        setReady(true);
         if (!syncedMissingPerms) {
           const expectedKeys = Object.keys(defaults(profile.role));
           const perms = data.permissions;
@@ -83,10 +106,19 @@ export function AccessProvider({ profile, children, onLoadState }: { profile: Us
         }
       },
       (e) => {
-        setError(e.message);
+        if (!active) return;
+        settled = true;
+        window.clearTimeout(watchdogTimer);
+        setError(e.message || 'Could not load your account access settings.');
         setReady(false);
       },
     );
+
+    return () => {
+      active = false;
+      window.clearTimeout(watchdogTimer);
+      unsubscribe();
+    };
   }, [profile.uid, profile.role]);
   // Report after commit so a successful signal includes the mounted workspace.
   useEffect(() => { onLoadState?.(error ? 'error' : ready ? 'ready' : 'loading'); }, [error, ready, onLoadState]);
@@ -106,33 +138,144 @@ export function AccessProvider({ profile, children, onLoadState }: { profile: Us
     return { ready, suspended: state.status === 'suspended', can, authority: active && profile.role === 'superadmin', state, version: `${profile.uid}:${profile.role}:${profile.approved}:${state.revision || 0}`,
       inScope: race => active && (scope === 'all' || (scope === 'selected' && (state.raceIds || []).includes(race.id)) || (scope === 'owned-assigned' && (race.createdBy === profile.uid || (race.organizerIds || []).includes(profile.uid)))) };
   }, [profile, state, ready]);
-  if (error) return <div role="alert" className="p-8 text-center">Could not load access settings. <button onClick={() => window.location.reload()}>Try again</button></div>;
-  return <Context.Provider value={value}>{ready ? children : <p role="status" className="p-8 text-center">Loading access…</p>}</Context.Provider>;
+  if (error) {
+    return (
+      <main id="main-content" tabIndex={-1} className="flex-grow flex flex-col items-center justify-center gap-4 px-4 py-20 text-center focus:outline-none">
+        <p role="alert" className="max-w-md text-sm font-semibold text-red-700 dark:text-red-400">
+          {error}
+        </p>
+        <div className="flex flex-wrap items-center justify-center gap-3">
+          <button
+            type="button"
+            onClick={() => window.location.reload()}
+            className="min-h-11 rounded-xl bg-red-700 hover:bg-red-600 px-5 py-3 text-sm font-semibold text-white transition-colors"
+          >
+            Try again
+          </button>
+          <button
+            type="button"
+            onClick={() => { void signOutUser(); }}
+            className="min-h-11 rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] hover:bg-[var(--surface-hover)] px-4 py-3 text-sm font-semibold text-[var(--text-primary)] transition-colors"
+          >
+            Sign out
+          </button>
+        </div>
+      </main>
+    );
+  }
+  return (
+    <Context.Provider value={value}>
+      {ready ? (
+        children
+      ) : (
+        <div role="status" className="min-h-[40vh] flex items-center justify-center p-8 text-center text-sm text-[var(--text-secondary)]">
+          Loading access…
+        </div>
+      )}
+    </Context.Provider>
+  );
 }
+const LAN_LEASE_STORAGE_PREFIX = 'racepulse_lan_lease_v1:';
+
+function readStoredLanLease(uid: string): string {
+  if (!uid || typeof sessionStorage === 'undefined') return '';
+  try {
+    return sessionStorage.getItem(`${LAN_LEASE_STORAGE_PREFIX}${uid}`) || '';
+  } catch {
+    return '';
+  }
+}
+
+function writeStoredLanLease(uid: string, token: string): void {
+  if (!uid || !token || typeof sessionStorage === 'undefined') return;
+  try {
+    sessionStorage.setItem(`${LAN_LEASE_STORAGE_PREFIX}${uid}`, token);
+  } catch {
+    // Ignore storage limits in restricted browsers.
+  }
+}
+
+export function clearStoredLanLease(uid?: string): void {
+  if (typeof sessionStorage === 'undefined') return;
+  try {
+    if (uid) {
+      sessionStorage.removeItem(`${LAN_LEASE_STORAGE_PREFIX}${uid}`);
+    } else {
+      for (let i = sessionStorage.length - 1; i >= 0; i -= 1) {
+        const k = sessionStorage.key(i);
+        if (k && k.startsWith(LAN_LEASE_STORAGE_PREFIX)) sessionStorage.removeItem(k);
+      }
+    }
+  } catch {
+    // Ignore storage errors.
+  }
+}
+
+function resolveLanCircuitKey(url: string): string {
+  const path = url.split('?')[0];
+  if (path.startsWith('/api/rfid-events')) return '/api/rfid-events';
+  if (path.startsWith('/api/chip-reads')) return '/api/chip-reads';
+  if (path.startsWith('/api/orders')) return '/api/orders';
+  if (path.startsWith('/api/wave-starts')) return '/api/wave-starts';
+  if (path.startsWith('/api/lan-session')) return '/api/lan-session';
+  return '/api/lan';
+}
+
 export async function authenticatedFetch(url: string, init: RequestInit = {}) {
   const user = auth.currentUser;
   if (!user) throw new Error('Sign in to continue.');
-  const [token, appCheckHeaders] = await Promise.all([
+  const isLanApi = url.startsWith('/api/');
+  const storedLease = isLanApi ? readStoredLanLease(user.uid) : '';
+
+  let token = '';
+  let tokenError: unknown = null;
+  let appCheckHeaders: Record<string, string> = {};
+  const [tokenRes, appCheckRes] = await Promise.allSettled([
     user.getIdToken(),
     getAppCheckHeaders(),
   ]);
-  const isLanApi = url.startsWith('/api/');
-  return boundedFetch(
+  if (tokenRes.status === 'fulfilled') {
+    token = tokenRes.value;
+  } else {
+    tokenError = tokenRes.reason;
+  }
+  if (appCheckRes.status === 'fulfilled') {
+    appCheckHeaders = appCheckRes.value;
+  }
+
+  if (!token && (!isLanApi || !storedLease)) {
+    throw (tokenError instanceof Error ? tokenError : new Error('Sign in to continue.'));
+  }
+
+  const headers: Record<string, string> = {
+    ...appCheckHeaders,
+    ...Object.fromEntries(new Headers(init.headers)),
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    ...(isLanApi && storedLease ? { 'X-RacePulse-Lan-Lease': storedLease } : {}),
+  };
+
+  const response = await boundedFetch(
     url,
     {
       ...init,
-      headers: {
-        ...appCheckHeaders,
-        ...Object.fromEntries(new Headers(init.headers)),
-        Authorization: `Bearer ${token}`,
-      },
+      headers,
     },
     {
       maxRetries: 0,
       timeoutMs: 15_000,
-      circuitKey: isLanApi ? '/api/lan' : undefined,
+      circuitKey: isLanApi ? resolveLanCircuitKey(url) : undefined,
     },
   );
+
+  if (isLanApi) {
+    const refreshedLease = response.headers.get('X-RacePulse-Lan-Lease');
+    if (refreshedLease) {
+      writeStoredLanLease(user.uid, refreshedLease);
+    } else if (response.status === 401 || response.status === 403) {
+      clearStoredLanLease(user.uid);
+    }
+  }
+  return response;
 }
 export async function accessCommand(path: string, body: object) {
   const url = resolveCloudFunctionBaseUrl({

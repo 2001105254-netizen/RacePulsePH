@@ -3,7 +3,6 @@ import {
   EmailAuthProvider,
   deleteUser,
   reauthenticateWithCredential,
-  reauthenticateWithPopup,
 } from 'firebase/auth';
 import {
   collection,
@@ -13,7 +12,7 @@ import {
   where,
   writeBatch,
 } from 'firebase/firestore';
-import { auth, db, googleProvider, signOutUser } from '../firebase';
+import { auth, db, reauthenticateWithGoogle, signOutUser } from '../firebase';
 import { deleteMyAccountAndData } from '../lib/accountSecurity';
 import { UserProfile } from '../types';
 import { AlertTriangle, RefreshCw, ShieldAlert, X } from 'lucide-react';
@@ -84,7 +83,7 @@ export default function DeleteAccountModal({ profile, onClose }: DeleteAccountMo
         const credential = EmailAuthProvider.credential(user.email, password);
         await reauthenticateWithCredential(user, credential);
       } else if (usesGoogle) {
-        await reauthenticateWithPopup(user, googleProvider);
+        await reauthenticateWithGoogle(user);
       }
 
       try {

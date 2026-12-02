@@ -2379,29 +2379,33 @@ export default function RunnerDashboard({
           )}
 
           {tab === 'record' && allowedTabs.includes('record') && (
-            <div className="flex-1 min-h-0 overflow-y-auto overscroll-y-contain rp-runner-scroll px-3 sm:px-4 py-2 sm:py-3">
-              <div className="w-full max-w-[1800px] mx-auto">
-                <Suspense fallback={<RunnerQueueSkeleton rows={5} label="Loading GPS recorder" />}>
-                  <RunnerRecordPanel
-                    profile={profile}
-                    preselectedCourse={preselectedCourse}
-                    onSelectCourse={setPreselectedCourse}
-                    onOpenProfile={() => setShowProfile(true)}
-                    onBrowseRoutes={
-                      allowedTabs.includes('explore')
-                        ? () => {
-                            switchTabThen('explore', () => {
-                              setExploreSection('routes');
-                            });
-                          }
-                        : undefined
-                    }
-                    onRecordingStateChange={setIsRecordingRun}
-                    onRunSaved={handleRunSaved}
-                    theme={theme}
-                  />
-                </Suspense>
-              </div>
+            <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
+              <Suspense
+                fallback={
+                  <div className="p-3 sm:p-4">
+                    <RunnerQueueSkeleton rows={5} label="Loading GPS recorder" />
+                  </div>
+                }
+              >
+                <RunnerRecordPanel
+                  profile={profile}
+                  preselectedCourse={preselectedCourse}
+                  onSelectCourse={setPreselectedCourse}
+                  onOpenProfile={() => setShowProfile(true)}
+                  onBrowseRoutes={
+                    allowedTabs.includes('explore')
+                      ? () => {
+                          switchTabThen('explore', () => {
+                            setExploreSection('routes');
+                          });
+                        }
+                      : undefined
+                  }
+                  onRecordingStateChange={setIsRecordingRun}
+                  onRunSaved={handleRunSaved}
+                  theme={theme}
+                />
+              </Suspense>
             </div>
           )}
 

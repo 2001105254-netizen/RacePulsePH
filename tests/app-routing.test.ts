@@ -117,3 +117,117 @@ test('isClientNavigationClick only intercepts unmodified primary clicks', () => 
     false,
   );
 });
+
+test('resolveNextProfileOnAuthTokenChange preserves null/loaded profile on same-user token refresh', () => {
+  const resolveProfile = (appRouting as Record<string, any>).resolveNextProfileOnAuthTokenChange;
+  assert.equal(typeof resolveProfile, 'function', 'resolveNextProfileOnAuthTokenChange must be exported');
+
+  // Initial boot -> verified user waits for Firestore snapshot
+  assert.equal(
+    resolveProfile({
+      previousUid: null,
+      previousEmailVerified: false,
+      nextUid: 'u1',
+      nextEmailVerified: true,
+      currentProfile: undefined,
+    }),
+    undefined,
+  );
+
+  // Initial boot -> unverified user has no Firestore profile yet
+  assert.equal(
+    resolveProfile({
+      previousUid: null,
+      previousEmailVerified: false,
+      nextUid: 'u1',
+      nextEmailVerified: false,
+      currentProfile: undefined,
+    }),
+    null,
+  );
+
+  // Same verified user on CompleteProfileForm (currentProfile === null) must NOT reset to undefined on getIdToken(true)
+  assert.equal(
+    resolveProfile({
+      previousUid: 'u1',
+      previousEmailVerified: true,
+      nextUid: 'u1',
+      nextEmailVerified: true,
+      currentProfile: null,
+    }),
+    null,
+  );
+
+  // Same verified user with loaded profile preserves the profile object
+  const loadedProfile = { uid: 'u1', role: 'runner' };
+  assert.equal(
+    resolveProfile({
+      previousUid: 'u1',
+      previousEmailVerified: true,
+      nextUid: 'u1',
+      nextEmailVerified: true,
+      currentProfile: loadedProfile,
+    }),
+    loadedProfile,
+  );
+
+  // Same user transitioning from unverified to verified resets to undefined so App waits for snapshot
+  assert.equal(
+    resolveProfile({
+      previousUid: 'u1',
+      previousEmailVerified: false,
+      nextUid: 'u1',
+      nextEmailVerified: true,
+      currentProfile: null,
+    }),
+    undefined,
+  );
+
+  // Switching to a different user resets previous user's profile to undefined
+  assert.equal(
+    resolveProfile({
+      previousUid: 'u1',
+      previousEmailVerified: true,
+      nextUid: 'u2',
+      nextEmailVerified: true,
+      currentProfile: loadedProfile,
+    }),
+    undefined,
+  );
+
+  // Signing out clears profile to null
+  assert.equal(
+    resolveProfile({
+      previousUid: 'u1',
+      previousEmailVerified: true,
+      nextUid: null,
+      nextEmailVerified: false,
+      currentProfile: loadedProfile,
+    }),
+    null,
+  );
+
+  // Verified user whose nextEmailVerified becomes false clears profile to null
+  assert.equal(
+    resolveProfile({
+      previousUid: 'u1',
+      previousEmailVerified: true,
+      nextUid: 'u1',
+      nextEmailVerified: false,
+      currentProfile: loadedProfile,
+    }),
+    null,
+  );
+
+  // Pre-populated profile matching nextUid (e.g. dev E2E) when previousUid is null preserves currentProfile
+  assert.equal(
+    resolveProfile({
+      previousUid: null,
+      previousEmailVerified: false,
+      nextUid: 'u1',
+      nextEmailVerified: true,
+      currentProfile: loadedProfile,
+    }),
+    loadedProfile,
+  );
+});

@@ -36,6 +36,9 @@ export interface GpsFilterState {
   initialCoarseLimitM: number;
   maxSpeedMps: number;
   varianceLatLonM2: number;
+  lastMovedAtMs: number;
+  stateLat: number | null;
+  stateLon: number | null;
   current: FilteredGpsPosition | null;
   pendingJump: GpsRawFix | null;
   rejectedCount: number;
@@ -52,6 +55,9 @@ export function createGpsFilterState(options?: {
     initialCoarseLimitM: options?.initialCoarseLimitM ?? 100,
     maxSpeedMps: options?.maxSpeedMps ?? 15,
     varianceLatLonM2: 0,
+    lastMovedAtMs: 0,
+    stateLat: null,
+    stateLon: null,
     current: null,
     pendingJump: null,
     rejectedCount: 0,
@@ -164,6 +170,9 @@ export function ingestGpsFix(state: GpsFilterState, fix: GpsRawFix): GpsFilterSt
     return {
       ...state,
       varianceLatLonM2: Math.max(9, accuracyM * accuracyM),
+      lastMovedAtMs: timestampMs,
+      stateLat: fix.lat,
+      stateLon: fix.lon,
       current: initialPos,
       pendingJump: null,
       lastRejectReason: null,
@@ -171,19 +180,37 @@ export function ingestGpsFix(state: GpsFilterState, fix: GpsRawFix): GpsFilterSt
   }
 
   const prev = state.current;
+  if (prev.updatedAtMs > 0 && timestampMs < prev.updatedAtMs) {
+    const reason = 'Ignored out-of-order stale GPS timestamp.';
+    return {
+      ...state,
+      rejectedCount: state.rejectedCount + 1,
+      lastRejectReason: reason,
+      current: {
+        ...prev,
+        rejectedCount: state.rejectedCount + 1,
+        lastRejectReason: reason,
+      },
+    };
+  }
+
+  const prevLat = state.stateLat ?? prev.lat;
+  const prevLon = state.stateLon ?? prev.lon;
   const dtSec = Math.max(0.4, (timestampMs - prev.updatedAtMs) / 1000);
+  const moveDtSec = Math.max(0.4, (timestampMs - (state.lastMovedAtMs || prev.updatedAtMs)) / 1000);
   const rawJumpM = geodesicDistanceM(
-    { latitude: prev.lat, longitude: prev.lon },
+    { latitude: prevLat, longitude: prevLon },
     { latitude: fix.lat, longitude: fix.lon },
   );
   const impliedSpeedMps = rawJumpM / dtSec;
+  const impliedMoveSpeedMps = rawJumpM / moveDtSec;
 
   const improvingFromCoarse =
     prev.quality === 'coarse' && accuracyM <= Math.max(state.maxAccuracyM, prev.accuracyM * 0.8);
 
   // Allow coarse mountain/trail canopy fixes (up to 65m) if movement is realistic
   const canAcceptCoarseCanopy =
-    accuracyM <= 65 && impliedSpeedMps > 0.3 && impliedSpeedMps <= state.maxSpeedMps;
+    accuracyM <= 65 && impliedMoveSpeedMps > 0.3 && impliedMoveSpeedMps <= state.maxSpeedMps;
 
   if (accuracyM > state.maxAccuracyM && !improvingFromCoarse && !canAcceptCoarseCanopy) {
     const reason = `GPS accuracy ±${accuracyM}m exceeds ±${state.maxAccuracyM}m gate.`;
@@ -203,6 +230,7 @@ export function ingestGpsFix(state: GpsFilterState, fix: GpsRawFix): GpsFilterSt
   // or a sharp GNSS fix arrives within a coarse cell/Wi-Fi lock's uncertainty radius.
   const coarseLockRefinement =
     improvingFromCoarse && rawJumpM <= Math.max(40, prev.accuracyM * 1.5);
+  let jumpConfirmed = false;
   if (
     !coarseLockRefinement &&
     impliedSpeedMps > state.maxSpeedMps &&
@@ -228,11 +256,14 @@ export function ingestGpsFix(state: GpsFilterState, fix: GpsRawFix): GpsFilterSt
         },
       };
     }
+    jumpConfirmed = true;
   }
 
-  // Stationary jitter clamp preserves steady heartbeat without drifting marker around.
+  // Stationary jitter clamp preserves steady heartbeat without drifting marker around,
+  // while keeping lastMovedAtMs anchored so resumed slow movement reports accurate speed.
   const jitterFloorM = Math.min(3, accuracyM * 0.25);
-  if (rawJumpM < jitterFloorM && accuracyM >= prev.accuracyM * 0.7) {
+  if (!jumpConfirmed && rawJumpM < jitterFloorM && accuracyM >= prev.accuracyM * 0.7) {
+    const nextAccuracyM = Math.max(1, Math.round(prev.accuracyM * 0.5 + accuracyM * 0.5));
     return {
       ...state,
       pendingJump: null,
@@ -241,8 +272,8 @@ export function ingestGpsFix(state: GpsFilterState, fix: GpsRawFix): GpsFilterSt
         ...prev,
         rawLat: fix.lat,
         rawLon: fix.lon,
-        accuracyM: Math.min(prev.accuracyM, accuracyM),
-        quality: classifyGpsAccuracy(Math.min(prev.accuracyM, accuracyM)),
+        accuracyM: nextAccuracyM,
+        quality: classifyGpsAccuracy(nextAccuracyM),
         updatedAtMs: timestampMs,
         speedMps: 0,
         paceMinPerKm: null,
@@ -255,41 +286,41 @@ export function ingestGpsFix(state: GpsFilterState, fix: GpsRawFix): GpsFilterSt
   const estimatedSpeed = Math.max(
     fix.speedMps && fix.speedMps > 0 ? fix.speedMps : 0,
     prev.speedMps && prev.speedMps > 0 ? prev.speedMps : 0,
-    impliedSpeedMps,
+    impliedMoveSpeedMps,
   );
   const speedScale = Math.max(1, estimatedSpeed / 2.5);
-  const processNoiseM2 = dtSec * 6.25 * (speedScale * speedScale);
+  const processNoiseM2 = moveDtSec * 6.25 * (speedScale * speedScale);
   const predictedVarM2 = Math.max(9, state.varianceLatLonM2 + processNoiseM2);
   const measurementVarM2 = Math.max(9, accuracyM * accuracyM);
   const baseGain = predictedVarM2 / (predictedVarM2 + measurementVarM2);
   const minMovingGain = estimatedSpeed >= 1.2 ? Math.min(0.65, 0.18 + (estimatedSpeed / 15) * 0.32) : 0.05;
   const gain =
-    coarseLockRefinement && prev.fixCount === 1
+    jumpConfirmed || (coarseLockRefinement && prev.fixCount === 1)
       ? 1
       : improvingFromCoarse
         ? 0.9
         : Math.max(minMovingGain, baseGain);
 
-  const nextLat = prev.lat + gain * (fix.lat - prev.lat);
-  const nextLon = prev.lon + gain * (fix.lon - prev.lon);
-  const nextVarianceM2 = (1 - gain) * predictedVarM2;
+  const nextLat = prevLat + gain * (fix.lat - prevLat);
+  const nextLon = prevLon + gain * (fix.lon - prevLon);
+  const nextVarianceM2 = jumpConfirmed ? measurementVarM2 : (1 - gain) * predictedVarM2;
 
   const movedSmoothedM = geodesicDistanceM(
-    { latitude: prev.lat, longitude: prev.lon },
+    { latitude: prevLat, longitude: prevLon },
     { latitude: nextLat, longitude: nextLon },
   );
   const derivedHeading =
     fix.headingDeg !== undefined && fix.headingDeg !== null && Number.isFinite(fix.headingDeg)
       ? Math.round(((fix.headingDeg % 360) + 360) % 360)
       : movedSmoothedM >= 3
-        ? Math.round(computeBearingDeg({ lat: prev.lat, lon: prev.lon }, { lat: nextLat, lon: nextLon }))
+        ? Math.round(computeBearingDeg({ lat: prevLat, lon: prevLon }, { lat: nextLat, lon: nextLon }))
         : prev.headingDeg;
 
   const computedSpeed =
     fix.speedMps !== undefined && fix.speedMps !== null && Number.isFinite(fix.speedMps) && fix.speedMps >= 0
       ? Number(fix.speedMps.toFixed(2))
-      : movedSmoothedM >= 2
-        ? Number((movedSmoothedM / dtSec).toFixed(2))
+      : movedSmoothedM >= 1
+        ? Number((movedSmoothedM / moveDtSec).toFixed(2))
         : 0;
 
   const paceMinPerKm =
@@ -298,6 +329,9 @@ export function ingestGpsFix(state: GpsFilterState, fix: GpsRawFix): GpsFilterSt
   return {
     ...state,
     varianceLatLonM2: nextVarianceM2,
+    lastMovedAtMs: timestampMs,
+    stateLat: nextLat,
+    stateLon: nextLon,
     pendingJump: null,
     lastRejectReason: null,
     current: {

@@ -2116,5 +2116,68 @@ test('users/{uid} and runners/{regId} support optional split name fields with bo
   }));
 });
 
+test('staggered multi-wave gun starts allow timing.start without timing.reset while blocking resets/overwrites', async () => {
+  await env.withSecurityRulesDisabled(async (ctx) => {
+    const root = ctx.firestore();
+    const user = { uid: 'wave_starter', role: 'organizer', approved: true, email: 'wave_starter@example.com', displayName: 'Wave Starter', createdAt: '2026-01-01' };
+    await setDoc(doc(root, 'users', 'wave_starter'), user);
+    const state = { status: 'active', scope: 'owned-assigned', raceIds: [], overrides: { 'timing.start': true, 'timing.reset': false } };
+    await setDoc(doc(root, 'userAccess', 'wave_starter'), {
+      ...state,
+      permissions: Object.fromEntries(policy.keys.map((key) => [key, policy.can(user, state, key)])),
+    });
+    await setDoc(doc(root, 'races', 'race_multi_wave'), {
+      id: 'race_multi_wave',
+      createdBy: 'wave_starter',
+      createdAt: '2026-01-01',
+      name: 'Multi Wave Race',
+      date: '2026-12-01',
+      registrationOpen: true,
+      checkpoints: [],
+      distances: [{ id: '21K', label: '21K', km: 21, price: 0 }, { id: '10K', label: '10K', km: 10, price: 0 }, { id: '5K', label: '5K', km: 5, price: 0 }],
+    });
+  });
+
+  const starterDb = db('wave_starter');
+  const wave1Start = '2026-12-01T05:00:00Z';
+  const wave2Start = '2026-12-01T05:15:00Z';
+  const wave3Start = '2026-12-01T05:30:00Z';
+
+  // Wave 1 sets initial gunStartTime and first wave entry
+  await assertSucceeds(updateDoc(doc(starterDb, 'races', 'race_multi_wave'), {
+    gunStartTime: wave1Start,
+    waveStartTimes: { '21K': wave1Start },
+  }));
+
+  // Wave 2 adds a new wave key without modifying gunStartTime (including unchanged gunStartTime in payload)
+  await assertSucceeds(updateDoc(doc(starterDb, 'races', 'race_multi_wave'), {
+    gunStartTime: wave1Start,
+    waveStartTimes: { '21K': wave1Start, '10K': wave2Start },
+  }));
+
+  // Wave 3 adds another wave key with only waveStartTimes in payload
+  await assertSucceeds(updateDoc(doc(starterDb, 'races', 'race_multi_wave'), {
+    waveStartTimes: { '21K': wave1Start, '10K': wave2Start, '5K': wave3Start },
+  }));
+
+  // Without timing.reset, operator cannot change gunStartTime or overwrite/delete an existing wave
+  await assertFails(updateDoc(doc(starterDb, 'races', 'race_multi_wave'), {
+    gunStartTime: wave2Start,
+  }));
+  await assertFails(updateDoc(doc(starterDb, 'races', 'race_multi_wave'), {
+    waveStartTimes: { '21K': wave2Start, '10K': wave2Start, '5K': wave3Start },
+  }));
+  await assertFails(updateDoc(doc(starterDb, 'races', 'race_multi_wave'), {
+    waveStartTimes: { '21K': wave1Start, '10K': wave2Start },
+  }));
+
+  // Operator with timing.reset can reset or overwrite gunStartTime and waveStartTimes
+  await assertSucceeds(updateDoc(doc(db('superadmin'), 'races', 'race_multi_wave'), {
+    gunStartTime: wave2Start,
+    waveStartTimes: { '21K': wave2Start },
+  }));
+});
+
+
 
 

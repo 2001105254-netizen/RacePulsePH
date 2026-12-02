@@ -95,9 +95,27 @@ function findApksigner(sdkRoot) {
   return null;
 }
 
+function resolveGradleJavaHome() {
+  const studioJbr = 'C:\\Program Files\\Android\\Android Studio\\jbr';
+  const currentHome = process.env.JAVA_HOME;
+  if (currentHome && fs.existsSync(currentHome)) {
+    const javaBin = path.join(currentHome, 'bin', isWin ? 'java.exe' : 'java');
+    const verRes = spawnSync(javaBin, ['-version'], { encoding: 'utf8' });
+    const match = /version "(\d+)/.exec(`${verRes.stdout}\n${verRes.stderr}`);
+    const major = match ? Number(match[1]) : 0;
+    if (major > 0 && major <= 25) {
+      return currentHome;
+    }
+  }
+  if (isWin && fs.existsSync(studioJbr)) {
+    return studioJbr;
+  }
+  return currentHome || null;
+}
+
 function findJarsigner() {
   const exe = isWin ? 'jarsigner.exe' : 'jarsigner';
-  const homes = [process.env.JAVA_HOME, 'C:\\Program Files\\Android\\Android Studio\\jbr'].filter(Boolean);
+  const homes = [resolveGradleJavaHome(), process.env.JAVA_HOME, 'C:\\Program Files\\Android\\Android Studio\\jbr'].filter(Boolean);
   for (const home of homes) {
     const bin = path.join(home, 'bin', exe);
     if (fs.existsSync(bin)) return bin;
@@ -141,7 +159,16 @@ function main() {
   cleanAndroidWebAssets();
 
   const sdkRoot = resolveAndroidSdk();
-  const gradleEnv = sdkRoot ? { ANDROID_HOME: sdkRoot, ANDROID_SDK_ROOT: sdkRoot } : {};
+  const gradleJavaHome = resolveGradleJavaHome();
+  const gradleEnv = {
+    ...(sdkRoot ? { ANDROID_HOME: sdkRoot, ANDROID_SDK_ROOT: sdkRoot } : {}),
+    ...(gradleJavaHome
+      ? {
+          JAVA_HOME: gradleJavaHome,
+          PATH: `${path.join(gradleJavaHome, 'bin')}${path.delimiter}${process.env.PATH || ''}`,
+        }
+      : {}),
+  };
   const gradlew = isWin ? '.\\gradlew.bat' : './gradlew';
   run(gradlew, ['assembleRelease', 'bundleRelease', '--no-daemon'], path.join(ROOT, 'android'), gradleEnv);
 
@@ -163,7 +190,11 @@ function main() {
     if (!apksigner) {
       throw new Error('apksigner not found under ANDROID_HOME/build-tools to verify release APK signature.');
     }
-    run(apksigner, ['verify', '--verbose', '--print-certs', apkFile]);
+    const existingJdkOpts = process.env.JDK_JAVA_OPTIONS ? `${process.env.JDK_JAVA_OPTIONS} ` : '';
+    run(apksigner, ['verify', '--verbose', '--print-certs', apkFile], ROOT, {
+      ...gradleEnv,
+      JDK_JAVA_OPTIONS: `${existingJdkOpts}--enable-native-access=ALL-UNNAMED`,
+    });
     const jarVerify = spawnSync(findJarsigner(), ['-verify', aabFile], { encoding: 'utf8' });
     process.stdout.write(jarVerify.stdout || '');
     process.stderr.write(jarVerify.stderr || '');

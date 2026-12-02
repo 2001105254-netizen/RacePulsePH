@@ -60,7 +60,7 @@ test('local HTTP enforces security headers, CORS allowlist, plain JSON bodies, a
 
  const resetSlash=await request('orders/reset/','POST','operator',{id:'evil_reset',runnerName:'Test',bibNumber:'5-1',status:'queued'});
  assert.equal(resetSlash.status,403);
- assert.equal(lanCors.headers.get('access-control-expose-headers'),'Retry-After, X-Request-Id');
+ assert.equal(lanCors.headers.get('access-control-expose-headers'),'Retry-After, X-Request-Id, X-RacePulse-Lan-Lease, X-RacePulse-Auth-Mode');
  assert.match(lanCors.headers.get('access-control-allow-headers')||'',/X-Firebase-AppCheck/);
 
  // Repeated invalid bridge credentials trigger 429 + Retry-After to stop brute-force/DDoS.
@@ -290,5 +290,286 @@ test('local HTTP rejects legacy key when RACEPULSE_BRIDGE_REQUIRE_HMAC=true and 
  } finally {
   strictChild.kill();
   fs.rmSync(strictDir, { recursive: true, force: true });
+ }
+});
+
+test('local HTTP safely rejects multibyte bridge keys, preserves Vary headers on gzip+CORS, and ignores untrusted X-Forwarded-Proto', async () => {
+ const hardenDir = fs.mkdtempSync(path.join(os.tmpdir(), 'racepulse-lan-harden-'));
+ const hardenPort = 31746;
+ const bridgeSecret = 'test-pairing-key-012345678901234567890';
+ const hardenChild = spawn(process.execPath, ['dist/server.cjs'], {
+  env: {
+   ...process.env,
+   NODE_ENV: 'production',
+   PORT: String(hardenPort),
+   RACEPULSE_BRIDGE_KEY: bridgeSecret,
+   RACEPULSE_BRIDGE_RACE_ID: 'race_a',
+   RACEPULSE_DATA_DIR: hardenDir,
+   RACEPULSE_ACCESS_API_URL: `http://127.0.0.1:${fixture.address().port}`,
+  },
+  stdio: ['ignore', 'pipe', 'pipe'],
+ });
+ try {
+  const deadline = Date.now() + 20000;
+  let started = false;
+  while (Date.now() < deadline) {
+   try {
+    const r = await fetch(`http://127.0.0.1:${hardenPort}/api/health`);
+    if (r.status === 200) { started = true; break; }
+   } catch {}
+   await new Promise((r) => setTimeout(r, 100));
+  }
+  assert.equal(started, true);
+
+  // 1. Untrusted X-Forwarded-Proto over plain HTTP must not set HSTS.
+  const spoofedProtoRes = await fetch(`http://127.0.0.1:${hardenPort}/api/health`, {
+   headers: { 'X-Forwarded-Proto': 'https' },
+  });
+  assert.equal(spoofedProtoRes.status, 200);
+  assert.equal(spoofedProtoRes.headers.get('strict-transport-security'), null);
+
+  // 2. Multibyte bridge key matching UTF-16 length must return 401 (never 500 RangeError) and trigger 429 rate limit.
+  const multibyteKey = 'é'.repeat(bridgeSecret.length);
+  const firstBad = await fetch(`http://127.0.0.1:${hardenPort}/api/rfid-events`, {
+   method: 'POST',
+   headers: { 'Content-Type': 'application/json', 'X-RacePulse-Bridge-Key': encodeURIComponent(multibyteKey).replace(/%C3%A9/g, '\u00e9') },
+   body: JSON.stringify({ id: 'mb_0', epc: 'DEADBEEF', antenna: 1, timestamp: new Date().toISOString() }),
+  });
+  assert.equal(firstBad.status, 401);
+
+  // Also test raw UTF-8 multibyte header via http.request (Node fetch rejects non-ByteString >255, but UTF-8 chars <= 255 like é (\u00e9) pass ByteString and expand in UTF-8).
+  let saw429 = false;
+  for (let i = 1; i <= 18; i += 1) {
+   const r = await fetch(`http://127.0.0.1:${hardenPort}/api/rfid-events`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-RacePulse-Bridge-Key': multibyteKey },
+    body: JSON.stringify({ id: `mb_${i}`, epc: 'DEADBEEF', antenna: 1, timestamp: new Date().toISOString() }),
+   });
+   if (r.status === 429) {
+    saw429 = true;
+    break;
+   }
+   assert.equal(r.status, 401);
+  }
+  assert.equal(saw429, true);
+
+  // 3. Gzip-compressed CORS API response >= 1 KiB must preserve both Origin and Accept-Encoding in Vary.
+  for (let i = 0; i < 6; i += 1) {
+   const seedRes = await fetch(`http://127.0.0.1:${hardenPort}/api/chip-reads`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer operator' },
+    body: JSON.stringify({
+     id: `vary_read_${i}`,
+     raceId: 'race_a',
+     recordedBy: 'operator',
+     bibNumber: `5-${String(i).padStart(3, '0')}`,
+     checkpointId: 'finish',
+     timestamp: '2026-10-28T00:30:00.1234567Z',
+    }),
+   });
+   assert.equal(seedRes.status, 200);
+  }
+  const gzipCorsRes = await fetch(`http://127.0.0.1:${hardenPort}/api/chip-reads?raceId=race_a`, {
+   headers: {
+    Authorization: 'Bearer operator',
+    Origin: 'http://192.168.1.50:3000',
+    'Accept-Encoding': 'gzip',
+   },
+  });
+  assert.equal(gzipCorsRes.status, 200);
+  assert.equal(gzipCorsRes.headers.get('access-control-allow-origin'), 'http://192.168.1.50:3000');
+  const varyHeader = (gzipCorsRes.headers.get('vary') || '').toLowerCase();
+  assert.match(varyHeader, /\borigin\b/);
+  assert.match(varyHeader, /\baccept-encoding\b/);
+ } finally {
+  hardenChild.kill();
+  fs.rmSync(hardenDir, { recursive: true, force: true });
+ }
+});
+
+test('local HTTP supports >64-char chipRead IDs, batch RFID/chip-reads, afterSeq cursor, wave-starts, burst throughput, and offline LAN lease', async () => {
+ const leaseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'racepulse-lan-lease-'));
+ const leasePort = 31747;
+ const bridgeSecret = 'test-pairing-key-012345678901234567890';
+ let accessMode = 'online'; // 'online' | 'outage' | 'revoked'
+ const mockAccess = http.createServer((req, res) => {
+  res.setHeader('Content-Type', 'application/json');
+  if (accessMode === 'outage') {
+   res.statusCode = 503;
+   res.end(JSON.stringify({ error: 'Upstream unavailable' }));
+   return;
+  }
+  if (accessMode === 'revoked') {
+   res.statusCode = 401;
+   res.end(JSON.stringify({ error: 'Token revoked' }));
+   return;
+  }
+  const session = req.headers.authorization === 'Bearer lease_op'
+   ? { uid: 'lease_op', permissions: { 'timing.scan': true, 'timing.view': true, 'timing.start': true }, scope: 'selected', allowedRaceIds: ['race_a'] }
+   : null;
+  res.statusCode = session ? 200 : 401;
+  res.end(JSON.stringify(session || { error: 'Unauthorized' }));
+ });
+ await new Promise((resolve) => mockAccess.listen(0, '127.0.0.1', resolve));
+ const leaseChild = spawn(process.execPath, ['dist/server.cjs'], {
+  env: {
+   ...process.env,
+   NODE_ENV: 'production',
+   PORT: String(leasePort),
+   RACEPULSE_BRIDGE_KEY: bridgeSecret,
+   RACEPULSE_BRIDGE_RACE_ID: 'race_a',
+   RACEPULSE_DATA_DIR: leaseDir,
+   RACEPULSE_SESSION_CACHE_MS: '0',
+   RACEPULSE_ACCESS_API_URL: `http://127.0.0.1:${mockAccess.address().port}`,
+  },
+  stdio: ['ignore', 'pipe', 'pipe'],
+ });
+ try {
+  const deadline = Date.now() + 20000;
+  let started = false;
+  while (Date.now() < deadline) {
+   try {
+    const r = await fetch(`http://127.0.0.1:${leasePort}/api/health`);
+    if (r.status === 200) { started = true; break; }
+   } catch {}
+   await new Promise((r) => setTimeout(r, 100));
+  }
+  assert.equal(started, true);
+
+  // 1. Mint LAN lease while online
+  const sessionRes = await fetch(`http://127.0.0.1:${leasePort}/api/lan-session`, {
+   method: 'POST',
+   headers: { 'Content-Type': 'application/json', Authorization: 'Bearer lease_op' },
+   body: '{}',
+  });
+  assert.equal(sessionRes.status, 200);
+  const { leaseToken } = await sessionRes.json();
+  assert.ok(typeof leaseToken === 'string' && leaseToken.length > 20);
+
+  // 2. Accept long RFID read ID (65..128 chars) and batch chip-reads (>120 burst without 429)
+  const longReadId = 'race_a_10-209_cp_1764680000000_e1a2b3c4d5e6f708192a3b4c5d6e7f801234';
+  assert.ok(longReadId.length > 64 && longReadId.length <= 128);
+  const longRes = await fetch(`http://127.0.0.1:${leasePort}/api/chip-reads`, {
+   method: 'POST',
+   headers: { 'Content-Type': 'application/json', Authorization: 'Bearer lease_op' },
+   body: JSON.stringify({
+    id: longReadId,
+    raceId: 'race_a',
+    recordedBy: 'lease_op',
+    bibNumber: '10-209',
+    checkpointId: 'finish',
+    timestamp: '2026-10-28T00:30:00.1234567Z',
+    source: 'rfid-bridge',
+   }),
+  });
+  assert.equal(longRes.status, 200);
+
+  // 3. Batch RFID bridge ingest + monotonic serverSeq cursor
+  const batchIngest = await fetch(`http://127.0.0.1:${leasePort}/api/rfid-events/batch`, {
+   method: 'POST',
+   headers: { 'Content-Type': 'application/json', 'X-RacePulse-Bridge-Key': bridgeSecret },
+   body: JSON.stringify({
+    events: [
+     { id: 'b_ev_1', epc: 'AABBCCDD01', antenna: 1, timestamp: '2026-10-28T00:31:00.0000001Z', readerSequence: 1 },
+     { id: 'b_ev_2', epc: 'AABBCCDD02', antenna: 2, timestamp: '2026-10-28T00:31:00.0000002Z', readerSequence: 2 },
+    ],
+   }),
+  });
+  assert.equal(batchIngest.status, 201);
+  const batchIngestBody = await batchIngest.json();
+  assert.equal(batchIngestBody.accepted, 2);
+
+  // 4. Cannot bypass online token verification by omitting Bearer header while accessApi is reachable
+  const onlineWithoutBearer = await fetch(`http://127.0.0.1:${leasePort}/api/rfid-events?raceId=race_a&afterSeq=0`, {
+   headers: { 'X-RacePulse-Lan-Lease': leaseToken },
+  });
+  assert.equal(onlineWithoutBearer.status, 401);
+
+  // 5. Simulate internet blackout (accessApi returns 503): LAN lease continues operating offline!
+  accessMode = 'outage';
+  const offlineRfid = await fetch(`http://127.0.0.1:${leasePort}/api/rfid-events?raceId=race_a&afterSeq=0`, {
+   headers: { 'X-RacePulse-Lan-Lease': leaseToken },
+  });
+  assert.equal(offlineRfid.status, 200);
+  assert.equal(offlineRfid.headers.get('x-racepulse-auth-mode'), 'offline-lease');
+  const rfidData = await offlineRfid.json();
+  assert.equal(rfidData.events.length, 2);
+  assert.ok(rfidData.latestSeq >= 2);
+  const afterFirst = await fetch(`http://127.0.0.1:${leasePort}/api/rfid-events?raceId=race_a&afterSeq=${rfidData.events[0].serverSeq}`, {
+   headers: { 'X-RacePulse-Lan-Lease': leaseToken },
+  });
+  assert.equal((await afterFirst.json()).events.length, 1);
+
+  // Offline lease cannot mint/renew itself without live online Bearer verification
+  const renewOffline = await fetch(`http://127.0.0.1:${leasePort}/api/lan-session`, {
+   method: 'POST',
+   headers: { 'Content-Type': 'application/json', 'X-RacePulse-Lan-Lease': leaseToken },
+   body: '{}',
+  });
+  assert.equal(renewOffline.status, 503);
+
+  // Burst 140 chip-reads across 2 batches + offline wave start
+  for (let b = 0; b < 2; b += 1) {
+   const chunk = Array.from({ length: 70 }, (_, idx) => ({
+    id: `burst_cr_${b}_${idx}`,
+    raceId: 'race_a',
+    recordedBy: 'lease_op',
+    bibNumber: `${b}-${idx}`,
+    checkpointId: 'finish',
+    timestamp: '2026-10-28T00:32:00.0000001Z',
+   }));
+   const bRes = await fetch(`http://127.0.0.1:${leasePort}/api/chip-reads/batch`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-RacePulse-Lan-Lease': leaseToken },
+    body: JSON.stringify({ chipReads: chunk }),
+   });
+   assert.equal(bRes.status, 200);
+  }
+
+  const wavePost = await fetch(`http://127.0.0.1:${leasePort}/api/wave-starts`, {
+   method: 'POST',
+   headers: { 'Content-Type': 'application/json', 'X-RacePulse-Lan-Lease': leaseToken },
+   body: JSON.stringify({ raceId: 'race_a', distance: '10K Solo', startedAt: '2026-10-28T00:00:00.000Z' }),
+  });
+  assert.equal(wavePost.status, 200);
+  // timing.start-only actor cannot overwrite an existing started wave without timing.reset
+  const waveOverwrite = await fetch(`http://127.0.0.1:${leasePort}/api/wave-starts`, {
+   method: 'POST',
+   headers: { 'Content-Type': 'application/json', 'X-RacePulse-Lan-Lease': leaseToken },
+   body: JSON.stringify({ raceId: 'race_a', distance: '10K Solo', startedAt: '2026-10-28T00:10:00.000Z' }),
+  });
+  assert.equal(waveOverwrite.status, 403);
+  // Reject forbidden prototype distance keys on /api/wave-starts
+  const protoWave = await fetch(`http://127.0.0.1:${leasePort}/api/wave-starts`, {
+   method: 'POST',
+   headers: { 'Content-Type': 'application/json', 'X-RacePulse-Lan-Lease': leaseToken },
+   body: JSON.stringify({ raceId: 'race_a', distance: '__proto__', startedAt: '2026-10-28T00:00:00.000Z' }),
+  });
+  assert.equal(protoWave.status, 400);
+  const waveGet = await fetch(`http://127.0.0.1:${leasePort}/api/wave-starts?raceId=race_a`, {
+   headers: { 'X-RacePulse-Lan-Lease': leaseToken },
+  });
+  assert.equal(waveGet.status, 200);
+  assert.equal((await waveGet.json()).waveStartTimes['10K Solo'], '2026-10-28T00:00:00.000Z');
+
+  // Unauthenticated callers remain denied during outage
+  const anonOffline = await fetch(`http://127.0.0.1:${leasePort}/api/rfid-events?raceId=race_a`);
+  assert.equal(anonOffline.status, 401);
+
+  // 5. Explicit 401 from accessApi revokes the cached lease immediately
+  accessMode = 'revoked';
+  const revokedRes = await fetch(`http://127.0.0.1:${leasePort}/api/rfid-events?raceId=race_a`, {
+   headers: { Authorization: 'Bearer lease_op', 'X-RacePulse-Lan-Lease': leaseToken },
+  });
+  assert.equal(revokedRes.status, 401);
+  accessMode = 'outage';
+  const postRevokeLease = await fetch(`http://127.0.0.1:${leasePort}/api/rfid-events?raceId=race_a`, {
+   headers: { 'X-RacePulse-Lan-Lease': leaseToken },
+  });
+  assert.equal(postRevokeLease.status, 401);
+ } finally {
+  leaseChild.kill();
+  await new Promise((resolve) => mockAccess.close(resolve));
+  fs.rmSync(leaseDir, { recursive: true, force: true });
  }
 });

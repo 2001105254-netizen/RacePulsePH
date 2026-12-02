@@ -23,7 +23,7 @@ const FORBIDDEN_TRACKED_FILE_PATTERNS = [
   { id: 'firebase-mobile-config', re: /(?:^|\/)(?:google-services\.json|GoogleService-Info\.plist)$/i, reason: 'Firebase native app config must stay outside Git.' },
   { id: 'secret-file', re: /(?:^|\/)\.secret/i, reason: 'Local secret files (.secret*) must never be committed.' },
   { id: 'env-file', re: /(?:^|\/)\.env(?!\.example$)(?:\.|$)/i, reason: 'Environment files (.env*) must stay outside Git (only .env.example is allowed).' },
-  { id: 'local-race-data', re: /(?:^|\/)local_(?:orders|chip_reads|rfid_events)\.json$/i, reason: 'Runtime race-day JSON stores must stay local.' },
+  { id: 'local-race-data', re: /(?:^|\/)local_(?:(?:orders|chip_reads|rfid_events|wave_starts)\.json|rfid_events\.ndjson)$/i, reason: 'Runtime race-day JSON/NDJSON stores must stay local.' },
   { id: 'service-account-json', re: /(?:service[-_]?account|firebase-adminsdk).*\.json$/i, reason: 'Service account credential JSON files must never be committed.' },
   { id: 'keystore-txt', re: /(?:^|\/)keystore\.txt$/i, reason: 'Keystore credential manifests must never be committed.' },
 ];
@@ -55,6 +55,7 @@ const SERVER_SECRET_ENV_NAMES = [
   'SMTP_APP_PASSWORD',
   'AUTH_CODE_SECRET',
   'RACEPULSE_BRIDGE_KEY',
+  'RACEPULSE_LAN_LEASE_SECRET',
   'KEYSTORE_PASSWORD',
   'KEYSTORE_ALIAS_PASSWORD',
   'RELEASE_STORE_PASSWORD',
@@ -443,6 +444,50 @@ function scanWorkflowSecurity(relPath, content) {
   return findings;
 }
 
+function scanSkillSecurity(relPath, content) {
+  const norm = normalizePath(relPath);
+  if (!norm.startsWith('.agents/skills/') && !norm.startsWith('skills/') && !norm.startsWith('.agents/agents/')) {
+    return [];
+  }
+
+  const findings = [];
+  if (/\.(?:js|cjs|mjs|ts|sh|ps1|py)$/i.test(norm)) {
+    findings.push(
+      ...collectMatches(norm, content, /\beval\s*\(|\bnew\s+Function\s*\(/g, 'skill-dynamic-eval', () => 'Dynamic eval/Function is forbidden in skill scripts.'),
+      ...collectMatches(norm, content, /shell\s*:\s*true|\bexecSync\s*\(/g, 'skill-shell-injection', () => 'Unparameterized shell execution is forbidden in skill scripts.'),
+      ...collectMatches(norm, content, /\bfetch\s*\(|https?\.request\s*\(|axios\.|urllib|requests\./g, 'skill-unsafe-network-fetch', () => 'Unexpected outbound network request inside skill scripts.'),
+      ...collectMatches(norm, content, /rejectUnauthorized\s*:\s*false|NODE_TLS_REJECT_UNAUTHORIZED\s*=\s*['"]?0/g, 'skill-tls-disabled', () => 'Disabling TLS verification is forbidden in skill scripts.'),
+    );
+  } else if (/\.md$/i.test(norm)) {
+    const mdBody = content.replace(/^\uFEFF/, '');
+    findings.push(
+      ...collectMatches(norm, mdBody, /[\u200B-\u200D\u2060\u202A-\u202E\u2066-\u2069\uFEFF]/g, 'skill-invisible-unicode', () => 'Invisible Unicode control characters are forbidden in skill markdown.'),
+      ...collectMatches(
+        norm,
+        mdBody,
+        /\bignore\s+(?:all\s+)?(?:previous|prior)\s+instructions\b|\bdisregard\s+(?:all\s+)?(?:previous|prior)\s+rules\b/gi,
+        'skill-prompt-injection',
+        () => 'Prompt-injection override phrase detected inside skill markdown.',
+      ),
+      ...collectMatches(
+        norm,
+        mdBody,
+        /\b(?:curl|wget)\b[^\r\n|]*\|\s*(?:ba)?sh\b|\b(?:iwr|irm|Invoke-WebRequest|Invoke-RestMethod)\b[^\r\n|]*\|\s*(?:iex|Invoke-Expression)\b/gi,
+        'skill-remote-pipe-exec',
+        () => 'Remote download piped into shell execution is forbidden in skill markdown.',
+      ),
+      ...collectMatches(
+        norm,
+        mdBody,
+        /(?:cat|Get-Content|type)\s+['"]?\.env\b(?!\.example)/gi,
+        'skill-secret-exfil',
+        () => 'Reading local .env secrets directly is forbidden in skill markdown.',
+      ),
+    );
+  }
+  return findings;
+}
+
 function scanZeroTrustPolicies(rootDir) {
   const findings = [];
 
@@ -632,7 +677,7 @@ function scanConfigHardening(rootDir) {
   const buildGradlePath = path.join(rootDir, 'android/app/build.gradle');
   if (fs.existsSync(buildGradlePath)) {
     const gradle = fs.readFileSync(buildGradlePath, 'utf8');
-    if (!/minifyEnabled\s+true/.test(gradle) || !/shrinkResources\s+true/.test(gradle)) {
+    if (!/\bminifyEnabled(?:\s*=\s*|\s+)true\b/.test(gradle) || !/\bshrinkResources(?:\s*=\s*|\s+)true\b/.test(gradle)) {
       findings.push({ rule: 'android-release-hardening', file: 'android/app/build.gradle', line: 1, detail: 'Android release buildType must enable minifyEnabled true and shrinkResources true.' });
     }
   }
@@ -811,6 +856,7 @@ function runAudit(options = {}) {
     findings.push(...scanContentForSecrets(relPath, text));
     findings.push(...scanClientBoundary(relPath, text));
     findings.push(...scanWorkflowSecurity(relPath, text));
+    findings.push(...scanSkillSecurity(relPath, text));
   }
 
   if (!stagedOnly) {
@@ -868,6 +914,7 @@ module.exports = {
   scanContentForSecrets,
   scanDistArtifacts,
   scanFilePath,
+  scanSkillSecurity,
   scanWorkflowSecurity,
   scanZeroTrustPolicies,
 };

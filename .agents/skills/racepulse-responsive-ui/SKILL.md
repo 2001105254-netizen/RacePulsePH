@@ -1,6 +1,6 @@
 ---
 name: racepulse-responsive-ui
-description: Build or revise RacePulsePH operational screens with spacious responsive layouts, clear section navigation and reachable actions across desktop, tablet and phone.
+description: Build or revise RacePulsePH operational screens with spacious responsive layouts, clear section navigation and reachable actions across desktop, tablet and phone. Use when changing desktop, tablet, or race-day admin and timing screens.
 ---
 
 # RacePulse responsive workspaces

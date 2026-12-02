@@ -22,17 +22,22 @@ namespace RacePulseTimingStation
         private readonly NumericUpDown _readerPort = new NumericUpDown();
         private readonly TextBox _endpoint = new TextBox();
         private readonly NumericUpDown _dedupe = new NumericUpDown();
+        private readonly CheckBox _dedupeAcrossAntennas = new CheckBox();
         private readonly TextBox _raceId = new TextBox();
+        private readonly TextBox _bridgeKeyBox = new TextBox();
+        private readonly Button _toggleKeyButton = new Button();
+        private readonly Button _generateKeyButton = new Button();
         private readonly CheckedListBox _antennas = new CheckedListBox();
         private readonly Label _bridgeStatus = new Label();
         private readonly ListBox _logs = new ListBox();
         private readonly Button _testButton = new Button();
         private readonly Button _startBridgeButton = new Button();
         private readonly Button _stopBridgeButton = new Button();
+        private readonly Button _replayDeadLetterButton = new Button();
         private readonly Button _startConsoleButton = new Button();
         private readonly Button _openConsoleButton = new Button();
         private Process _localConsoleProcess;
-        private string _bridgeKey = "";
+        private string _spoolDirectory = "";
 
         private string SettingsPath
         {
@@ -62,6 +67,7 @@ namespace RacePulseTimingStation
             LoadSettings();
             _bridge.LogReceived += BridgeOnLogReceived;
             _bridge.TagRead += BridgeOnTagRead;
+            _bridge.HealthChanged += BridgeOnHealthChanged;
             UpdateBridgeState(false);
             AddLog("Ready. Test the reader first, then start the local console and bridge.", false);
         }
@@ -90,7 +96,7 @@ namespace RacePulseTimingStation
         private Control BuildSettingsPanel()
         {
             var panel = NewPanel();
-            var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(18), ColumnCount = 2, RowCount = 9 };
+            var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(18), ColumnCount = 2, RowCount = 11 };
             layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 140));
             layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             panel.Controls.Add(layout);
@@ -107,7 +113,40 @@ namespace RacePulseTimingStation
             _dedupe.Increment = 500;
             _dedupe.Value = 4000;
             AddField(layout, "Duplicate guard", _dedupe, 4, "milliseconds");
-            AddField(layout, "Race ID", _raceId, 5, "optional default event ID");
+
+            _dedupeAcrossAntennas.Text = "Dedupe across all active antennas";
+            _dedupeAcrossAntennas.AutoSize = true;
+            _dedupeAcrossAntennas.Checked = true;
+            _dedupeAcrossAntennas.ForeColor = Color.FromArgb(205, 205, 212);
+            _dedupeAcrossAntennas.Margin = new Padding(0, 0, 0, 8);
+            layout.Controls.Add(_dedupeAcrossAntennas, 1, 5);
+
+            AddField(layout, "Active Race ID", _raceId, 6, "required unless bound in console");
+
+            _bridgeKeyBox.UseSystemPasswordChar = true;
+            _bridgeKeyBox.Width = 210;
+            _bridgeKeyBox.BackColor = Color.FromArgb(18, 18, 21);
+            _bridgeKeyBox.ForeColor = Color.White;
+            var keyWrap = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, Margin = new Padding(0, 0, 0, 8) };
+            ConfigureButton(_toggleKeyButton, "Show", Color.FromArgb(60, 60, 68));
+            _toggleKeyButton.Height = 28;
+            ConfigureButton(_generateKeyButton, "New Key", Color.FromArgb(62, 88, 154));
+            _generateKeyButton.Height = 28;
+            _toggleKeyButton.Click += (sender, args) =>
+            {
+                _bridgeKeyBox.UseSystemPasswordChar = !_bridgeKeyBox.UseSystemPasswordChar;
+                _toggleKeyButton.Text = _bridgeKeyBox.UseSystemPasswordChar ? "Show" : "Hide";
+            };
+            _generateKeyButton.Click += (sender, args) =>
+            {
+                _bridgeKeyBox.Text = BridgeConfig.GenerateSecureBridgeKey();
+                AddLog("Generated a new 64-character bridge pairing key.", false);
+            };
+            keyWrap.Controls.Add(_bridgeKeyBox);
+            keyWrap.Controls.Add(_toggleKeyButton);
+            keyWrap.Controls.Add(_generateKeyButton);
+            layout.Controls.Add(new Label { Text = "Bridge Key", AutoSize = true, Anchor = AnchorStyles.Left, ForeColor = Color.FromArgb(205, 205, 212) }, 0, 7);
+            layout.Controls.Add(keyWrap, 1, 7);
 
             var antennaBox = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, FlowDirection = FlowDirection.LeftToRight };
             for (var antenna = 1; antenna <= 8; antenna++) _antennas.Items.Add(antenna, antenna <= 2);
@@ -117,29 +156,33 @@ namespace RacePulseTimingStation
             _antennas.ForeColor = Color.White;
             _antennas.BorderStyle = BorderStyle.FixedSingle;
             antennaBox.Controls.Add(_antennas);
-            AddField(layout, "Active antennas", antennaBox, 6);
+            AddField(layout, "Active antennas", antennaBox, 8);
 
             var helper = new Label
             {
-                Text = "Normal race-day setup: ANT1 and ANT2 only. The status cards at right show real tag activity after the bridge starts.",
+                Text = "Normal race-day setup: ANT1 and ANT2 with cross-antenna dedupe enabled. Status cards at right show real tag activity.",
                 AutoSize = true,
                 MaximumSize = new Size(380, 0),
                 ForeColor = Color.FromArgb(182, 182, 191),
                 Padding = new Padding(0, 5, 0, 8)
             };
-            layout.Controls.Add(helper, 1, 7);
+            layout.Controls.Add(helper, 1, 9);
 
             var actionFlow = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, FlowDirection = FlowDirection.LeftToRight, Padding = new Padding(0, 8, 0, 0) };
             ConfigureButton(_testButton, "Test reader", Color.FromArgb(62, 88, 154));
             ConfigureButton(_startBridgeButton, "Start bridge", Color.FromArgb(212, 62, 50));
             ConfigureButton(_stopBridgeButton, "Stop bridge", Color.FromArgb(80, 80, 88));
+            ConfigureButton(_replayDeadLetterButton, "Replay failed", Color.FromArgb(130, 88, 28));
+            _replayDeadLetterButton.Enabled = false;
             _testButton.Click += async (sender, args) => await TestReaderAsync();
-            _startBridgeButton.Click += (sender, args) => StartBridge();
+            _startBridgeButton.Click += async (sender, args) => await StartBridgeAsync();
             _stopBridgeButton.Click += (sender, args) => StopBridge();
+            _replayDeadLetterButton.Click += (sender, args) => ReplayDeadLetter();
             actionFlow.Controls.Add(_testButton);
             actionFlow.Controls.Add(_startBridgeButton);
             actionFlow.Controls.Add(_stopBridgeButton);
-            layout.Controls.Add(actionFlow, 1, 8);
+            actionFlow.Controls.Add(_replayDeadLetterButton);
+            layout.Controls.Add(actionFlow, 1, 10);
             return panel;
         }
 
@@ -256,16 +299,24 @@ namespace RacePulseTimingStation
             {
                 AddLog("Could not read saved settings: " + ex.Message, true);
             }
-            ApplyConfig(config ?? new BridgeConfig());
+            config = config ?? new BridgeConfig();
+            if (string.IsNullOrWhiteSpace(config.BridgeKey) || config.BridgeKey.Trim().Length < 32)
+            {
+                config.BridgeKey = BridgeConfig.GenerateSecureBridgeKey();
+                try { SaveSettings(config); } catch { }
+            }
+            ApplyConfig(config);
         }
 
         private void ApplyConfig(BridgeConfig config)
         {
-            _bridgeKey = config.BridgeKey ?? "";
+            _spoolDirectory = config.SpoolDirectory ?? "";
+            _bridgeKeyBox.Text = config.BridgeKey ?? "";
             _readerIp.Text = config.ReaderIp ?? "192.168.0.128";
             _readerPort.Value = Math.Max(_readerPort.Minimum, Math.Min(_readerPort.Maximum, config.ReaderPort));
-            _endpoint.Text = config.RacePulseEndpoint ?? "http://localhost:3000/api/rfid-events";
+            _endpoint.Text = config.RacePulseEndpoint ?? "http://127.0.0.1:3000/api/rfid-events";
             _dedupe.Value = Math.Max(_dedupe.Minimum, Math.Min(_dedupe.Maximum, config.DedupeMilliseconds));
+            _dedupeAcrossAntennas.Checked = config.DedupeAcrossAntennas;
             _raceId.Text = config.RaceId ?? "";
             for (var index = 0; index < _antennas.Items.Count; index++)
                 _antennas.SetItemChecked(index, (config.Antennas ?? new int[0]).Contains((int)_antennas.Items[index]));
@@ -279,9 +330,11 @@ namespace RacePulseTimingStation
                 ReaderPort = Decimal.ToInt32(_readerPort.Value),
                 RacePulseEndpoint = _endpoint.Text.Trim(),
                 DedupeMilliseconds = Decimal.ToInt32(_dedupe.Value),
+                DedupeAcrossAntennas = _dedupeAcrossAntennas.Checked,
                 RaceId = _raceId.Text.Trim(),
                 Antennas = _antennas.CheckedItems.Cast<int>().OrderBy(antenna => antenna).ToArray(),
-                BridgeKey = _bridgeKey
+                BridgeKey = _bridgeKeyBox.Text.Trim(),
+                SpoolDirectory = _spoolDirectory
             };
         }
 
@@ -316,13 +369,21 @@ namespace RacePulseTimingStation
             finally { _testButton.Enabled = true; }
         }
 
-        private void StartBridge()
+        private async Task StartBridgeAsync()
         {
             try
             {
                 var config = ReadConfig();
+                if (string.IsNullOrWhiteSpace(config.BridgeKey) || config.BridgeKey.Length < 32)
+                {
+                    config.BridgeKey = BridgeConfig.GenerateSecureBridgeKey();
+                    _bridgeKeyBox.Text = config.BridgeKey;
+                }
                 SaveSettings(config);
-                _bridge.Start(config);
+                _startBridgeButton.Enabled = false;
+                _testButton.Enabled = false;
+                AddLog("Starting RFID bridge…", false);
+                await Task.Run(() => _bridge.Start(config));
                 UpdateBridgeState(true);
             }
             catch (Exception ex)
@@ -338,6 +399,16 @@ namespace RacePulseTimingStation
             UpdateBridgeState(false);
         }
 
+        private void ReplayDeadLetter()
+        {
+            var count = _bridge.ReplayDeadLetter();
+            if (count == 0)
+            {
+                AddLog("No failed scans found in dead-letter spool.", false);
+            }
+            _replayDeadLetterButton.Enabled = _bridge.DeadLetterCount > 0;
+        }
+
         private void UpdateBridgeState(bool isRunning)
         {
             _bridgeStatus.Text = isRunning ? "BRIDGE LIVE: reads will be sent to RacePulse" : "BRIDGE STOPPED: no RFID reads are being sent";
@@ -346,6 +417,37 @@ namespace RacePulseTimingStation
             _startBridgeButton.Enabled = !isRunning;
             _stopBridgeButton.Enabled = isRunning;
             _testButton.Enabled = !isRunning;
+            _replayDeadLetterButton.Enabled = _bridge.DeadLetterCount > 0;
+        }
+
+        private void BridgeOnHealthChanged(object sender, BridgeHealthEventArgs args)
+        {
+            SafeUi(() =>
+            {
+                _replayDeadLetterButton.Enabled = args.DeadLetterCount > 0;
+                _replayDeadLetterButton.Text = args.DeadLetterCount > 0 ? "Replay failed (" + args.DeadLetterCount + ")" : "Replay failed";
+                if (!_bridge.IsRunning && args.State == BridgeHealthState.Stopped)
+                {
+                    UpdateBridgeState(false);
+                    return;
+                }
+                if (args.State == BridgeHealthState.AuthError || args.State == BridgeHealthState.EndpointError || args.State == BridgeHealthState.Reconnecting)
+                {
+                    _bridgeStatus.Text = args.State == BridgeHealthState.Reconnecting
+                        ? "RECONNECTING READER (" + args.PendingCount + " spooled)"
+                        : "BRIDGE ALERT: " + args.Detail + " (" + args.PendingCount + " spooled)";
+                    _bridgeStatus.BackColor = Color.FromArgb(108, 66, 16);
+                    _bridgeStatus.ForeColor = Color.FromArgb(255, 224, 130);
+                }
+                else if (args.State == BridgeHealthState.Connected)
+                {
+                    _bridgeStatus.Text = args.PendingCount > 0
+                        ? "BRIDGE LIVE (" + args.PendingCount + " queued)"
+                        : "BRIDGE LIVE: reads will be sent to RacePulse";
+                    _bridgeStatus.BackColor = Color.FromArgb(18, 76, 55);
+                    _bridgeStatus.ForeColor = Color.FromArgb(74, 238, 171);
+                }
+            });
         }
 
         private void StartLocalConsole()
@@ -382,8 +484,9 @@ namespace RacePulseTimingStation
                 var dataDirectory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "RacePulseTimingStation", "data");
                 Directory.CreateDirectory(dataDirectory);
                 info.EnvironmentVariables["RACEPULSE_DATA_DIR"] = dataDirectory;
-                if (!string.IsNullOrWhiteSpace(_bridgeKey))
-                    info.EnvironmentVariables["RACEPULSE_BRIDGE_KEY"] = _bridgeKey.Trim();
+                var bridgeKey = _bridgeKeyBox.Text.Trim();
+                if (!string.IsNullOrWhiteSpace(bridgeKey))
+                    info.EnvironmentVariables["RACEPULSE_BRIDGE_KEY"] = bridgeKey;
                 if (!string.IsNullOrWhiteSpace(_raceId.Text))
                     info.EnvironmentVariables["RACEPULSE_BRIDGE_RACE_ID"] = _raceId.Text.Trim();
                 _localConsoleProcess = new Process { StartInfo = info, EnableRaisingEvents = true };
@@ -433,7 +536,7 @@ namespace RacePulseTimingStation
         {
             SafeUi(() =>
             {
-                _logs.Items.Add("[" + DateTime.Now.ToString("HH:mm:ss.fffff") + "] " + (isError ? "ERROR  " : "") + message);
+                _logs.Items.Add("[" + DateTime.Now.ToString("HH:mm:ssfffff") + "] " + (isError ? "ERROR  " : "") + message);
                 while (_logs.Items.Count > 400) _logs.Items.RemoveAt(0);
                 _logs.TopIndex = _logs.Items.Count - 1;
             });

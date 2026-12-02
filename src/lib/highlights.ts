@@ -8,7 +8,8 @@ import {
   where,
 } from 'firebase/firestore';
 import { getDownloadURL, ref, uploadBytes } from 'firebase/storage';
-import { db, storage } from '../firebase';
+import { db } from '../firebase';
+import { storage } from '../firebaseStorage';
 import { getWaveStartTime } from './timing';
 import { sanitizePhotoReference } from './security';
 import {

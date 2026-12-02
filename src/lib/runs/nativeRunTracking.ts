@@ -1,7 +1,7 @@
 import { WebPlugin, registerPlugin, type Plugin, type PluginListenerHandle } from '@capacitor/core';
 import {
+  checkDeviceLocationPermission,
   isGeolocationAvailable,
-  requestDeviceLocationPermission,
   watchDeviceLocation,
   type DeviceLocationError,
   type DeviceRawFix,
@@ -39,11 +39,15 @@ export interface NativeRunFix {
 export interface NativeRunTrackingStartOptions {
   title?: string;
   subtitle?: string;
+  elapsedMs?: number;
+  distanceM?: number;
 }
 
 export interface NativeRunTrackingNotificationOptions {
   title: string;
   subtitle: string;
+  elapsedMs?: number;
+  distanceM?: number;
 }
 
 export interface NativeRunTrackingStatus {
@@ -74,6 +78,10 @@ export interface RunTrackingPluginInterface extends Plugin {
     eventName: 'trackingError',
     listenerFunc: (error: DeviceLocationError) => void,
   ): Promise<PluginListenerHandle>;
+  addListener(
+    eventName: 'bufferedFixesAvailable',
+    listenerFunc: (info: { bufferedCount: number }) => void,
+  ): Promise<PluginListenerHandle>;
   removeAllListeners(): Promise<void>;
 }
 
@@ -101,6 +109,7 @@ function toFiniteOrNull(value: number | null | undefined): number | null {
 }
 
 function toNativeRunFix(raw: DeviceRawFix): NativeRunFix {
+  const timestamp = Number.isFinite(raw.timestamp) && raw.timestamp > 0 ? raw.timestamp : Date.now();
   return {
     latitude: raw.latitude,
     longitude: raw.longitude,
@@ -108,7 +117,7 @@ function toNativeRunFix(raw: DeviceRawFix): NativeRunFix {
     altitudeM: toFiniteOrNull(raw.altitudeM),
     speedMps: toFiniteOrNull(raw.speedMps),
     headingDeg: toFiniteOrNull(raw.headingDeg),
-    timestamp: raw.timestamp,
+    timestamp,
     provider: raw.provider === 'native-gnss' ? 'native-foreground-gnss' : 'web-geolocation',
   };
 }
@@ -185,7 +194,7 @@ export class RunTrackingWeb extends WebPlugin implements RunTrackingPluginInterf
   async checkDeviceReadiness(): Promise<DeviceTrackingReadiness> {
     const locationEnabled = isGeolocationAvailable();
     const locationPermission: TrackingPermissionStatus = locationEnabled
-      ? await requestDeviceLocationPermission()
+      ? await checkDeviceLocationPermission()
       : 'denied';
     return {
       locationPermission,
@@ -259,6 +268,7 @@ export class RunTrackingWeb extends WebPlugin implements RunTrackingPluginInterf
       maximumAgeMs: 0,
       onFix: (raw) => {
         if (!this.active || epoch !== this.sessionEpoch) return;
+        if (!Number.isFinite(raw.latitude) || !Number.isFinite(raw.longitude)) return;
         this.notifyListeners('locationFix', toNativeRunFix(raw));
       },
       onError: (err) => {

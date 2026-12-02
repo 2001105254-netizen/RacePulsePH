@@ -8,10 +8,35 @@ function authorize(s, method, route, body, existing) {
   if (!s?.uid || typeof route !== 'string') return false;
   const cleanRoute = route.replace(/\/+$/, '') || '/';
   const payload = body && typeof body === 'object' && !Array.isArray(body) ? body : {};
+  if (cleanRoute === '/api/lan-session') return method === 'POST';
+  if (cleanRoute === '/api/bridge/bind-race') {
+    return method === 'POST' && can(s, 'timing.scan') && typeof payload.raceId === 'string' && scope(s, payload.raceId);
+  }
   if (cleanRoute === '/api/orders/reset' || cleanRoute === '/api/chip-reads/reset') {
     return method === 'POST' && s.authority === true && (cleanRoute.startsWith('/api/orders') || s.scope === 'all');
   }
-  if (cleanRoute === '/api/rfid-events') return method === 'GET' && can(s, 'timing.scan') && typeof payload.raceId === 'string' && scope(s, payload.raceId);
+  if (cleanRoute === '/api/rfid-events' || cleanRoute === '/api/rfid-events/stream') {
+    return method === 'GET' && can(s, 'timing.scan') && typeof payload.raceId === 'string' && scope(s, payload.raceId);
+  }
+  if (cleanRoute === '/api/wave-starts') {
+    if (method === 'GET') {
+      return (can(s, 'timing.view') || can(s, 'timing.start')) && typeof payload.raceId === 'string' && scope(s, payload.raceId);
+    }
+    if (method === 'POST') {
+      if (typeof payload.raceId !== 'string' || !scope(s, payload.raceId)) return false;
+      if (payload.action === 'reset') return can(s, 'timing.reset');
+      if (
+        existing
+        && typeof existing === 'object'
+        && typeof payload.distance === 'string'
+        && Object.prototype.hasOwnProperty.call(existing, payload.distance)
+      ) {
+        return can(s, 'timing.reset');
+      }
+      return can(s, 'timing.start');
+    }
+    return false;
+  }
   if (method === 'GET') {
     if (cleanRoute === '/api/orders') return can(s, 'engraving.view') || can(s, 'personal.engraving');
     if (cleanRoute === '/api/chip-reads') return can(s, 'timing.view') || can(s, 'personal.results');
@@ -23,9 +48,9 @@ function authorize(s, method, route, body, existing) {
     if (!existing) return payload.status === 'queued' && (can(s, 'engraving.create') || (can(s, 'personal.engraving') && payload.ownerUid === s.uid));
     return can(s, 'engraving.status') && (!payload.status || ['queued', 'inprogress', 'ready', 'completed'].includes(payload.status)) && Object.keys(payload).every(key => ['status','updatedAt'].includes(key) || JSON.stringify(payload[key]) === JSON.stringify(existing[key]));
   }
-  if (cleanRoute === '/api/chip-reads' || /^\/api\/chip-reads\/[^/]+$/.test(cleanRoute)) {
-    if (method === 'DELETE' && cleanRoute !== '/api/chip-reads') return !!existing && scope(s, existing.raceId) && (s.authority === true || can(s, 'timing.correct'));
-    return method === 'POST' && cleanRoute === '/api/chip-reads' && can(s, 'timing.scan') && payload.recordedBy === s.uid && typeof payload.raceId === 'string' && scope(s, payload.raceId) && (!existing || ['raceId','bibNumber','chipId','checkpointId','timestamp','source','recordedBy','bridgeEventId','antenna','readerSequence','monotonicTicks','monotonicFrequency','clockSource'].every(key => payload[key] === existing[key]));
+  if (cleanRoute === '/api/chip-reads' || cleanRoute === '/api/chip-reads/batch' || /^\/api\/chip-reads\/[^/]+$/.test(cleanRoute)) {
+    if (method === 'DELETE' && cleanRoute !== '/api/chip-reads' && cleanRoute !== '/api/chip-reads/batch') return !!existing && scope(s, existing.raceId) && (s.authority === true || can(s, 'timing.correct'));
+    return method === 'POST' && (cleanRoute === '/api/chip-reads' || cleanRoute === '/api/chip-reads/batch') && can(s, 'timing.scan') && payload.recordedBy === s.uid && typeof payload.raceId === 'string' && scope(s, payload.raceId) && (!existing || ['raceId','bibNumber','chipId','checkpointId','timestamp','source','recordedBy','bridgeEventId','antenna','readerSequence','monotonicTicks','monotonicFrequency','clockSource'].every(key => payload[key] === existing[key]));
   }
   return false;
 }

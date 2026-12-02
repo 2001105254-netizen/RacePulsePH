@@ -394,7 +394,7 @@ export default function CareerAchievementsEditor({
               const isPrimary =
                 ev.raceName.trim().toLowerCase() === draft.raceName.trim().toLowerCase() &&
                 ev.distance.trim().toLowerCase() === draft.distance.trim().toLowerCase();
-              const isCustomPlacement = !HIGHLIGHT_PLACEMENTS.includes(ev.placement as any);
+              const isCustomPlacement = !(HIGHLIGHT_PLACEMENTS as readonly string[]).includes(ev.placement);
               const options = isCustomPlacement
                 ? [{ value: ev.placement, label: ev.placement }, ...placementSelectOptions]
                 : placementSelectOptions;

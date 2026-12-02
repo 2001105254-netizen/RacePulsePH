@@ -242,7 +242,7 @@
       "origin": "repo",
       "status": "active",
       "category": "access",
-      "description": "Validate RacePulsePH access policies and plan staged deployment of cloud rules, Functions, Storage and local race-day authorization.",
+      "description": "Validate RacePulsePH access policies and plan staged deployment of cloud rules, Functions, Storage and local race-day authorization. Use when auditing or deploying Firestore/Storage rules or permission matrices.",
       "dependsOn": [
         "racepulse-access"
       ],
@@ -262,7 +262,7 @@
       "origin": "repo",
       "status": "active",
       "category": "feedback",
-      "description": "Add consistent RacePulsePH in-app confirmations, success and error notifications, and unsaved-change handling using the shared accessible feedback components.",
+      "description": "Add consistent RacePulsePH in-app confirmations, success and error notifications, and unsaved-change handling using the shared accessible feedback components. Use when adding or editing toast notifications, action confirmations, or unsaved-change dialogs.",
       "dependsOn": [
         "antislop"
       ],
@@ -286,7 +286,7 @@
       "origin": "repo",
       "status": "active",
       "category": "layout",
-      "description": "Build or revise RacePulsePH operational screens with spacious responsive layouts, clear section navigation and reachable actions across desktop, tablet and phone.",
+      "description": "Build or revise RacePulsePH operational screens with spacious responsive layouts, clear section navigation and reachable actions across desktop, tablet and phone. Use when changing desktop, tablet, or race-day admin and timing screens.",
       "dependsOn": [
         "antislop",
         "antislop-layoutmobile"
@@ -307,7 +307,7 @@
       "origin": "repo",
       "status": "active",
       "category": "meta",
-      "description": "Create, extend, register and validate RacePulsePH agent skills so they follow AGENTS.md, the frontend rule file, the antislop R-01 to R-40 rules and the skills-library.json registry. Use when adding or revising a skill, or turning a checklist or screenshot into one.",
+      "description": "Author, register, mirror, and lint RacePulsePH SKILL.md modules against skills-library.json and workspace rules. Use when adding or revising a skill, or turning a checklist or screenshot into one.",
       "dependsOn": [
         "antislop"
       ],
