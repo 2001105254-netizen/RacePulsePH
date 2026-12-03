@@ -525,6 +525,15 @@ function scanZeroTrustPolicies(rootDir) {
         detail: 'firestore.rules must never allow unauthenticated or blanket authenticated writes.',
       });
     }
+    findings.push(
+      ...collectMatches(
+        'firestore.rules',
+        rules,
+        /\.keys\(\)\.hasAny\(\[\s*['"][^'"]+['"]\s*\]\)/g,
+        'firestore-single-key-hasany',
+        () => 'Replace single-key .keys().hasAny([field]) with O(1) ("field" in map) to avoid Firestore 1000-expression limit failures.',
+      ),
+    );
   }
 
   const storageRulesPath = path.join(rootDir, 'storage.rules');

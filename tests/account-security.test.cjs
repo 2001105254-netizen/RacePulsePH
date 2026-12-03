@@ -518,6 +518,7 @@ test('purgeAndAnonymizeUserAccount deletes M4 clubs/social/inbox docs and trigge
   const docs = new Map([
     ['users/u-m4', { uid: 'u-m4', username: 'runner_m4', role: 'runner' }],
     ['publicProfiles/u-m4', { uid: 'u-m4', displayName: 'M4 Runner' }],
+    ['leaderboardProfiles/u-m4', { uid: 'u-m4', displayName: 'M4 Runner', level: 2 }],
     ['publicProfiles/u-other', { uid: 'u-other', displayName: 'Other Runner' }],
     ['clubMembers/manila_u-m4', { id: 'manila_u-m4', clubId: 'manila', uid: 'u-m4', status: 'active' }],
     ['clubMembers/manila_u-other', { id: 'manila_u-other', clubId: 'manila', uid: 'u-other', status: 'active' }],
@@ -581,6 +582,7 @@ test('purgeAndAnonymizeUserAccount deletes M4 clubs/social/inbox docs and trigge
   await purgeAndAnonymizeUserAccount({ db, auth, storage, uid: 'u-m4' });
   for (const gone of [
     'publicProfiles/u-m4',
+    'leaderboardProfiles/u-m4',
     'clubMembers/manila_u-m4',
     'clubRequests/cr_1',
     'socialPosts/post_1',

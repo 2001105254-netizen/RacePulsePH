@@ -48,9 +48,26 @@ const VALID_MEMBER_MANAGE_ACTIONS = new Set([
   'reject',
   'remove',
   'invite',
+  'force_join',
   'promote_captain',
   'demote_captain',
 ]);
+
+function syncClubToLeaderboardInTx(
+  tx,
+  db,
+  uid,
+  leaderboardSnap,
+  { primaryClubId, primaryClubName, primaryClubVerified, nowIso },
+) {
+  if (!leaderboardSnap?.exists) return;
+  tx.update(db.doc(`leaderboardProfiles/${uid}`), {
+    primaryClubId: primaryClubId || null,
+    primaryClubName: primaryClubId ? String(primaryClubName || '') : '',
+    primaryClubVerified: Boolean(primaryClubId && primaryClubVerified),
+    updatedAt: nowIso,
+  });
+}
 
 function syncClubConversationInTx(tx, db, club, existingConvSnap, actorUid, now) {
   const convId = buildClubConversationId(club.clubId);
@@ -215,6 +232,7 @@ function createClubService(db, storage = null) {
             publicProfileSnap: capPublicSnap,
             primaryClubId: clubId,
             primaryClubName: finalClub.name,
+            primaryClubVerified: Boolean(finalClub.verified),
             nowIso: now,
           });
         }
@@ -244,8 +262,34 @@ function createClubService(db, storage = null) {
 
       const response = { club: finalClub, conversation };
       tx.create(idempRef, { digest: reqDigest, response, createdAt: now });
-      return { replayed: false, response, stalePaths };
+      const primaryMetaChanged = Boolean(
+        txExisting &&
+          (txExisting.name !== finalClub.name ||
+            Boolean(txExisting.verified) !== Boolean(finalClub.verified)),
+      );
+      return { replayed: false, response, stalePaths, primaryMetaChanged };
     });
+
+    if (!outcome.replayed && outcome.primaryMetaChanged) {
+      const [pubPrimaryDocs, lbPrimaryDocs] = await Promise.all([
+        queryCollectionDocs(db, 'publicProfiles', (c) => c.where('primaryClubId', '==', clubId)),
+        queryCollectionDocs(db, 'leaderboardProfiles', (c) =>
+          c.where('primaryClubId', '==', clubId),
+        ),
+      ]);
+      const primaryRefs = [...pubPrimaryDocs, ...lbPrimaryDocs];
+      for (let i = 0; i < primaryRefs.length; i += 400) {
+        const batch = db.batch();
+        primaryRefs.slice(i, i + 400).forEach((docSnap) => {
+          batch.update(docSnap.ref, {
+            primaryClubName: outcome.response.club.name,
+            primaryClubVerified: Boolean(outcome.response.club.verified),
+            updatedAt: now,
+          });
+        });
+        await batch.commit();
+      }
+    }
 
     if (!outcome.replayed && outcome.stalePaths.length > 0) {
       await Promise.all(outcome.stalePaths.map((p) => deleteClubAssetBestEffort(p)));
@@ -350,7 +394,12 @@ function createClubService(db, storage = null) {
             batch.update(
               docSnap.ref,
               isPublic
-                ? { primaryClubId: null, primaryClubName: '', updatedAt: now }
+                ? {
+                    primaryClubId: null,
+                    primaryClubName: '',
+                    primaryClubVerified: false,
+                    updatedAt: now,
+                  }
                 : { primaryClubId: null },
             );
           });
@@ -515,6 +564,7 @@ function createClubService(db, storage = null) {
                 publicProfileSnap: capPublics[i],
                 primaryClubId: createdClub.clubId,
                 primaryClubName: createdClub.name,
+                primaryClubVerified: Boolean(createdClub.verified),
                 nowIso: now,
               });
             }
@@ -570,15 +620,19 @@ function createClubService(db, storage = null) {
       const memberRef = db.doc(`clubMembers/${clubId}_${actorUid}`);
 
       return db.runTransaction(async (tx) => {
-        const [idempSnap, clubSnap, memberSnap, uSnap, pubSnap] = await Promise.all([
+        const [idempSnap, clubSnap, memberSnap, uSnap, pubSnap, lbSnap] = await Promise.all([
           tx.get(idempRef),
           tx.get(clubRef),
           tx.get(memberRef),
           tx.get(userRef(actorUid)),
           tx.get(publicProfileRef(actorUid)),
+          tx.get(db.doc(`leaderboardProfiles/${actorUid}`)),
         ]);
         const replayed = checkIdempotentReplay(idempSnap, reqDigest);
         if (replayed) return replayed;
+        if (!uSnap.exists || uSnap.data()?.accessRemoved === true) {
+          fail('Your app account is unavailable.', 403);
+        }
         if (!clubSnap.exists) fail('Club not found.', 404);
         const club = clubSnap.data();
         if (club.status !== 'active') fail('This club is currently archived.', 409);
@@ -620,7 +674,10 @@ function createClubService(db, storage = null) {
         if (nextStatus === 'active') {
           tx.update(clubRef, { memberCount: (Number(club.memberCount) || 0) + 1, updatedAt: now });
           if (!uData?.primaryClubId) {
-            tx.update(userRef(actorUid), { primaryClubId: clubId });
+            tx.update(userRef(actorUid), {
+              primaryClubId: clubId,
+              runClub: club.name,
+            });
             upsertPublicProfileInTx(tx, {
               db,
               uid: actorUid,
@@ -628,6 +685,13 @@ function createClubService(db, storage = null) {
               publicProfileSnap: pubSnap,
               primaryClubId: clubId,
               primaryClubName: club.name,
+              primaryClubVerified: Boolean(club.verified),
+              nowIso: now,
+            });
+            syncClubToLeaderboardInTx(tx, db, actorUid, lbSnap, {
+              primaryClubId: clubId,
+              primaryClubName: club.name,
+              primaryClubVerified: Boolean(club.verified),
               nowIso: now,
             });
           }
@@ -651,12 +715,13 @@ function createClubService(db, storage = null) {
       const memberRef = db.doc(`clubMembers/${clubId}_${actorUid}`);
 
       return db.runTransaction(async (tx) => {
-        const [idempSnap, clubSnap, memberSnap, uSnap, pubSnap] = await Promise.all([
+        const [idempSnap, clubSnap, memberSnap, uSnap, pubSnap, lbSnap] = await Promise.all([
           tx.get(idempRef),
           tx.get(clubRef),
           tx.get(memberRef),
           tx.get(userRef(actorUid)),
           tx.get(publicProfileRef(actorUid)),
+          tx.get(db.doc(`leaderboardProfiles/${actorUid}`)),
         ]);
         const replayed = checkIdempotentReplay(idempSnap, reqDigest);
         if (replayed) return replayed;
@@ -680,7 +745,7 @@ function createClubService(db, storage = null) {
         }
 
         if (uSnap.exists && uSnap.data()?.primaryClubId === clubId) {
-          tx.update(userRef(actorUid), { primaryClubId: null });
+          tx.update(userRef(actorUid), { primaryClubId: null, runClub: '' });
           upsertPublicProfileInTx(tx, {
             db,
             uid: actorUid,
@@ -688,6 +753,13 @@ function createClubService(db, storage = null) {
             publicProfileSnap: pubSnap,
             primaryClubId: null,
             primaryClubName: '',
+            primaryClubVerified: false,
+            nowIso: now,
+          });
+          syncClubToLeaderboardInTx(tx, db, actorUid, lbSnap, {
+            primaryClubId: null,
+            primaryClubName: '',
+            primaryClubVerified: false,
             nowIso: now,
           });
         }
@@ -709,12 +781,13 @@ function createClubService(db, storage = null) {
       return db.runTransaction(async (tx) => {
         const clubRef = targetClubId ? db.doc(`clubs/${targetClubId}`) : null;
         const memberRef = targetClubId ? db.doc(`clubMembers/${targetClubId}_${actorUid}`) : null;
-        const [idempSnap, clubSnap, memberSnap, uSnap, pubSnap] = await Promise.all([
+        const [idempSnap, clubSnap, memberSnap, uSnap, pubSnap, lbSnap] = await Promise.all([
           tx.get(idempRef),
           clubRef ? tx.get(clubRef) : Promise.resolve(null),
           memberRef ? tx.get(memberRef) : Promise.resolve(null),
           tx.get(userRef(actorUid)),
           tx.get(publicProfileRef(actorUid)),
+          tx.get(db.doc(`leaderboardProfiles/${actorUid}`)),
         ]);
         const replayed = checkIdempotentReplay(idempSnap, reqDigest);
         if (replayed) return replayed;
@@ -723,6 +796,7 @@ function createClubService(db, storage = null) {
         }
 
         let primaryClubName = '';
+        let primaryClubVerified = false;
         if (targetClubId) {
           if (!clubSnap.exists || clubSnap.data()?.status !== 'active') {
             fail('Target club is unavailable.', 404);
@@ -731,9 +805,13 @@ function createClubService(db, storage = null) {
             fail('Join this club as an active member before setting it as primary.', 403);
           }
           primaryClubName = String(clubSnap.data().name || '');
+          primaryClubVerified = Boolean(clubSnap.data().verified);
         }
 
-        tx.update(userRef(actorUid), { primaryClubId: targetClubId });
+        tx.update(userRef(actorUid), {
+          primaryClubId: targetClubId,
+          runClub: targetClubId ? primaryClubName : '',
+        });
         upsertPublicProfileInTx(tx, {
           db,
           uid: actorUid,
@@ -741,10 +819,17 @@ function createClubService(db, storage = null) {
           publicProfileSnap: pubSnap,
           primaryClubId: targetClubId,
           primaryClubName,
+          primaryClubVerified,
+          nowIso: now,
+        });
+        syncClubToLeaderboardInTx(tx, db, actorUid, lbSnap, {
+          primaryClubId: targetClubId,
+          primaryClubName,
+          primaryClubVerified,
           nowIso: now,
         });
 
-        const response = { primaryClubId: targetClubId, primaryClubName };
+        const response = { primaryClubId: targetClubId, primaryClubName, primaryClubVerified };
         tx.create(idempRef, { digest: reqDigest, response, createdAt: now });
         return response;
       });
@@ -757,18 +842,20 @@ function createClubService(db, storage = null) {
       if (!VALID_MEMBER_MANAGE_ACTIONS.has(action)) {
         fail('Unsupported club member management action.', 400);
       }
+      const setAsPrimary = input?.setAsPrimary === true;
 
       const clubRef = db.doc(`clubs/${clubId}`);
       const memberRef = db.doc(`clubMembers/${clubId}_${targetUid}`);
 
       return db.runTransaction(async (tx) => {
-        const [idempSnap, clubSnap, memberSnap, targetUserSnap, targetPubSnap] =
+        const [idempSnap, clubSnap, memberSnap, targetUserSnap, targetPubSnap, targetLbSnap] =
           await Promise.all([
             tx.get(idempRef),
             tx.get(clubRef),
             tx.get(memberRef),
             tx.get(userRef(targetUid)),
             tx.get(publicProfileRef(targetUid)),
+            tx.get(db.doc(`leaderboardProfiles/${targetUid}`)),
           ]);
         const replayed = checkIdempotentReplay(idempSnap, reqDigest);
         if (replayed) return replayed;
@@ -779,11 +866,17 @@ function createClubService(db, storage = null) {
           club.status === 'active' &&
           Array.isArray(club.captainUids) &&
           club.captainUids.includes(actorUid);
+        if (action === 'force_join' && !isAdminMgr) {
+          fail('Only admins with clubs.manage may force-join runners into a club.', 403);
+        }
         if (!isAdminMgr && !isCaptain) {
           fail('Club captain or admin permission required.', 403);
         }
         if ((action === 'promote_captain' || action === 'demote_captain') && !isAdminMgr) {
           fail('Only admins with clubs.manage may promote or demote captains.', 403);
+        }
+        if ((action === 'force_join' || action === 'invite') && club.status !== 'active') {
+          fail('Archived clubs cannot add new members.', 409);
         }
 
         const existingMember = memberSnap.exists ? memberSnap.data() : null;
@@ -801,9 +894,16 @@ function createClubService(db, storage = null) {
         let nextCaptainUids = Array.isArray(club.captainUids) ? [...club.captainUids] : [];
         let resultMember = existingMember;
 
-        if (action === 'approve' || action === 'invite') {
+        if (action === 'approve' || action === 'invite' || action === 'force_join') {
           if (action === 'approve' && (!existingMember || existingMember.status !== 'pending')) {
             fail('No pending join request exists for this runner.', 404);
+          }
+          if (
+            action === 'force_join' &&
+            existingMember?.status === 'active' &&
+            (!setAsPrimary || tUser.primaryClubId === clubId)
+          ) {
+            fail('Runner is already an active member of this club.', 409);
           }
           if (existingMember?.status !== 'active') {
             if (club.memberLimit !== null && nextMemberCount >= club.memberLimit) {
@@ -828,8 +928,12 @@ function createClubService(db, storage = null) {
             updatedAt: now,
           };
           tx.set(memberRef, resultMember);
-          if (!tUser.primaryClubId) {
-            tx.update(userRef(targetUid), { primaryClubId: clubId });
+          const shouldSetPrimary = !tUser.primaryClubId || (action === 'force_join' && setAsPrimary);
+          if (shouldSetPrimary) {
+            tx.update(userRef(targetUid), {
+              primaryClubId: clubId,
+              runClub: club.name,
+            });
             upsertPublicProfileInTx(tx, {
               db,
               uid: targetUid,
@@ -837,6 +941,13 @@ function createClubService(db, storage = null) {
               publicProfileSnap: targetPubSnap,
               primaryClubId: clubId,
               primaryClubName: club.name,
+              primaryClubVerified: Boolean(club.verified),
+              nowIso: now,
+            });
+            syncClubToLeaderboardInTx(tx, db, targetUid, targetLbSnap, {
+              primaryClubId: clubId,
+              primaryClubName: club.name,
+              primaryClubVerified: Boolean(club.verified),
               nowIso: now,
             });
           }
@@ -845,9 +956,12 @@ function createClubService(db, storage = null) {
             uid: targetUid,
             kind: 'club_approved',
             actorUid,
-            actorName: String(actor.displayName || 'Club Captain'),
+            actorName: String(actor.displayName || 'Club Admin'),
             targetId: clubId,
-            summary: `Welcome to ${club.name}!`,
+            summary:
+              action === 'force_join'
+                ? `An admin added you to ${club.name}.`
+                : `Welcome to ${club.name}!`,
             read: false,
             createdAt: now,
           });
@@ -861,7 +975,7 @@ function createClubService(db, storage = null) {
           }
           nextCaptainUids = nextCaptainUids.filter((u) => u !== targetUid);
           if (tUser.primaryClubId === clubId) {
-            tx.update(userRef(targetUid), { primaryClubId: null });
+            tx.update(userRef(targetUid), { primaryClubId: null, runClub: '' });
             upsertPublicProfileInTx(tx, {
               db,
               uid: targetUid,
@@ -869,6 +983,13 @@ function createClubService(db, storage = null) {
               publicProfileSnap: targetPubSnap,
               primaryClubId: null,
               primaryClubName: '',
+              primaryClubVerified: false,
+              nowIso: now,
+            });
+            syncClubToLeaderboardInTx(tx, db, targetUid, targetLbSnap, {
+              primaryClubId: null,
+              primaryClubName: '',
+              primaryClubVerified: false,
               nowIso: now,
             });
           }

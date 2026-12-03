@@ -94,8 +94,12 @@ import { buildClubRequestMailtoHref } from '../../lib/runnerShell';
 import { createCommunityRequestId } from '../../lib/runs/communityRunsClient';
 import { formatDuration } from '../../lib/runs/runLiveHelpers';
 import type { Race, UserProfile } from '../../types';
+import { useFormDraft } from '../../hooks/useFormDraft';
 import BadgeArtwork from '../badges/BadgeArtwork';
+import ClubVerifiedBadge from '../clubs/ClubVerifiedBadge';
+import WeeklySchedulePicker from '../clubs/WeeklySchedulePicker';
 import DialogSurface from '../ui/DialogSurface';
+import DraftStatusBanner from '../ui/DraftStatusBanner';
 import { useFeedback } from '../ui/FeedbackProvider';
 import ReportContentDialog from './ReportContentDialog';
 import { RunnerQueueSkeleton } from './RunnerMobilePrimitives';
@@ -167,6 +171,7 @@ export default function RunnerClubsPanel({
   const isE2e = import.meta.env.DEV && uid.startsWith('e2e-');
 
   const [scope, setScope] = useState<ClubDirectoryScope>('all');
+  const [verifiedOnly, setVerifiedOnly] = useState(false);
   const [clubs, setClubs] = useState<ClubDefinition[]>([]);
   const [clubsLoaded, setClubsLoaded] = useState(false);
   const [clubsError, setClubsError] = useState<string | null>(null);
@@ -202,6 +207,44 @@ export default function RunnerClubsPanel({
   const [reqError, setReqError] = useState('');
   const [reqSubmitting, setReqSubmitting] = useState(false);
   const [copyStatus, setCopyStatus] = useState<'idle' | 'copied' | 'fallback'>('idle');
+
+  const reqDraftState = useMemo(
+    () => ({
+      reqClubName,
+      reqCity,
+      reqSchedule,
+      reqHandle,
+      reqNotes,
+      reqModules,
+    }),
+    [reqClubName, reqCity, reqSchedule, reqHandle, reqNotes, reqModules],
+  );
+  const defaultReqHandle = profile.username ? `@${profile.username}` : '';
+  const isReqDirty = Boolean(
+    reqClubName.trim() ||
+      reqCity.trim() ||
+      reqSchedule.trim() ||
+      reqNotes.trim() ||
+      reqHandle.trim() !== defaultReqHandle ||
+      JSON.stringify(reqModules) !== JSON.stringify(DEFAULT_CLUB_MODULES),
+  );
+  const clubRequestDraft = useFormDraft<typeof reqDraftState>({
+    uid,
+    scope: 'club-request',
+    entityKey: 'new',
+    data: reqDraftState,
+    isDirty: isReqDirty,
+    label: reqClubName.trim() || 'Club application',
+    enabled: Boolean(uid),
+    onRestore: (restored) => {
+      setReqClubName(restored.reqClubName || '');
+      setReqCity(restored.reqCity || '');
+      setReqSchedule(restored.reqSchedule || '');
+      setReqHandle(restored.reqHandle ?? defaultReqHandle);
+      setReqNotes(restored.reqNotes || '');
+      setReqModules({ ...DEFAULT_CLUB_MODULES, ...(restored.reqModules || {}) });
+    },
+  });
 
   // Captain inline forms
   const [meetupFormOpen, setMeetupFormOpen] = useState(false);
@@ -261,10 +304,10 @@ export default function RunnerClubsPanel({
     };
   }, [isE2e, uid]);
 
-  const filteredClubs = useMemo(
-    () => filterClubsForRunner(clubs, myMemberships, { scope, query: searchQuery }),
-    [clubs, myMemberships, scope, searchQuery],
-  );
+  const filteredClubs = useMemo(() => {
+    const base = filterClubsForRunner(clubs, myMemberships, { scope, query: searchQuery });
+    return verifiedOnly ? base.filter((c) => c.verified === true) : base;
+  }, [clubs, myMemberships, scope, searchQuery, verifiedOnly]);
 
   const selectedClub = useMemo(() => {
     if (selectedClubId) {
@@ -836,6 +879,7 @@ export default function RunnerClubsPanel({
         });
       }
       if (!mountedRef.current) return;
+      clubRequestDraft.clearCurrentDraft();
       setReqClubName('');
       setReqCity('');
       setReqSchedule('');
@@ -917,6 +961,19 @@ export default function RunnerClubsPanel({
                 </button>
               );
             })}
+            <button
+              type="button"
+              aria-pressed={verifiedOnly}
+              onClick={() => setVerifiedOnly((v) => !v)}
+              className={`min-h-11 lg:min-h-9 px-3 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400 ${
+                verifiedOnly
+                  ? 'border-sky-600 bg-sky-600 text-white'
+                  : 'border-[var(--border-default)] bg-[var(--surface-inset)] text-[var(--text-primary)] hover:bg-[var(--surface-hover)]'
+              }`}
+            >
+              <ClubVerifiedBadge variant="icon" className={verifiedOnly ? '!text-white' : ''} />
+              <span>Verified</span>
+            </button>
           </div>
 
           <div className="flex items-center gap-2">
@@ -1042,9 +1099,12 @@ export default function RunnerClubsPanel({
                             )}
                           </span>
                           <div className="min-w-0">
-                            <p className="font-display font-semibold text-sm text-[var(--text-primary)] truncate">
-                              {club.name}
-                            </p>
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <p className="font-display font-semibold text-sm text-[var(--text-primary)] truncate">
+                                {club.name}
+                              </p>
+                              {club.verified === true && <ClubVerifiedBadge variant="icon" />}
+                            </div>
                             <p className="text-xs font-normal text-[var(--text-secondary)] truncate">
                               {club.city} · {club.scheduleSummary}
                             </p>
@@ -1143,9 +1203,12 @@ export default function RunnerClubsPanel({
                           )}
                         </span>
                         <div className="min-w-0 space-y-1">
-                          <h2 className="font-display font-semibold text-lg sm:text-xl text-[var(--text-primary)] leading-tight">
-                            {selectedClub.name}
-                          </h2>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <h2 className="font-display font-semibold text-lg sm:text-xl text-[var(--text-primary)] leading-tight">
+                              {selectedClub.name}
+                            </h2>
+                            {selectedClub.verified === true && <ClubVerifiedBadge variant="pill" />}
+                          </div>
                           <p className="text-xs font-normal text-[var(--text-secondary)]">
                             {selectedClub.city} · {selectedClub.scheduleSummary}
                           </p>
@@ -1854,6 +1917,28 @@ export default function RunnerClubsPanel({
             </button>
           </div>
 
+          <DraftStatusBanner
+            isOnline={clubRequestDraft.isOnline}
+            isDirty={isReqDirty}
+            lastSavedAt={clubRequestDraft.lastSavedAt}
+            hadOmittedLocalBinary={clubRequestDraft.hadOmittedLocalBinary}
+            pendingRecovery={clubRequestDraft.pendingRecovery}
+            serverNewerConflict={clubRequestDraft.serverNewerConflict}
+            entityNoun="club request"
+            onRestore={(key) => clubRequestDraft.restoreDraft(key)}
+            onDiscard={(key) => {
+              clubRequestDraft.discardDraft(key);
+              if (!key || key === 'new') {
+                setReqClubName('');
+                setReqCity('');
+                setReqSchedule('');
+                setReqHandle(defaultReqHandle);
+                setReqNotes('');
+                setReqModules({ ...DEFAULT_CLUB_MODULES });
+              }
+            }}
+          />
+
           <form onSubmit={handleSubmitClubRequest} className="space-y-3">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div className="space-y-1">
@@ -1884,32 +1969,29 @@ export default function RunnerClubsPanel({
               </div>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div className="space-y-1">
-                <label htmlFor={`${baseId}-req-sched`} className="block text-xs font-semibold text-[var(--text-primary)]">
-                  Meetup Schedule
-                </label>
-                <input
-                  id={`${baseId}-req-sched`}
-                  value={reqSchedule}
-                  onChange={(e) => setReqSchedule(e.target.value)}
-                  required
-                  placeholder="Wed & Sat 05:30 AM PHT"
-                  className="w-full min-h-11 rounded-xl border border-[var(--border-control)] bg-[var(--surface-inset)] px-3 text-sm text-[var(--text-primary)]"
-                />
-              </div>
-              <div className="space-y-1">
-                <label htmlFor={`${baseId}-req-handle`} className="block text-xs font-semibold text-[var(--text-primary)]">
-                  Captain Contact / Handle
-                </label>
-                <input
-                  id={`${baseId}-req-handle`}
-                  value={reqHandle}
-                  onChange={(e) => setReqHandle(e.target.value)}
-                  placeholder="@bgcstriders"
-                  className="w-full min-h-11 rounded-xl border border-[var(--border-control)] bg-[var(--surface-inset)] px-3 text-sm text-[var(--text-primary)]"
-                />
-              </div>
+            <div className="space-y-1">
+              <label htmlFor={`${baseId}-req-sched`} className="block text-xs font-semibold text-[var(--text-primary)]">
+                Weekly Meetup Schedule
+              </label>
+              <WeeklySchedulePicker
+                id={`${baseId}-req-sched`}
+                compact
+                value={reqSchedule}
+                onChange={setReqSchedule}
+              />
+            </div>
+
+            <div className="space-y-1">
+              <label htmlFor={`${baseId}-req-handle`} className="block text-xs font-semibold text-[var(--text-primary)]">
+                Captain Contact / Handle
+              </label>
+              <input
+                id={`${baseId}-req-handle`}
+                value={reqHandle}
+                onChange={(e) => setReqHandle(e.target.value)}
+                placeholder="@bgcstriders"
+                className="w-full min-h-11 rounded-xl border border-[var(--border-control)] bg-[var(--surface-inset)] px-3 text-sm text-[var(--text-primary)]"
+              />
             </div>
 
             <div className="space-y-1.5">

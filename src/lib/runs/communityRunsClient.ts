@@ -13,7 +13,11 @@ import { authenticatedFetch } from '../access';
 import { resolveCloudFunctionBaseUrl } from '../devFunctionsProxy';
 import { CircuitOpenError, parseRetryAfterSeconds } from '../resilientFetch';
 import { round1 } from './calorieEngine';
-import type { AthleteProgression, UserBadgeAward } from '../badges/types';
+import type {
+  AthleteProgression,
+  RunXpBreakdown,
+  UserBadgeAward,
+} from '../badges/types';
 import type {
   RecordedRunCourseRef,
   RecordedRunMode,
@@ -545,6 +549,7 @@ function normalizeThrownError(err: unknown): CommunityRunApiError {
 export interface CompleteRecordedRunResponse {
   run: RecordedRunSummary;
   xpEarned?: number;
+  xpBreakdown?: RunXpBreakdown;
   newlyAwardedBadges?: UserBadgeAward[];
   progression?: AthleteProgression;
 }
@@ -641,6 +646,9 @@ export async function completeRecordedRunWithOutcome(
   return {
     run: result.run as RecordedRunSummary,
     ...(typeof result.xpEarned === 'number' ? { xpEarned: result.xpEarned } : {}),
+    ...(result.xpBreakdown && typeof result.xpBreakdown === 'object'
+      ? { xpBreakdown: result.xpBreakdown as RunXpBreakdown }
+      : {}),
     ...(Array.isArray(result.newlyAwardedBadges)
       ? { newlyAwardedBadges: result.newlyAwardedBadges as UserBadgeAward[] }
       : {}),

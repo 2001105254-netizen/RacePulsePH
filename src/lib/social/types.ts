@@ -1,5 +1,8 @@
+import type { AthleteRankTitle, PinnedBadgeSnapshot } from '../badges/types';
+
 export type SocialVisibility = 'public' | 'friends' | 'close_friends';
 export type SocialMediaType = 'none' | 'images' | 'video';
+export type CheerReactionType = 'kudos' | 'lakas' | 'speed' | 'climb' | 'milestone';
 
 export interface SocialMediaItem {
   storagePath: string;
@@ -70,7 +73,11 @@ export interface SocialPostRecord {
   authorDisplayName?: string;
   authorUsername?: string;
   authorPhotoURL?: string;
+  authorLevel?: number;
+  authorRankTitle?: AthleteRankTitle;
   kudosCount: number;
+  reactionCounts?: Partial<Record<CheerReactionType, number>>;
+  viewerReaction?: CheerReactionType | null;
   commentsCount: number;
   repostsCount: number;
   createdAt: string;
@@ -131,6 +138,14 @@ export interface PublicRunnerProfile {
   favoriteDistance?: string;
   primaryClubId: string | null;
   primaryClubName: string;
+  primaryClubVerified?: boolean;
+  level?: number;
+  totalXp?: number;
+  rankTitle?: AthleteRankTitle;
+  badgesCount?: number;
+  pinnedBadges?: PinnedBadgeSnapshot[];
+  division?: 'open' | 'male' | 'female';
+  leaderboardOptIn?: boolean;
   updatedAt: string;
 }
 

@@ -1,5 +1,5 @@
 import { useAccess, useScopedRaces, authenticatedFetch } from '../lib/access';
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { collection, doc, onSnapshot, setDoc, updateDoc, deleteField, deleteDoc, getDocs, query, runTransaction, where, writeBatch, type UpdateData } from 'firebase/firestore';
 import { getDownloadURL, ref as storageRef, uploadBytes } from 'firebase/storage';
 import { auth, db } from '../firebase';
@@ -14,11 +14,14 @@ import { generateRaceBibsPdf } from '../lib/raceBibPdf';
 import { hasRaceBibTemplate } from '../lib/raceBib';
 import { ensureRaceBibCustomFont, raceBibFontFamily } from '../lib/raceBibFont';
 import { useAndroidBackHandler } from '../lib/capacitorAndroid';
+import { useFormDraft } from '../hooks/useFormDraft';
+import { AdminPageHeader, AdminPageShell } from './admin/AdminPageChrome';
 import DialogSurface from './ui/DialogSurface';
+import DraftStatusBanner from './ui/DraftStatusBanner';
 import { useFeedback } from './ui/FeedbackProvider';
 import { Select } from './ui/Select';
 import { QRCodeSVG } from 'qrcode.react';
-import { Flag, Trash2, Plus, Save, Pencil, RefreshCw, Users2, FileDown, ImagePlus, X, QrCode, Copy, Download, MapPinned, Upload } from 'lucide-react';
+import { Flag, Trash2, Plus, Save, Pencil, RefreshCw, Users2, FileDown, ImagePlus, X, QrCode, Copy, Download, MapPinned, Search, Upload } from 'lucide-react';
 
 interface CheckpointDraft {
   id: string;
@@ -114,25 +117,82 @@ export interface RaceSetupLaunchRequest {
   nonce: number;
 }
 
+interface RaceSetupDraftData {
+  name: string;
+  date: string;
+  registrationOpen: boolean;
+  registrationCloseDate: string;
+  onlinePaymentEnabled: boolean;
+  paymentFeeMode: 'absorbed' | 'passed_on';
+  manualPaymentEnabled: boolean;
+  manualPaymentInstructions: string;
+  manualPaymentQrImage: string;
+  organizerIds: string[];
+  checkpoints: CheckpointDraft[];
+  ageCategories: AgeCategoryDraft[];
+  youngestRunnerAwardEnabled: boolean;
+  oldestRunnerAwardEnabled: boolean;
+  distances: DistanceDraft[];
+  entryCategories: RaceEntryCategory[];
+  inclusions: InclusionDraft[];
+  posterImage: string;
+  routeGpxUrl: string;
+  routeGpxFileName: string;
+  inclusionImage: string;
+  raceBibTemplateImage: string;
+  raceBibTemplatesByDistance: Record<string, RaceBibTemplate>;
+  raceBibTemplatesByEntryCategory: Partial<Record<RaceEntryCategory, RaceBibTemplate>>;
+  raceBibCustomFont?: RaceBibCustomFont;
+  bibNumberX: number;
+  bibNumberY: number;
+  showRaffleNumber: boolean;
+  showQrCode: boolean;
+  raffleNumberX: number;
+  raffleNumberY: number;
+  raffleNumberSize: number;
+  raffleNumberColor: string;
+  raffleNumberStrokeColor: string;
+  raffleNumberStrokeWidth: number;
+  raffleNumberFont: RaceBibFont;
+  qrCodeX: number;
+  qrCodeY: number;
+  qrCodeSize: number;
+  runnerNameX: number;
+  runnerNameY: number;
+  bibNumberSize: number;
+  runnerNameSize: number;
+  bibNumberColor: string;
+  runnerNameColor: string;
+  bibNumberStrokeColor: string;
+  runnerNameStrokeColor: string;
+  bibNumberStrokeWidth: number;
+  runnerNameStrokeWidth: number;
+  bibNumberFont: RaceBibFont;
+  runnerNameFont: RaceBibFont;
+}
+
 interface RaceSetupPanelProps {
   uid: string;
   // Admin sees/edits every organizer's races; an Organizer only sees/edits their own.
   canSeeAllRaces: boolean;
   canDeleteRaces: boolean;
   launchRequest?: RaceSetupLaunchRequest | null;
+  fixtureRaces?: Race[];
 }
 
 // Shared by both the Admin "Race Setup" tab and the Organizer dashboard - organizers
 // need to be able to stand up a race day-of without waiting on an Admin.
-export default function RaceSetupPanel({ uid, canSeeAllRaces, canDeleteRaces, launchRequest }: RaceSetupPanelProps) {
+export default function RaceSetupPanel({ uid, canSeeAllRaces, canDeleteRaces, launchRequest, fixtureRaces }: RaceSetupPanelProps) {
   const { can, authority, version } = useAccess();
   const { confirm, notify } = useFeedback();
   // `profile.uid` comes from Firestore and can be stale on older accounts.
   // Storage rules always compare against Firebase Auth's real UID, so never
   // build an upload path from a profile field alone.
   const actorUid = auth.currentUser?.uid || uid;
+  const isE2e = import.meta.env.DEV && uid.startsWith('e2e-');
   const settingsAllowed = ['race.edit','race.categories','race.registration','race.artwork','race.bibs','race.team','payment.configure'].some(can);
-  const races = useScopedRaces();
+  const scopedRaces = useScopedRaces(!fixtureRaces && !isE2e);
+  const races = fixtureRaces ?? scopedRaces;
   const [editingId, setEditingId] = useState<string | null>(null);
   const [name, setName] = useState('');
   const [date, setDate] = useState(() => new Date().toISOString().slice(0, 10));
@@ -200,14 +260,201 @@ export default function RaceSetupPanel({ uid, canSeeAllRaces, canDeleteRaces, la
   const [qrRace, setQrRace] = useState<Race | null>(null);
   const [freeSlotRace, setFreeSlotRace] = useState<Race | null>(null);
   const [attachedCourses, setAttachedCourses] = useState<PublishedRaceRoute[]>([]);
+  const [raceSearch, setRaceSearch] = useState('');
+
+  const setupSnapshot = useMemo<RaceSetupDraftData>(
+    () => ({
+      name,
+      date,
+      registrationOpen,
+      registrationCloseDate,
+      onlinePaymentEnabled,
+      paymentFeeMode,
+      manualPaymentEnabled,
+      manualPaymentInstructions,
+      manualPaymentQrImage,
+      organizerIds,
+      checkpoints,
+      ageCategories,
+      youngestRunnerAwardEnabled,
+      oldestRunnerAwardEnabled,
+      distances,
+      entryCategories,
+      inclusions,
+      posterImage,
+      routeGpxUrl,
+      routeGpxFileName,
+      inclusionImage,
+      raceBibTemplateImage,
+      raceBibTemplatesByDistance,
+      raceBibTemplatesByEntryCategory,
+      raceBibCustomFont,
+      bibNumberX,
+      bibNumberY,
+      showRaffleNumber,
+      showQrCode,
+      raffleNumberX,
+      raffleNumberY,
+      raffleNumberSize,
+      raffleNumberColor,
+      raffleNumberStrokeColor,
+      raffleNumberStrokeWidth,
+      raffleNumberFont,
+      qrCodeX,
+      qrCodeY,
+      qrCodeSize,
+      runnerNameX,
+      runnerNameY,
+      bibNumberSize,
+      runnerNameSize,
+      bibNumberColor,
+      runnerNameColor,
+      bibNumberStrokeColor,
+      runnerNameStrokeColor,
+      bibNumberStrokeWidth,
+      runnerNameStrokeWidth,
+      bibNumberFont,
+      runnerNameFont,
+    }),
+    [
+      name,
+      date,
+      registrationOpen,
+      registrationCloseDate,
+      onlinePaymentEnabled,
+      paymentFeeMode,
+      manualPaymentEnabled,
+      manualPaymentInstructions,
+      manualPaymentQrImage,
+      organizerIds,
+      checkpoints,
+      ageCategories,
+      youngestRunnerAwardEnabled,
+      oldestRunnerAwardEnabled,
+      distances,
+      entryCategories,
+      inclusions,
+      posterImage,
+      routeGpxUrl,
+      routeGpxFileName,
+      inclusionImage,
+      raceBibTemplateImage,
+      raceBibTemplatesByDistance,
+      raceBibTemplatesByEntryCategory,
+      raceBibCustomFont,
+      bibNumberX,
+      bibNumberY,
+      showRaffleNumber,
+      showQrCode,
+      raffleNumberX,
+      raffleNumberY,
+      raffleNumberSize,
+      raffleNumberColor,
+      raffleNumberStrokeColor,
+      raffleNumberStrokeWidth,
+      raffleNumberFont,
+      qrCodeX,
+      qrCodeY,
+      qrCodeSize,
+      runnerNameX,
+      runnerNameY,
+      bibNumberSize,
+      runnerNameSize,
+      bibNumberColor,
+      runnerNameColor,
+      bibNumberStrokeColor,
+      runnerNameStrokeColor,
+      bibNumberStrokeWidth,
+      runnerNameStrokeWidth,
+      bibNumberFont,
+      runnerNameFont,
+    ],
+  );
+  const [cleanSnapshotJson, setCleanSnapshotJson] = useState<string>(() => JSON.stringify(setupSnapshot));
+  const isRaceDraftDirty = useMemo(
+    () => JSON.stringify(setupSnapshot) !== cleanSnapshotJson,
+    [setupSnapshot, cleanSnapshotJson],
+  );
+  const canEditSetup = editingId ? settingsAllowed : can('race.create');
+  const raceSetupDraft = useFormDraft<RaceSetupDraftData>({
+    uid: actorUid,
+    scope: 'race-setup',
+    entityKey: editingId || 'new',
+    data: setupSnapshot,
+    isDirty: canEditSetup && isRaceDraftDirty,
+    label: name.trim() || (editingId ? editingId : 'New race'),
+    enabled: canEditSetup,
+    onRestore: (restored) => {
+      setName(restored.name ?? '');
+      setDate(restored.date || new Date().toISOString().slice(0, 10));
+      setRegistrationOpen(restored.registrationOpen !== false);
+      setRegistrationCloseDate(restored.registrationCloseDate ?? '');
+      setOnlinePaymentEnabled(restored.onlinePaymentEnabled === true);
+      setPaymentFeeMode(restored.paymentFeeMode || 'absorbed');
+      setManualPaymentEnabled(restored.manualPaymentEnabled === true);
+      setManualPaymentInstructions(restored.manualPaymentInstructions ?? '');
+      setManualPaymentQrImage(restored.manualPaymentQrImage ?? '');
+      setOrganizerIds(Array.isArray(restored.organizerIds) ? restored.organizerIds : []);
+      setCheckpoints(
+        Array.isArray(restored.checkpoints) && restored.checkpoints.length >= 2
+          ? restored.checkpoints
+          : emptyCheckpointDrafts(),
+      );
+      setAgeCategories(Array.isArray(restored.ageCategories) ? restored.ageCategories : []);
+      setYoungestRunnerAwardEnabled(restored.youngestRunnerAwardEnabled === true);
+      setOldestRunnerAwardEnabled(restored.oldestRunnerAwardEnabled === true);
+      setDistances(Array.isArray(restored.distances) ? restored.distances : []);
+      setEntryCategories(
+        Array.isArray(restored.entryCategories) && restored.entryCategories.length > 0
+          ? restored.entryCategories
+          : ['solo'],
+      );
+      setInclusions(Array.isArray(restored.inclusions) ? restored.inclusions : []);
+      setPosterImage(restored.posterImage ?? '');
+      setRouteGpxUrl(restored.routeGpxUrl ?? '');
+      setRouteGpxFileName(restored.routeGpxFileName ?? '');
+      setInclusionImage(restored.inclusionImage ?? '');
+      setRaceBibTemplateImage(restored.raceBibTemplateImage ?? '');
+      setRaceBibTemplatesByDistance(restored.raceBibTemplatesByDistance ?? {});
+      setRaceBibTemplatesByEntryCategory(restored.raceBibTemplatesByEntryCategory ?? {});
+      setRaceBibCustomFont(restored.raceBibCustomFont);
+      setBibNumberX(restored.bibNumberX ?? 50);
+      setBibNumberY(restored.bibNumberY ?? 48);
+      setShowRaffleNumber(restored.showRaffleNumber === true);
+      setShowQrCode(restored.showQrCode === true);
+      setRaffleNumberX(restored.raffleNumberX ?? 50);
+      setRaffleNumberY(restored.raffleNumberY ?? 88);
+      setRaffleNumberSize(restored.raffleNumberSize ?? 7);
+      setRaffleNumberColor(restored.raffleNumberColor ?? '#FFFFFF');
+      setRaffleNumberStrokeColor(restored.raffleNumberStrokeColor ?? '#000000');
+      setRaffleNumberStrokeWidth(restored.raffleNumberStrokeWidth ?? 0);
+      setRaffleNumberFont(restored.raffleNumberFont ?? 'mono');
+      setQrCodeX(restored.qrCodeX ?? 90);
+      setQrCodeY(restored.qrCodeY ?? 84);
+      setQrCodeSize(restored.qrCodeSize ?? 14);
+      setRunnerNameX(restored.runnerNameX ?? 50);
+      setRunnerNameY(restored.runnerNameY ?? 70);
+      setBibNumberSize(restored.bibNumberSize ?? 12);
+      setRunnerNameSize(restored.runnerNameSize ?? 5);
+      setBibNumberColor(restored.bibNumberColor ?? '#FFFFFF');
+      setRunnerNameColor(restored.runnerNameColor ?? '#FFFFFF');
+      setBibNumberStrokeColor(restored.bibNumberStrokeColor ?? '#000000');
+      setRunnerNameStrokeColor(restored.runnerNameStrokeColor ?? '#000000');
+      setBibNumberStrokeWidth(restored.bibNumberStrokeWidth ?? 0);
+      setRunnerNameStrokeWidth(restored.runnerNameStrokeWidth ?? 0);
+      setBibNumberFont(restored.bibNumberFont ?? 'mono');
+      setRunnerNameFont(restored.runnerNameFont ?? 'display');
+      setError('');
+    },
+  });
 
   useEffect(() => {
-    if (!editingId) {
+    if (isE2e || !editingId) {
       setAttachedCourses([]);
       return;
     }
     return subscribeRacePublishedCourses(editingId, setAttachedCourses);
-  }, [editingId]);
+  }, [editingId, isE2e]);
 
   useAndroidBackHandler(Boolean(qrRace), () => setQrRace(null));
   useAndroidBackHandler(Boolean(bibDownloadRace), () => {
@@ -226,7 +473,7 @@ export default function RaceSetupPanel({ uid, canSeeAllRaces, canDeleteRaces, la
 
 
   useEffect(() => {
-    if (!can('race.team')) { setApprovedOrganizers([]); return; }
+    if (isE2e || !can('race.team')) { setApprovedOrganizers([]); return; }
     const organizersQuery = query(
       collection(db, 'users'),
       where('role', '==', 'organizer'),
@@ -239,12 +486,13 @@ export default function RaceSetupPanel({ uid, canSeeAllRaces, canDeleteRaces, la
         .sort((a, b) => a.displayName.localeCompare(b.displayName));
       setApprovedOrganizers(list);
     }, (err) => console.warn('Organizer team directory listener failed:', err.message));
-  }, [actorUid]);
+  }, [actorUid, isE2e]);
 
   const resetForm = () => {
+    const freshDate = new Date().toISOString().slice(0, 10);
     setEditingId(null);
     setName('');
-    setDate(new Date().toISOString().slice(0, 10));
+    setDate(freshDate);
     setRegistrationOpen(true);
     setRegistrationCloseDate('');
     setOnlinePaymentEnabled(false);
@@ -296,6 +544,61 @@ export default function RaceSetupPanel({ uid, canSeeAllRaces, canDeleteRaces, la
     setBibNumberFont('mono');
     setRunnerNameFont('display');
     setError('');
+    setCleanSnapshotJson(
+      JSON.stringify({
+        name: '',
+        date: freshDate,
+        registrationOpen: true,
+        registrationCloseDate: '',
+        onlinePaymentEnabled: false,
+        paymentFeeMode: 'absorbed',
+        manualPaymentEnabled: false,
+        manualPaymentInstructions: '',
+        manualPaymentQrImage: '',
+        organizerIds: [],
+        checkpoints: emptyCheckpointDrafts(),
+        ageCategories: [],
+        youngestRunnerAwardEnabled: false,
+        oldestRunnerAwardEnabled: false,
+        distances: [],
+        entryCategories: ['solo'],
+        inclusions: [],
+        posterImage: '',
+        routeGpxUrl: '',
+        routeGpxFileName: '',
+        inclusionImage: '',
+        raceBibTemplateImage: '',
+        raceBibTemplatesByDistance: {},
+        raceBibTemplatesByEntryCategory: {},
+        raceBibCustomFont: undefined,
+        bibNumberX: 50,
+        bibNumberY: 48,
+        showRaffleNumber: false,
+        showQrCode: false,
+        raffleNumberX: 50,
+        raffleNumberY: 88,
+        raffleNumberSize: 7,
+        raffleNumberColor: '#FFFFFF',
+        raffleNumberStrokeColor: '#000000',
+        raffleNumberStrokeWidth: 0,
+        raffleNumberFont: 'mono',
+        qrCodeX: 90,
+        qrCodeY: 84,
+        qrCodeSize: 14,
+        runnerNameX: 50,
+        runnerNameY: 70,
+        bibNumberSize: 12,
+        runnerNameSize: 5,
+        bibNumberColor: '#FFFFFF',
+        runnerNameColor: '#FFFFFF',
+        bibNumberStrokeColor: '#000000',
+        runnerNameStrokeColor: '#000000',
+        bibNumberStrokeWidth: 0,
+        runnerNameStrokeWidth: 0,
+        bibNumberFont: 'mono',
+        runnerNameFont: 'display',
+      } satisfies RaceSetupDraftData),
+    );
   };
 
   const handledLaunchRef = useRef<number>(0);
@@ -318,67 +621,141 @@ export default function RaceSetupPanel({ uid, canSeeAllRaces, canDeleteRaces, la
   }, []);
 
   const loadForEdit = (race: Race) => {
-    setEditingId(race.id);
-    setName(race.name);
-    setDate(race.date);
-    setRegistrationOpen(race.registrationOpen !== false);
-    setRegistrationCloseDate(race.registrationCloseDate || '');
-    setOnlinePaymentEnabled(race.onlinePaymentEnabled === true);
-    setPaymentFeeMode(race.paymentFeeMode || 'absorbed');
-    setManualPaymentEnabled(race.manualPaymentEnabled === true);
-    setManualPaymentInstructions(race.manualPaymentInstructions || '');
-    setManualPaymentQrImage(race.manualPaymentQrImage || '');
-    setOrganizerIds((race.organizerIds || []).filter((organizerId) => organizerId !== race.createdBy));
     const ordered = [...race.checkpoints].sort((a, b) => a.order - b.order);
-    setCheckpoints(ordered.map((c, index) => ({
+    const nextCheckpoints = ordered.map((c, index) => ({
       id: c.id,
       label: c.label,
       type: c.type || (index === 0 ? 'start' : index === ordered.length - 1 ? 'finish' : 'intermediate'),
       cutoffMinutes: c.cutoffMinutes ? String(c.cutoffMinutes) : '',
-    })));
-    setAgeCategories((race.ageCategories || []).map((c) => ({ id: c.id, gender: c.gender, minAge: c.minAge, maxAge: c.maxAge, labelSuffix: ageCategoryLabelSuffix(c) })));
-    setYoungestRunnerAwardEnabled(race.youngestRunnerAwardEnabled === true);
-    setOldestRunnerAwardEnabled(race.oldestRunnerAwardEnabled === true);
-    setDistances((race.distances || []).sort((a, b) => a.km - b.km).map((d) => ({ id: d.id, km: d.km, price: d.price || 0 })));
-    setEntryCategories(raceEntryCategories(race));
-    setInclusions((race.inclusions || []).map((text, idx) => ({ id: `incl_${idx}_${Date.now()}`, text })));
-    setPosterImage(race.posterImage || '');
-    setRouteGpxUrl(race.routeGpxUrl || '');
-    setRouteGpxFileName(race.routeGpxFileName || '');
+    }));
+    const nextAgeCategories = (race.ageCategories || []).map((c) => ({
+      id: c.id,
+      gender: c.gender,
+      minAge: c.minAge,
+      maxAge: c.maxAge,
+      labelSuffix: ageCategoryLabelSuffix(c),
+    }));
+    const nextDistances = (race.distances || [])
+      .sort((a, b) => a.km - b.km)
+      .map((d) => ({ id: d.id, km: d.km, price: d.price || 0 }));
+    const nextEntryCategories = raceEntryCategories(race);
+    const nextInclusions = (race.inclusions || []).map((text, idx) => ({
+      id: `incl_${idx}_${race.id}`,
+      text,
+    }));
+    const nextOrganizers = (race.organizerIds || []).filter(
+      (organizerId) => organizerId !== race.createdBy,
+    );
+    const editSnapshot: RaceSetupDraftData = {
+      name: race.name,
+      date: race.date,
+      registrationOpen: race.registrationOpen !== false,
+      registrationCloseDate: race.registrationCloseDate || '',
+      onlinePaymentEnabled: race.onlinePaymentEnabled === true,
+      paymentFeeMode: race.paymentFeeMode || 'absorbed',
+      manualPaymentEnabled: race.manualPaymentEnabled === true,
+      manualPaymentInstructions: race.manualPaymentInstructions || '',
+      manualPaymentQrImage: race.manualPaymentQrImage || '',
+      organizerIds: nextOrganizers,
+      checkpoints: nextCheckpoints,
+      ageCategories: nextAgeCategories,
+      youngestRunnerAwardEnabled: race.youngestRunnerAwardEnabled === true,
+      oldestRunnerAwardEnabled: race.oldestRunnerAwardEnabled === true,
+      distances: nextDistances,
+      entryCategories: nextEntryCategories,
+      inclusions: nextInclusions,
+      posterImage: race.posterImage || '',
+      routeGpxUrl: race.routeGpxUrl || '',
+      routeGpxFileName: race.routeGpxFileName || '',
+      inclusionImage: race.inclusionImage || '',
+      raceBibTemplateImage: race.raceBibTemplateImage || '',
+      raceBibTemplatesByDistance: race.raceBibTemplatesByDistance || {},
+      raceBibTemplatesByEntryCategory: race.raceBibTemplatesByEntryCategory || {},
+      raceBibCustomFont: race.raceBibCustomFont,
+      bibNumberX: race.raceBibLayout?.bibNumberX ?? 50,
+      bibNumberY: race.raceBibLayout?.bibNumberY ?? 48,
+      showRaffleNumber: race.raceBibShowRaffleNumber === true,
+      showQrCode: race.raceBibShowQrCode === true,
+      raffleNumberX: race.raceBibLayout?.raffleNumberX ?? 50,
+      raffleNumberY: race.raceBibLayout?.raffleNumberY ?? 88,
+      raffleNumberSize: race.raceBibLayout?.raffleNumberSize ?? 7,
+      raffleNumberColor: race.raceBibLayout?.raffleNumberColor ?? '#FFFFFF',
+      raffleNumberStrokeColor: race.raceBibLayout?.raffleNumberStrokeColor ?? '#000000',
+      raffleNumberStrokeWidth: race.raceBibLayout?.raffleNumberStrokeWidth ?? 0,
+      raffleNumberFont: race.raceBibLayout?.raffleNumberFont ?? 'mono',
+      qrCodeX: race.raceBibLayout?.qrCodeX ?? 90,
+      qrCodeY: race.raceBibLayout?.qrCodeY ?? 84,
+      qrCodeSize: race.raceBibLayout?.qrCodeSize ?? 14,
+      runnerNameX: race.raceBibLayout?.runnerNameX ?? 50,
+      runnerNameY: race.raceBibLayout?.runnerNameY ?? 70,
+      bibNumberSize: race.raceBibLayout?.bibNumberSize ?? 12,
+      runnerNameSize: race.raceBibLayout?.runnerNameSize ?? 5,
+      bibNumberColor: race.raceBibLayout?.bibNumberColor ?? '#FFFFFF',
+      runnerNameColor: race.raceBibLayout?.runnerNameColor ?? '#FFFFFF',
+      bibNumberStrokeColor: race.raceBibLayout?.bibNumberStrokeColor ?? '#000000',
+      runnerNameStrokeColor: race.raceBibLayout?.runnerNameStrokeColor ?? '#000000',
+      bibNumberStrokeWidth: race.raceBibLayout?.bibNumberStrokeWidth ?? 0,
+      runnerNameStrokeWidth: race.raceBibLayout?.runnerNameStrokeWidth ?? 0,
+      bibNumberFont: race.raceBibLayout?.bibNumberFont ?? 'mono',
+      runnerNameFont: race.raceBibLayout?.runnerNameFont ?? 'display',
+    };
+
+    setEditingId(race.id);
+    setName(editSnapshot.name);
+    setDate(editSnapshot.date);
+    setRegistrationOpen(editSnapshot.registrationOpen);
+    setRegistrationCloseDate(editSnapshot.registrationCloseDate);
+    setOnlinePaymentEnabled(editSnapshot.onlinePaymentEnabled);
+    setPaymentFeeMode(editSnapshot.paymentFeeMode);
+    setManualPaymentEnabled(editSnapshot.manualPaymentEnabled);
+    setManualPaymentInstructions(editSnapshot.manualPaymentInstructions);
+    setManualPaymentQrImage(editSnapshot.manualPaymentQrImage);
+    setOrganizerIds(editSnapshot.organizerIds);
+    setCheckpoints(editSnapshot.checkpoints);
+    setAgeCategories(editSnapshot.ageCategories);
+    setYoungestRunnerAwardEnabled(editSnapshot.youngestRunnerAwardEnabled);
+    setOldestRunnerAwardEnabled(editSnapshot.oldestRunnerAwardEnabled);
+    setDistances(editSnapshot.distances);
+    setEntryCategories(editSnapshot.entryCategories);
+    setInclusions(editSnapshot.inclusions);
+    setPosterImage(editSnapshot.posterImage);
+    setRouteGpxUrl(editSnapshot.routeGpxUrl);
+    setRouteGpxFileName(editSnapshot.routeGpxFileName);
     setRouteGpxFile(null);
-    setInclusionImage(race.inclusionImage || '');
-    setRaceBibTemplateImage(race.raceBibTemplateImage || '');
-    setRaceBibTemplatesByDistance(race.raceBibTemplatesByDistance || {});
-    setRaceBibTemplatesByEntryCategory(race.raceBibTemplatesByEntryCategory || {});
-    setRaceBibCustomFont(race.raceBibCustomFont);
+    setInclusionImage(editSnapshot.inclusionImage);
+    setRaceBibTemplateImage(editSnapshot.raceBibTemplateImage);
+    setRaceBibTemplatesByDistance(editSnapshot.raceBibTemplatesByDistance);
+    setRaceBibTemplatesByEntryCategory(editSnapshot.raceBibTemplatesByEntryCategory);
+    setRaceBibCustomFont(editSnapshot.raceBibCustomFont);
     void ensureRaceBibCustomFont(race.raceBibCustomFont).catch((err) => console.warn('Unable to load custom race bib font:', err));
-    setBibNumberX(race.raceBibLayout?.bibNumberX ?? 50);
-    setBibNumberY(race.raceBibLayout?.bibNumberY ?? 48);
-    setShowRaffleNumber(race.raceBibShowRaffleNumber === true);
-    setShowQrCode(race.raceBibShowQrCode === true);
-    setRaffleNumberX(race.raceBibLayout?.raffleNumberX ?? 50);
-    setRaffleNumberY(race.raceBibLayout?.raffleNumberY ?? 88);
-    setRaffleNumberSize(race.raceBibLayout?.raffleNumberSize ?? 7);
-    setRaffleNumberColor(race.raceBibLayout?.raffleNumberColor ?? '#FFFFFF');
-    setRaffleNumberStrokeColor(race.raceBibLayout?.raffleNumberStrokeColor ?? '#000000');
-    setRaffleNumberStrokeWidth(race.raceBibLayout?.raffleNumberStrokeWidth ?? 0);
-    setRaffleNumberFont(race.raceBibLayout?.raffleNumberFont ?? 'mono');
-    setQrCodeX(race.raceBibLayout?.qrCodeX ?? 90);
-    setQrCodeY(race.raceBibLayout?.qrCodeY ?? 84);
-    setQrCodeSize(race.raceBibLayout?.qrCodeSize ?? 14);
-    setRunnerNameX(race.raceBibLayout?.runnerNameX ?? 50);
-    setRunnerNameY(race.raceBibLayout?.runnerNameY ?? 70);
-    setBibNumberSize(race.raceBibLayout?.bibNumberSize ?? 12);
-    setRunnerNameSize(race.raceBibLayout?.runnerNameSize ?? 5);
-    setBibNumberColor(race.raceBibLayout?.bibNumberColor ?? '#FFFFFF');
-    setRunnerNameColor(race.raceBibLayout?.runnerNameColor ?? '#FFFFFF');
-    setBibNumberStrokeColor(race.raceBibLayout?.bibNumberStrokeColor ?? '#000000');
-    setRunnerNameStrokeColor(race.raceBibLayout?.runnerNameStrokeColor ?? '#000000');
-    setBibNumberStrokeWidth(race.raceBibLayout?.bibNumberStrokeWidth ?? 0);
-    setRunnerNameStrokeWidth(race.raceBibLayout?.runnerNameStrokeWidth ?? 0);
-    setBibNumberFont(race.raceBibLayout?.bibNumberFont ?? 'mono');
-    setRunnerNameFont(race.raceBibLayout?.runnerNameFont ?? 'display');
+    setBibNumberX(editSnapshot.bibNumberX);
+    setBibNumberY(editSnapshot.bibNumberY);
+    setShowRaffleNumber(editSnapshot.showRaffleNumber);
+    setShowQrCode(editSnapshot.showQrCode);
+    setRaffleNumberX(editSnapshot.raffleNumberX);
+    setRaffleNumberY(editSnapshot.raffleNumberY);
+    setRaffleNumberSize(editSnapshot.raffleNumberSize);
+    setRaffleNumberColor(editSnapshot.raffleNumberColor);
+    setRaffleNumberStrokeColor(editSnapshot.raffleNumberStrokeColor);
+    setRaffleNumberStrokeWidth(editSnapshot.raffleNumberStrokeWidth);
+    setRaffleNumberFont(editSnapshot.raffleNumberFont);
+    setQrCodeX(editSnapshot.qrCodeX);
+    setQrCodeY(editSnapshot.qrCodeY);
+    setQrCodeSize(editSnapshot.qrCodeSize);
+    setRunnerNameX(editSnapshot.runnerNameX);
+    setRunnerNameY(editSnapshot.runnerNameY);
+    setBibNumberSize(editSnapshot.bibNumberSize);
+    setRunnerNameSize(editSnapshot.runnerNameSize);
+    setBibNumberColor(editSnapshot.bibNumberColor);
+    setRunnerNameColor(editSnapshot.runnerNameColor);
+    setBibNumberStrokeColor(editSnapshot.bibNumberStrokeColor);
+    setRunnerNameStrokeColor(editSnapshot.runnerNameStrokeColor);
+    setBibNumberStrokeWidth(editSnapshot.bibNumberStrokeWidth);
+    setRunnerNameStrokeWidth(editSnapshot.runnerNameStrokeWidth);
+    setBibNumberFont(editSnapshot.bibNumberFont);
+    setRunnerNameFont(editSnapshot.runnerNameFont);
     setError('');
+    setCleanSnapshotJson(JSON.stringify(editSnapshot));
   };
 
   useEffect(() => {
@@ -751,6 +1128,7 @@ export default function RaceSetupPanel({ uid, canSeeAllRaces, canDeleteRaces, la
         }
         if (Object.keys(patch).length) await updateDoc(doc(db, 'races', raceId), patch as UpdateData<Race>);
       } else await setDoc(doc(db, 'races', raceId), record);
+      raceSetupDraft.clearCurrentDraft();
       resetForm();
     } catch (err: any) {
       setError(err.message || 'Failed to save race.');
@@ -867,13 +1245,69 @@ export default function RaceSetupPanel({ uid, canSeeAllRaces, canDeleteRaces, la
 
   const editingRace = editingId ? races.find((race) => race.id === editingId) : undefined;
   const canManageOrganizerTeam = can('race.team') && (!editingRace || authority || editingRace.createdBy === actorUid);
+  const filteredRaces = useMemo(() => {
+    const term = raceSearch.trim().toLowerCase();
+    if (!term) return races;
+    return races.filter(
+      (r) =>
+        r.name.toLowerCase().includes(term) ||
+        r.date.toLowerCase().includes(term) ||
+        r.id.toLowerCase().includes(term),
+    );
+  }, [races, raceSearch]);
 
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-      <div className="glass-panel p-5 space-y-4">
-        <h3 className="text-xs font-semibold font-display uppercase tracking-widest text-[var(--text-secondary)] flex items-center gap-2">
-          <Flag className="w-4 h-4 text-red-700 dark:text-red-400" /> {editingId ? 'Edit Race' : 'Create Race'}
-        </h3>
+    <AdminPageShell>
+      <AdminPageHeader
+        icon={<Flag className="w-5 h-5" aria-hidden="true" />}
+        title="Race Setup"
+        subtitle="Configure event dates, distances, checkpoints, payment rules, inclusions, and race bib layouts."
+        actions={
+          editingId && can('race.create') ? (
+            <button
+              type="button"
+              onClick={resetForm}
+              className="min-h-11 px-4 py-2 rounded-xl bg-red-700 hover:bg-red-600 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer shrink-0 transition"
+            >
+              <Plus className="w-4 h-4 shrink-0" aria-hidden="true" />
+              <span>Create New Race</span>
+            </button>
+          ) : undefined
+        }
+      />
+
+      <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
+        <div className="xl:col-span-7 glass-panel p-4 sm:p-6 space-y-5">
+          <div className="flex items-center justify-between gap-3">
+            <h2 className="text-lg font-semibold font-display text-[var(--text-primary)] flex items-center gap-2">
+              <Flag className="w-4 h-4 text-red-700 dark:text-red-400" aria-hidden="true" />
+              <span>{editingId ? `Edit ${editingRace?.name || 'Race'}` : 'Create Race'}</span>
+            </h2>
+            {editingId && (
+              <span className="font-mono text-xs text-[var(--text-secondary)] truncate">{editingId}</span>
+            )}
+          </div>
+
+          {canEditSetup && (
+            <DraftStatusBanner
+              isOnline={raceSetupDraft.isOnline}
+              isDirty={isRaceDraftDirty}
+              lastSavedAt={raceSetupDraft.lastSavedAt}
+              hadOmittedLocalBinary={raceSetupDraft.hadOmittedLocalBinary}
+              pendingRecovery={raceSetupDraft.pendingRecovery}
+              otherSavedDrafts={raceSetupDraft.otherSavedDrafts}
+              entityNoun="race"
+              onRestore={(targetKey) => {
+                if (targetKey === 'new' && editingId !== null) {
+                  resetForm();
+                  raceSetupDraft.restoreDraft('new');
+                } else {
+                  raceSetupDraft.restoreDraft(targetKey);
+                }
+              }}
+              onDiscard={(targetKey) => raceSetupDraft.discardDraft(targetKey)}
+            />
+          )}
 
         <form hidden={!editingId && !can('race.create')} onSubmit={handleSave} className="space-y-4">
           <div>
@@ -1713,13 +2147,40 @@ export default function RaceSetupPanel({ uid, canSeeAllRaces, canDeleteRaces, la
         </form>
       </div>
 
-      <div className="glass-panel p-5">
-        <h3 className="text-xs font-semibold font-display uppercase tracking-widest text-[var(--text-secondary)] mb-3">{canSeeAllRaces ? 'All Races' : 'Your Races'}</h3>
-        <div className="space-y-2">
-          {races.length === 0 && <p className="text-xs text-[var(--text-secondary)]">No races yet - create one on the left.</p>}
-          {races.map((race) => (
-            <div key={race.id} className="glass-inset px-4 py-3 flex items-center justify-between gap-3">
-              <div className="min-w-0">
+      <div className="xl:col-span-5 glass-panel p-4 sm:p-5 space-y-4 xl:sticky xl:top-4">
+        <div className="flex items-center justify-between gap-2">
+          <h2 className="text-base font-semibold font-display text-[var(--text-primary)]">
+            {canSeeAllRaces ? `Configured Races (${races.length})` : `Your Races (${races.length})`}
+          </h2>
+        </div>
+        {races.length > 0 && (
+          <div className="relative">
+            <label htmlFor="race-setup-search" className="sr-only">
+              Search configured races
+            </label>
+            <Search
+              className="w-4 h-4 text-[var(--text-secondary)] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
+              aria-hidden="true"
+            />
+            <input
+              id="race-setup-search"
+              type="search"
+              value={raceSearch}
+              onChange={(e) => setRaceSearch(e.target.value)}
+              placeholder="Search races by name or date..."
+              className="w-full min-h-11 rounded-xl border border-[var(--border-control)] bg-[var(--surface-inset)] pl-10 pr-4 text-sm text-[var(--text-primary)] placeholder-[var(--text-secondary)] focus:outline-none focus:ring-2 focus:ring-red-600/50"
+            />
+          </div>
+        )}
+        <div className="space-y-2 max-h-[38rem] overflow-y-auto pr-1">
+          {races.length === 0 ? (
+            <p className="text-xs text-[var(--text-secondary)]">No races yet. Create one on the left.</p>
+          ) : filteredRaces.length === 0 ? (
+            <p className="text-xs text-[var(--text-secondary)]">No races match "{raceSearch}".</p>
+          ) : (
+            filteredRaces.map((race) => (
+            <div key={race.id} className="glass-inset px-4 py-3.5 flex flex-col gap-3">
+              <div className="min-w-0 space-y-1">
                 <p className="text-sm font-semibold text-[var(--text-primary)] truncate">{race.name}</p>
                 <p className="text-xs text-[var(--text-secondary)]">
                   {race.date} &bull; {(race.distances || []).length} distances &bull; {race.checkpoints.length} checkpoints &bull; {(race.ageCategories || []).length} age categories
@@ -1728,7 +2189,7 @@ export default function RaceSetupPanel({ uid, canSeeAllRaces, canDeleteRaces, la
                   {formatPriceRange(race.distances)} &bull; {(race.inclusions || []).length} inclusions
                 </p>
               </div>
-              <div className="flex flex-wrap justify-end gap-2 shrink-0">
+              <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-[var(--border-subtle)]">
                 {canSeeAllRaces && (
                   <button hidden={!can('bibs.export')}
                     type="button"
@@ -1755,12 +2216,13 @@ export default function RaceSetupPanel({ uid, canSeeAllRaces, canDeleteRaces, la
                 {canDeleteRaces && <button hidden={!authority} onClick={() => handleDelete(race.id)} className="min-h-11 min-w-11 flex items-center justify-center rounded-lg p-2 text-[var(--text-secondary)] hover:text-red-700 dark:hover:text-red-400 transition" aria-label={`Delete ${race.name}`} title="Delete race"><Trash2 className="w-4 h-4" /></button>}
               </div>
             </div>
-          ))}
+          )))}
         </div>
-        <div className="mt-4 pt-4 border-t border-[var(--border-subtle)] flex items-start gap-2 text-xs text-[var(--text-secondary)]">
+        <div className="pt-3 border-t border-[var(--border-subtle)] flex items-start gap-2 text-xs text-[var(--text-secondary)]">
           <Users2 className="w-3.5 h-3.5 shrink-0 mt-1" />
-          The PDF starts with runner totals per distance and shirt size, then lists every runner by distance and age category.
+          <span>The PDF starts with runner totals per distance and shirt size, then lists every runner by distance and age category.</span>
         </div>
+      </div>
       </div>
       {qrRace && (
         <DialogSurface
@@ -1825,7 +2287,7 @@ export default function RaceSetupPanel({ uid, canSeeAllRaces, canDeleteRaces, la
           </div>
         </DialogSurface>
       )}
-    </div>
+    </AdminPageShell>
   );
 }
 

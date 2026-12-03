@@ -16,6 +16,7 @@ import WorkspaceShell from './WorkspaceShell';
 import type { WorkspaceNavItem } from './BottomNav';
 import type { WorkspaceSwitchProps } from './DesktopSidebar';
 import AccountPrivacyModal from './AccountPrivacyModal';
+import { AdminKpiStrip, AdminPageHeader, AdminPageShell } from './admin/AdminPageChrome';
 import DialogSurface from './ui/DialogSurface';
 import { useFeedback } from './ui/FeedbackProvider';
 import { AnimatedMetricValue, AnimatedTabView, ViewLoadingSkeleton, resolveTabDirection, type NavDirection } from './ui/MotionPrimitives';
@@ -225,9 +226,15 @@ export default function AdminDashboard({ profile, workspaceSwitch, pendingApprov
     active === 'hub' ||
     active === 'highlights' ||
     active === 'engraving' ||
+    active === 'race' ||
     active === 'routes' ||
+    active === 'bibstudio' ||
+    active === 'badges' ||
+    active === 'clubs' ||
+    active === 'moderation' ||
     active === 'organizers' ||
-    active === 'runners';
+    active === 'runners' ||
+    active === 'access';
 
   const activeTitle = ADMIN_NAV_ITEM_META[active]?.label || spaceTitle;
   const avatarInitial = (profile.nickname || profile.displayName || 'R').trim().charAt(0).toUpperCase() || 'R';
@@ -365,7 +372,7 @@ export default function AdminDashboard({ profile, workspaceSwitch, pendingApprov
               onNavigateUrl={(url) => window.dispatchEvent(new CustomEvent('racepulse:navigate', { detail: { url } }))}
             />
           )}
-          {active === 'bibstudio' && <BibStudioPanel />}
+          {active === 'bibstudio' && <BibStudioPanel draftUid={profile.uid} />}
           {active === 'highlights' && <HighlightsStudioPanel profile={profile} />}
           {active === 'badges' && <BadgeStudioPanel profile={profile} />}
           {active === 'clubs' && <ClubStudioPanel profile={profile} />}
@@ -489,6 +496,8 @@ export function OrganizersPanel({
 }) {
   const { confirm, notify } = useFeedback();
   const [users, setUsers] = useState<UserProfile[]>(() => (fixtureUsers ? fixtureUsers.filter((user) => !user.accessRemoved) : []));
+  const [roleFilter, setRoleFilter] = useState<'all' | 'pending' | 'organizers' | 'admins'>('all');
+  const [search, setSearch] = useState('');
 
   useEffect(() => {
     if (fixtureUsers) {
@@ -508,6 +517,25 @@ export function OrganizersPanel({
   const approvedOrganizers = users.filter((u) => u.role === 'organizer' && u.approved);
   const admins = users.filter((u) => u.role === 'admin');
   const superAdmins = users.filter((u) => u.role === 'superadmin');
+
+  const staffTerm = search.trim().toLowerCase();
+  const matchesStaff = (u: UserProfile) =>
+    !staffTerm ||
+    u.displayName.toLowerCase().includes(staffTerm) ||
+    u.email.toLowerCase().includes(staffTerm) ||
+    (u.nickname || '').toLowerCase().includes(staffTerm);
+
+  const visibleStaff = useMemo(() => {
+    const pool =
+      roleFilter === 'pending'
+        ? pending
+        : roleFilter === 'organizers'
+          ? approvedOrganizers
+          : roleFilter === 'admins'
+            ? [...superAdmins, ...admins]
+            : [...pending, ...approvedOrganizers, ...superAdmins, ...admins];
+    return pool.filter(matchesStaff);
+  }, [roleFilter, pending, approvedOrganizers, admins, superAdmins, staffTerm]);
 
   const setApproved = async (user: UserProfile, approved: boolean) => {
     try {
@@ -553,160 +581,190 @@ export function OrganizersPanel({
     }
   };
 
-  return (
-    <div className="space-y-6">
-      <h1 className="sr-only">Organizers</h1>
-      <div className="glass-panel p-3 sm:p-5">
-        <h2 className="text-xs font-semibold font-display uppercase tracking-widest text-[var(--text-secondary)] flex items-center gap-2 mb-3">
-          <UserCog className="w-4 h-4 text-red-700 dark:text-red-400" aria-hidden="true" /> Pending Organizer Approvals
-        </h2>
-        {pending.length === 0 ? (
-          <p className="text-xs text-[var(--text-secondary)]">No pending requests.</p>
-        ) : (
-          <div className="space-y-2">
-            {pending.map((u) => (
-              <div key={u.uid} className="glass-inset px-3 py-3 sm:px-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-                <div className="min-w-0 flex-1">
-                  <p className="text-sm font-semibold text-[var(--text-primary)] truncate">{u.displayName}</p>
-                  <p className="text-xs text-[var(--text-secondary)] truncate">{u.email}</p>
-                </div>
-                {(onManageAccess || canManageAccounts) && (
-                  <div className="w-full sm:w-auto min-w-0 flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-[var(--border-subtle)] sm:pt-0 sm:border-t-0 sm:shrink-0">
-                    {onManageAccess && (
-                      <button
-                        type="button"
-                        onClick={() => onManageAccess(u.uid)}
-                        className="flex-1 sm:flex-initial min-h-11 text-xs font-semibold uppercase tracking-wider px-3 py-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] text-[var(--text-primary)] hover:border-red-500/50 inline-flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors"
-                      >
-                        <Sliders className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                        <span>Manage access</span>
-                      </button>
-                    )}
-                    {canManageAccounts && (
-                      <button
-                        type="button"
-                        onClick={() => void setApproved(u, true)}
-                        className="flex-1 sm:flex-initial min-h-11 text-xs font-semibold uppercase tracking-wider px-4 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white inline-flex items-center justify-center gap-2 whitespace-nowrap transition-colors"
-                      >
-                        <CheckCircle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                        <span>Approve</span>
-                      </button>
-                    )}
-                  </div>
-                )}
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
+  const roleBadgeFor = (u: UserProfile) => {
+    if (u.role === 'superadmin') {
+      return {
+        label: 'Super Admin',
+        cls: 'border-amber-600/35 bg-amber-500/10 text-amber-800 dark:text-amber-300',
+      };
+    }
+    if (u.role === 'admin') {
+      return {
+        label: 'Admin',
+        cls: 'border-amber-600/35 bg-amber-500/10 text-amber-800 dark:text-amber-300',
+      };
+    }
+    if (!u.approved) {
+      return {
+        label: 'Pending Approval',
+        cls: 'border-red-600/35 bg-red-500/10 text-red-700 dark:text-red-300',
+      };
+    }
+    return {
+      label: 'Active Organizer',
+      cls: 'border-emerald-600/35 bg-emerald-500/10 text-emerald-800 dark:text-emerald-300',
+    };
+  };
 
-      <div className="glass-panel p-3 sm:p-5">
-        <h3 className="text-xs font-semibold font-display uppercase tracking-widest text-[var(--text-secondary)] mb-3">Active Organizers</h3>
-        {approvedOrganizers.length === 0 ? (
-          <p className="text-xs text-[var(--text-secondary)]">No approved organizers yet.</p>
+  return (
+    <AdminPageShell>
+      <AdminPageHeader
+        icon={<UserCog className="w-5 h-5" aria-hidden="true" />}
+        title="Organizers & Staff"
+        subtitle="Review organizer applications, manage active event staff, and inspect admin access assignments."
+        tabListLabel="Staff directory categories"
+        activeTab={roleFilter}
+        onSelectTab={(id) => setRoleFilter(id as 'all' | 'pending' | 'organizers' | 'admins')}
+        tabs={[
+          {
+            id: 'all',
+            label: 'All Staff',
+            count: pending.length + approvedOrganizers.length + admins.length + superAdmins.length,
+          },
+          { id: 'pending', label: 'Pending Approvals', count: pending.length },
+          { id: 'organizers', label: 'Active Organizers', count: approvedOrganizers.length },
+          { id: 'admins', label: 'Admins & Super Admins', count: admins.length + superAdmins.length },
+        ]}
+      />
+
+      <AdminKpiStrip
+        items={[
+          { label: 'Pending Approvals', value: pending.length, accent: pending.length > 0 ? 'amber' : 'default' },
+          { label: 'Active Organizers', value: approvedOrganizers.length, accent: 'emerald' },
+          { label: 'Admins', value: admins.length, accent: 'default' },
+          { label: 'Super Admins', value: superAdmins.length, accent: 'red' },
+        ]}
+      />
+
+      <div className="glass-panel p-4 sm:p-5 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+          <h2 className="text-base font-semibold font-display text-[var(--text-primary)] flex items-center gap-2">
+            <UserCog className="w-4 h-4 text-red-700 dark:text-red-400" aria-hidden="true" />
+            <span>
+              {roleFilter === 'pending'
+                ? 'Pending Organizer Approvals'
+                : roleFilter === 'organizers'
+                  ? 'Active Organizers'
+                  : roleFilter === 'admins'
+                    ? 'Admins & Super Admins'
+                    : 'All Operational Accounts'}
+            </span>
+          </h2>
+
+          <div className="relative sm:w-80">
+            <label htmlFor="admin-staff-search" className="sr-only">
+              Search organizers and admins
+            </label>
+            <Search
+              className="w-4 h-4 text-[var(--text-secondary)] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
+              aria-hidden="true"
+            />
+            <input
+              id="admin-staff-search"
+              type="search"
+              placeholder="Search staff by name or email..."
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              className="w-full min-h-11 rounded-xl border border-[var(--border-control)] bg-[var(--surface-inset)] pl-10 pr-4 text-sm text-[var(--text-primary)] placeholder-[var(--text-secondary)] focus:outline-none focus:ring-2 focus:ring-red-700/50 dark:focus:ring-red-400/50"
+            />
+          </div>
+        </div>
+
+        {visibleStaff.length === 0 ? (
+          <div className="glass-inset p-6 text-center space-y-2">
+            <p className="text-sm font-semibold text-[var(--text-primary)]">
+              {search.trim() ? `No staff accounts match "${search.trim()}"` : 'No accounts in this view'}
+            </p>
+            <p className="text-xs text-[var(--text-secondary)]">
+              {search.trim()
+                ? 'Try a different name or clear your search filter.'
+                : 'Accounts assigned to organizer, admin, or super admin roles appear here.'}
+            </p>
+          </div>
         ) : (
           <div className="space-y-2">
-            {approvedOrganizers.map((u) => (
-              <div key={u.uid} className="glass-inset px-3 py-3 sm:px-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-                <div className="min-w-0 flex-1">
-                  <p className="text-sm font-semibold text-[var(--text-primary)] truncate">{u.displayName}</p>
-                  <p className="text-xs text-[var(--text-secondary)] truncate">{u.email}</p>
-                </div>
-                {(onManageAccess || canManageAccounts) && (
-                  <div className="w-full sm:w-auto min-w-0 flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-[var(--border-subtle)] sm:pt-0 sm:border-t-0 sm:shrink-0">
-                    {onManageAccess && (
-                      <button
-                        type="button"
-                        onClick={() => onManageAccess(u.uid)}
-                        className="flex-1 sm:flex-initial min-h-11 text-xs font-semibold uppercase tracking-wider px-3 py-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] text-[var(--text-primary)] hover:border-red-500/50 inline-flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors"
-                      >
-                        <Sliders className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                        <span>Manage access</span>
-                      </button>
-                    )}
-                    {canManageAccounts && (
-                      <>
+            {visibleStaff.map((u) => {
+              const badge = roleBadgeFor(u);
+              const isOrganizer = u.role === 'organizer';
+              return (
+                <div
+                  key={u.uid}
+                  className="glass-inset px-3 py-3 sm:px-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3"
+                >
+                  <div className="flex items-center gap-3 min-w-0 flex-1">
+                    <div className="w-9 h-9 rounded-full overflow-hidden bg-[var(--surface-card)] border border-[var(--border-default)] flex items-center justify-center text-red-700 dark:text-red-400 font-semibold text-xs shrink-0">
+                      {u.photoURL ? (
+                        <img src={u.photoURL} alt="" width={36} height={36} className="w-full h-full object-cover" />
+                      ) : (
+                        (u.nickname || u.displayName || '?').charAt(0).toUpperCase()
+                      )}
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <p className="text-sm font-semibold text-[var(--text-primary)] truncate">
+                          {u.displayName}
+                          {u.uid === currentUserId ? ' (You)' : ''}
+                        </p>
+                        <span className={`px-2 py-0.5 rounded-md border text-xs font-semibold shrink-0 ${badge.cls}`}>
+                          {badge.label}
+                        </span>
+                      </div>
+                      <p className="text-xs text-[var(--text-secondary)] truncate">{u.email}</p>
+                    </div>
+                  </div>
+
+                  {(onManageAccess || (canManageAccounts && isOrganizer)) && (
+                    <div className="w-full sm:w-auto min-w-0 flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-[var(--border-subtle)] sm:pt-0 sm:border-t-0 sm:shrink-0">
+                      {onManageAccess && (
+                        <button
+                          type="button"
+                          onClick={() => onManageAccess(u.uid)}
+                          className="flex-1 sm:flex-initial min-h-11 text-xs font-semibold px-3 py-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] text-[var(--text-primary)] hover:border-red-500/50 inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
+                        >
+                          <Sliders className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                          <span>Manage access</span>
+                        </button>
+                      )}
+                      {canManageAccounts && isOrganizer && !u.approved && (
+                        <button
+                          type="button"
+                          onClick={() => void setApproved(u, true)}
+                          className="flex-1 sm:flex-initial min-h-11 text-xs font-semibold px-4 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white inline-flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer transition-colors"
+                        >
+                          <CheckCircle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                          <span>Approve</span>
+                        </button>
+                      )}
+                      {canManageAccounts && isOrganizer && u.approved && (
                         <button
                           type="button"
                           onClick={() => void setApproved(u, false)}
-                          className="flex-1 sm:flex-initial min-h-11 text-xs font-semibold uppercase tracking-wider px-3 py-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] text-[var(--text-secondary)] hover:text-red-700 dark:hover:text-red-400 hover:border-red-500/40 inline-flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors"
+                          className="flex-1 sm:flex-initial min-h-11 text-xs font-semibold px-3 py-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] text-[var(--text-secondary)] hover:text-red-700 dark:hover:text-red-400 hover:border-red-500/40 inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
                         >
                           <XCircle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
                           <span>Revoke</span>
                         </button>
+                      )}
+                      {canManageAccounts && isOrganizer && (
                         <button
                           type="button"
                           onClick={() => void deleteAccount(u)}
                           aria-label={`Remove organizer account ${u.displayName}`}
-                          className="min-h-11 min-w-11 flex items-center justify-center rounded-xl border border-[var(--border-default)] sm:border-transparent bg-[var(--surface-card)] sm:bg-transparent text-[var(--text-secondary)] hover:text-red-700 dark:hover:text-red-400 hover:border-red-500/40 transition shrink-0"
+                          className="min-h-11 min-w-11 flex items-center justify-center rounded-xl border border-[var(--border-default)] sm:border-transparent bg-[var(--surface-card)] sm:bg-transparent text-[var(--text-secondary)] hover:text-red-700 dark:hover:text-red-400 hover:border-red-500/40 cursor-pointer transition shrink-0"
                           title="Remove organizer account"
                         >
                           <Trash2 className="w-4 h-4" aria-hidden="true" />
                         </button>
-                      </>
-                    )}
-                  </div>
-                )}
-              </div>
-            ))}
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
           </div>
         )}
       </div>
-
-      <div className="glass-panel p-3 sm:p-5">
-        <h3 className="text-xs font-semibold font-display uppercase tracking-widest text-[var(--text-secondary)] flex items-center gap-2 mb-3">
-          <ShieldCheck className="w-4 h-4 text-amber-700 dark:text-amber-300" aria-hidden="true" /> Admins
-        </h3>
-        <div className="space-y-2">
-          {admins.length === 0 && <p className="text-xs text-[var(--text-secondary)]">No admins yet.</p>}
-          {admins.map((u) => (
-            <div key={u.uid} className="glass-inset px-3 py-3 sm:px-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-              <div className="min-w-0 flex-1">
-                <p className="text-sm font-semibold text-[var(--text-primary)] truncate">{u.displayName}</p>
-                <p className="text-xs text-[var(--text-secondary)] truncate">{u.email}</p>
-              </div>
-              {onManageAccess && (
-                <button
-                  type="button"
-                  onClick={() => onManageAccess(u.uid)}
-                  className="w-full sm:w-auto min-h-11 text-xs font-semibold uppercase tracking-wider px-3 py-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] text-[var(--text-primary)] hover:border-red-500/50 inline-flex items-center justify-center gap-1.5 sm:shrink-0 transition-colors"
-                >
-                  <Sliders className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                  <span>Manage access</span>
-                </button>
-              )}
-            </div>
-          ))}
-        </div>
-      </div>
-
-      <div className="glass-panel p-3 sm:p-5">
-        <h3 className="text-xs font-semibold font-display uppercase tracking-widest text-[var(--text-secondary)] flex items-center gap-2 mb-3">
-          <ShieldCheck className="w-4 h-4 text-amber-700 dark:text-amber-300" aria-hidden="true" /> Super Admins
-        </h3>
-        <div className="space-y-2">
-          {superAdmins.length === 0 && <p className="text-xs text-[var(--text-secondary)]">No super admins yet.</p>}
-          {superAdmins.map((u) => (
-            <div key={u.uid} className="glass-inset px-3 py-3 sm:px-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-              <div className="min-w-0 flex-1">
-                <p className="text-sm font-semibold text-[var(--text-primary)] truncate">{u.displayName}{u.uid === currentUserId ? ' (You)' : ''}</p>
-                <p className="text-xs text-[var(--text-secondary)] truncate">{u.email}</p>
-              </div>
-              {onManageAccess && (
-                <button
-                  type="button"
-                  onClick={() => onManageAccess(u.uid)}
-                  className="w-full sm:w-auto min-h-11 text-xs font-semibold uppercase tracking-wider px-3 py-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] text-[var(--text-primary)] hover:border-red-500/50 inline-flex items-center justify-center gap-1.5 sm:shrink-0 transition-colors"
-                >
-                  <Sliders className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                  <span>Manage access</span>
-                </button>
-              )}
-            </div>
-          ))}
-        </div>
-      </div>
-    </div>
+    </AdminPageShell>
   );
 }
 
@@ -817,69 +875,94 @@ export function RunnersPanel({
   };
 
   return (
-    <div className="space-y-6">
-      <h1 className="sr-only">Runners Directory</h1>
-      <div className="grid grid-cols-2 gap-4">
-        <div className="glass-panel p-5 text-center">
-          <p className="text-3xl font-semibold font-display text-[var(--text-primary)]">
-            <AnimatedMetricValue
-              value={allRunners.length}
-              loading={!usersLoaded}
-              skeletonWidthClass="w-16"
-              skeletonHeightClass="h-8"
-            />
-          </p>
-          <p className="text-xs font-semibold uppercase tracking-widest text-[var(--text-secondary)] mt-1">Total Runner Accounts</p>
-        </div>
-        <div className="glass-panel p-5 text-center">
-          <p className="text-3xl font-semibold font-display text-red-700 dark:text-red-400">
-            <AnimatedMetricValue
-              value={activeRunnerCount}
-              loading={!usersLoaded || !registrationsLoaded}
-              skeletonWidthClass="w-16"
-              skeletonHeightClass="h-8"
-            />
-          </p>
-          <p className="text-xs font-semibold uppercase tracking-widest text-[var(--text-secondary)] mt-1">Registered for a Race</p>
-        </div>
-      </div>
+    <AdminPageShell>
+      <AdminPageHeader
+        icon={<Users className="w-5 h-5" aria-hidden="true" />}
+        title="Runners Directory"
+        subtitle="Browse registered runner accounts, inspect race participation, and manage app access."
+      />
 
-      <div className="glass-panel p-3 sm:p-5">
-        <h2 className="text-xs font-semibold font-display uppercase tracking-widest text-[var(--text-secondary)] flex items-center gap-2 mb-3">
-          <Users className="w-4 h-4 text-red-700 dark:text-red-400" aria-hidden="true" /> All Runners
-        </h2>
-        {allRunners.length > 0 && (
-          <div className="relative mb-3">
-            <label htmlFor="admin-runner-search" className="sr-only">
-              Search runners by name or email
-            </label>
-            <Search className="w-3.5 h-3.5 text-[var(--text-secondary)] absolute left-3 top-1/2 -translate-y-1/2" aria-hidden="true" />
-            <input
-              id="admin-runner-search"
-              type="search"
-              placeholder="Search by name or email"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              className="w-full min-h-11 glass-inset pl-9 pr-4 py-2 text-xs font-semibold tracking-wide text-[var(--text-primary)] placeholder-[var(--text-secondary)] focus:outline-none focus:ring-2 focus:ring-red-700/50 dark:focus:ring-red-400/50"
-            />
-          </div>
-        )}
+      <AdminKpiStrip
+        items={[
+          {
+            label: 'Total Runner Accounts',
+            value: (
+              <AnimatedMetricValue
+                value={allRunners.length}
+                loading={!usersLoaded}
+                skeletonWidthClass="w-16"
+                skeletonHeightClass="h-8"
+              />
+            ),
+            accent: 'default',
+          },
+          {
+            label: 'Registered for a Race',
+            value: (
+              <AnimatedMetricValue
+                value={activeRunnerCount}
+                loading={!usersLoaded || !registrationsLoaded}
+                skeletonWidthClass="w-16"
+                skeletonHeightClass="h-8"
+              />
+            ),
+            accent: 'red',
+          },
+          {
+            label: 'Matching Current Filter',
+            value: filteredRunners.length,
+            accent: 'sky',
+          },
+          {
+            label: 'Race Participation Rate',
+            value:
+              allRunners.length > 0
+                ? `${Math.round((activeRunnerCount / allRunners.length) * 100)}%`
+                : '0%',
+            accent: 'emerald',
+          },
+        ]}
+      />
+
+      <div className="glass-panel p-4 sm:p-5 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+          <h2 className="text-base font-semibold font-display text-[var(--text-primary)] flex items-center gap-2">
+            <Users className="w-4 h-4 text-red-700 dark:text-red-400" aria-hidden="true" />
+            <span>All Runners ({allRunners.length})</span>
+          </h2>
+          {allRunners.length > 0 && (
+            <div className="relative sm:w-80">
+              <label htmlFor="admin-runner-search" className="sr-only">
+                Search runners by name or email
+              </label>
+              <Search className="w-4 h-4 text-[var(--text-secondary)] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" aria-hidden="true" />
+              <input
+                id="admin-runner-search"
+                type="search"
+                placeholder="Search runners by name or email..."
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                className="w-full min-h-11 rounded-xl border border-[var(--border-control)] bg-[var(--surface-inset)] pl-10 pr-4 text-sm text-[var(--text-primary)] placeholder-[var(--text-secondary)] focus:outline-none focus:ring-2 focus:ring-red-700/50 dark:focus:ring-red-400/50"
+              />
+            </div>
+          )}
+        </div>
 
         {allRunners.length === 0 ? (
           <p className="text-xs text-[var(--text-secondary)]">No runner accounts yet.</p>
         ) : filteredRunners.length === 0 ? (
-          <div className="space-y-2 py-2">
-            <p className="text-xs text-[var(--text-secondary)]">No runners match "{search}".</p>
+          <div className="glass-inset p-6 text-center space-y-2">
+            <p className="text-sm font-semibold text-[var(--text-primary)]">No runners match "{search}".</p>
             <button
               type="button"
               onClick={() => setSearch('')}
-              className="min-h-11 px-4 rounded-xl border border-[var(--border-control)] bg-[var(--surface-card)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-primary)]"
+              className="min-h-11 px-4 rounded-xl border border-[var(--border-control)] bg-[var(--surface-card)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-primary)] cursor-pointer"
             >
               Clear search
             </button>
           </div>
         ) : (
-          <div className="space-y-2 max-h-[32rem] overflow-y-auto">
+          <div className="space-y-2 max-h-[34rem] overflow-y-auto pr-1">
             {filteredRunners.map((u) => {
               const count = registrationCounts[u.uid] || 0;
               return (
@@ -902,7 +985,7 @@ export function RunnersPanel({
                   </div>
                   <div className="flex flex-wrap items-center justify-between sm:justify-end gap-2 pt-2 border-t border-[var(--border-subtle)] sm:pt-0 sm:border-t-0 sm:contents">
                     <span
-                      className={`text-xs font-semibold uppercase tracking-wide px-3 py-1 rounded-full shrink-0 tabular-nums whitespace-nowrap ${
+                      className={`text-xs font-semibold px-3 py-1 rounded-full shrink-0 tabular-nums whitespace-nowrap ${
                         count > 0
                           ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border border-emerald-500/25'
                           : 'bg-[var(--surface-card)] text-[var(--text-secondary)] border border-[var(--border-default)]'
@@ -916,7 +999,7 @@ export function RunnersPanel({
                           <button
                             type="button"
                             onClick={() => onManageAccess(u.uid)}
-                            className="min-h-11 text-xs font-semibold uppercase tracking-wider px-3 py-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] text-[var(--text-primary)] hover:border-red-500/50 inline-flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors"
+                            className="min-h-11 text-xs font-semibold px-3 py-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] text-[var(--text-primary)] hover:border-red-500/50 inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
                           >
                             <Sliders className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
                             <span>Manage access</span>
@@ -927,7 +1010,7 @@ export function RunnersPanel({
                             type="button"
                             onClick={() => void deleteAccount(u)}
                             aria-label={`Remove runner account ${u.displayName}`}
-                            className="min-h-11 min-w-11 flex items-center justify-center rounded-xl border border-[var(--border-default)] sm:border-transparent bg-[var(--surface-card)] sm:bg-transparent text-[var(--text-secondary)] hover:text-red-700 dark:hover:text-red-400 hover:border-red-500/40 transition shrink-0"
+                            className="min-h-11 min-w-11 flex items-center justify-center rounded-xl border border-[var(--border-default)] sm:border-transparent bg-[var(--surface-card)] sm:bg-transparent text-[var(--text-secondary)] hover:text-red-700 dark:hover:text-red-400 hover:border-red-500/40 cursor-pointer transition shrink-0"
                             title="Remove runner account"
                           >
                             <Trash2 className="w-4 h-4" aria-hidden="true" />
@@ -942,6 +1025,6 @@ export function RunnersPanel({
           </div>
         )}
       </div>
-    </div>
+    </AdminPageShell>
   );
 }

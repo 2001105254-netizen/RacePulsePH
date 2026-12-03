@@ -20,6 +20,7 @@ namespace RacePulseRfidBridge
         public string RacePulseEndpoint { get; set; } = "http://127.0.0.1:3000/api/rfid-events";
         public int DedupeMilliseconds { get; set; } = 4000;
         public bool DedupeAcrossAntennas { get; set; } = true;
+        public string StationProfile { get; set; } = "finish-standard";
         public string BridgeKey { get; set; } = "";
         public string RaceId { get; set; } = "";
         public string SpoolDirectory { get; set; } = "";
@@ -53,8 +54,8 @@ namespace RacePulseRfidBridge
                 throw new InvalidOperationException("Reader port must be between 1 and 65535.");
             if (config.Antennas == null || config.Antennas.Length == 0 || config.Antennas.Any(antenna => antenna < 1 || antenna > 8))
                 throw new InvalidOperationException("Select at least one antenna from ANT1 through ANT8.");
-            if (config.DedupeMilliseconds < 500)
-                throw new InvalidOperationException("Duplicate guard must be at least 500 milliseconds.");
+            if (config.DedupeMilliseconds < 250)
+                throw new InvalidOperationException("Duplicate guard must be at least 250 milliseconds.");
         }
 
         public static void ValidateForDelivery(BridgeConfig config)

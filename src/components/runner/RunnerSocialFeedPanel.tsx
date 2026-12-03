@@ -2,16 +2,20 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEven
 import {
   Activity,
   Award,
+  ChevronDown,
   Flag,
+  Flame,
   Heart,
   MapPin,
   MessageCircle,
   MoreHorizontal,
+  Mountain,
   Repeat2,
   Send,
   ShieldBan,
   Trash2,
   X,
+  Zap,
 } from 'lucide-react';
 import type { BadgeDefinition } from '../../lib/badges/types';
 import {
@@ -47,12 +51,27 @@ import {
   formatSocialPostTimestamp,
 } from '../../lib/social/feedHelpers';
 import { MAX_COMMENT_TEXT_CHARS, SOCIAL_VISIBILITY_META } from '../../lib/social/mediaValidation';
-import type { SocialCommentRecord, SocialPostRecord } from '../../lib/social/types';
+import type {
+  CheerReactionType,
+  SocialCommentRecord,
+  SocialPostRecord,
+} from '../../lib/social/types';
 import type { Race, UserProfile } from '../../types';
 import DialogSurface from '../ui/DialogSurface';
 import { useFeedback } from '../ui/FeedbackProvider';
 import ReportContentDialog from './ReportContentDialog';
 import { RunnerQueueSkeleton } from './RunnerMobilePrimitives';
+
+const CHEER_OPTIONS: readonly {
+  type: CheerReactionType;
+  label: string;
+  badgeText: string;
+}[] = [
+  { type: 'kudos', label: 'Kudos', badgeText: 'Kudos' },
+  { type: 'lakas', label: 'Lakas!', badgeText: 'Lakas!' },
+  { type: 'speed', label: 'Speed', badgeText: 'Speed' },
+  { type: 'climb', label: 'Climb', badgeText: 'Climb' },
+];
 
 export interface RunnerSocialFeedPanelProps {
   mode: 'discover' | 'following';
@@ -95,6 +114,7 @@ export default function RunnerSocialFeedPanel({
   const [feedError, setFeedError] = useState('');
 
   const [likedPostIds, setLikedPostIds] = useState<Set<string>>(() => new Set());
+  const [openCheerPostId, setOpenCheerPostId] = useState<string | null>(null);
   const [signedUrls, setSignedUrls] = useState<Record<string, string>>({});
 
   const [openMenuPostId, setOpenMenuPostId] = useState<string | null>(null);
@@ -264,21 +284,36 @@ export default function RunnerSocialFeedPanel({
     }
   };
 
-  const handleToggleKudos = async (post: SocialPostRecord) => {
+  const handleToggleKudos = async (
+    post: SocialPostRecord,
+    reactionType?: CheerReactionType,
+  ) => {
     if (!canSocial) return;
+    setOpenCheerPostId(null);
     const wasLiked = likedPostIds.has(post.postId);
-    const optimisticDelta = wasLiked ? -1 : 1;
+    const prevReaction = post.viewerReaction || (wasLiked ? 'kudos' : null);
+    const isSwitch = Boolean(wasLiked && reactionType && prevReaction && prevReaction !== reactionType);
+    const optimisticDelta = isSwitch ? 0 : wasLiked ? -1 : 1;
+    const nextReaction = isSwitch
+      ? reactionType!
+      : wasLiked
+        ? null
+        : reactionType || 'kudos';
 
     setLikedPostIds((prev) => {
       const next = new Set(prev);
-      if (wasLiked) next.delete(post.postId);
-      else next.add(post.postId);
+      if (isSwitch || !wasLiked) next.add(post.postId);
+      else next.delete(post.postId);
       return next;
     });
     setPosts((prev) =>
       prev.map((p) =>
         p.postId === post.postId
-          ? { ...p, kudosCount: Math.max(0, (p.kudosCount || 0) + optimisticDelta) }
+          ? {
+              ...p,
+              kudosCount: Math.max(0, (p.kudosCount || 0) + optimisticDelta),
+              viewerReaction: nextReaction,
+            }
           : p,
       ),
     );
@@ -286,14 +321,33 @@ export default function RunnerSocialFeedPanel({
     try {
       if (isE2e) {
         const stored = readDevSessionJson<SocialPostRecord>(E2E_SOCIAL_POSTS_KEY) ?? posts;
-        const out = toggleDevKudosFixture(stored, likedPostIds, post.postId);
+        const out = toggleDevKudosFixture(
+          stored,
+          likedPostIds,
+          post.postId,
+          reactionType || 'kudos',
+          Boolean(reactionType),
+        );
         setLikedPostIds(out.likedPostIds);
+        setPosts(out.posts);
         return;
       }
-      const res = await togglePostKudos(post.postId);
+      const res = await togglePostKudos(
+        post.postId,
+        reactionType ? { reactionType } : undefined,
+      );
       if (!mountedRef.current) return;
       setPosts((prev) =>
-        prev.map((p) => (p.postId === post.postId ? { ...p, kudosCount: res.kudosCount } : p)),
+        prev.map((p) =>
+          p.postId === post.postId
+            ? {
+                ...p,
+                kudosCount: res.kudosCount,
+                viewerReaction: res.reactionType ?? (res.liked ? 'kudos' : null),
+                ...(res.reactionCounts ? { reactionCounts: res.reactionCounts } : {}),
+              }
+            : p,
+        ),
       );
       setLikedPostIds((prev) => {
         const next = new Set(prev);
@@ -310,11 +364,11 @@ export default function RunnerSocialFeedPanel({
         return next;
       });
       setPosts((prev) =>
-        prev.map((p) => (p.postId === post.postId ? { ...p, kudosCount: post.kudosCount } : p)),
+        prev.map((p) => (p.postId === post.postId ? post : p)),
       );
       notify({
         tone: 'error',
-        title: 'Kudos failed',
+        title: 'Cheer failed',
         message: err instanceof Error ? err.message : 'Unable to update reaction.',
       });
     }
@@ -590,8 +644,15 @@ export default function RunnerSocialFeedPanel({
                   )}
                 </span>
                 <span className="min-w-0">
-                  <span className="block font-display font-semibold text-sm text-[var(--text-primary)] truncate">
-                    {authorName}
+                  <span className="flex flex-wrap items-center gap-1.5 min-w-0">
+                    <span className="font-display font-semibold text-sm text-[var(--text-primary)] truncate">
+                      {authorName}
+                    </span>
+                    {typeof post.authorLevel === 'number' && post.authorLevel >= 1 && (
+                      <span className="px-1.5 py-0.5 rounded-full border border-red-600/25 bg-red-500/10 text-[10px] font-semibold text-red-700 dark:text-red-300 shrink-0">
+                        Lv {post.authorLevel} · {post.authorRankTitle || 'Pacer'}
+                      </span>
+                    )}
                   </span>
                   <span className="block text-xs font-normal text-[var(--text-secondary)] truncate">
                     {timeLabel} &bull; {visibilityLabel}
@@ -887,8 +948,21 @@ export default function RunnerSocialFeedPanel({
             )}
 
             {/* Engagement Summary Row */}
-            <div className="flex items-center justify-between gap-2 pt-1 text-xs text-[var(--text-secondary)]">
-              <span className="font-mono tabular-nums">{post.kudosCount || 0} Kudos</span>
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-xs text-[var(--text-secondary)]">
+              <div className="flex flex-wrap items-center gap-1.5 font-mono tabular-nums">
+                <span>{post.kudosCount || 0} Cheers</span>
+                {post.reactionCounts &&
+                  CHEER_OPTIONS.filter((opt) => (post.reactionCounts?.[opt.type] ?? 0) > 0).map(
+                    (opt) => (
+                      <span
+                        key={opt.type}
+                        className="px-1.5 py-0.5 rounded-full border border-[var(--border-subtle)] bg-[var(--surface-inset)] text-[10px] font-sans font-semibold text-[var(--text-primary)]"
+                      >
+                        {opt.badgeText} {post.reactionCounts?.[opt.type]}
+                      </span>
+                    ),
+                  )}
+              </div>
               <div className="flex items-center gap-3 font-mono tabular-nums">
                 <button
                   type="button"
@@ -901,21 +975,74 @@ export default function RunnerSocialFeedPanel({
               </div>
             </div>
 
-            {/* Facebook-style Evenly Split Action Bar */}
-            <div className={`pt-1.5 border-t border-[var(--border-subtle)] grid ${allowRepost ? 'grid-cols-3' : 'grid-cols-2'} gap-1.5`}>
-              <button
-                type="button"
-                aria-pressed={liked}
-                onClick={() => void handleToggleKudos(post)}
-                className={`min-h-11 px-2 rounded-xl text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400 ${
-                  liked
-                    ? 'bg-red-700 text-white'
-                    : 'text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]'
-                }`}
-              >
-                <Heart className="w-4 h-4 shrink-0" aria-hidden="true" />
-                <span>Kudos</span>
-              </button>
+            {/* Action Bar with 1-tap Kudos & Running Cheers Picker */}
+            <div className={`pt-1.5 border-t border-[var(--border-subtle)] grid ${allowRepost ? 'grid-cols-3' : 'grid-cols-2'} gap-1.5 relative`}>
+              <div className="relative flex items-stretch gap-1">
+                <button
+                  type="button"
+                  aria-pressed={liked}
+                  onClick={() => void handleToggleKudos(post)}
+                  className={`min-h-11 flex-1 px-2 rounded-xl text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400 ${
+                    liked
+                      ? 'bg-red-700 text-white'
+                      : 'text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  {post.viewerReaction === 'lakas' ? (
+                    <Flame className="w-4 h-4 shrink-0" aria-hidden="true" />
+                  ) : post.viewerReaction === 'speed' ? (
+                    <Zap className="w-4 h-4 shrink-0" aria-hidden="true" />
+                  ) : post.viewerReaction === 'climb' ? (
+                    <Mountain className="w-4 h-4 shrink-0" aria-hidden="true" />
+                  ) : (
+                    <Heart className="w-4 h-4 shrink-0" aria-hidden="true" />
+                  )}
+                  <span>
+                    {liked && post.viewerReaction
+                      ? CHEER_OPTIONS.find((o) => o.type === post.viewerReaction)?.badgeText || 'Kudos'
+                      : 'Kudos'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  aria-expanded={openCheerPostId === post.postId}
+                  aria-label="Choose running cheer"
+                  onClick={() =>
+                    setOpenCheerPostId((prev) => (prev === post.postId ? null : post.postId))
+                  }
+                  className="min-h-11 px-2 rounded-xl border border-[var(--border-subtle)] text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] inline-flex items-center justify-center cursor-pointer"
+                >
+                  <ChevronDown className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                </button>
+
+                {openCheerPostId === post.postId && (
+                  <div
+                    role="menu"
+                    aria-label="Running cheer reactions"
+                    className="absolute bottom-full left-0 mb-1.5 z-20 flex items-center gap-1 p-1.5 rounded-2xl border border-[var(--border-default)] bg-[var(--surface-card)] shadow-lg"
+                  >
+                    {CHEER_OPTIONS.map((opt) => (
+                      <button
+                        key={opt.type}
+                        type="button"
+                        role="menuitem"
+                        onClick={() => void handleToggleKudos(post, opt.type)}
+                        className={`min-h-11 px-2.5 rounded-xl text-xs font-semibold inline-flex items-center gap-1 cursor-pointer transition-colors ${
+                          post.viewerReaction === opt.type
+                            ? 'bg-red-700 text-white'
+                            : 'hover:bg-[var(--surface-hover)] text-[var(--text-primary)]'
+                        }`}
+                      >
+                        {opt.type === 'lakas' && <Flame className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />}
+                        {opt.type === 'speed' && <Zap className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />}
+                        {opt.type === 'climb' && <Mountain className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />}
+                        {opt.type === 'kudos' && <Heart className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />}
+                        <span>{opt.label}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
 
               <button
                 type="button"

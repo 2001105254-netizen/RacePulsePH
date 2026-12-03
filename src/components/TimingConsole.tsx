@@ -7,12 +7,13 @@ import { createPortal } from 'react-dom';
 import { collection, query, where, doc, setDoc, updateDoc, deleteDoc, onSnapshot, writeBatch, deleteField } from 'firebase/firestore';
 import { db } from '../firebase';
 import { useDualSync } from '../lib/dualSync';
-import { checkpointType, computeResults, getCheckpointByType, getWaveStartTime } from '../lib/timing';
+import { checkpointType, computeResults, DEFAULT_PRE_GUN_START_GRACE_MS, getCheckpointByType, getCheckpointsByType, getWaveStartTime } from '../lib/timing';
 import { useOfflineScanQueue } from '../lib/offlineScanQueue';
 import { buildChipReadId } from '../lib/chipReadId';
 import { computeBackoffMs, parseRetryAfterSeconds } from '../lib/resilientFetch';
-import { Race, ChipRead, PublicLeaderboardEntry, PublicLiveResults, RunnerProfile, RunnerResult } from '../types';
-import { entryCategoryLabels, runnerDivisionLabel, runnerEntryCategory } from '../lib/raceEntry';
+import { consumeAuthenticatedRfidStream } from '../lib/rfidStream';
+import { Checkpoint, Race, ChipRead, PublicLeaderboardEntry, PublicLiveResults, RunnerProfile, RunnerResult } from '../types';
+import { entryCategoryLabels, runnerDivisionLabel, runnerEntryCategory, runnerWaveLabel } from '../lib/raceEntry';
 import { Radio, ScanLine, Trophy, Clock, Wifi, WifiOff, QrCode, RefreshCw, ArrowLeft, Cpu, Users2, ListChecks, CheckCircle2, Keyboard, Smartphone, Search, Undo2 } from 'lucide-react';
 import QrScannerModal from './QrScannerModal';
 import RaceList from './RaceList';
@@ -259,6 +260,9 @@ export function TimingConsoleForRace({
   const inSessionRecordedKeysRef = useRef<Set<string>>(new Set());
   const lastPublishedDigestRef = useRef<string>('');
   const submitReadRef = useRef<(scanRaw: string, overrideTimestamp?: string, source?: 'keyboard' | 'vf787p' | 'camera', bridgeEvent?: RfidBridgeEvent) => Promise<boolean>>(async () => false);
+  const submitBridgeBatchRef = useRef<(events: RfidBridgeEvent[], targetCheckpointOverride?: Checkpoint, bypassProcessedCache?: boolean) => Promise<{ recordedCount: number; unmatchedCount: number; skippedCount: number }>>(async () => ({ recordedCount: 0, unmatchedCount: 0, skippedCount: 0 }));
+  const replayAfterTimestampRef = useRef<string | null>(null);
+  const lastChimeAtRef = useRef(0);
   const processedBridgeEventsRef = useRef(new Set<string>());
   const [bridgeEndpointReady, setBridgeEndpointReady] = useState(false);
 
@@ -393,7 +397,12 @@ export function TimingConsoleForRace({
     ? checkpointType(selectedCheckpoint, selectedCheckpointIndex, orderedCheckpoints.length)
     : 'intermediate';
   const checkInCheckpoint = getCheckpointByType(orderedCheckpoints, 'checkin');
-  const startCheckpoint = getCheckpointByType(orderedCheckpoints, 'start') || orderedCheckpoints[0];
+  const startCheckpoints = useMemo(() => getCheckpointsByType(orderedCheckpoints, 'start'), [orderedCheckpoints]);
+  const startCheckpoint = startCheckpoints[0] || orderedCheckpoints[0];
+  const startCheckpointIds = useMemo(
+    () => (startCheckpoints.length > 0 ? startCheckpoints : startCheckpoint ? [startCheckpoint] : []).map((cp) => cp.id),
+    [startCheckpoints, startCheckpoint],
+  );
   const finishCheckpoint = getCheckpointByType(orderedCheckpoints, 'finish') || orderedCheckpoints[orderedCheckpoints.length - 1];
 
   const { items: rawChipReads, lanConnected } = useDualSync<ChipRead>({
@@ -405,7 +414,7 @@ export function TimingConsoleForRace({
     getId: (r) => r.id,
     getUpdatedAt: (r) => r.createdAt,
   });
-  const { pendingCount: pendingScanCount, pendingReads, enqueue: enqueueScan, discard: discardQueuedScan, queueError } = useOfflineScanQueue(race.id);
+  const { pendingCount: pendingScanCount, pendingReads, enqueue: enqueueScan, enqueueBatch: enqueueScanBatch, discard: discardQueuedScan, queueError } = useOfflineScanQueue(race.id);
   const chipReads = useMemo(() => {
     const base = (fixtureChipReads ?? rawChipReads).filter((read) => read.raceId === race.id);
     if (fixtureChipReads || pendingReads.length === 0) return base;
@@ -463,6 +472,67 @@ export function TimingConsoleForRace({
     () => computeResults(effectiveRace.checkpoints, chipReads, runnerProfiles, effectiveRace.ageCategories || [], effectiveRace),
     [effectiveRace, chipReads, runnerProfiles]
   );
+
+  // O(1) lookup indexes so 100+ runner start bursts validate without linear scans.
+  const checkedInBibSet = useMemo(() => {
+    const set = new Set<string>();
+    if (!checkInCheckpoint) return set;
+    for (const read of chipReads) {
+      if (read.checkpointId === checkInCheckpoint.id) {
+        set.add(normalizeScanValue(read.bibNumber));
+      }
+    }
+    return set;
+  }, [chipReads, checkInCheckpoint]);
+
+  const activeDequeueAtByBib = useMemo(() => {
+    const latestDeq = new Map<string, number>();
+    const latestRst = new Map<string, number>();
+    for (const read of chipReads) {
+      if (read.checkpointId !== '__dequeue__' && read.checkpointId !== '__restore__') continue;
+      const bibKey = normalizeScanValue(read.bibNumber);
+      const ts = new Date(read.timestamp).getTime();
+      if (Number.isNaN(ts)) continue;
+      const targetMap = read.checkpointId === '__dequeue__' ? latestDeq : latestRst;
+      if (ts > (targetMap.get(bibKey) ?? -Infinity)) {
+        targetMap.set(bibKey, ts);
+      }
+    }
+    const active = new Map<string, number>();
+    for (const [bibKey, deqTs] of latestDeq.entries()) {
+      const rstTs = latestRst.get(bibKey);
+      if (rstTs === undefined || deqTs > rstTs) {
+        active.set(bibKey, deqTs);
+      }
+    }
+    return active;
+  }, [chipReads]);
+
+  const readsByBibAndCheckpoint = useMemo(() => {
+    const map = new Map<string, ChipRead[]>();
+    for (const read of chipReads) {
+      const key = `${normalizeScanValue(read.bibNumber)}|${read.checkpointId}`;
+      const list = map.get(key);
+      if (list) list.push(read);
+      else map.set(key, [read]);
+    }
+    return map;
+  }, [chipReads]);
+
+  const resultByBibMap = useMemo(() => {
+    const map = new Map<string, RunnerResult>();
+    for (const r of results) {
+      map.set(normalizeScanValue(r.bibNumber), r);
+    }
+    return map;
+  }, [results]);
+
+  const announceScanThrottled = () => {
+    const now = Date.now();
+    if (now - lastChimeAtRef.current < 150) return;
+    lastChimeAtRef.current = now;
+    announceSuccessfulScan();
+  };
 
   const checkpointLabel = (id: string) => orderedCheckpoints.find((c) => c.id === id)?.label || id;
   const checkInCount = checkInCheckpoint ? new Set(chipReads.filter((read) => read.checkpointId === checkInCheckpoint.id).map((read) => read.bibNumber)).size : 0;
@@ -654,7 +724,7 @@ export function TimingConsoleForRace({
     if (mode === 'record' && scanSource === 'keyboard') scanInputRef.current?.focus();
   }, [mode, scanSource, selectedCheckpointId]);
 
-  const openStartScanner = (distance: string) => {
+  const openStartScanner = (distance: string, startedAt?: string) => {
     if (isRaceCompleted) {
       setFeedback({ type: 'warning', text: 'This race is already finished. Reopen timing first if you need to make a correction.' });
       return;
@@ -663,12 +733,36 @@ export function TimingConsoleForRace({
       setFeedback({ type: 'error', text: 'This race has no Start checkpoint configured yet.' });
       return;
     }
+    const anchorMs = startedAt ? Date.parse(startedAt) : Date.now();
+    const safeAnchorMs = Number.isNaN(anchorMs) ? Date.now() : anchorMs;
+    // Replay the trailing 5s before the horn so front-row runners who crossed
+    // right on the gun are captured even if the browser was mid-switch.
+    replayAfterTimestampRef.current = new Date(safeAnchorMs - 5000).toISOString();
     setBibInput('');
     setScanSource('vf787p');
     setArmStartOnEnter(true);
     setSelectedCheckpointId(startCheckpoint.id);
     setMode('record');
-    setFeedback({ type: 'success', text: `${distance} gun started. Opening and arming the Start RFID station…` });
+    setFeedback({ type: 'success', text: `${distance} gun started. Arming Start RFID and syncing start window...` });
+  };
+
+  const hasValidStartForBib = (
+    bibKey: string,
+    checkpointId: string,
+    minValidStartMs: number,
+    extraStartMs?: number,
+  ): ChipRead | { timestamp: string } | undefined => {
+    const existingList = readsByBibAndCheckpoint.get(`${bibKey}|${checkpointId}`) ?? [];
+    for (const read of existingList) {
+      const readMs = Date.parse(read.timestamp);
+      if (Number.isNaN(minValidStartMs) || Number.isNaN(readMs) || readMs >= minValidStartMs) {
+        return read;
+      }
+    }
+    if (extraStartMs !== undefined && (Number.isNaN(minValidStartMs) || extraStartMs >= minValidStartMs)) {
+      return { timestamp: new Date(extraStartMs).toISOString() };
+    }
+    return undefined;
   };
 
   const submitRead = async (scanRaw: string, overrideTimestamp?: string, source: 'keyboard' | 'vf787p' | 'camera' = 'keyboard', bridgeEvent?: RfidBridgeEvent) => {
@@ -724,15 +818,8 @@ export function TimingConsoleForRace({
     const scannedChip = !!matchedRunner.chipId && normalizeScanValue(matchedRunner.chipId) === scannedValue;
     const bibNumber = matchedRunner.bibNumber;
     const bibKey = normalizeScanValue(bibNumber);
-    // Check-in is attendance only. A runner who reaches the start without
-    // visiting the desk must still be timed normally; showing this explicitly
-    // reassures the operator instead of making them stop the start-line flow.
-    const runnerCheckedIn = !!checkInCheckpoint && chipReads.some((read) =>
-      normalizeScanValue(read.bibNumber) === bibKey && read.checkpointId === checkInCheckpoint.id
-    );
-    // Each distance may leave at a different time. A legacy/shared gun time
-    // remains the fallback so older races still work exactly as before.
-    const entryResult = results.find((result) => normalizeScanValue(result.bibNumber) === bibKey);
+    const runnerCheckedIn = checkedInBibSet.has(bibKey);
+    const entryResult = resultByBibMap.get(bibKey);
     if (matchedRunner.startsAfterBib && selectedCheckpointType !== 'checkin' && !entryResult?.sequenceStartTime) {
       setFeedback({ type: 'warning', text: `Bib #${matchedRunner.bibNumber} must wait for bib #${matchedRunner.startsAfterBib} to finish its previous entry.` });
       return false;
@@ -750,7 +837,6 @@ export function TimingConsoleForRace({
     const scanKey = `${bibKey}|${selectedCheckpointId}`;
     const nowMs = Date.now();
     const lastScanAt = lastRecordedByKeyRef.current.get(scanKey) ?? 0;
-    // UHF readers and camera bursts can report the same tag repeatedly.
     if (nowMs - lastScanAt < 5000 && !bridgeEvent?.id) {
       setFeedback({ type: 'warning', text: `Duplicate scan: bib #${bibNumber} was just recorded at ${checkpointLabel(selectedCheckpointId)}. No new read was saved.` });
       setBibInput('');
@@ -758,29 +844,38 @@ export function TimingConsoleForRace({
       return false;
     }
 
-    // Check-in, Start and Finish are one-time stations. Unlike intermediate
-    // lap splits, a later duplicate here would only create operator confusion,
-    // so stop it and show exactly when the first valid read was recorded.
-    const latestDequeueRead = chipReads
-      .filter((read) => normalizeScanValue(read.bibNumber) === bibKey && read.checkpointId === '__dequeue__')
-      .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime())[0];
-    const latestRestoreRead = chipReads
-      .filter((read) => normalizeScanValue(read.bibNumber) === bibKey && read.checkpointId === '__restore__')
-      .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime())[0];
-    const activeDequeueAt = latestDequeueRead
-      && (!latestRestoreRead || new Date(latestDequeueRead.timestamp).getTime() > new Date(latestRestoreRead.timestamp).getTime())
-      ? new Date(latestDequeueRead.timestamp).getTime()
-      : 0;
-    const priorRead = chipReads.find((read) =>
-      normalizeScanValue(read.bibNumber) === bibKey
-      && read.checkpointId === selectedCheckpointId
-      && !(selectedCheckpointType === 'finish' && activeDequeueAt > 0 && new Date(read.timestamp).getTime() <= activeDequeueAt)
-    );
+    const activeDequeueAt = activeDequeueAtByBib.get(bibKey) ?? 0;
+    const existingForStation = readsByBibAndCheckpoint.get(scanKey) ?? [];
+    const nowIso = new Date().toISOString();
+    const recordedTimestamp = overrideTimestamp || nowIso;
+    const incomingTsMs = Date.parse(recordedTimestamp);
+    const waveStartMs = waveStartTime ? Date.parse(waveStartTime) : Number.NaN;
+    const minValidStartMs = selectedCheckpointType === 'start' && !Number.isNaN(waveStartMs)
+      ? waveStartMs - DEFAULT_PRE_GUN_START_GRACE_MS
+      : Number.NaN;
+    const incomingIsPreGunStart = selectedCheckpointType === 'start'
+      && !Number.isNaN(minValidStartMs)
+      && !Number.isNaN(incomingTsMs)
+      && incomingTsMs < minValidStartMs;
+
+    const priorRead = selectedCheckpointType === 'start'
+      ? (incomingIsPreGunStart
+          ? existingForStation[0]
+          : existingForStation.find((read) => {
+              const readMs = Date.parse(read.timestamp);
+              return Number.isNaN(minValidStartMs) || Number.isNaN(readMs) || readMs >= minValidStartMs;
+            }))
+      : existingForStation.find((read) =>
+          !(selectedCheckpointType === 'finish' && activeDequeueAt > 0 && new Date(read.timestamp).getTime() <= activeDequeueAt)
+        );
     const isOneTimeStation = ['checkin', 'start', 'finish'].includes(selectedCheckpointType);
     if (isOneTimeStation && !priorRead && activeDequeueAt > 0 && selectedCheckpointType === 'finish') {
       inSessionRecordedKeysRef.current.delete(scanKey);
     }
-    if ((priorRead || (isOneTimeStation && inSessionRecordedKeysRef.current.has(scanKey))) && isOneTimeStation) {
+    const blockedBySessionCache = isOneTimeStation
+      && selectedCheckpointType !== 'start'
+      && inSessionRecordedKeysRef.current.has(scanKey);
+    if ((priorRead || blockedBySessionCache) && isOneTimeStation) {
       if (priorRead) {
         setFeedback({ type: 'warning', text: `Duplicate scan: bib #${bibNumber} already has a ${checkpointLabel(selectedCheckpointId)} record at ${formatClockTime(priorRead.timestamp)}. No new read was saved.` });
       }
@@ -792,8 +887,6 @@ export function TimingConsoleForRace({
     setRecording(true);
     setFeedback(null);
     try {
-      const nowIso = new Date().toISOString();
-      const recordedTimestamp = overrideTimestamp || nowIso;
       const lateForCutoff = !!cutoffDeadline && new Date(recordedTimestamp).getTime() > cutoffDeadline.getTime();
       const readId = buildChipReadId({
         raceId: race.id,
@@ -817,13 +910,10 @@ export function TimingConsoleForRace({
         createdAt: nowIso,
       };
 
-      // Synchronous claim before enqueue prevents rapid burst duplicates.
       lastRecordedByKeyRef.current.set(scanKey, nowMs);
-      if (isOneTimeStation) {
+      if (isOneTimeStation && (selectedCheckpointType !== 'start' || !incomingIsPreGunStart)) {
         inSessionRecordedKeysRef.current.add(scanKey);
       }
-      // Persist locally first, then sync in the background. This keeps the
-      // station fast even when mobile data drops or the cloud is unreachable.
       enqueueScan(record);
 
       const queuedOffline = typeof navigator !== 'undefined' && !navigator.onLine;
@@ -833,12 +923,12 @@ export function TimingConsoleForRace({
       const gunFallbackNote = selectedCheckpointType === 'finish' && matchedRunner.startsAfterBib
         ? ` • timed from bib #${matchedRunner.startsAfterBib}'s finish`
         : selectedCheckpointType === 'finish'
-        && !chipReads.some((read) => normalizeScanValue(read.bibNumber) === bibKey && read.checkpointId === startCheckpoint?.id)
+        && !startCheckpointIds.some((cpId) => Boolean(hasValidStartForBib(bibKey, cpId, minValidStartMs)))
         && waveStartTime
         ? ' • official gun-time fallback'
         : '';
       setFeedback({ type: 'success', text: `${queuedOffline ? 'Saved to device queue' : 'Recorded'} ${runnerTimingName(matchedRunner)}${matchedRunner.isFreeSlot ? '' : ` • bib ${bibNumber}`} @ ${checkpointLabel(selectedCheckpointId)}${skippedCheckInNote}${gunFallbackNote}${lateForCutoff ? ' • AFTER CUTOFF' : ''}` });
-      announceSuccessfulScan();
+      announceScanThrottled();
       setBibInput('');
       if (scanSource === 'keyboard') scanInputRef.current?.focus();
       return true;
@@ -847,12 +937,262 @@ export function TimingConsoleForRace({
     }
   };
 
+  const submitBridgeBatch = async (
+    events: RfidBridgeEvent[],
+    targetCheckpointOverride?: Checkpoint,
+    bypassProcessedCache = false,
+  ): Promise<{ recordedCount: number; unmatchedCount: number; skippedCount: number }> => {
+    if (events.length === 0 || !can('timing.scan') || isRaceCompleted) {
+      return { recordedCount: 0, unmatchedCount: 0, skippedCount: events.length };
+    }
+    const targetCheckpoint = targetCheckpointOverride ?? selectedCheckpoint;
+    if (!targetCheckpoint) {
+      return { recordedCount: 0, unmatchedCount: 0, skippedCount: events.length };
+    }
+    const targetIndex = orderedCheckpoints.findIndex((cp) => cp.id === targetCheckpoint.id);
+    const targetType = targetIndex >= 0
+      ? checkpointType(targetCheckpoint, targetIndex, orderedCheckpoints.length)
+      : 'intermediate';
+    const isOneTimeStation = ['checkin', 'start', 'finish'].includes(targetType);
+    const nowIso = new Date().toISOString();
+    const nowMs = Date.now();
+
+    const recordsToSave: ChipRead[] = [];
+    const newUnmatched: UnmatchedRfidEntry[] = [];
+    const batchValidBibKeys = new Set<string>();
+    const batchPreGunBibKeys = new Set<string>();
+    let lastRecordedRunner: RunnerProfile | undefined;
+    let lastRecordedTimestamp = '';
+    let skippedCount = 0;
+
+    for (const bridgeEvent of events) {
+      if (!bypassProcessedCache && processedBridgeEventsRef.current.has(bridgeEvent.id)) {
+        skippedCount += 1;
+        continue;
+      }
+      const scannedValue = normalizeScanValue(bridgeEvent.epc || '');
+      if (!scannedValue) {
+        skippedCount += 1;
+        continue;
+      }
+      const matchedRunner = runnerByChipMap.get(scannedValue) || runnerByBibMap.get(scannedValue);
+      if (!matchedRunner) {
+        newUnmatched.push({
+          id: bridgeEvent.id,
+          epc: bridgeEvent.epc || scannedValue,
+          antenna: bridgeEvent.antenna,
+          timestamp: bridgeEvent.timestamp || nowIso,
+          receivedAt: bridgeEvent.receivedAt || nowIso,
+          checkpointId: targetCheckpoint.id,
+          checkpointLabel: checkpointLabel(targetCheckpoint.id),
+          ...(bridgeEvent.bridgeEventId ? { bridgeEventId: bridgeEvent.bridgeEventId } : {}),
+          ...(bridgeEvent.readerSequence !== undefined ? { readerSequence: bridgeEvent.readerSequence } : {}),
+          ...(bridgeEvent.monotonicTicks ? { monotonicTicks: bridgeEvent.monotonicTicks } : {}),
+          ...(bridgeEvent.monotonicFrequency ? { monotonicFrequency: bridgeEvent.monotonicFrequency } : {}),
+          ...(bridgeEvent.clockSource ? { clockSource: bridgeEvent.clockSource } : {}),
+        });
+        continue;
+      }
+
+      const bibNumber = matchedRunner.bibNumber;
+      const bibKey = normalizeScanValue(bibNumber);
+      const entryResult = resultByBibMap.get(bibKey);
+      if (matchedRunner.startsAfterBib && targetType !== 'checkin' && !entryResult?.sequenceStartTime) {
+        skippedCount += 1;
+        continue;
+      }
+      const waveStartTime = matchedRunner.startsAfterBib
+        ? entryResult?.sequenceStartTime
+        : getWaveStartTime(effectiveRace, matchedRunner.distance, runnerEntryCategory(matchedRunner));
+      const recordedTimestamp = bridgeEvent.timestamp || nowIso;
+      const incomingTsMs = Date.parse(recordedTimestamp);
+      if (matchedRunner.startsAfterBib && targetType !== 'checkin' && waveStartTime && incomingTsMs < Date.parse(waveStartTime)) {
+        skippedCount += 1;
+        continue;
+      }
+
+      const scanKey = `${bibKey}|${targetCheckpoint.id}`;
+      const waveStartMs = waveStartTime ? Date.parse(waveStartTime) : Number.NaN;
+      const minValidStartMs = targetType === 'start' && !Number.isNaN(waveStartMs)
+        ? waveStartMs - DEFAULT_PRE_GUN_START_GRACE_MS
+        : Number.NaN;
+      const incomingIsPreGunStart = targetType === 'start'
+        && !Number.isNaN(minValidStartMs)
+        && !Number.isNaN(incomingTsMs)
+        && incomingTsMs < minValidStartMs;
+
+      if (isOneTimeStation) {
+        if (batchValidBibKeys.has(bibKey)) {
+          skippedCount += 1;
+          continue;
+        }
+        if (incomingIsPreGunStart && batchPreGunBibKeys.has(bibKey)) {
+          skippedCount += 1;
+          continue;
+        }
+        const existingForStation = readsByBibAndCheckpoint.get(scanKey) ?? [];
+        const activeDequeueAt = activeDequeueAtByBib.get(bibKey) ?? 0;
+        const priorRead = targetType === 'start'
+          ? (incomingIsPreGunStart
+              ? existingForStation[0]
+              : existingForStation.find((read) => {
+                  const readMs = Date.parse(read.timestamp);
+                  return Number.isNaN(minValidStartMs) || Number.isNaN(readMs) || readMs >= minValidStartMs;
+                }))
+          : existingForStation.find((read) =>
+              !(targetType === 'finish' && activeDequeueAt > 0 && new Date(read.timestamp).getTime() <= activeDequeueAt)
+            );
+        if (priorRead || (targetType !== 'start' && inSessionRecordedKeysRef.current.has(scanKey))) {
+          skippedCount += 1;
+          continue;
+        }
+      }
+
+      const scannedChip = !!matchedRunner.chipId && normalizeScanValue(matchedRunner.chipId) === scannedValue;
+      const record: ChipRead = {
+        id: buildChipReadId({
+          raceId: race.id,
+          bibNumber,
+          checkpointId: targetCheckpoint.id,
+          uniqueSuffix: bridgeEvent.id,
+        }),
+        raceId: race.id,
+        bibNumber,
+        ...(scannedChip ? { chipId: matchedRunner.chipId } : {}),
+        checkpointId: targetCheckpoint.id,
+        timestamp: recordedTimestamp,
+        bridgeEventId: bridgeEvent.id,
+        antenna: bridgeEvent.antenna,
+        clockSource: bridgeEvent.clockSource || 'bridge-receipt',
+        ...(bridgeEvent.readerSequence !== undefined ? { readerSequence: bridgeEvent.readerSequence } : {}),
+        ...(bridgeEvent.monotonicTicks ? { monotonicTicks: bridgeEvent.monotonicTicks } : {}),
+        ...(bridgeEvent.monotonicFrequency ? { monotonicFrequency: bridgeEvent.monotonicFrequency } : {}),
+        source: 'rfid-bridge',
+        recordedBy: uid,
+        createdAt: nowIso,
+      };
+      recordsToSave.push(record);
+      lastRecordedRunner = matchedRunner;
+      lastRecordedTimestamp = recordedTimestamp;
+      lastRecordedByKeyRef.current.set(scanKey, nowMs);
+
+      if (isOneTimeStation) {
+        if (incomingIsPreGunStart) {
+          batchPreGunBibKeys.add(bibKey);
+        } else {
+          batchValidBibKeys.add(bibKey);
+          if (targetType !== 'start') {
+            inSessionRecordedKeysRef.current.add(scanKey);
+          }
+        }
+      }
+    }
+
+    if (newUnmatched.length > 0) {
+      setUnmatchedEpcs((prev) => {
+        const existingIds = new Set(prev.map((item) => item.id));
+        const fresh = newUnmatched.filter((item) => !existingIds.has(item.id));
+        if (fresh.length === 0) return prev;
+        return [...fresh.reverse(), ...prev].slice(0, 200);
+      });
+    }
+
+    if (recordsToSave.length > 0) {
+      enqueueScanBatch(recordsToSave);
+      const queuedOffline = typeof navigator !== 'undefined' && !navigator.onLine;
+      if (recordsToSave.length === 1 && lastRecordedRunner) {
+        setFeedback({
+          type: 'success',
+          text: `${queuedOffline ? 'Saved to device queue' : 'Recorded'} ${runnerTimingName(lastRecordedRunner)}${lastRecordedRunner.isFreeSlot ? '' : ` • bib ${lastRecordedRunner.bibNumber}`} @ ${checkpointLabel(targetCheckpoint.id)} (${formatClockTime(lastRecordedTimestamp)})`,
+        });
+      } else {
+        setFeedback({
+          type: 'success',
+          text: `${queuedOffline ? 'Queued' : 'Recorded'} ${recordsToSave.length} runners @ ${checkpointLabel(targetCheckpoint.id)}`,
+        });
+      }
+      announceScanThrottled();
+    } else if (newUnmatched.length > 0) {
+      setFeedback({
+        type: 'warning',
+        text: `${newUnmatched.length} unmatched RFID tag(s) saved to queue at original crossing time.`,
+      });
+    }
+
+    return {
+      recordedCount: recordsToSave.length,
+      unmatchedCount: newUnmatched.length,
+      skippedCount,
+    };
+  };
+
+  const recoverStartWindow = async (distance: string, waveStartIso: string) => {
+    if (!startCheckpoint) {
+      notify({ tone: 'error', title: 'No Start checkpoint', message: 'Configure a Start checkpoint in Race Setup first.' });
+      return;
+    }
+    if (isRaceCompleted) {
+      notify({ tone: 'info', title: 'Race timing closed', message: 'Reopen timing before recovering missed start scans.' });
+      return;
+    }
+    const waveMs = Date.parse(waveStartIso);
+    if (Number.isNaN(waveMs)) {
+      notify({ tone: 'error', title: 'Gun time missing', message: `Start the ${distance} wave before running WAL recovery.` });
+      return;
+    }
+    const fromIso = new Date(waveMs - 5000).toISOString();
+    const toIso = new Date().toISOString();
+    try {
+      const response = await authenticatedFetch(
+        `/api/rfid-events?raceId=${encodeURIComponent(race.id)}&afterTimestamp=${encodeURIComponent(fromIso)}&beforeTimestamp=${encodeURIComponent(toIso)}`,
+        { cache: 'no-store' },
+      );
+      if (!response.ok) {
+        throw new Error(`Local RFID server returned HTTP ${response.status}.`);
+      }
+      const payload = await response.json() as { events?: RfidBridgeEvent[] };
+      const allWindowEvents = payload.events || [];
+      const waveEvents = allWindowEvents.filter((ev) => {
+        const epcKey = normalizeScanValue(ev.epc || '');
+        const matched = runnerByChipMap.get(epcKey) || runnerByBibMap.get(epcKey);
+        return !matched || runnerWaveLabel(matched) === distance;
+      });
+      const outcome = await submitBridgeBatchRef.current(waveEvents, startCheckpoint, true);
+      if (outcome.recordedCount > 0) {
+        notify({
+          tone: 'success',
+          title: `Recovered ${outcome.recordedCount} start scan(s)`,
+          message: `${distance} crossings replayed from local RFID WAL at original timestamps.`,
+        });
+      } else if (outcome.unmatchedCount > 0) {
+        notify({
+          tone: 'info',
+          title: `${outcome.unmatchedCount} unassigned tag(s) found`,
+          message: 'Open Record Splits to assign those tags in the Unmatched RFID queue.',
+        });
+      } else {
+        notify({
+          tone: 'info',
+          title: 'Start window up to date',
+          message: `Checked ${waveEvents.length} raw bridge sighting(s); no missing ${distance} start scans found in the local WAL.`,
+        });
+      }
+    } catch (err: unknown) {
+      notify({
+        tone: 'error',
+        title: 'WAL recovery unavailable',
+        message: err instanceof Error ? err.message : 'Connect to the local RacePulse Timing Station server to replay raw RFID sightings.',
+      });
+    }
+  };
+
   // The reader bridge sends raw EPC sightings to the local RacePulse server.
-  // Keep polling while armed (including when checking Rankings or Roll Call tabs),
+  // Keep streaming via authenticated fetch-SSE (with polling fallback) while armed,
   // advancing the monotonic afterSeq cursor only after durable local enqueue.
   useEffect(() => {
     submitReadRef.current = submitRead;
-  }, [submitRead]);
+    submitBridgeBatchRef.current = submitBridgeBatch;
+  });
 
   useEffect(() => {
     if (!selectedCheckpointId || scanSource !== 'vf787p' || !scannerArmed || isRaceCompleted) {
@@ -861,9 +1201,8 @@ export function TimingConsoleForRace({
     }
 
     let active = true;
-    let polling = false;
-    let timerId: number | null = null;
     let consecutiveFailures = 0;
+    const controller = new AbortController();
     const seqStorageKey = `racepulse_bridge_seq_v1:${race.id}:${selectedCheckpointId}`;
     let afterSeq: number | null = null;
     if (typeof sessionStorage !== 'undefined') {
@@ -885,96 +1224,162 @@ export function TimingConsoleForRace({
       }
     };
 
-    const scheduleNext = (delayMs: number) => {
+    const sleepWithAbort = (ms: number) => new Promise<void>((resolve) => {
+      if (!active || controller.signal.aborted) {
+        resolve();
+        return;
+      }
+      const id = window.setTimeout(() => {
+        controller.signal.removeEventListener('abort', onAbort);
+        resolve();
+      }, ms);
+      const onAbort = () => {
+        window.clearTimeout(id);
+        resolve();
+      };
+      controller.signal.addEventListener('abort', onAbort, { once: true });
+    });
+
+    const ingestBridgeEvents = async (events: RfidBridgeEvent[], latestSeq?: number, bypassProcessed = false) => {
       if (!active) return;
-      if (timerId !== null) window.clearTimeout(timerId);
-      timerId = window.setTimeout(() => { void pollBridge(); }, delayMs);
+      const fresh = bypassProcessed
+        ? events
+        : events.filter((ev) => !processedBridgeEventsRef.current.has(ev.id));
+      if (fresh.length > 0) {
+        await submitBridgeBatchRef.current(fresh, undefined, bypassProcessed);
+        for (const ev of fresh) {
+          processedBridgeEventsRef.current.add(ev.id);
+        }
+      }
+      let maxSeq = afterSeq ?? 0;
+      for (const ev of events) {
+        const seq = Number(ev.serverSeq);
+        if (Number.isFinite(seq) && seq > maxSeq) maxSeq = seq;
+      }
+      if (typeof latestSeq === 'number' && Number.isFinite(latestSeq) && latestSeq > maxSeq) {
+        maxSeq = latestSeq;
+      }
+      if (maxSeq > (afterSeq ?? 0) || afterSeq === null) {
+        saveSeqCursor(maxSeq);
+      }
     };
 
-    const pollBridge = async () => {
-      if (!active || polling) return;
-      polling = true;
-      const isHidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
-      let nextDelay = isHidden ? 1200 : 400;
-      try {
-        if (afterSeq === null) {
-          const headRes = await authenticatedFetch(
-            `/api/rfid-events?raceId=${encodeURIComponent(race.id)}&headOnly=1`,
-            { cache: 'no-store' },
-          );
-          const headCt = headRes.headers.get('content-type') || '';
-          if (!headRes.ok || !headCt.includes('application/json')) {
-            consecutiveFailures += 1;
-            if (active) setBridgeEndpointReady(false);
-            nextDelay = computeBackoffMs(consecutiveFailures - 1, {
-              baseMs: 1000,
-              maxMs: 30_000,
-              jitterRatio: 0.2,
-              retryAfterSec: headRes.status === 429 ? parseRetryAfterSeconds(headRes) : 0,
-            });
-            return;
+    const run = async () => {
+      while (active && !controller.signal.aborted) {
+        try {
+          // One-shot start-window replay when armed from Start Roll Call so runners
+          // crossing right on the horn are never skipped by headOnly=1.
+          if (replayAfterTimestampRef.current) {
+            const replayIso = replayAfterTimestampRef.current;
+            replayAfterTimestampRef.current = null;
+            const replayRes = await authenticatedFetch(
+              `/api/rfid-events?raceId=${encodeURIComponent(race.id)}&afterTimestamp=${encodeURIComponent(replayIso)}`,
+              { cache: 'no-store', signal: controller.signal },
+            );
+            const replayCt = replayRes.headers.get('content-type') || '';
+            if (replayRes.ok && replayCt.includes('application/json')) {
+              const replayPayload = await replayRes.json() as { events?: RfidBridgeEvent[]; latestSeq?: number };
+              await ingestBridgeEvents(replayPayload.events || [], replayPayload.latestSeq, true);
+              setBridgeEndpointReady(true);
+            }
           }
-          const headPayload = await headRes.json() as { latestSeq?: number };
-          saveSeqCursor(Number.isFinite(Number(headPayload.latestSeq)) ? Number(headPayload.latestSeq) : 0);
-        }
 
-        const response = await authenticatedFetch(
-          `/api/rfid-events?raceId=${encodeURIComponent(race.id)}&afterSeq=${encodeURIComponent(String(afterSeq ?? 0))}`,
-          { cache: 'no-store' },
-        );
-        const contentType = response.headers.get('content-type') || '';
-        if (!response.ok || !contentType.includes('application/json')) {
+          if (afterSeq === null) {
+            const headRes = await authenticatedFetch(
+              `/api/rfid-events?raceId=${encodeURIComponent(race.id)}&headOnly=1`,
+              { cache: 'no-store', signal: controller.signal },
+            );
+            const headCt = headRes.headers.get('content-type') || '';
+            if (!headRes.ok || !headCt.includes('application/json')) {
+              consecutiveFailures += 1;
+              if (active) setBridgeEndpointReady(false);
+              await sleepWithAbort(computeBackoffMs(consecutiveFailures - 1, {
+                baseMs: 1000,
+                maxMs: 30_000,
+                jitterRatio: 0.2,
+                retryAfterSec: headRes.status === 429 ? parseRetryAfterSeconds(headRes) : 0,
+              }));
+              continue;
+            }
+            const headPayload = await headRes.json() as { latestSeq?: number };
+            saveSeqCursor(Number.isFinite(Number(headPayload.latestSeq)) ? Number(headPayload.latestSeq) : 0);
+          }
+
+          // Primary transport: authenticated fetch SSE stream.
+          const streamResult = await consumeAuthenticatedRfidStream({
+            url: `/api/rfid-events/stream?raceId=${encodeURIComponent(race.id)}&afterSeq=${encodeURIComponent(String(afterSeq ?? 0))}`,
+            fetcher: (input, init) => authenticatedFetch(input, init),
+            signal: controller.signal,
+            onReady: (latestSeq) => {
+              if (!active) return;
+              consecutiveFailures = 0;
+              setBridgeEndpointReady(true);
+              if (typeof latestSeq === 'number' && Number.isFinite(latestSeq) && afterSeq === null) {
+                saveSeqCursor(latestSeq);
+              }
+            },
+            onEvents: async (events, latestSeq) => {
+              consecutiveFailures = 0;
+              if (active) setBridgeEndpointReady(true);
+              await ingestBridgeEvents(events, latestSeq);
+            },
+          });
+
+          if (!active || controller.signal.aborted) break;
+          if (streamResult.ok) {
+            // Stream closed gracefully (e.g., 30-min server TTL); reconnect immediately.
+            consecutiveFailures = 0;
+            await sleepWithAbort(250);
+            continue;
+          }
+
+          // Fallback polling when SSE stream is unavailable (e.g., 404/proxy buffering).
+          const pollRes = await authenticatedFetch(
+            `/api/rfid-events?raceId=${encodeURIComponent(race.id)}&afterSeq=${encodeURIComponent(String(afterSeq ?? 0))}`,
+            { cache: 'no-store', signal: controller.signal },
+          );
+          const pollCt = pollRes.headers.get('content-type') || '';
+          if (pollRes.ok && pollCt.includes('application/json')) {
+            const payload = await pollRes.json() as { events?: RfidBridgeEvent[]; latestSeq?: number };
+            if (!active) break;
+            consecutiveFailures = 0;
+            setBridgeEndpointReady(true);
+            await ingestBridgeEvents(payload.events || [], payload.latestSeq);
+            const isHidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
+            await sleepWithAbort(isHidden ? 1200 : 400);
+            continue;
+          }
+
           consecutiveFailures += 1;
           if (active) setBridgeEndpointReady(false);
-          const retryAfter = response.status === 429
-            ? parseRetryAfterSeconds(response)
-            : response.status === 401 || response.status === 403
+          const retryAfter = pollRes.status === 429
+            ? parseRetryAfterSeconds(pollRes)
+            : pollRes.status === 401 || pollRes.status === 403
               ? 30
               : 0;
-          nextDelay = computeBackoffMs(consecutiveFailures - 1, {
+          await sleepWithAbort(computeBackoffMs(consecutiveFailures - 1, {
             baseMs: 1000,
             maxMs: 30_000,
             jitterRatio: 0.2,
             retryAfterSec: retryAfter,
-          });
-          return;
+          }));
+        } catch {
+          if (!active || controller.signal.aborted) break;
+          consecutiveFailures += 1;
+          setBridgeEndpointReady(false);
+          await sleepWithAbort(computeBackoffMs(consecutiveFailures - 1, {
+            baseMs: 1000,
+            maxMs: 30_000,
+            jitterRatio: 0.2,
+          }));
         }
-        const payload = await response.json() as { events?: RfidBridgeEvent[]; latestSeq?: number };
-        if (!active) return;
-        consecutiveFailures = 0;
-        setBridgeEndpointReady(true);
-
-        for (const event of payload.events || []) {
-          const eventSeq = Number(event.serverSeq);
-          if (processedBridgeEventsRef.current.has(event.id)) {
-            if (Number.isFinite(eventSeq) && eventSeq > (afterSeq ?? 0)) saveSeqCursor(eventSeq);
-            continue;
-          }
-          await submitReadRef.current(event.epc, event.timestamp, 'vf787p', event);
-          // Only acknowledge after validation and durable local enqueue.
-          processedBridgeEventsRef.current.add(event.id);
-          if (Number.isFinite(eventSeq) && eventSeq > (afterSeq ?? 0)) {
-            saveSeqCursor(eventSeq);
-          }
-        }
-      } catch {
-        consecutiveFailures += 1;
-        if (active) setBridgeEndpointReady(false);
-        nextDelay = computeBackoffMs(consecutiveFailures - 1, {
-          baseMs: 1000,
-          maxMs: 30_000,
-          jitterRatio: 0.2,
-        });
-      } finally {
-        polling = false;
-        scheduleNext(nextDelay);
       }
     };
 
-    void pollBridge();
+    void run();
     return () => {
       active = false;
-      if (timerId !== null) window.clearTimeout(timerId);
+      controller.abort();
     };
   }, [race.id, scanSource, selectedCheckpointId, scannerArmed, isRaceCompleted]);
 
@@ -1854,9 +2259,13 @@ export function TimingConsoleForRace({
             race={effectiveRace}
             runnerProfiles={runnerProfiles}
             chipReads={chipReads}
+            results={results}
             startCheckpointId={startCheckpoint?.id}
+            startCheckpointIds={startCheckpointIds}
+            checkInCheckpointId={checkInCheckpoint?.id}
             onOpenStartScanner={openStartScanner}
             onWaveUpdate={applyLocalWaveOverride}
+            onRecoverStartWindow={recoverStartWindow}
           />
         </div>
       )}

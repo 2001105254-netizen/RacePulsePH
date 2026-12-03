@@ -3,12 +3,14 @@
 `RacePulseTimingStation.exe` is the operator app for the VF-787P. It combines the reader bridge and race-day controls in one place:
 
 - reader IP/port setup and reader connection test;
-- ANT1–ANT8 selection, with live tag activity per selected antenna;
-- duplicate guard configuration (default: four seconds);
+- ANT1-ANT8 selection, with coalesced live tag activity per selected antenna;
+- station presets: **Finish Line (4000 ms, ANT1-ANT2)** and **Mass Start + Mat (750 ms, ANT1-ANT4)** for side stands plus ground RFID scanner mat;
+- **Clear dedupe (pre-gun)** button to flush the duplicate-guard cache 5 seconds before firing a wave gun;
+- non-blocking 40 ms batched WAL spooling and 100-event HTTP batch delivery;
 - starts the local RacePulse server, opens the Timing Console, and starts/stops the RFID bridge;
 - stores the local server's temporary hand-off files under the signed-in Windows user's `AppData\\Local\\RacePulseTimingStation\\data` directory, not inside `Program Files`.
 
-It remains **read-only** for RFID tags. It only inventories EPCs and posts them to the local RacePulse endpoint.
+It remains **read-only** for RFID tags. It only inventories EPCs and posts them to the local RacePulse endpoint. For physical start-corral setup, Gen2 Q/Session settings, and race-day mass-start operations, see [`docs/mass-start-rfid-playbook.md`](../docs/mass-start-rfid-playbook.md).
 
 ## Build the installer on the Windows timing laptop
 

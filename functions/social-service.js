@@ -20,6 +20,14 @@ const {
 } = require('./social-engine');
 
 const VALID_UID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
+const CHEER_REACTION_TYPES = new Set(['kudos', 'lakas', 'speed', 'climb', 'milestone']);
+const CHEER_NOTIFICATION_VERBS = Object.freeze({
+  kudos: 'gave kudos to your post.',
+  lakas: 'sent Lakas! to your post.',
+  speed: 'cheered your Speed on this run.',
+  climb: 'cheered your Climb on this run.',
+  milestone: 'celebrated your Milestone!',
+});
 const SOCIAL_ROUTES = new Set([
   '/social/post/create',
   '/social/post/delete',
@@ -168,6 +176,7 @@ function buildSafePublicProfileData({
   existingPublicData,
   primaryClubId,
   primaryClubName,
+  primaryClubVerified,
   nowIso,
 }) {
   const safeDisplayName = String(
@@ -193,6 +202,42 @@ function buildSafePublicProfileData({
     primaryClubName !== undefined
       ? primaryClubName
       : String(existingPublicData?.primaryClubName || '');
+  const resolvedClubVerified =
+    primaryClubVerified !== undefined
+      ? Boolean(primaryClubVerified)
+      : Boolean(existingPublicData?.primaryClubVerified);
+
+  const preservedPrestige = {};
+  if (typeof existingPublicData?.level === 'number' && Number.isFinite(existingPublicData.level)) {
+    preservedPrestige.level = existingPublicData.level;
+  }
+  if (typeof existingPublicData?.totalXp === 'number' && Number.isFinite(existingPublicData.totalXp)) {
+    preservedPrestige.totalXp = existingPublicData.totalXp;
+  }
+  if (typeof existingPublicData?.rankTitle === 'string' && existingPublicData.rankTitle) {
+    preservedPrestige.rankTitle = existingPublicData.rankTitle;
+  }
+  if (typeof existingPublicData?.badgesCount === 'number' && Number.isFinite(existingPublicData.badgesCount)) {
+    preservedPrestige.badgesCount = existingPublicData.badgesCount;
+  }
+  if (Array.isArray(existingPublicData?.pinnedBadges)) {
+    preservedPrestige.pinnedBadges = existingPublicData.pinnedBadges;
+  }
+  if (typeof userData?.division === 'string' && userData.division) {
+    preservedPrestige.division = userData.division;
+  } else if (typeof existingPublicData?.division === 'string' && existingPublicData.division) {
+    preservedPrestige.division = existingPublicData.division;
+  }
+  if (typeof userData?.ageGroup === 'string' && userData.ageGroup) {
+    preservedPrestige.ageGroup = userData.ageGroup;
+  } else if (typeof existingPublicData?.ageGroup === 'string' && existingPublicData.ageGroup) {
+    preservedPrestige.ageGroup = existingPublicData.ageGroup;
+  }
+  if (typeof userData?.leaderboardOptIn === 'boolean') {
+    preservedPrestige.leaderboardOptIn = userData.leaderboardOptIn;
+  } else if (typeof existingPublicData?.leaderboardOptIn === 'boolean') {
+    preservedPrestige.leaderboardOptIn = existingPublicData.leaderboardOptIn;
+  }
 
   return {
     uid,
@@ -210,13 +255,24 @@ function buildSafePublicProfileData({
       : {}),
     primaryClubId: resolvedClubId || null,
     primaryClubName: resolvedClubId ? resolvedClubName : '',
+    primaryClubVerified: resolvedClubId ? resolvedClubVerified : false,
+    ...preservedPrestige,
     updatedAt: nowIso,
   };
 }
 
 function upsertPublicProfileInTx(
   tx,
-  { db, uid, userSnap, publicProfileSnap, primaryClubId, primaryClubName, nowIso },
+  {
+    db,
+    uid,
+    userSnap,
+    publicProfileSnap,
+    primaryClubId,
+    primaryClubName,
+    primaryClubVerified,
+    nowIso,
+  },
 ) {
   const userData = userSnap?.exists ? userSnap.data() : null;
   const existingPublic = publicProfileSnap?.exists ? publicProfileSnap.data() : null;
@@ -226,6 +282,7 @@ function upsertPublicProfileInTx(
     existingPublicData: existingPublic,
     primaryClubId,
     primaryClubName,
+    primaryClubVerified,
     nowIso,
   });
   tx.set(db.doc(`publicProfiles/${uid}`), payload);
@@ -524,6 +581,9 @@ function createSocialService(db, storage = null, options = {}) {
         authorDisplayName: publicProfile.displayName,
         ...(publicProfile.username ? { authorUsername: publicProfile.username } : {}),
         ...(publicProfile.photoURL ? { authorPhotoURL: publicProfile.photoURL } : {}),
+        ...(typeof publicProfile.level === 'number' ? { authorLevel: publicProfile.level } : {}),
+        ...(publicProfile.rankTitle ? { authorRankTitle: publicProfile.rankTitle } : {}),
+        reactionCounts: {},
         linkedCourse,
         hiddenByModeration: false,
       };
@@ -725,6 +785,14 @@ function createSocialService(db, storage = null, options = {}) {
     if (path === '/social/post/kudos') {
       if (!canSocial) fail('Social reactions require personal.social permission.', 403);
       const postId = assertValidEntityId(input?.postId, 'postId');
+      let requestedReaction = null;
+      if (input?.reactionType !== undefined && input?.reactionType !== null && input?.reactionType !== '') {
+        if (typeof input.reactionType !== 'string' || !CHEER_REACTION_TYPES.has(input.reactionType.trim())) {
+          fail('Invalid cheer reactionType.', 400);
+        }
+        requestedReaction = input.reactionType.trim();
+      }
+
       const postRef = db.doc(`socialPosts/${postId}`);
       const prePost = await postRef.get();
       if (!prePost.exists) fail('Post not found.', 404);
@@ -747,24 +815,65 @@ function createSocialService(db, storage = null, options = {}) {
           fail('You do not have permission to react to this post.', 403);
         }
 
+        const existingCounts =
+          post.reactionCounts && typeof post.reactionCounts === 'object' ? { ...post.reactionCounts } : {};
+        const adjustReactionCount = (key, delta) => {
+          if (!key || !CHEER_REACTION_TYPES.has(key)) return;
+          const next = Math.max(0, Math.floor(Number(existingCounts[key] || 0)) + delta);
+          if (next > 0) existingCounts[key] = next;
+          else delete existingCounts[key];
+        };
+
         let liked = false;
+        let reactionType = null;
         let nextKudosCount = Math.max(0, Math.floor(Number(post.kudosCount) || 0));
+
         if (kudoSnap.exists) {
-          tx.delete(kudoRef);
-          nextKudosCount = Math.max(0, nextKudosCount - 1);
-          liked = false;
+          const existingData = kudoSnap.data() || {};
+          const existingReaction =
+            typeof existingData.reactionType === 'string' && CHEER_REACTION_TYPES.has(existingData.reactionType)
+              ? existingData.reactionType
+              : 'kudos';
+
+          if (requestedReaction && requestedReaction !== existingReaction) {
+            tx.set(kudoRef, {
+              ...existingData,
+              id: `${postId}_${actorUid}`,
+              postId,
+              uid: actorUid,
+              recipientUid: post.uid,
+              reactionType: requestedReaction,
+              createdAt: existingData.createdAt || now,
+              updatedAt: now,
+            });
+            adjustReactionCount(existingReaction, -1);
+            adjustReactionCount(requestedReaction, 1);
+            liked = true;
+            reactionType = requestedReaction;
+          } else {
+            tx.delete(kudoRef);
+            nextKudosCount = Math.max(0, nextKudosCount - 1);
+            adjustReactionCount(existingReaction, -1);
+            liked = false;
+            reactionType = null;
+          }
         } else {
+          const nextReaction = requestedReaction || 'kudos';
           tx.create(kudoRef, {
             id: `${postId}_${actorUid}`,
             postId,
             uid: actorUid,
             recipientUid: post.uid,
+            reactionType: nextReaction,
             createdAt: now,
           });
           nextKudosCount += 1;
+          adjustReactionCount(nextReaction, 1);
           liked = true;
+          reactionType = nextReaction;
           if (post.uid !== actorUid) {
             const actorName = String(actorUserSnap.data()?.displayName || 'A runner');
+            const verb = CHEER_NOTIFICATION_VERBS[nextReaction] || CHEER_NOTIFICATION_VERBS.kudos;
             tx.set(db.doc(`activityNotifications/kudo_${postId}_${actorUid}`), {
               id: `kudo_${postId}_${actorUid}`,
               uid: post.uid,
@@ -772,14 +881,15 @@ function createSocialService(db, storage = null, options = {}) {
               actorUid,
               actorName,
               targetId: postId,
-              summary: `${actorName} gave kudos to your post.`,
+              reactionType: nextReaction,
+              summary: `${actorName} ${verb}`,
               read: false,
               createdAt: now,
             });
           }
         }
-        tx.update(postRef, { kudosCount: nextKudosCount, updatedAt: now });
-        const response = { postId, liked, kudosCount: nextKudosCount };
+        tx.update(postRef, { kudosCount: nextKudosCount, reactionCounts: existingCounts, updatedAt: now });
+        const response = { postId, liked, kudosCount: nextKudosCount, reactionType, reactionCounts: existingCounts };
         tx.create(idempRef, { digest: reqDigest, response, createdAt: now });
         return response;
       });
@@ -1007,8 +1117,62 @@ function createSocialService(db, storage = null, options = {}) {
         return buildSafeRunSummary(liveRun);
       };
 
+      const kudoSnaps =
+        page.length > 0
+          ? await getDocsByRefs(
+              db,
+              page.map((p) => db.doc(`socialKudos/${p.postId}_${actorUid}`)),
+            )
+          : [];
+      const viewerReactionByPostId = new Map();
+      for (const ks of kudoSnaps) {
+        if (ks?.exists) {
+          const kd = ks.data() || {};
+          const pId = kd.postId;
+          if (pId) {
+            viewerReactionByPostId.set(
+              pId,
+              typeof kd.reactionType === 'string' && CHEER_REACTION_TYPES.has(kd.reactionType)
+                ? kd.reactionType
+                : 'kudos',
+            );
+          }
+        }
+      }
+
+      const authorUidsForPrestige = Array.from(
+        new Set(page.filter((p) => !p.authorLevel).map((p) => p.uid).filter(Boolean)),
+      );
+      const authorPublicMap = new Map();
+      if (authorUidsForPrestige.length > 0) {
+        const pubSnaps = await getDocsByRefs(
+          db,
+          authorUidsForPrestige.map((id) => publicProfileRef(id)),
+        );
+        for (const ps of pubSnaps) {
+          if (ps?.exists) {
+            const pd = ps.data();
+            if (pd?.uid) authorPublicMap.set(pd.uid, pd);
+          }
+        }
+      }
+
       const hydratedPage = page.map((p) => {
         let next = p;
+        const viewerReaction = viewerReactionByPostId.get(p.postId) ?? null;
+        if (viewerReaction) {
+          next = { ...next, viewerReaction };
+        }
+        if (!next.authorLevel) {
+          const pub = authorPublicMap.get(next.uid);
+          if (pub && typeof pub.level === 'number') {
+            next = {
+              ...next,
+              authorLevel: pub.level,
+              ...(pub.rankTitle ? { authorRankTitle: pub.rankTitle } : {}),
+            };
+          }
+        }
         const resolvedRunSummary = resolveHydratedRunSummary(p);
         if (resolvedRunSummary && !next.attachedRunSummary) {
           next = { ...next, attachedRunSummary: resolvedRunSummary };

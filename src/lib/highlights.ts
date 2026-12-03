@@ -350,10 +350,31 @@ export function normalizeHighlightConfig(raw: Partial<HighlightsMarqueeConfig> |
   };
 }
 
+export function normalizeHighlightPhotoReference(rawUrl: string): string {
+  const sanitized = sanitizePhotoReference(rawUrl);
+  if (!sanitized) return '';
+  if (sanitized.startsWith('/')) return '';
+  if (/^data:image\//i.test(sanitized)) {
+    const commaIdx = sanitized.indexOf(',');
+    if (commaIdx === -1) return '';
+    const header = sanitized.slice(0, commaIdx + 1).toLowerCase();
+    const base64Body = sanitized.slice(commaIdx + 1).replace(/\s+/g, '');
+    const normalized = `${header}${base64Body}`;
+    return normalized.length <= 900_000 ? normalized : '';
+  }
+  return sanitized.length <= 900_000 ? sanitized : '';
+}
+
 export function sanitizeHighlightPayload(draft: RunnerHighlight): RunnerHighlight {
   const now = new Date().toISOString();
   const safeId = (draft.id || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64) || `hl_${Date.now().toString(36)}`;
   const mode = draft.mode === 'duo' ? 'duo' : draft.mode === 'group' ? 'group' : 'solo';
+
+  const validBorderPresetSet = new Set(HIGHLIGHT_BORDER_PRESETS.map((p) => p.id));
+  const validCornerGeometrySet = new Set(HIGHLIGHT_CORNER_GEOMETRIES.map((g) => g.id));
+  const validSurfaceFinishSet = new Set(HIGHLIGHT_SURFACE_FINISHES.map((s) => s.id));
+  const validCardEffectSet = new Set(HIGHLIGHT_CARD_EFFECTS.map((f) => f.id));
+  const validHeaderStyleSet = new Set(HIGHLIGHT_HEADER_STYLES.map((h) => h.id));
 
   const cleanedMembers: HighlightGroupMember[] =
     mode === 'group' && Array.isArray(draft.groupMembers)
@@ -362,7 +383,7 @@ export function sanitizeHighlightPayload(draft: RunnerHighlight): RunnerHighligh
           .map((member): HighlightGroupMember | null => {
             const name = capText(member?.name, HIGHLIGHT_CAPS.runnerName);
             const bibNumber = capText(member?.bibNumber, HIGHLIGHT_CAPS.bibNumber);
-            const photoUrl = sanitizePhotoReference(member?.photoUrl || '');
+            const photoUrl = normalizeHighlightPhotoReference(member?.photoUrl || '');
             const uid = (member?.uid || '').trim().slice(0, 128);
             if (!name && !bibNumber && !photoUrl) return null;
             const entry: HighlightGroupMember = { name: name || 'Member' };
@@ -376,7 +397,7 @@ export function sanitizeHighlightPayload(draft: RunnerHighlight): RunnerHighligh
 
   const cleanTeamName = mode === 'group' ? capText(draft.teamName, HIGHLIGHT_CAPS.teamName) : '';
   const fallbackPhotoUrl =
-    sanitizePhotoReference(draft.photoUrl || '') ||
+    normalizeHighlightPhotoReference(draft.photoUrl || '') ||
     (mode === 'group' ? cleanedMembers.find((m) => m.photoUrl)?.photoUrl || '' : '');
   const resolvedRunnerName =
     capText(draft.runnerName, HIGHLIGHT_CAPS.runnerName) ||
@@ -387,6 +408,16 @@ export function sanitizeHighlightPayload(draft: RunnerHighlight): RunnerHighligh
     capText(draft.bibNumber, HIGHLIGHT_CAPS.bibNumber) ||
     cleanedMembers[0]?.bibNumber ||
     '001';
+
+  const safeBorderPreset = validBorderPresetSet.has(draft.borderPreset)
+    ? draft.borderPreset
+    : 'liquid-gold';
+  const safeCornerGeometry = validCornerGeometrySet.has(draft.cornerGeometry)
+    ? draft.cornerGeometry
+    : 'rounded';
+  const safeSurfaceFinish = validSurfaceFinishSet.has(draft.surfaceFinish)
+    ? draft.surfaceFinish
+    : 'matte';
 
   const base: RunnerHighlight = {
     id: safeId,
@@ -400,11 +431,11 @@ export function sanitizeHighlightPayload(draft: RunnerHighlight): RunnerHighligh
     raceName: capText(draft.raceName, HIGHLIGHT_CAPS.raceName) || 'RacePulsePH Event',
     raceDate: capText(draft.raceDate, HIGHLIGHT_CAPS.raceDate) || now.slice(0, 10),
     photoUrl: fallbackPhotoUrl,
-    borderPreset: draft.borderPreset || 'liquid-gold',
-    cornerGeometry: draft.cornerGeometry || 'rounded',
+    borderPreset: safeBorderPreset,
+    cornerGeometry: safeCornerGeometry,
     accentColor: sanitizeHexColor(draft.accentColor, '#ff3b30'),
     glowIntensity: Math.round(clampNumber(Number(draft.glowIntensity ?? 72), 0, 100)),
-    surfaceFinish: draft.surfaceFinish || 'matte',
+    surfaceFinish: safeSurfaceFinish,
     createdAt: draft.createdAt || now,
     updatedAt: now,
   };
@@ -412,7 +443,7 @@ export function sanitizeHighlightPayload(draft: RunnerHighlight): RunnerHighligh
   if (mode === 'duo') {
     const pName = capText(draft.partnerName, HIGHLIGHT_CAPS.runnerName);
     const pBib = capText(draft.partnerBibNumber, HIGHLIGHT_CAPS.bibNumber);
-    const pPhoto = sanitizePhotoReference(draft.partnerPhotoUrl || '');
+    const pPhoto = normalizeHighlightPhotoReference(draft.partnerPhotoUrl || '');
     const sSplit = capText(draft.soloSplitTime, HIGHLIGHT_CAPS.chipTime);
     const pSplit = capText(draft.partnerSplitTime, HIGHLIGHT_CAPS.chipTime);
     const avgPace = capText(draft.combinedAvgPace, HIGHLIGHT_CAPS.pace);
@@ -450,8 +481,8 @@ export function sanitizeHighlightPayload(draft: RunnerHighlight): RunnerHighligh
   if (raceCode) base.raceCode = raceCode;
   if (badgeStamp) base.badgeStamp = badgeStamp;
   if (secondaryAccentColor) base.secondaryAccentColor = secondaryAccentColor;
-  if (draft.cardEffect) base.cardEffect = draft.cardEffect;
-  if (draft.headerStyle) base.headerStyle = draft.headerStyle;
+  if (draft.cardEffect && validCardEffectSet.has(draft.cardEffect)) base.cardEffect = draft.cardEffect;
+  if (draft.headerStyle && validHeaderStyleSet.has(draft.headerStyle)) base.headerStyle = draft.headerStyle;
   if (typeof draft.borderWidthPx === 'number') {
     base.borderWidthPx = Math.round(clampNumber(draft.borderWidthPx, 2, 6));
   }
@@ -617,6 +648,7 @@ export interface HighlightUserAccountPhoto {
   nickname?: string;
   username?: string;
   photoURL: string;
+  primaryClubId?: string | null;
 }
 
 export interface RunnerRaceEntry {
@@ -1605,17 +1637,18 @@ export function subscribeHighlightRunnerSources(
           snap.forEach((docSnap) => {
             const data = docSnap.data() as UserProfile;
             const uid = data.uid || docSnap.id;
-            const photoURL = (data.photoURL || '').trim();
-            if (photoURL && !data.accessRemoved) {
-              map[uid] = photoURL;
-              accounts.push({
-                uid,
-                displayName: (data.displayName || data.nickname || data.username || 'Runner').trim(),
-                nickname: data.nickname?.trim() || undefined,
-                username: data.username?.trim() || undefined,
-                photoURL,
-              });
-            }
+              const photoURL = (data.photoURL || '').trim();
+              if (!data.accessRemoved && (photoURL || data.primaryClubId)) {
+                if (photoURL) map[uid] = photoURL;
+                accounts.push({
+                  uid,
+                  displayName: (data.displayName || data.nickname || data.username || 'Runner').trim(),
+                  nickname: data.nickname?.trim() || undefined,
+                  username: data.username?.trim() || undefined,
+                  photoURL,
+                  primaryClubId: data.primaryClubId ?? null,
+                });
+              }
           });
           accounts.sort((a, b) => a.displayName.localeCompare(b.displayName));
           currentPhotos = map;
@@ -1636,6 +1669,12 @@ export function subscribeHighlightRunnerSources(
 
 export async function saveRunnerHighlight(item: RunnerHighlight): Promise<RunnerHighlight> {
   const payload = sanitizeHighlightPayload(item);
+  if (!payload.photoUrl) {
+    throw new Error('Runner highlight photo must be an uploaded Storage HTTPS URL or compressed image (900 KB max).');
+  }
+  if (payload.mode === 'duo' && !payload.partnerPhotoUrl) {
+    throw new Error('Partner photo must be an uploaded Storage HTTPS URL or compressed image (900 KB max).');
+  }
   await setDoc(doc(db, 'runnerHighlights', payload.id), payload);
   return payload;
 }

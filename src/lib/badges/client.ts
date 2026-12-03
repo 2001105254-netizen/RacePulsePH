@@ -26,6 +26,10 @@ import type {
   BadgeRuleConfig,
   BadgeStatus,
   BadgeTier,
+  ClaimBadgesResult,
+  EligibleBadgeSummary,
+  EligibleBadgesResult,
+  PinnedBadgeSnapshot,
   UserBadgeAward,
 } from './types';
 
@@ -343,6 +347,44 @@ function toNonNegInt(value: unknown, fallback = 0): number {
     : fallback;
 }
 
+function normalizePinnedBadgeIds(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of value) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+    if (out.length >= 3) break;
+  }
+  return out;
+}
+
+function normalizePinnedBadges(value: unknown): PinnedBadgeSnapshot[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const out: PinnedBadgeSnapshot[] = [];
+  for (const item of value) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Partial<PinnedBadgeSnapshot>;
+    const badgeId = typeof rec.badgeId === 'string' ? rec.badgeId.trim() : '';
+    if (!badgeId) continue;
+    out.push({
+      badgeId,
+      name: typeof rec.name === 'string' && rec.name.trim() ? rec.name.trim() : badgeId,
+      tier: typeof rec.tier === 'string' ? rec.tier : 'common',
+      ...(typeof rec.emblemId === 'string' ? { emblemId: rec.emblemId } : {}),
+      ...(typeof rec.artworkUrl === 'string' && rec.artworkUrl ? { artworkUrl: rec.artworkUrl } : {}),
+      ...(typeof rec.primaryColor === 'string' && rec.primaryColor ? { primaryColor: rec.primaryColor } : {}),
+      ...(typeof rec.secondaryColor === 'string' && rec.secondaryColor ? { secondaryColor: rec.secondaryColor } : {}),
+      ...(typeof rec.borderStyle === 'string' ? { borderStyle: rec.borderStyle } : {}),
+    });
+    if (out.length >= 3) break;
+  }
+  return out;
+}
+
 export function normalizeAthleteProgression(
   uid: string,
   raw: Partial<AthleteProgression> | null | undefined,
@@ -352,6 +394,8 @@ export function normalizeAthleteProgression(
   }
   const totalXp = toNonNegInt(raw.totalXp, 0);
   const levelInfo = computeLevelFromXp(totalXp);
+  const pinnedBadgeIds = normalizePinnedBadgeIds(raw.pinnedBadgeIds);
+  const pinnedBadges = normalizePinnedBadges(raw.pinnedBadges);
   return {
     uid: typeof raw.uid === 'string' && raw.uid.trim() ? raw.uid.trim() : uid,
     ...levelInfo,
@@ -359,6 +403,8 @@ export function normalizeAthleteProgression(
     runStreakWeeks: toNonNegInt(raw.runStreakWeeks, 0),
     runStreakGraceRemaining: toNonNegInt(raw.runStreakGraceRemaining, 0),
     inboxStreakDays: toNonNegInt(raw.inboxStreakDays, 0),
+    ...(pinnedBadgeIds !== undefined ? { pinnedBadgeIds } : {}),
+    ...(pinnedBadges !== undefined ? { pinnedBadges } : {}),
     updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : '',
   };
 }
@@ -689,6 +735,54 @@ export async function syncMyBadges(
     newlyAwarded: Array.isArray(result.newlyAwarded)
       ? (result.newlyAwarded as UserBadgeAward[])
       : [],
+    progression:
+      result.progression && typeof result.progression === 'object'
+        ? (result.progression as AthleteProgression)
+        : null,
+  };
+}
+
+export async function fetchEligibleBadges(): Promise<EligibleBadgesResult> {
+  const result = await postCommunityApiJson('/badges/eligible', {}, 'Check claimable badges');
+  return {
+    eligibleBadgeIds: Array.isArray(result.eligibleBadgeIds)
+      ? result.eligibleBadgeIds.filter((id): id is string => typeof id === 'string')
+      : [],
+    eligibleBadges: Array.isArray(result.eligibleBadges)
+      ? (result.eligibleBadges as EligibleBadgeSummary[])
+      : [],
+    alreadyEarnedCount:
+      typeof result.alreadyEarnedCount === 'number' ? result.alreadyEarnedCount : 0,
+  };
+}
+
+export async function claimBadges(
+  input: { badgeId?: string; claimAll?: boolean; requestId?: string },
+): Promise<ClaimBadgesResult> {
+  const resolvedRequestId = resolveRequestId(input.requestId);
+  const badgeId = input.badgeId
+    ? assertValidBadgeClientId(input.badgeId, VALID_BADGE_ID_RE, 'badgeId')
+    : undefined;
+  const claimAll = input.claimAll === true;
+  if (!claimAll && !badgeId) {
+    throw new CommunityRunApiError('Choose a badge to claim or claim all eligible badges.', 400);
+  }
+  const result = await postCommunityApiJson(
+    '/badges/claim',
+    {
+      requestId: resolvedRequestId,
+      ...(claimAll ? { claimAll: true } : { badgeId }),
+    },
+    'Claim badges',
+  );
+  return {
+    claimedBadges: Array.isArray(result.claimedBadges)
+      ? (result.claimedBadges as UserBadgeAward[])
+      : [],
+    eligibleBadgeIds: Array.isArray(result.eligibleBadgeIds)
+      ? result.eligibleBadgeIds.filter((id): id is string => typeof id === 'string')
+      : [],
+    alreadyEarned: Boolean(result.alreadyEarned),
     progression:
       result.progression && typeof result.progression === 'object'
         ? (result.progression as AthleteProgression)

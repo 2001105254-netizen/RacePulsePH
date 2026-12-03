@@ -188,6 +188,117 @@ async function main() {
     } finally {
       await clickPage.close();
     }
+
+    const assertIconOnlyButtons = async (page, selector, scopeLabel) => {
+      const results = await page.locator(selector).evaluateAll((buttons) =>
+        buttons.map((btn) => ({
+          text: (btn.innerText || '').trim(),
+          ariaLabel: (btn.getAttribute('aria-label') || '').trim(),
+          title: (btn.getAttribute('title') || '').trim(),
+        })),
+      );
+      if (results.length === 0) {
+        throw new Error(`${scopeLabel}: expected at least 1 button matching ${selector}`);
+      }
+      for (const btn of results) {
+        if (btn.text !== '') {
+          throw new Error(`${scopeLabel}: expected icon-only button with empty visible text, found "${btn.text}"`);
+        }
+        if (!btn.ariaLabel) {
+          throw new Error(`${scopeLabel}: icon-only button is missing aria-label`);
+        }
+        if (!btn.title) {
+          throw new Error(`${scopeLabel}: icon-only button is missing title tooltip`);
+        }
+      }
+    };
+
+    const collapsedSidebarPage = await ctx.newPage();
+    try {
+      await collapsedSidebarPage.setViewportSize({ width: 1440, height: 900 });
+      await collapsedSidebarPage.addInitScript(() => {
+        localStorage.setItem('racepulse_theme', 'dark');
+        localStorage.setItem('racepulse_sidebar_collapsed', 'true');
+      });
+      await collapsedSidebarPage.goto(
+        `http://127.0.0.1:${DEV_PORT}/tests/fixtures/workspace-shell.html?theme=dark`,
+        { waitUntil: 'load', timeout: 30000 },
+      );
+      await collapsedSidebarPage.locator('button[aria-label="Expand navigation sidebar"]').waitFor({ state: 'visible', timeout: 10000 });
+
+      for (const mode of ['operations', 'personal', 'socials']) {
+        const switchBtn = collapsedSidebarPage.locator(
+          `aside.desktop-workspace-sidebar [data-tour-target="workspace-switch-${mode}"]`,
+        );
+        await switchBtn.click();
+        await collapsedSidebarPage.waitForTimeout(150);
+        await assertIconOnlyButtons(
+          collapsedSidebarPage,
+          'aside.desktop-workspace-sidebar [role="group"][aria-label="Workspace mode"] button',
+          `collapsed-sidebar-${mode}-switch`,
+        );
+        await assertIconOnlyButtons(
+          collapsedSidebarPage,
+          'aside.desktop-workspace-sidebar nav[data-workspace-nav="desktop"] button',
+          `collapsed-sidebar-${mode}-nav`,
+        );
+        await assertIconOnlyButtons(
+          collapsedSidebarPage,
+          'aside.desktop-workspace-sidebar button[aria-label="Sign out"]',
+          `collapsed-sidebar-${mode}-signout`,
+        );
+      }
+
+      await collapsedSidebarPage.locator('button[aria-label="Expand navigation sidebar"]').click();
+      await collapsedSidebarPage.waitForTimeout(150);
+      const opsText = (
+        await collapsedSidebarPage
+          .locator('aside.desktop-workspace-sidebar [data-tour-target="workspace-switch-operations"]')
+          .innerText()
+      ).trim();
+      const signOutText = (
+        await collapsedSidebarPage
+          .locator('aside.desktop-workspace-sidebar button[aria-label="Sign out"]')
+          .innerText()
+      ).trim();
+      if (!opsText.includes('Operations') || !/sign out/i.test(signOutText)) {
+        throw new Error(`Expanded sidebar must restore full labels, got ops="${opsText}", signOut="${signOutText}"`);
+      }
+      process.stdout.write('PASS | collapsed-desktop-sidebar| Icon-only when compressed across modes\n');
+    } finally {
+      await collapsedSidebarPage.close();
+    }
+
+    const mediumRailPage = await ctx.newPage();
+    try {
+      await mediumRailPage.setViewportSize({ width: 768, height: 900 });
+      await mediumRailPage.addInitScript(() => {
+        localStorage.setItem('racepulse_theme', 'dark');
+      });
+      await mediumRailPage.goto(
+        `http://127.0.0.1:${DEV_PORT}/tests/fixtures/timing-console.html?mode=rollcall&theme=dark`,
+        { waitUntil: 'load', timeout: 30000 },
+      );
+      await mediumRailPage.locator('aside[data-workspace-nav="rail"]').waitFor({ state: 'visible', timeout: 10000 });
+      const railSwitchCount = await mediumRailPage
+        .locator('aside[data-workspace-nav="rail"] [role="group"][aria-label="Workspace mode"] button')
+        .count();
+      if (railSwitchCount > 0) {
+        await assertIconOnlyButtons(
+          mediumRailPage,
+          'aside[data-workspace-nav="rail"] [role="group"][aria-label="Workspace mode"] button',
+          'medium-rail-switch',
+        );
+      }
+      await assertIconOnlyButtons(
+        mediumRailPage,
+        'aside[data-workspace-nav="rail"] nav button',
+        'medium-rail-nav',
+      );
+      process.stdout.write('PASS | medium-workspace-rail    | Icon-only at 768x900 breakpoint\n');
+    } finally {
+      await mediumRailPage.close();
+    }
   } finally {
     if (browser) await browser.close();
     preview.proc.kill('SIGTERM');

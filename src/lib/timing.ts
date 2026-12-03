@@ -28,14 +28,20 @@ export function getWaveStartTime(
   return race.gunStartTime || undefined;
 }
 
+export const DEFAULT_PRE_GUN_START_GRACE_MS = 2000;
+
 export function checkpointType(checkpoint: Checkpoint, index: number, total: number): CheckpointType {
   if (checkpoint.type) return checkpoint.type;
   return index === 0 ? 'start' : index === total - 1 ? 'finish' : 'intermediate';
 }
 
-export function getCheckpointByType(checkpoints: Checkpoint[], type: CheckpointType): Checkpoint | undefined {
+export function getCheckpointsByType(checkpoints: Checkpoint[], type: CheckpointType): Checkpoint[] {
   const ordered = [...checkpoints].sort((a, b) => a.order - b.order);
-  return ordered.find((checkpoint, index) => checkpointType(checkpoint, index, ordered.length) === type);
+  return ordered.filter((checkpoint, index) => checkpointType(checkpoint, index, ordered.length) === type);
+}
+
+export function getCheckpointByType(checkpoints: Checkpoint[], type: CheckpointType): Checkpoint | undefined {
+  return getCheckpointsByType(checkpoints, type)[0];
 }
 
 export function findRunnerAgeCategory(
@@ -167,6 +173,30 @@ export function orderFemaleOverallResults(
   return [...manual, ...automatic.filter((result) => !placed.has(result.bibNumber.toUpperCase()))];
 }
 
+export function selectValidStartRead(
+  candidates: ChipRead[],
+  gunStart?: string,
+  preGunGraceMs = DEFAULT_PRE_GUN_START_GRACE_MS,
+): { validStartRead?: ChipRead; ignoredPreGunStartReads: number } {
+  if (candidates.length === 0) return { ignoredPreGunStartReads: 0 };
+  const gunTicks = gunStart ? preciseTimestampTicks(gunStart) : undefined;
+  if (gunTicks === undefined) {
+    return { validStartRead: candidates[0], ignoredPreGunStartReads: 0 };
+  }
+  const graceTicks = BigInt(Math.max(0, Math.round(preGunGraceMs))) * 10000n;
+  const minAllowedTicks = gunTicks - graceTicks;
+  let ignoredPreGunStartReads = 0;
+  for (const candidate of candidates) {
+    const readTicks = preciseTimestampTicks(candidate.timestamp);
+    if (readTicks !== undefined && readTicks < minAllowedTicks) {
+      ignoredPreGunStartReads += 1;
+      continue;
+    }
+    return { validStartRead: candidate, ignoredPreGunStartReads };
+  }
+  return { ignoredPreGunStartReads };
+}
+
 // Derives per-runner splits, finish time and rank from raw checkpoint scans.
 // Works identically whether the ChipRead came from manual/QR entry today or a
 // real RFID reader bridge later (source is irrelevant to the computation).
@@ -180,8 +210,14 @@ export function computeResults(
   const orderedCheckpoints = [...checkpoints].sort((a, b) => a.order - b.order);
   // Check-in is operational only. It must never become the timing start just
   // because it appears first in the configured checkpoint sequence.
-  const startCheckpoint = getCheckpointByType(orderedCheckpoints, 'start') || orderedCheckpoints[0];
+  const checkInCheckpoints = getCheckpointsByType(orderedCheckpoints, 'checkin');
+  const explicitStartCheckpoints = getCheckpointsByType(orderedCheckpoints, 'start');
+  const startCheckpoints = explicitStartCheckpoints.length > 0
+    ? explicitStartCheckpoints
+    : (orderedCheckpoints[0] ? [orderedCheckpoints[0]] : []);
+  const startCheckpoint = startCheckpoints[0];
   const finishCheckpoint = getCheckpointByType(orderedCheckpoints, 'finish') || orderedCheckpoints[orderedCheckpoints.length - 1];
+  const startCheckpointIds = new Set(startCheckpoints.map((cp) => cp.id));
 
   // Control markers allow operators to dequeue a false finish scan, restore it,
   // or mark/reinstate a disqualified finisher across Firestore and LAN sync.
@@ -211,8 +247,9 @@ export function computeResults(
     return dequeueRead;
   };
 
-  // bibKey -> checkpointId -> earliest valid scan; finish scans are ordered so pre-start warmup reads can be skipped once start time is known.
+  // bibKey -> checkpointId -> earliest valid scan; start and finish scans are ordered so pre-gun staging reads can be skipped once wave start time is known.
   const readsByBib = new Map<string, Map<string, ChipRead>>();
+  const startReadsByBib = new Map<string, Map<string, ChipRead[]>>();
   const finishReadsByBib = new Map<string, ChipRead[]>();
   for (const read of chipReads) {
     if (controlMarkers.has(read.checkpointId) || timestampTicks(read.timestamp) === undefined) continue;
@@ -224,6 +261,17 @@ export function computeResults(
       const list = finishReadsByBib.get(bibKey) ?? [];
       list.push(read);
       finishReadsByBib.set(bibKey, list);
+      continue;
+    }
+    if (startCheckpointIds.has(read.checkpointId)) {
+      let startMap = startReadsByBib.get(bibKey);
+      if (!startMap) {
+        startMap = new Map();
+        startReadsByBib.set(bibKey, startMap);
+      }
+      const list = startMap.get(read.checkpointId) ?? [];
+      list.push(read);
+      startMap.set(read.checkpointId, list);
       continue;
     }
     let checkpointMap = readsByBib.get(bibKey);
@@ -238,6 +286,11 @@ export function computeResults(
   }
   for (const list of finishReadsByBib.values()) {
     list.sort(compareReadOrder);
+  }
+  for (const startMap of startReadsByBib.values()) {
+    for (const list of startMap.values()) {
+      list.sort(compareReadOrder);
+    }
   }
 
   const profilesByBib = new Map<string, RunnerProfile>();
@@ -261,6 +314,7 @@ export function computeResults(
     if (computing.has(bibKey)) return undefined;
     computing.add(bibKey);
     const checkpointMap = new Map(readsByBib.get(bibKey) || []);
+    const startMap = startReadsByBib.get(bibKey);
 
     let finishTime: string | undefined;
     let finishSeconds: number | undefined;
@@ -271,6 +325,7 @@ export function computeResults(
     let gunSeconds: number | undefined;
     let sequenceStartTime: string | undefined;
     let ignoredPreStartFinishReads = 0;
+    let ignoredPreGunStartReads = 0;
     let implausibleFinishFlag = false;
     if (runnerProfile.startsAfterBib) {
       const previous = profilesByBib.get(normalizeBibKey(runnerProfile.startsAfterBib));
@@ -280,18 +335,35 @@ export function computeResults(
       }
     }
 
+    // The Roll Call gun time is official for normal divisions. Filter pre-gun
+    // start sightings against this wave time so staging near the mat never locks
+    // out or corrupts the runner's true post-gun crossing.
+    const gunStart = runnerProfile && raceTiming
+      ? getWaveStartTime(raceTiming, runnerProfile.distance, runnerEntryCategory(runnerProfile))
+      : undefined;
+
+    let validStartRead: ChipRead | undefined;
+    if (startMap) {
+      for (const cp of startCheckpoints) {
+        const candidates = startMap.get(cp.id);
+        if (!candidates || candidates.length === 0) continue;
+        const selection = selectValidStartRead(candidates, gunStart);
+        ignoredPreGunStartReads += selection.ignoredPreGunStartReads;
+        if (selection.validStartRead) {
+          checkpointMap.set(cp.id, selection.validStartRead);
+          if (!validStartRead) {
+            validStartRead = selection.validStartRead;
+          }
+        }
+      }
+    }
+
+    let validFinishRead: ChipRead | undefined;
     if (finishCheckpoint) {
       const candidateFinishReads = finishReadsByBib.get(bibKey) ?? [];
-      const chipStart = startCheckpoint ? checkpointMap.get(startCheckpoint.id)?.timestamp : undefined;
-      // The Roll Call gun time is official for normal divisions. A linked
-      // sequence begins at its predecessor's finish, while chip time remains
-      // available only for older races with no saved gun start.
-      const gunStart = runnerProfile && raceTiming
-        ? getWaveStartTime(raceTiming, runnerProfile.distance, runnerEntryCategory(runnerProfile))
-        : undefined;
+      const chipStart = validStartRead?.timestamp;
       const effectiveBasisStart = runnerProfile.startsAfterBib ? sequenceStartTime : (gunStart ?? chipStart);
       const effectiveStartTicks = effectiveBasisStart ? preciseTimestampTicks(effectiveBasisStart) : undefined;
-      let validFinishRead: ChipRead | undefined;
       for (const candidate of candidateFinishReads) {
         const readTicks = preciseTimestampTicks(candidate.timestamp);
         if (effectiveStartTicks !== undefined && readTicks !== undefined && readTicks < effectiveStartTicks) {
@@ -345,7 +417,18 @@ export function computeResults(
     const dqReason = disqualified
       ? (raceDqReason || dqRead?.chipId || 'Invalidated by race official').trim()
       : undefined;
-    const missingStartScan = Boolean(finishTime && startCheckpoint && !checkpointMap.has(startCheckpoint.id) && !runnerProfile.startsAfterBib);
+    const hasValidStart = Boolean(validStartRead);
+    const corralVerified = checkInCheckpoints.some((cp) => checkpointMap.has(cp.id));
+    const hasPostStartActivity = Boolean(validFinishRead)
+      || orderedCheckpoints.some((cp, index) => checkpointType(cp, index, orderedCheckpoints.length) === 'intermediate' && checkpointMap.has(cp.id));
+    const startStatus: RunnerResult['startStatus'] = hasValidStart
+      ? 'scanned'
+      : hasPostStartActivity
+        ? 'course-fallback'
+        : corralVerified
+          ? 'corral-fallback'
+          : 'pending';
+    const missingStartScan = Boolean(finishTime && startCheckpoint && !hasValidStart && !runnerProfile.startsAfterBib);
     const missingIntermediateLabels = finishTime
       ? orderedCheckpoints
           .filter((cp, index) => checkpointType(cp, index, orderedCheckpoints.length) === 'intermediate' && !checkpointMap.has(cp.id))
@@ -361,6 +444,9 @@ export function computeResults(
       ...(finishTicks !== undefined ? { finishTicks } : {}),
       ...(implausibleFinishFlag ? { implausibleFinishFlag: true, finishReviewRequired: true } : {}),
       ...(ignoredPreStartFinishReads > 0 ? { ignoredPreStartFinishReads } : {}),
+      ...(ignoredPreGunStartReads > 0 ? { ignoredPreGunStartReads } : {}),
+      ...(corralVerified ? { corralVerified: true } : {}),
+      startStatus,
       ...(disqualified ? { disqualified: true, dqReason } : {}),
       ...(missingStartScan ? { missingStartScan: true } : {}),
       ...(missingIntermediateLabels.length > 0 ? { missingIntermediateLabels } : {}),

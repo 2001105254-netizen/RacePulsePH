@@ -27,6 +27,9 @@ import {
 } from 'lucide-react';
 import { useAccess } from '../lib/access';
 import { subscribeSharedRaces } from '../lib/racesStore';
+import { subscribeClubCatalog } from '../lib/clubs/client';
+import { E2E_CLUBS_KEY, readDevSessionJson } from '../lib/clubs/e2eFixtures';
+import type { ClubDefinition } from '../lib/clubs/types';
 import { computeResults, getWaveStartTime } from '../lib/timing';
 import {
   applyPlaylistRules,
@@ -80,9 +83,13 @@ import {
   UserProfile,
 } from '../types';
 import DialogSurface from './ui/DialogSurface';
+import DraftStatusBanner from './ui/DraftStatusBanner';
 import { Button } from './ui/button';
 import { Input } from './ui/input';
+import { Select } from './ui/Select';
 import { useFeedback } from './ui/FeedbackProvider';
+import { useFormDraft } from '../hooks/useFormDraft';
+import { AdminPageHeader, AdminPageShell } from './admin/AdminPageChrome';
 import { isSafeRasterImageType } from '../lib/security';
 import PodiumPulseCard from './PodiumPulseCard';
 import PodiumPulseReel from './PodiumPulseReel';
@@ -170,6 +177,7 @@ export default function HighlightsStudioPanel({
 }: HighlightsStudioPanelProps) {
   const { can, authority: isSuperAdmin, state: accessState, inScope } = useAccess();
   const { confirm, notify } = useFeedback();
+  const isE2e = import.meta.env.DEV && profile.uid.startsWith('e2e-');
 
   const canManage = isSuperAdmin || can('highlights.manage');
   const canSettings = isSuperAdmin || can('highlights.settings');
@@ -194,8 +202,10 @@ export default function HighlightsStudioPanel({
   );
   const [draft, setDraft] = useState<RunnerHighlight>(() => createBlankDraft(profile.uid));
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [cleanSnapshot, setCleanSnapshot] = useState<string>(() => JSON.stringify(draft));
   const [savingHighlight, setSavingHighlight] = useState(false);
   const [savingConfig, setSavingConfig] = useState(false);
+  const [activeClubs, setActiveClubs] = useState<ClubDefinition[]>([]);
 
   // Required source race + rank-sorted directory combobox states
   const [runnerSortBy, setRunnerSortBy] = useState<HighlightRunnerSortMode>('rank');
@@ -234,6 +244,19 @@ export default function HighlightsStudioPanel({
   const pendingGroupMemberIndexRef = useRef<number>(0);
 
   useEffect(() => {
+    if (isE2e) {
+      const fixtureClubs = (readDevSessionJson<ClubDefinition>(E2E_CLUBS_KEY) ?? []).filter(
+        (c) => c.status === 'active',
+      );
+      setActiveClubs(fixtureClubs);
+      return;
+    }
+    const unsubClubs = subscribeClubCatalog(
+      (snap) => {
+        setActiveClubs(snap.clubs.filter((c) => c.status === 'active'));
+      },
+      { includeArchived: false },
+    );
     const unsubH = subscribeRunnerHighlights((items) => setHighlights(items));
     const unsubC = subscribeHighlightsConfig((cfg) => setConfig(cfg));
     const unsubR = subscribeSharedRaces((list, loaded) => {
@@ -246,11 +269,12 @@ export default function HighlightsStudioPanel({
       setRaces([...list, ...initialRaces.filter((r) => !seen.has(r.id))]);
     });
     return () => {
+      unsubClubs();
       unsubH();
       unsubC();
       unsubR();
     };
-  }, [initialRaces]);
+  }, [initialRaces, isE2e]);
 
   const scopedRaceIdsKey = useMemo(() => {
     if (allRacesScope) return '';
@@ -262,6 +286,7 @@ export default function HighlightsStudioPanel({
   }, [allRacesScope, races, inScope]);
 
   useEffect(() => {
+    if (isE2e) return;
     const scopedRaceIds = scopedRaceIdsKey ? scopedRaceIdsKey.split(',') : [];
     return subscribeHighlightRunnerSources(
       {
@@ -469,7 +494,7 @@ export default function HighlightsStudioPanel({
     );
     setDraft((prev) => {
       if (prev.raceId) return prev;
-      return {
+      const populated: RunnerHighlight = {
         ...prev,
         raceId: defaultRace.id,
         raceName: defaultRace.name.slice(0, HIGHLIGHT_CAPS.raceName),
@@ -478,8 +503,40 @@ export default function HighlightsStudioPanel({
         distance: nextDistance,
         gunTime: prev.gunTime || waveStart || '',
       };
+      if (JSON.stringify(prev) === cleanSnapshot) {
+        setCleanSnapshot(JSON.stringify(populated));
+      }
+      return populated;
     });
-  }, [races, runnerDirectory, draft.raceId, editingId, draft.mode]);
+  }, [races, runnerDirectory, draft.raceId, editingId, draft.mode, cleanSnapshot]);
+
+  const activeHighlightRecord = useMemo(
+    () => (editingId ? highlights.find((h) => h.id === editingId) || null : null),
+    [highlights, editingId],
+  );
+  const isHighlightDraftDirty = useMemo(
+    () => JSON.stringify(draft) !== cleanSnapshot,
+    [draft, cleanSnapshot],
+  );
+  const highlightFormDraft = useFormDraft<RunnerHighlight>({
+    uid: profile.uid,
+    scope: 'highlights-studio',
+    entityKey: editingId || 'new',
+    data: draft,
+    isDirty: canManage && isHighlightDraftDirty,
+    label:
+      draft.runnerName.trim() ||
+      draft.teamName?.trim() ||
+      draft.raceName.trim() ||
+      (editingId ? editingId : 'New highlight'),
+    baseServerUpdatedAt: activeHighlightRecord?.updatedAt ?? null,
+    enabled: canManage,
+    onRestore: (restored) => {
+      setDraft({ ...createBlankDraft(profile.uid), ...restored });
+      setSelectedRunnerKey(normalizeRunnerKey(restored.runnerName) || null);
+      setComposerSection('athlete');
+    },
+  });
 
   const raceRunnerCounts = useMemo(() => {
     const counts: Record<string, number> = {};
@@ -808,6 +865,13 @@ export default function HighlightsStudioPanel({
         entry.placement,
         prev.badgeStamp,
       );
+      const runnerUid = entry.uid || runner.uid;
+      const matchedAccount = runnerUid
+        ? (runnerSources.userAccounts || []).find((acc) => acc.uid === runnerUid)
+        : undefined;
+      const matchedClub = matchedAccount?.primaryClubId
+        ? activeClubs.find((c) => c.clubId === matchedAccount.primaryClubId)
+        : undefined;
 
       return {
         ...prev,
@@ -823,6 +887,7 @@ export default function HighlightsStudioPanel({
         raceName: entry.raceName.slice(0, HIGHLIGHT_CAPS.raceName),
         raceDate: entry.raceDate,
         raceCode: entry.raceCode,
+        ...(matchedClub ? { runClub: matchedClub.name.slice(0, HIGHLIGHT_CAPS.runClub) } : {}),
         photoUrl: !prev.photoUrl && (firstGroupPhoto || primaryAccountUrl) ? firstGroupPhoto || primaryAccountUrl : prev.photoUrl,
         participatedEvents,
         achievements,
@@ -1142,6 +1207,7 @@ export default function HighlightsStudioPanel({
         createdBy: draft.createdBy || profile.uid,
       });
 
+      highlightFormDraft.clearCurrentDraft();
       notify({
         title: editingId ? 'Highlight updated' : 'Highlight published',
         message: `${getHighlightDisplayTitle(saved)} is now scheduled for the Podium Highlights reel.`,
@@ -1153,7 +1219,9 @@ export default function HighlightsStudioPanel({
       setPartnerDropdownOpen(false);
       setStudioDistanceFilter('all');
       setComposerSection('athlete');
-      setDraft(createBlankDraft(profile.uid));
+      const nextBlank = createBlankDraft(profile.uid);
+      setDraft(nextBlank);
+      setCleanSnapshot(JSON.stringify(nextBlank));
     } catch (err) {
       notify({
         title: 'Save failed',
@@ -1172,7 +1240,7 @@ export default function HighlightsStudioPanel({
     setPartnerDropdownOpen(false);
     setStudioDistanceFilter('all');
     setComposerSection('athlete');
-    setDraft({
+    const nextDraft: RunnerHighlight = {
       ...item,
       achievements: item.achievements ? [...item.achievements] : [],
       participatedEvents: item.participatedEvents ? [...item.participatedEvents] : [],
@@ -1186,7 +1254,9 @@ export default function HighlightsStudioPanel({
       headerStyle: item.headerStyle || 'crown-bezel',
       borderWidthPx: clampNumber(item.borderWidthPx ?? 3, 2, 6),
       scrimStrength: clampNumber(item.scrimStrength ?? 78, 30, 95),
-    });
+    };
+    setDraft(nextDraft);
+    setCleanSnapshot(JSON.stringify(nextDraft));
     setSubTab('studio');
   };
 
@@ -1198,7 +1268,7 @@ export default function HighlightsStudioPanel({
     setPartnerDropdownOpen(false);
     setStudioDistanceFilter('all');
     setComposerSection('athlete');
-    setDraft({
+    const dupDraft: RunnerHighlight = {
       ...item,
       id: `hl_${Date.now().toString(36)}`,
       achievements: item.achievements ? [...item.achievements] : [],
@@ -1212,7 +1282,9 @@ export default function HighlightsStudioPanel({
       pinned: false,
       createdAt: now,
       updatedAt: now,
-    });
+    };
+    setDraft(dupDraft);
+    setCleanSnapshot(JSON.stringify(dupDraft));
     setSubTab('studio');
     notify({ title: 'Duplicated to studio', message: 'Update runner details and publish when ready.', tone: 'info' });
   };
@@ -1288,62 +1360,44 @@ export default function HighlightsStudioPanel({
     }`;
 
   return (
-    <div className="space-y-5">
-      {/* Section Header & Sub-Navigation */}
-      <div className="glass-panel p-4 sm:p-5 flex flex-col md:flex-row md:items-center justify-between gap-4">
-        <div className="min-w-0">
-          <h1 className="type-section text-[var(--text-primary)] flex items-center gap-2.5">
-            <Sparkles className="w-5 h-5 text-red-700 dark:text-red-400 shrink-0" aria-hidden="true" />
-            <span>Podium Highlights Studio</span>
-          </h1>
-          <p className="text-xs sm:text-sm text-[var(--text-secondary)] mt-1">
-            Publish collectible Solo, Duo &amp; Group finisher cards and tune the landing page marquee physics.
-          </p>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2 shrink-0" role="tablist" aria-label="Highlights workspace views">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={subTab === 'studio'}
-            onClick={() => setSubTab('studio')}
-            className={chipBtn(subTab === 'studio')}
-          >
-            <Layers className="w-4 h-4" aria-hidden="true" />
-            <span>{editingId ? 'Edit Card' : 'Highlight Studio'}</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={subTab === 'published'}
-            onClick={() => setSubTab('published')}
-            className={chipBtn(subTab === 'published')}
-          >
-            <Award className="w-4 h-4" aria-hidden="true" />
-            <span>Published ({highlights.length})</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={subTab === 'deck'}
-            onClick={() => setSubTab('deck')}
-            className={chipBtn(subTab === 'deck')}
-          >
-            <Sliders className="w-4 h-4" aria-hidden="true" />
-            <span>Control Deck</span>
-          </button>
-        </div>
-      </div>
-
-      {!canManage && !canSettings && (
-        <div role="status" className="glass-inset px-4 py-3 text-sm text-[var(--text-secondary)]">
-          Read-only access: ask a Super Admin to enable Manage Highlights or Marquee Control Deck in Access controls.
-        </div>
-      )}
+    <AdminPageShell>
+      <AdminPageHeader
+        icon={<Sparkles className="w-5 h-5" aria-hidden="true" />}
+        title="Podium Highlights Studio"
+        subtitle="Publish collectible Solo, Duo, and Group finisher cards and tune the landing page marquee physics."
+        tabListLabel="Highlights workspace views"
+        activeTab={subTab}
+        onSelectTab={(id) => setSubTab(id as StudioSubTab)}
+        tabs={[
+          {
+            id: 'studio',
+            label: editingId ? 'Edit Card' : 'Highlight Studio',
+            icon: <Layers className="w-4 h-4" aria-hidden="true" />,
+          },
+          {
+            id: 'published',
+            label: 'Published',
+            count: highlights.length,
+            icon: <Award className="w-4 h-4" aria-hidden="true" />,
+          },
+          {
+            id: 'deck',
+            label: 'Control Deck',
+            icon: <Sliders className="w-4 h-4" aria-hidden="true" />,
+          },
+        ]}
+        notice={
+          !canManage && !canSettings ? (
+            <div role="status" className="glass-inset px-4 py-3 text-sm text-[var(--text-secondary)]">
+              Read-only access: ask a Super Admin to enable Manage Highlights or Marquee Control Deck in Access controls.
+            </div>
+          ) : undefined
+        }
+      />
 
       {/* TAB 1: SYNERGIZED STUDIO WORKSPACE */}
       {subTab === 'studio' && (
-        <form onSubmit={handleSaveHighlight} className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
+        <form onSubmit={handleSaveHighlight} className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
           {/* Hidden File Inputs kept mounted across composer sections */}
           <input
             ref={primaryFileRef}
@@ -1371,6 +1425,30 @@ export default function HighlightsStudioPanel({
 
           {/* LEFT + CENTER COMPOSER: Stepped Athlete, Career & Frame FX */}
           <div className="xl:col-span-8 glass-panel p-4 sm:p-5 space-y-5 min-w-0">
+            {canManage && (
+              <DraftStatusBanner
+                isOnline={highlightFormDraft.isOnline}
+                isDirty={isHighlightDraftDirty}
+                lastSavedAt={highlightFormDraft.lastSavedAt}
+                hadOmittedLocalBinary={highlightFormDraft.hadOmittedLocalBinary}
+                pendingRecovery={highlightFormDraft.pendingRecovery}
+                serverNewerConflict={highlightFormDraft.serverNewerConflict}
+                otherSavedDrafts={highlightFormDraft.otherSavedDrafts}
+                entityNoun="highlight"
+                onRestore={(targetKey) => {
+                  if (targetKey === 'new' && editingId !== null) {
+                    setEditingId(null);
+                    const freshBlank = createBlankDraft(profile.uid);
+                    setDraft(freshBlank);
+                    setCleanSnapshot(JSON.stringify(freshBlank));
+                    highlightFormDraft.restoreDraft('new');
+                  } else {
+                    highlightFormDraft.restoreDraft(targetKey);
+                  }
+                }}
+                onDiscard={(targetKey) => highlightFormDraft.discardDraft(targetKey)}
+              />
+            )}
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-[var(--border-default)] pb-3">
               <div className="flex flex-wrap items-center gap-1.5" role="tablist" aria-label="Studio composer sections">
                 <button
@@ -2578,17 +2656,36 @@ export default function HighlightsStudioPanel({
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-2.5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 <div className="space-y-1">
-                  <label className="text-xs font-mono text-[var(--text-secondary)]">Run Club</label>
-                  <Input
-                    value={draft.runClub || ''}
-                    maxLength={HIGHLIGHT_CAPS.runClub}
+                  <label htmlFor="hl-run-club-select" className="text-xs font-mono text-[var(--text-secondary)]">
+                    Run Club
+                  </label>
+                  <Select
+                    id="hl-run-club-select"
+                    value={activeClubs.some((c) => c.name === (draft.runClub || '')) ? (draft.runClub || '') : ''}
+                    onChange={(nextClub) => setDraft((p) => ({ ...p, runClub: nextClub }))}
                     disabled={!canManage}
-                    placeholder="BGC Striders"
-                    onChange={(e) => setDraft((p) => ({ ...p, runClub: e.target.value }))}
-                    className="h-11 text-sm"
+                    searchable={activeClubs.length > 5}
+                    searchPlaceholder="Filter clubs..."
+                    surface="inset"
+                    size="md"
+                    options={[
+                      { value: '', label: activeClubs.length > 0 ? 'None (No Run Club)' : 'No active clubs created' },
+                      ...activeClubs.map((club) => ({
+                        value: club.name.slice(0, HIGHLIGHT_CAPS.runClub),
+                        label: club.name,
+                        sublabel: club.city,
+                        badge: club.verified ? 'Verified' : undefined,
+                        accentDot: club.primaryColor,
+                      })),
+                    ]}
                   />
+                  {activeClubs.length === 0 && (
+                    <p className="text-xs text-[var(--text-secondary)]">
+                      Create an active club in Club Studio to select it here.
+                    </p>
+                  )}
                 </div>
                 <div className="space-y-1">
                   <label className="text-xs font-mono text-[var(--text-secondary)]">HUD Race Code</label>
@@ -2966,7 +3063,7 @@ export default function HighlightsStudioPanel({
 
           {/* RIGHT STICKY STAGE: Interactive Live Preview, Career Synergy & Publishing */}
           <section
-            className="xl:col-span-4 xl:sticky xl:top-20 glass-panel p-4 sm:p-5 space-y-4"
+            className="xl:col-span-4 xl:sticky xl:top-4 glass-panel p-4 sm:p-5 space-y-4"
             aria-label="Interactive live preview"
           >
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-default)] pb-2.5">
@@ -3361,6 +3458,6 @@ export default function HighlightsStudioPanel({
           onClose={() => setDossierItem(null)}
         />
       )}
-    </div>
+    </AdminPageShell>
   );
 }

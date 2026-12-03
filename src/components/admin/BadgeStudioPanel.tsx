@@ -1,10 +1,12 @@
-import { useEffect, useId, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
+import { useEffect, useId, useMemo, useRef, useState, type FormEvent } from 'react';
 import { collection, onSnapshot } from 'firebase/firestore';
 import {
   Archive,
   Award,
+  Check,
   Eye,
   EyeOff,
+  Medal,
   Moon,
   Plus,
   RefreshCw,
@@ -42,6 +44,7 @@ import {
   writeDevSessionJson,
 } from '../../lib/badges/e2eFixtures';
 import {
+  ACHIEVEMENT_PRESET_PACK,
   BADGE_ANIMATION_EFFECTS,
   BADGE_ANIMATION_META,
   BADGE_BORDER_META,
@@ -59,6 +62,7 @@ import {
   badgeDefinitionToDraft,
   createBlankBadgeDraft,
   draftToPreviewBadge,
+  presetToDraft,
   slugifyBadgeId,
   validateAndBuildSavePayload,
   type BadgeFormDraft,
@@ -68,15 +72,19 @@ import type {
   BadgeBorderStyle,
   BadgeCategory,
   BadgeDefinition,
+  BadgePresetTemplate,
   BadgeTier,
 } from '../../lib/badges/types';
 import { subscribeSharedRaces } from '../../lib/racesStore';
 import type { Race, UserProfile } from '../../types';
+import { useFormDraft } from '../../hooks/useFormDraft';
 import BadgeArtwork from '../badges/BadgeArtwork';
+import DraftStatusBanner from '../ui/DraftStatusBanner';
 import { useFeedback } from '../ui/FeedbackProvider';
 import { Button } from '../ui/button';
 import { Input } from '../ui/input';
 import { Select, type SelectOption } from '../ui/Select';
+import { AdminPageHeader, AdminPageShell } from './AdminPageChrome';
 import { BadgeRuleFields } from './BadgeRuleFields';
 import { ManualGrantTab, RetroactiveSyncTab } from './BadgeStudioOperations';
 
@@ -169,7 +177,6 @@ export default function BadgeStudioPanel({ profile }: BadgeStudioPanelProps) {
   const mountedRef = useRef(true);
   const selectionEpochRef = useRef(0);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const tabRefs = useRef<Record<string, HTMLButtonElement | null>>({});
 
   useEffect(() => {
     mountedRef.current = true;
@@ -191,10 +198,14 @@ export default function BadgeStudioPanel({ profile }: BadgeStudioPanelProps) {
 
   const [catalogSearch, setCatalogSearch] = useState('');
   const [tierFilter, setTierFilter] = useState<string>('all');
+  const [presetSearch, setPresetSearch] = useState('');
+  const [presetCategoryFilter, setPresetCategoryFilter] = useState<'all' | BadgeCategory>('all');
+  const [applyingPresetId, setApplyingPresetId] = useState<string | null>(null);
 
   const [editingBadgeId, setEditingBadgeId] = useState<string | null>(null);
   const [idManuallyEdited, setIdManuallyEdited] = useState(false);
   const [draft, setDraft] = useState<BadgeFormDraft>(() => createBlankBadgeDraft(10));
+  const [cleanSnapshot, setCleanSnapshot] = useState<string>(() => JSON.stringify(createBlankBadgeDraft(10)));
 
   const [previewBackdrop, setPreviewBackdrop] = useState<'dark' | 'light'>('dark');
   const [previewMystery, setPreviewMystery] = useState(false);
@@ -204,6 +215,27 @@ export default function BadgeStudioPanel({ profile }: BadgeStudioPanelProps) {
   const [seeding, setSeeding] = useState(false);
   const [uploadingArtwork, setUploadingArtwork] = useState(false);
   const [archiving, setArchiving] = useState(false);
+
+  const catalogBadgeMap = useMemo(
+    () => new Map(badges.map((badge) => [badge.badgeId, badge])),
+    [badges],
+  );
+
+  const filteredPresets = useMemo(() => {
+    const query = presetSearch.trim().toLowerCase();
+    return ACHIEVEMENT_PRESET_PACK.filter((preset) => {
+      if (presetCategoryFilter !== 'all' && preset.category !== presetCategoryFilter) {
+        return false;
+      }
+      if (!query) return true;
+      return (
+        preset.name.toLowerCase().includes(query) ||
+        preset.description.toLowerCase().includes(query) ||
+        preset.badgeId.toLowerCase().includes(query) ||
+        formatBadgeRuleSummary(preset.rule).toLowerCase().includes(query)
+      );
+    });
+  }, [presetCategoryFilter, presetSearch]);
   const [deleting, setDeleting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const isFormMutating = saving || uploadingArtwork || archiving || deleting;
@@ -232,11 +264,36 @@ export default function BadgeStudioPanel({ profile }: BadgeStudioPanelProps) {
   useEffect(() => {
     if (!canManage && editingBadgeId === null && badges.length > 0) {
       selectionEpochRef.current += 1;
+      const loadedDraft = badgeDefinitionToDraft(badges[0]);
       setEditingBadgeId(badges[0].badgeId);
       setIdManuallyEdited(true);
-      setDraft(badgeDefinitionToDraft(badges[0]));
+      setDraft(loadedDraft);
+      setCleanSnapshot(JSON.stringify(loadedDraft));
     }
   }, [badges, canManage, editingBadgeId]);
+
+  const editingBadge = editingBadgeId
+    ? badges.find((b) => b.badgeId === editingBadgeId) || null
+    : null;
+  const isBadgeDraftDirty = useMemo(
+    () => JSON.stringify(draft) !== cleanSnapshot,
+    [draft, cleanSnapshot],
+  );
+  const badgeFormDraft = useFormDraft<BadgeFormDraft>({
+    uid: profile.uid,
+    scope: 'badge-studio',
+    entityKey: editingBadgeId || 'new',
+    data: draft,
+    isDirty: canManage && isBadgeDraftDirty,
+    label: draft.name.trim() || (editingBadgeId ? editingBadgeId : 'New badge'),
+    baseServerUpdatedAt: editingBadge?.updatedAt ?? null,
+    enabled: canManage,
+    onRestore: (restored) => {
+      setDraft({ ...createBlankBadgeDraft(10), ...restored });
+      setIdManuallyEdited(Boolean(restored.badgeId));
+      setFormError(null);
+    },
+  });
 
   const availableTabs = useMemo(() => {
     const items: Array<{ id: StudioSubTab; label: string }> = [
@@ -369,9 +426,11 @@ export default function BadgeStudioPanel({ profile }: BadgeStudioPanelProps) {
   const resetToNewDraft = () => {
     selectionEpochRef.current += 1;
     const maxSort = badges.reduce((max, b) => Math.max(max, b.sortOrder ?? 0), 0);
+    const blank = createBlankBadgeDraft(maxSort + 10);
     setEditingBadgeId(null);
     setIdManuallyEdited(false);
-    setDraft(createBlankBadgeDraft(maxSort + 10));
+    setDraft(blank);
+    setCleanSnapshot(JSON.stringify(blank));
     setFormError(null);
   };
 
@@ -383,26 +442,12 @@ export default function BadgeStudioPanel({ profile }: BadgeStudioPanelProps) {
   const handleSelectBadge = (badge: BadgeDefinition) => {
     if (isFormMutating) return;
     selectionEpochRef.current += 1;
+    const loadedDraft = badgeDefinitionToDraft(badge);
     setEditingBadgeId(badge.badgeId);
     setIdManuallyEdited(true);
-    setDraft(badgeDefinitionToDraft(badge));
+    setDraft(loadedDraft);
+    setCleanSnapshot(JSON.stringify(loadedDraft));
     setFormError(null);
-  };
-
-  const handleTabKeyDown = (e: KeyboardEvent<HTMLButtonElement>, currentIndex: number) => {
-    if (availableTabs.length <= 1) return;
-    let nextIndex = -1;
-    if (e.key === 'ArrowRight') nextIndex = (currentIndex + 1) % availableTabs.length;
-    else if (e.key === 'ArrowLeft')
-      nextIndex = (currentIndex - 1 + availableTabs.length) % availableTabs.length;
-    else if (e.key === 'Home') nextIndex = 0;
-    else if (e.key === 'End') nextIndex = availableTabs.length - 1;
-    if (nextIndex < 0) return;
-
-    e.preventDefault();
-    const nextTab = availableTabs[nextIndex];
-    setSubTab(nextTab.id);
-    tabRefs.current[nextTab.id]?.focus();
   };
 
   const handleSeedDefaults = async () => {
@@ -422,11 +467,11 @@ export default function BadgeStudioPanel({ profile }: BadgeStudioPanelProps) {
       if (!mountedRef.current || selectionEpochRef.current !== opEpoch) return;
       notify({
         tone: 'success',
-        title: res.seededCount > 0 ? 'Starter pack seeded' : 'Starter pack up to date',
+        title: res.seededCount > 0 ? 'Preset pack applied' : 'Preset pack up to date',
         message:
           res.seededCount > 0
-            ? `Added ${res.seededCount} Philippine starter badge${res.seededCount === 1 ? '' : 's'}.`
-            : 'All 8 starter pack badges are already present in the catalog.',
+            ? `Added ${res.seededCount} Philippine achievement preset${res.seededCount === 1 ? '' : 's'} to the catalog.`
+            : `All ${ACHIEVEMENT_PRESET_PACK.length} curated starter presets are already in the catalog.`,
       });
     } catch (err) {
       if (!mountedRef.current || selectionEpochRef.current !== opEpoch) return;
@@ -440,6 +485,67 @@ export default function BadgeStudioPanel({ profile }: BadgeStudioPanelProps) {
         setSeeding(false);
       }
     }
+  };
+
+  const handleApplyPreset = async (preset: BadgePresetTemplate) => {
+    if (!canManage || isFormMutating || applyingPresetId) return;
+    const candidateDraft = presetToDraft(preset);
+    const validated = validateAndBuildSavePayload(candidateDraft);
+    if (!validated.ok) {
+      notify({
+        tone: 'error',
+        title: 'Invalid preset configuration',
+        message: validated.error,
+      });
+      return;
+    }
+
+    const opEpoch = selectionEpochRef.current;
+    setApplyingPresetId(preset.badgeId);
+    try {
+      const saved =
+        import.meta.env.DEV && isE2eFixtureMode
+          ? (() => {
+              const res = saveDevBadgeFixture(badges, validated.payload, profile.uid);
+              writeDevSessionJson(E2E_BADGES_KEY, res.catalog);
+              setBadges(res.catalog);
+              return res.saved;
+            })()
+          : await saveBadgeDefinition(validated.payload);
+      if (!mountedRef.current || selectionEpochRef.current !== opEpoch) return;
+      notify({
+        tone: 'success',
+        title: 'Preset applied to catalog',
+        message: `${saved.name} is live. Eligible athletes can now claim it in their Trophy Case.`,
+      });
+    } catch (err) {
+      if (!mountedRef.current || selectionEpochRef.current !== opEpoch) return;
+      notify({
+        tone: 'error',
+        title: 'Could not apply preset',
+        message: err instanceof Error && err.message ? err.message : 'Please try again.',
+      });
+    } finally {
+      if (mountedRef.current) {
+        setApplyingPresetId(null);
+      }
+    }
+  };
+
+  const handleCustomizePreset = (preset: BadgePresetTemplate) => {
+    const existing = catalogBadgeMap.get(preset.badgeId);
+    const nextDraft = presetToDraft(preset);
+    selectionEpochRef.current += 1;
+    setEditingBadgeId(existing ? existing.badgeId : null);
+    setIdManuallyEdited(true);
+    setDraft(nextDraft);
+    setCleanSnapshot(JSON.stringify(nextDraft));
+    setFormError(null);
+    notify({
+      tone: 'success',
+      title: 'Preset loaded in editor',
+      message: `${preset.name} is ready for customization. Save Badge when finished.`,
+    });
   };
 
   const handleFileChange = async (file: File | undefined) => {
@@ -515,9 +621,12 @@ export default function BadgeStudioPanel({ profile }: BadgeStudioPanelProps) {
           : await saveBadgeDefinition(validated.payload);
       if (!mountedRef.current || selectionEpochRef.current !== opEpoch) return;
       selectionEpochRef.current += 1;
+      badgeFormDraft.clearCurrentDraft();
+      const savedDraft = badgeDefinitionToDraft(saved);
       setEditingBadgeId(saved.badgeId);
       setIdManuallyEdited(true);
-      setDraft(badgeDefinitionToDraft(saved));
+      setDraft(savedDraft);
+      setCleanSnapshot(JSON.stringify(savedDraft));
       notify({
         tone: 'success',
         title: 'Badge saved',
@@ -597,6 +706,7 @@ export default function BadgeStudioPanel({ profile }: BadgeStudioPanelProps) {
         await deleteBadgeDefinition(targetBadgeId);
       }
       if (!mountedRef.current || selectionEpochRef.current !== opEpoch) return;
+      badgeFormDraft.discardDraft(targetBadgeId);
       notify({
         tone: 'success',
         title: 'Badge deleted',
@@ -617,42 +727,38 @@ export default function BadgeStudioPanel({ profile }: BadgeStudioPanelProps) {
 
   if (!canView) {
     return (
-      <div className="w-full max-w-[1600px] mx-auto">
+      <AdminPageShell>
         <div className="glass-panel p-6 sm:p-8 flex items-start gap-4">
           <ShieldAlert className="w-6 h-6 text-red-700 dark:text-red-400 shrink-0 mt-0.5" aria-hidden="true" />
           <div className="space-y-1">
-            <h2 className="text-lg font-semibold font-display text-[var(--text-primary)]">
+            <h1 className="text-lg font-semibold font-display text-[var(--text-primary)]">
               Badge Studio access required
-            </h2>
+            </h1>
             <p className="text-sm text-[var(--text-secondary)]">
               Your account does not have permission to view or manage platform badges. Ask a Super Admin to grant the badges.view capability if needed.
             </p>
           </div>
         </div>
-      </div>
+      </AdminPageShell>
     );
   }
 
-  const editingBadge = editingBadgeId
-    ? badges.find((b) => b.badgeId === editingBadgeId) || null
-    : null;
   const effectiveTierLabel =
     previewBadge.customTierLabel?.trim() || BADGE_TIER_META[previewBadge.tier]?.label || previewBadge.tier;
 
   return (
-    <div className="w-full max-w-[1600px] mx-auto space-y-6">
-      <header className="glass-panel p-4 sm:p-6 space-y-4">
-        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
-          <div className="min-w-0 space-y-1">
-            <h2 className="text-xl sm:text-2xl font-semibold font-display text-[var(--text-primary)] tracking-tight">
-              Badge Studio
-            </h2>
-            <p className="text-sm text-[var(--text-secondary)]">
-              Design custom badges, configure achievement rules, issue manual grants, and run retroactive sync.
-            </p>
-          </div>
-
-          {canManage && (
+    <AdminPageShell>
+      <AdminPageHeader
+        icon={<Medal className="w-5 h-5" aria-hidden="true" />}
+        title="Badge Studio"
+        subtitle="Design custom badges, configure achievement rules, issue manual grants, and run retroactive sync."
+        headerIdPrefix={baseId}
+        tabListLabel="Badge Studio sections"
+        tabs={availableTabs}
+        activeTab={activeTab}
+        onSelectTab={(tabId) => setSubTab(tabId as StudioSubTab)}
+        actions={
+          canManage ? (
             <Button
               type="button"
               variant="secondary"
@@ -661,59 +767,28 @@ export default function BadgeStudioPanel({ profile }: BadgeStudioPanelProps) {
               className="min-h-11 shrink-0"
             >
               <Sparkles className="w-4 h-4 shrink-0 text-red-700 dark:text-red-400" aria-hidden="true" />
-              <span>{seeding ? 'Seeding Pack...' : 'Seed Starter Pack'}</span>
+              <span>{seeding ? 'Applying Presets...' : `Apply All Presets (${ACHIEVEMENT_PRESET_PACK.length})`}</span>
             </Button>
-          )}
-        </div>
-
-        <div
-          role="tablist"
-          aria-label="Badge Studio sections"
-          className="flex flex-wrap gap-2 pt-2 border-t border-[var(--border-subtle)]"
-        >
-          {availableTabs.map((item, idx) => {
-            const isSelected = activeTab === item.id;
-            return (
-              <button
-                key={item.id}
-                ref={(el) => {
-                  tabRefs.current[item.id] = el;
-                }}
-                id={`${baseId}-tab-${item.id}`}
-                type="button"
-                role="tab"
-                aria-selected={isSelected}
-                aria-controls={`${baseId}-panel-${item.id}`}
-                tabIndex={isSelected ? 0 : -1}
-                onClick={() => setSubTab(item.id)}
-                onKeyDown={(ev) => handleTabKeyDown(ev, idx)}
-                className={`min-h-11 px-4 py-2 rounded-xl text-xs font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400 ${
-                  isSelected
-                    ? 'bg-red-700 text-white'
-                    : 'border border-[var(--border-control)] bg-[var(--surface-inset)] text-[var(--text-primary)] hover:bg-[var(--surface-hover)]'
-                }`}
-              >
-                {item.label}
-              </button>
-            );
-          })}
-        </div>
-
-        {!canManage && (
-          <p className="text-xs text-[var(--text-secondary)]">
-            Read-only catalog mode: badge editing and archival require the badges.manage permission.
-          </p>
-        )}
-      </header>
+          ) : undefined
+        }
+        notice={
+          !canManage ? (
+            <p className="text-xs text-[var(--text-secondary)]">
+              Read-only catalog mode: badge editing and archival require the badges.manage permission.
+            </p>
+          ) : undefined
+        }
+      />
 
       {activeTab === 'designer' && (
         <div
           id={`${baseId}-panel-designer`}
           role="tabpanel"
           aria-labelledby={`${baseId}-tab-designer`}
-          className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start"
+          className="space-y-6"
         >
-          <aside className="xl:col-span-3 glass-panel p-4 sm:p-5 space-y-4 xl:sticky xl:top-20 xl:max-h-[calc(100dvh-6rem)] xl:flex xl:flex-col">
+          <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
+          <aside className="xl:col-span-3 glass-panel p-4 sm:p-5 space-y-4 xl:sticky xl:top-4 xl:max-h-[calc(100dvh-2rem)] xl:flex xl:flex-col">
             <div className="flex flex-wrap items-center justify-between gap-2 shrink-0">
               <h3 className="text-base font-semibold font-display text-[var(--text-primary)]">
                 Catalog ({badges.length})
@@ -805,7 +880,7 @@ export default function BadgeStudioPanel({ profile }: BadgeStudioPanelProps) {
                 </p>
                 <p className="text-xs text-[var(--text-secondary)]">
                   {badges.length === 0
-                    ? 'Seed the 8-badge starter pack or design a custom badge.'
+                    ? `Apply all ${ACHIEVEMENT_PRESET_PACK.length} achievement presets or design a custom badge.`
                     : 'Adjust your search term, tier filter, or archived toggle.'}
                 </p>
                 {badges.length > 0 && (
@@ -879,7 +954,7 @@ export default function BadgeStudioPanel({ profile }: BadgeStudioPanelProps) {
 
           <section
             aria-labelledby={`${baseId}-preview-heading`}
-            className="xl:col-span-4 glass-panel p-4 sm:p-5 space-y-4 xl:sticky xl:top-20"
+            className="xl:col-span-4 glass-panel p-4 sm:p-5 space-y-4 xl:sticky xl:top-4"
           >
             <div className="space-y-3">
               <h3
@@ -1041,14 +1116,35 @@ export default function BadgeStudioPanel({ profile }: BadgeStudioPanelProps) {
             aria-labelledby={`${baseId}-form-heading`}
             className="xl:col-span-5 glass-panel p-4 sm:p-6 space-y-6"
           >
+              {canManage && (
+                <DraftStatusBanner
+                  isOnline={badgeFormDraft.isOnline}
+                  isDirty={isBadgeDraftDirty}
+                  lastSavedAt={badgeFormDraft.lastSavedAt}
+                  hadOmittedLocalBinary={badgeFormDraft.hadOmittedLocalBinary}
+                  pendingRecovery={badgeFormDraft.pendingRecovery}
+                  serverNewerConflict={badgeFormDraft.serverNewerConflict}
+                  otherSavedDrafts={badgeFormDraft.otherSavedDrafts}
+                  entityNoun="badge"
+                  onRestore={(targetKey) => {
+                    if (targetKey === 'new' && editingBadgeId !== null) {
+                      resetToNewDraft();
+                      badgeFormDraft.restoreDraft('new');
+                    } else {
+                      badgeFormDraft.restoreDraft(targetKey);
+                    }
+                  }}
+                  onDiscard={(targetKey) => badgeFormDraft.discardDraft(targetKey)}
+                />
+              )}
               <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-[var(--border-subtle)]">
                 <div>
-                  <h3
+                  <h2
                     id={`${baseId}-form-heading`}
                     className="text-base font-semibold font-display text-[var(--text-primary)]"
                   >
                     {editingBadgeId ? `Editing: ${editingBadgeId}` : 'New Custom Badge'}
-                  </h3>
+                  </h2>
                   <p className="text-xs text-[var(--text-secondary)] mt-0.5">
                     {editingBadge
                       ? `Last updated ${editingBadge.updatedAt.slice(0, 10)} by ${editingBadge.updatedBy}`
@@ -1589,6 +1685,178 @@ export default function BadgeStudioPanel({ profile }: BadgeStudioPanelProps) {
                 </div>
               )}
             </form>
+          </div>
+
+          <section
+            aria-labelledby={`${baseId}-presets-heading`}
+            className="glass-panel p-5 space-y-4"
+          >
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+              <div className="space-y-1">
+                <h3
+                  id={`${baseId}-presets-heading`}
+                  className="text-base font-semibold font-display text-[var(--text-primary)]"
+                >
+                  Achievement Presets Library ({ACHIEVEMENT_PRESET_PACK.length})
+                </h3>
+                <p className="text-xs text-[var(--text-secondary)]">
+                  Apply any curated milestone in one click. Athletes who already hit the milestone can claim it directly in their Trophy Case.
+                </p>
+              </div>
+              {canManage && (
+                <Button
+                  type="button"
+                  variant="secondary"
+                  disabled={seeding}
+                  onClick={() => void handleSeedDefaults()}
+                  className="min-h-11 shrink-0"
+                >
+                  <Sparkles className="w-4 h-4 shrink-0 text-red-700 dark:text-red-400" aria-hidden="true" />
+                  <span>{seeding ? 'Applying All...' : `Apply All ${ACHIEVEMENT_PRESET_PACK.length} Presets`}</span>
+                </Button>
+              )}
+            </div>
+
+            <div className="flex flex-col lg:flex-row gap-3 lg:items-center justify-between">
+              <div className="relative w-full lg:max-w-sm">
+                <label htmlFor={`${baseId}-preset-search`} className="sr-only">
+                  Search achievement presets
+                </label>
+                <Search
+                  className="w-4 h-4 text-[var(--text-secondary)] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                  aria-hidden="true"
+                />
+                <Input
+                  id={`${baseId}-preset-search`}
+                  type="search"
+                  value={presetSearch}
+                  onChange={(e) => setPresetSearch(e.target.value)}
+                  placeholder="Search milestones (club, 5 races, 21K, podium)..."
+                  className="min-h-11 pl-10 text-xs"
+                />
+              </div>
+
+              <div
+                className="flex flex-wrap gap-1.5"
+                role="group"
+                aria-label="Filter presets by category"
+              >
+                <button
+                  type="button"
+                  onClick={() => setPresetCategoryFilter('all')}
+                  aria-pressed={presetCategoryFilter === 'all'}
+                  className={`min-h-11 px-3 rounded-xl border text-xs font-semibold transition-colors cursor-pointer ${
+                    presetCategoryFilter === 'all'
+                      ? 'bg-zinc-900 text-white border-zinc-900 dark:bg-white dark:text-zinc-950 dark:border-white'
+                      : 'border-[var(--border-default)] bg-[var(--surface-inset)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  All ({ACHIEVEMENT_PRESET_PACK.length})
+                </button>
+                {BADGE_CATEGORIES.map((category) => {
+                  const meta = BADGE_CATEGORY_META[category];
+                  const active = presetCategoryFilter === category;
+                  return (
+                    <button
+                      key={category}
+                      type="button"
+                      onClick={() => setPresetCategoryFilter(category)}
+                      aria-pressed={active}
+                      className={`min-h-11 px-3 rounded-xl border text-xs font-semibold transition-colors cursor-pointer ${
+                        active
+                          ? 'bg-zinc-900 text-white border-zinc-900 dark:bg-white dark:text-zinc-950 dark:border-white'
+                          : 'border-[var(--border-default)] bg-[var(--surface-inset)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                      }`}
+                    >
+                      {meta.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {filteredPresets.length === 0 ? (
+              <div className="glass-inset p-5 text-center space-y-2">
+                <p className="text-sm font-semibold text-[var(--text-primary)]">No matching presets</p>
+                <p className="text-xs text-[var(--text-secondary)]">
+                  Clear the search filter or choose another category.
+                </p>
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
+                {filteredPresets.map((preset) => {
+                  const isInCatalog = catalogBadgeMap.has(preset.badgeId);
+                  const isApplying = applyingPresetId === preset.badgeId;
+                  const tierLabel = BADGE_TIER_META[preset.tier]?.label ?? preset.tier;
+                  const categoryLabel = BADGE_CATEGORY_META[preset.category]?.label ?? preset.category;
+                  const previewBadge = draftToPreviewBadge(presetToDraft(preset));
+                  return (
+                    <article
+                      key={preset.badgeId}
+                      className="rounded-2xl border border-[var(--border-default)] bg-[var(--surface-inset)] p-4 flex flex-col justify-between gap-3"
+                    >
+                      <div className="flex items-start gap-3">
+                        <div className="shrink-0">
+                          <BadgeArtwork badge={previewBadge} size="sm" />
+                        </div>
+                        <div className="min-w-0 flex-1 space-y-1">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="text-xs font-semibold px-2 py-0.5 rounded-full border border-[var(--border-default)] bg-[var(--surface-card)] text-[var(--text-primary)]">
+                              {tierLabel}
+                            </span>
+                            <span className="text-xs text-[var(--text-secondary)]">{categoryLabel}</span>
+                            {isInCatalog && (
+                              <span className="inline-flex items-center gap-1 text-xs font-semibold px-2 py-0.5 rounded-full border border-emerald-300 bg-emerald-50 text-emerald-900 dark:border-emerald-400/40 dark:bg-emerald-950/70 dark:text-emerald-200">
+                                <Check className="w-3 h-3 shrink-0" aria-hidden="true" />
+                                <span>Live</span>
+                              </span>
+                            )}
+                          </div>
+                          <h4 className="text-sm font-semibold font-display text-[var(--text-primary)] leading-snug">
+                            {preset.name}
+                          </h4>
+                          <p className="text-xs text-[var(--text-secondary)] line-clamp-2">
+                            {preset.description}
+                          </p>
+                          <p className="text-xs font-mono text-[var(--text-secondary)]">
+                            {formatBadgeRuleSummary(preset.rule)} (+{preset.xpReward} XP)
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-end gap-2 pt-1 border-t border-[var(--border-default)]">
+                        <Button
+                          type="button"
+                          variant="secondary"
+                          size="sm"
+                          disabled={isFormMutating}
+                          onClick={() => handleCustomizePreset(preset)}
+                          className="min-h-11"
+                        >
+                          <span>Customize</span>
+                        </Button>
+                        {canManage && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            disabled={isFormMutating || applyingPresetId !== null}
+                            onClick={() => void handleApplyPreset(preset)}
+                            className="min-h-11 bg-red-700 hover:bg-red-600 text-white"
+                          >
+                            {isApplying
+                              ? 'Applying...'
+                              : isInCatalog
+                                ? 'Re-Apply'
+                                : 'Apply'}
+                          </Button>
+                        )}
+                      </div>
+                    </article>
+                  );
+                })}
+              </div>
+            )}
+          </section>
         </div>
       )}
 
@@ -1619,6 +1887,6 @@ export default function BadgeStudioPanel({ profile }: BadgeStudioPanelProps) {
           <RetroactiveSyncTab isE2eFixtureMode={isE2eFixtureMode} />
         </div>
       )}
-    </div>
+    </AdminPageShell>
   );
 }

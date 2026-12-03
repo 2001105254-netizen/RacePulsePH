@@ -12,6 +12,12 @@ const {
 const { createClubService } = require('./club-service');
 const { createSocialService } = require('./social-service');
 const { createInboxService } = require('./inbox-service');
+const {
+  buildPublicPrestigeFields,
+  createLeaderboardService,
+  mergeRunIntoLeaderboardDoc,
+  recomputeUserLeaderboardProfile,
+} = require('./leaderboard-service');
 
 const VALID_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 const VALID_REQUEST_ID_RE = /^[a-zA-Z0-9-]{16,64}$/;
@@ -82,6 +88,7 @@ function createCommunityService(db, storage = null, options = {}) {
   const clubService = createClubService(db, storage, options);
   const socialService = createSocialService(db, storage, options);
   const inboxService = createInboxService(db);
+  const leaderboardService = createLeaderboardService(db, options);
   const getNowIso = () =>
     typeof options?.now === 'function' ? options.now() : new Date().toISOString();
 
@@ -146,6 +153,9 @@ function createCommunityService(db, storage = null, options = {}) {
     if (typeof path === 'string' && path.startsWith('/inbox/')) {
       return inboxService.execute(sharedArgs);
     }
+    if (typeof path === 'string' && path.startsWith('/leaderboard/')) {
+      return leaderboardService.execute(sharedArgs);
+    }
 
     if (!policy.can(actor, actorAccess, 'personal.record')) {
       fail('Run recording is not enabled for this account.', 403);
@@ -175,12 +185,17 @@ function createCommunityService(db, storage = null, options = {}) {
       });
       const progRefs = getRunProgressionRefs(db, actorUid, summary, progContext);
 
+      const publicProfileRef = db.doc(`publicProfiles/${actorUid}`);
+      const leaderboardProfileRef = db.doc(`leaderboardProfiles/${actorUid}`);
+
       return db.runTransaction(async (tx) => {
         const readRefs = [
           idempRef,
           userRef(actorUid),
           runRef,
           progRefs.progressionRef,
+          publicProfileRef,
+          leaderboardProfileRef,
           ...(progRefs.runXpRef ? [progRefs.runXpRef] : []),
           ...progRefs.candidateRefs.flatMap((c) => [c.userBadgeRef, c.badgeXpRef]),
         ];
@@ -190,6 +205,8 @@ function createCommunityService(db, storage = null, options = {}) {
         const userSnap = snaps[idx++];
         const runSnap = snaps[idx++];
         const progressionSnap = snaps[idx++];
+        const publicProfileSnap = snaps[idx++];
+        const leaderboardSnap = snaps[idx++];
         const runXpSnap = progRefs.runXpRef ? snaps[idx++] : null;
         const candidateSnaps = progRefs.candidateRefs.map((c) => ({
           ...c,
@@ -233,9 +250,57 @@ function createCommunityService(db, storage = null, options = {}) {
           tx.update(userRef(actorUid), { onboardingSteps: nextOnboarding });
         }
 
+        if (isNewlyCreatedRun) {
+          const existingPublic = publicProfileSnap.exists ? publicProfileSnap.data() : null;
+          const existingLeaderboard = leaderboardSnap.exists ? leaderboardSnap.data() : null;
+          const userData = userSnap.data();
+          const prestigeFields = buildPublicPrestigeFields({
+            userData,
+            existingPublicData: existingPublic,
+            progression: progressionOutcome.progression,
+          });
+          if (existingPublic) {
+            tx.set(publicProfileRef, {
+              ...existingPublic,
+              ...prestigeFields,
+              updatedAt: now,
+            });
+          } else {
+            tx.set(publicProfileRef, {
+              uid: actorUid,
+              displayName: String(userData?.displayName || 'Runner').trim().slice(0, 80) || 'Runner',
+              ...(typeof userData?.username === 'string' && userData.username.trim()
+                ? { username: userData.username.trim().toLowerCase() }
+                : {}),
+              ...(typeof userData?.photoURL === 'string' && userData.photoURL.trim()
+                ? { photoURL: userData.photoURL.trim() }
+                : {}),
+              primaryClubId: userData?.primaryClubId ?? null,
+              primaryClubName: '',
+              ...prestigeFields,
+              updatedAt: now,
+            });
+          }
+
+          const nextLeaderboardDoc = mergeRunIntoLeaderboardDoc({
+            existingDoc: existingLeaderboard,
+            uid: actorUid,
+            userData,
+            publicProfile: existingPublic
+              ? { ...existingPublic, ...prestigeFields }
+              : { ...prestigeFields, displayName: userData?.displayName },
+            progression: progressionOutcome.progression,
+            run: storedRun,
+            runXp: progContext.runXp || 0,
+            nowIso: now,
+          });
+          tx.set(leaderboardProfileRef, nextLeaderboardDoc);
+        }
+
         const response = {
           run: storedRun,
           xpEarned: progressionOutcome.xpEarned,
+          xpBreakdown: progressionOutcome.xpBreakdown,
           newlyAwardedBadges: progressionOutcome.newlyAwardedBadges,
           progression: progressionOutcome.progression,
         };
@@ -267,10 +332,10 @@ function createCommunityService(db, storage = null, options = {}) {
       }
 
       const runRef = db.doc(`recordedRuns/${runId}`);
-      return db.runTransaction(async (tx) => {
+      const outcome = await db.runTransaction(async (tx) => {
         const [idempSnap, runSnap] = await Promise.all([tx.get(idempRef), tx.get(runRef)]);
         const replayed = checkIdempotentReplay(idempSnap, reqDigest);
-        if (replayed) return replayed;
+        if (replayed) return { replayed: true, response: replayed, privacyChanged: false };
         if (!runSnap.exists) fail('Recorded run not found.', 404);
         const existing = runSnap.data();
         if (existing.uid !== actorUid) fail('You do not own this recorded run.', 403);
@@ -278,8 +343,16 @@ function createCommunityService(db, storage = null, options = {}) {
         tx.update(runRef, patch);
         const response = { run: { ...existing, ...patch } };
         tx.create(idempRef, { digest: reqDigest, response, createdAt: now });
-        return response;
+        return {
+          replayed: false,
+          response,
+          privacyChanged: patch.privacy !== undefined && patch.privacy !== existing.privacy,
+        };
       });
+      if (!outcome.replayed && outcome.privacyChanged) {
+        await recomputeUserLeaderboardProfile(db, actorUid, now);
+      }
+      return outcome.response;
     }
 
     if (path === '/runs/delete') {
@@ -307,8 +380,11 @@ function createCommunityService(db, storage = null, options = {}) {
         };
       });
 
-      if (!outcome.replayed && outcome.trackStoragePath) {
-        await deleteStorageTrackBestEffort(actorUid, outcome.trackStoragePath);
+      if (!outcome.replayed) {
+        await recomputeUserLeaderboardProfile(db, actorUid, now);
+        if (outcome.trackStoragePath) {
+          await deleteStorageTrackBestEffort(actorUid, outcome.trackStoragePath);
+        }
       }
       return outcome.response;
     }

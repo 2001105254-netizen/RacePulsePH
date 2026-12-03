@@ -305,7 +305,7 @@ export default function DesktopSidebar({
     <aside
       aria-label={`${spaceTitle} navigation`}
       className={`hidden lg:flex lg:flex-col lg:self-start desktop-workspace-sidebar lg:z-30 shrink-0 border-r border-[var(--border-default)] bg-[var(--surface-card)] ${
-        collapsed ? 'w-[clamp(72px,5rem,96px)]' : 'w-[clamp(224px,15rem,288px)]'
+        collapsed ? 'w-[72px]' : 'w-[clamp(224px,15rem,288px)]'
       }`}
     >
       <div className="px-3 py-2 border-b border-[var(--border-subtle)] space-y-1.5 shrink-0">
@@ -346,6 +346,7 @@ export default function DesktopSidebar({
                   <button
                     key={mode}
                     type="button"
+                    data-tour-target={`workspace-switch-${mode}`}
                     onClick={() => workspaceSwitch.onSelect(mode)}
                     onMouseEnter={() => workspaceSwitch.onPreload?.(mode)}
                     onFocus={() => workspaceSwitch.onPreload?.(mode)}
@@ -353,7 +354,7 @@ export default function DesktopSidebar({
                     aria-label={meta.ariaLabel}
                     title={collapsed ? meta.label : undefined}
                     className={`relative overflow-hidden min-h-10 rounded-lg flex items-center cursor-pointer transition-colors duration-150 motion-safe:active:scale-[0.98] ${focusRing} ${
-                      collapsed ? 'w-full py-1.5 px-1 flex-col justify-center gap-1 text-xs font-semibold' : 'w-full px-3 py-1.5 gap-2 text-left text-sm font-semibold'
+                      collapsed ? 'w-full p-0 justify-center' : 'w-full px-3 py-1.5 gap-2 text-left text-sm font-semibold'
                     } ${
                       active
                         ? 'text-white'
@@ -370,11 +371,11 @@ export default function DesktopSidebar({
                     )}
                     <span
                       className={`relative z-10 flex min-w-0 max-w-full ${
-                        collapsed ? 'flex-col items-center justify-center gap-1' : 'items-center gap-2 flex-1'
+                        collapsed ? 'items-center justify-center' : 'items-center gap-2 flex-1'
                       }`}
                     >
                       <Icon className="w-4 h-4 shrink-0" aria-hidden="true" />
-                      <span className="truncate max-w-full">{collapsed ? meta.collapsedLabel : meta.label}</span>
+                      {!collapsed && <span className="truncate max-w-full">{meta.label}</span>}
                     </span>
                   </button>
                 );
@@ -409,9 +410,9 @@ export default function DesktopSidebar({
                   aria-label={ariaLabel}
                   aria-current={item.active ? 'page' : undefined}
                   title={item.label}
-                  className={`relative ${hasGroups ? 'min-h-8 py-1' : 'min-h-11 py-2'} rounded-xl flex items-center cursor-pointer transition-colors duration-150 motion-safe:active:scale-[0.98] ${focusRing} ${
+                  className={`relative ${hasGroups ? (collapsed ? 'min-h-10 py-1.5' : 'min-h-8 py-1') : 'min-h-11 py-2'} rounded-xl flex items-center cursor-pointer transition-colors duration-150 motion-safe:active:scale-[0.98] ${focusRing} ${
                     collapsed
-                      ? 'w-full pl-1.5 pr-1 flex-col justify-center gap-1 text-xs leading-tight font-semibold'
+                      ? 'w-full px-1 justify-center'
                       : 'w-full pl-3.5 pr-3 gap-3 text-left text-sm font-semibold'
                   } ${
                     isRedCta
@@ -430,22 +431,16 @@ export default function DesktopSidebar({
                   {item.active && (
                     <span
                       aria-hidden="true"
-                      className={`absolute top-1/2 -translate-y-1/2 w-[3px] h-5 rounded-full bg-white forced-colors:border forced-colors:border-current ${
-                        collapsed ? 'left-0.5' : 'left-1'
-                      }`}
+                      className="absolute left-1 top-1/2 -translate-y-1/2 w-[3px] h-5 rounded-full bg-white forced-colors:border forced-colors:border-current"
                     />
                   )}
                   <span
                     aria-hidden="true"
                     className={`relative shrink-0 inline-flex items-center justify-center [&>svg]:w-4 [&>svg]:h-4 ${
                       isPrimaryRecord
-                        ? collapsed
-                          ? item.active
-                            ? 'px-2 py-0.5 rounded-full bg-white/15 text-white border border-white/25'
-                            : 'px-2 py-0.5 rounded-full bg-red-700/15 text-red-700 dark:bg-red-500/20 dark:text-red-300 border border-red-600/35'
-                          : item.active
-                            ? 'w-7 h-7 rounded-full bg-white/15 text-white border border-white/25'
-                            : 'w-7 h-7 rounded-full bg-red-700/15 text-red-700 dark:bg-red-500/20 dark:text-red-300 border border-red-600/35'
+                        ? item.active
+                          ? 'w-7 h-7 rounded-full bg-white/15 text-white border border-white/25'
+                          : 'w-7 h-7 rounded-full bg-red-700/15 text-red-700 dark:bg-red-500/20 dark:text-red-300 border border-red-600/35'
                         : ''
                     }`}
                   >
@@ -462,9 +457,7 @@ export default function DesktopSidebar({
                       </span>
                     )}
                   </span>
-                  <span className={collapsed ? 'truncate max-w-full text-center' : 'truncate flex-1 min-w-0'}>
-                    {collapsed ? (item.shortLabel || item.label) : item.label}
-                  </span>
+                  {!collapsed && <span className="truncate flex-1 min-w-0">{item.label}</span>}
                   {!collapsed && badgeText && (
                     <span
                       aria-hidden="true"
@@ -641,11 +634,11 @@ export default function DesktopSidebar({
           aria-label="Sign out"
           title="Sign Out"
           className={`min-h-10 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] font-semibold uppercase tracking-wider text-[var(--text-primary)] hover:text-red-700 dark:hover:text-red-400 hover:border-red-600/50 hover:bg-[var(--surface-hover)] flex items-center justify-center transition-colors duration-150 ${focusRing} ${
-            collapsed ? 'w-full py-1.5 px-1 flex-col gap-1 text-xs' : 'w-full px-3 py-1.5 gap-2 text-xs'
+            collapsed ? 'w-full p-2' : 'w-full px-3 py-1.5 gap-2 text-xs'
           }`}
         >
           <LogOut className="w-4 h-4 shrink-0" aria-hidden="true" />
-          <span>{collapsed ? 'Exit' : 'Sign Out'}</span>
+          {!collapsed && <span>Sign Out</span>}
         </button>
       </div>
     </aside>

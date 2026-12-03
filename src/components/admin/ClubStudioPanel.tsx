@@ -1,7 +1,8 @@
-import { useEffect, useId, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
+import { useEffect, useId, useMemo, useRef, useState, type FormEvent } from 'react';
 import { collection, onSnapshot } from 'firebase/firestore';
 import {
   Archive,
+  BadgeCheck,
   Building2,
   Check,
   Crown,
@@ -83,10 +84,15 @@ import { subscribeSharedRaces } from '../../lib/racesStore';
 import { subscribePublishedCatalog } from '../../lib/routes/routeStore';
 import type { RaceRouteCatalogEntry } from '../../lib/routes/types';
 import type { Race, UserProfile } from '../../types';
+import { useFormDraft } from '../../hooks/useFormDraft';
+import ClubVerifiedBadge from '../clubs/ClubVerifiedBadge';
+import WeeklySchedulePicker from '../clubs/WeeklySchedulePicker';
+import DraftStatusBanner from '../ui/DraftStatusBanner';
 import { useFeedback } from '../ui/FeedbackProvider';
 import { Button } from '../ui/button';
 import { Input } from '../ui/input';
 import { Select, type SelectOption } from '../ui/Select';
+import { AdminPageHeader, AdminPageShell } from './AdminPageChrome';
 
 type ClubStudioTab = 'studio' | 'requests' | 'members';
 
@@ -196,7 +202,6 @@ export default function ClubStudioPanel({ profile }: ClubStudioPanelProps) {
 
   const baseId = useId();
   const mountedRef = useRef(true);
-  const tabRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const fieldRefs = useRef<Partial<Record<ClubDraftFieldKey, HTMLInputElement | HTMLTextAreaElement | null>>>({});
   const logoFileRef = useRef<HTMLInputElement | null>(null);
   const coverFileRef = useRef<HTMLInputElement | null>(null);
@@ -219,7 +224,7 @@ export default function ClubStudioPanel({ profile }: ClubStudioPanelProps) {
   const [requestNote, setRequestNote] = useState('');
   const [resolvingRequestId, setResolvingRequestId] = useState<string | null>(null);
 
-  const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'archived'>('all');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'verified' | 'archived'>('all');
   const [catalogSearch, setCatalogSearch] = useState('');
   const [editingClubId, setEditingClubId] = useState<string | null>(null);
   const [idManuallyEdited, setIdManuallyEdited] = useState(false);
@@ -241,6 +246,10 @@ export default function ClubStudioPanel({ profile }: ClubStudioPanelProps) {
   const [rosterLoaded, setRosterLoaded] = useState(false);
   const [rosterSearch, setRosterSearch] = useState('');
   const [memberActionUid, setMemberActionUid] = useState<string | null>(null);
+  const [forceJoinTargetUid, setForceJoinTargetUid] = useState('');
+  const [forceJoinManualUid, setForceJoinManualUid] = useState('');
+  const [forceJoinSetPrimary, setForceJoinSetPrimary] = useState(true);
+  const [forceJoining, setForceJoining] = useState(false);
 
   const [saving, setSaving] = useState(false);
   const [archiving, setArchiving] = useState(false);
@@ -352,7 +361,11 @@ export default function ClubStudioPanel({ profile }: ClubStudioPanelProps) {
   const visibleClubs = useMemo(() => {
     const term = catalogSearch.trim().toLowerCase();
     return clubs.filter((club) => {
-      if (statusFilter !== 'all' && club.status !== statusFilter) return false;
+      if (statusFilter === 'verified') {
+        if (club.verified !== true) return false;
+      } else if (statusFilter !== 'all' && club.status !== statusFilter) {
+        return false;
+      }
       if (!term) return true;
       return `${club.name} ${club.clubId} ${club.city} ${club.description}`
         .toLowerCase()
@@ -363,6 +376,39 @@ export default function ClubStudioPanel({ profile }: ClubStudioPanelProps) {
   const validation = useMemo(() => validateAndBuildClubSavePayload(draft), [draft]);
   const fieldErrors = validation.ok ? {} : validation.fieldErrors;
   const previewClub = useMemo(() => draftToPreviewClub(draft, profile.uid), [draft, profile.uid]);
+  const selectedClubRecord = useMemo(
+    () => (editingClubId ? clubs.find((c) => c.clubId === editingClubId) || null : null),
+    [clubs, editingClubId],
+  );
+  const clubBaselineSerialized = useMemo(
+    () =>
+      JSON.stringify(
+        selectedClubRecord ? clubDefinitionToDraft(selectedClubRecord) : createBlankClubDraft(),
+      ),
+    [selectedClubRecord],
+  );
+  const isClubDraftDirty = useMemo(
+    () => JSON.stringify(draft) !== clubBaselineSerialized,
+    [draft, clubBaselineSerialized],
+  );
+
+  const clubFormDraft = useFormDraft<ClubFormDraft>({
+    uid: profile.uid,
+    scope: 'club-studio',
+    entityKey: editingClubId || 'new',
+    data: draft,
+    isDirty: canManage && isClubDraftDirty,
+    label: draft.name.trim() || (editingClubId ? editingClubId : 'New club'),
+    baseServerUpdatedAt: selectedClubRecord?.updatedAt ?? null,
+    enabled: canManage,
+    onRestore: (restored) => {
+      setDraft({ ...createBlankClubDraft(), ...restored });
+      setIdManuallyEdited(Boolean(restored.clubId));
+      setTouchedFields({});
+      setSubmittedOnce(false);
+      setFormError(null);
+    },
+  });
 
   const usersByUid = useMemo(() => {
     const map = new Map<string, UserProfile>();
@@ -386,6 +432,7 @@ export default function ClubStudioPanel({ profile }: ClubStudioPanelProps) {
   const statusFilterOptions: SelectOption[] = [
     { value: 'all', label: 'All clubs' },
     { value: 'active', label: 'Active only' },
+    { value: 'verified', label: 'Verified clubs' },
     { value: 'archived', label: 'Archived only' },
   ];
 
@@ -533,6 +580,7 @@ export default function ClubStudioPanel({ profile }: ClubStudioPanelProps) {
       if (isE2eFixtureMode) {
         setClubs(readDevSessionJson<ClubDefinition>(E2E_CLUBS_KEY) ?? []);
       }
+      clubFormDraft.clearCurrentDraft();
       setEditingClubId(saved.clubId);
       setIdManuallyEdited(true);
       setDraft(clubDefinitionToDraft(saved));
@@ -605,6 +653,7 @@ export default function ClubStudioPanel({ profile }: ClubStudioPanelProps) {
         await deleteClubDefinition(targetClub.clubId);
       }
       if (!mountedRef.current) return;
+      clubFormDraft.discardDraft(targetClub.clubId);
       notify({
         tone: 'success',
         title: 'Club deleted',
@@ -715,35 +764,112 @@ export default function ClubStudioPanel({ profile }: ClubStudioPanelProps) {
     }
   };
 
-  const handleTabKeyDown = (ev: KeyboardEvent<HTMLButtonElement>, currentIndex: number) => {
-    const order: ClubStudioTab[] = ['studio', 'requests', 'members'];
-    let targetIndex = -1;
-    if (ev.key === 'ArrowRight') targetIndex = (currentIndex + 1) % order.length;
-    if (ev.key === 'ArrowLeft') targetIndex = (currentIndex - 1 + order.length) % order.length;
-    if (ev.key === 'Home') targetIndex = 0;
-    if (ev.key === 'End') targetIndex = order.length - 1;
-    if (targetIndex < 0) return;
-    ev.preventDefault();
-    const nextTab = order[targetIndex];
-    setSubTab(nextTab);
-    tabRefs.current[nextTab]?.focus();
+  const selectedRosterClub = useMemo(
+    () => clubs.find((c) => c.clubId === effectiveRosterClubId) || null,
+    [clubs, effectiveRosterClubId],
+  );
+
+  const rosterStatusByUid = useMemo(() => {
+    const map = new Map<string, ClubMemberRecord['status']>();
+    for (const m of rosterMembers) {
+      map.set(m.uid, m.status);
+    }
+    return map;
+  }, [rosterMembers]);
+
+  const forceJoinUserOptions = useMemo<SelectOption[]>(() => {
+    return users
+      .filter((u) => !u.accessRemoved)
+      .slice()
+      .sort((a, b) => (a.displayName || '').localeCompare(b.displayName || ''))
+      .map((u) => {
+        const status = rosterStatusByUid.get(u.uid);
+        return {
+          value: u.uid,
+          label: u.displayName || u.email || u.uid,
+          sublabel: u.username ? `@${u.username} | ${u.email}` : u.email || u.uid,
+          badge: status === 'active' ? 'Member' : status === 'pending' ? 'Pending' : undefined,
+        };
+      });
+  }, [users, rosterStatusByUid]);
+
+  const handleForceJoinRunner = async () => {
+    if (!canManage || !selectedRosterClub || selectedRosterClub.status !== 'active' || forceJoining) return;
+    const rawTarget = (canViewUsers || isE2eFixtureMode ? forceJoinTargetUid : forceJoinManualUid).trim();
+    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(rawTarget) || rawTarget === '__proto__' || rawTarget === 'constructor' || rawTarget === 'prototype') {
+      notify({
+        tone: 'error',
+        title: 'Valid runner required',
+        message: 'Select a runner account or enter a valid Runner UID.',
+      });
+      return;
+    }
+    const targetUser = users.find((u) => u.uid === rawTarget);
+    const targetLabel = targetUser?.displayName || rawTarget;
+    const confirmed = await confirm({
+      title: `Add ${targetLabel} to ${selectedRosterClub.name}?`,
+      message: forceJoinSetPrimary
+        ? `${targetLabel} will be added immediately as an active club member and set to ${selectedRosterClub.name} as their primary club.`
+        : `${targetLabel} will be added immediately as an active member of ${selectedRosterClub.name}.`,
+      confirmLabel: 'Force Join Runner',
+    });
+    if (!confirmed || !mountedRef.current) return;
+
+    setForceJoining(true);
+    try {
+      if (isE2eFixtureMode) {
+        const res = manageDevClubMemberFixture(rosterMembers, clubs, {
+          clubId: selectedRosterClub.clubId,
+          targetUid: rawTarget,
+          action: 'force_join',
+          displayName: targetLabel,
+          setAsPrimary: forceJoinSetPrimary,
+        });
+        setRosterMembers(res.members.filter((m) => m.clubId === selectedRosterClub.clubId));
+        setClubs(res.clubs);
+      } else {
+        await manageClubMember({
+          clubId: selectedRosterClub.clubId,
+          targetUid: rawTarget,
+          action: 'force_join',
+          setAsPrimary: forceJoinSetPrimary,
+        });
+      }
+      if (!mountedRef.current) return;
+      setForceJoinTargetUid('');
+      setForceJoinManualUid('');
+      notify({
+        tone: 'success',
+        title: 'Runner added to club',
+        message: `${targetLabel} is now an active member of ${selectedRosterClub.name}.`,
+      });
+    } catch (err) {
+      if (!mountedRef.current) return;
+      notify({
+        tone: 'error',
+        title: 'Force-join failed',
+        message: err instanceof Error ? err.message : 'Unable to add runner to this club.',
+      });
+    } finally {
+      if (mountedRef.current) setForceJoining(false);
+    }
   };
 
   if (!canView) {
     return (
-      <div className="w-full max-w-[1600px] mx-auto">
+      <AdminPageShell>
         <div className="glass-panel p-6 sm:p-8 flex items-start gap-4">
           <ShieldAlert className="w-6 h-6 text-red-700 dark:text-red-400 shrink-0 mt-0.5" aria-hidden="true" />
           <div className="space-y-1">
-            <h2 className="text-lg font-semibold font-display text-[var(--text-primary)]">
+            <h1 className="text-lg font-semibold font-display text-[var(--text-primary)]">
               Club Studio access required
-            </h2>
+            </h1>
             <p className="text-sm text-[var(--text-secondary)]">
               Ask a Super Admin to enable clubs.view or clubs.manage before opening Club Studio.
             </p>
           </div>
         </div>
-      </div>
+      </AdminPageShell>
     );
   }
 
@@ -764,22 +890,22 @@ export default function ClubStudioPanel({ profile }: ClubStudioPanelProps) {
   ];
 
   return (
-    <div className="w-full max-w-[1600px] mx-auto space-y-6">
+    <AdminPageShell>
       <div className="sr-only" aria-live="polite">
         {liveErrorAnnouncement}
       </div>
 
-      <header className="glass-panel p-4 sm:p-6 space-y-4">
-        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
-          <div className="min-w-0 space-y-1">
-            <h2 className="text-xl sm:text-2xl font-semibold font-display text-[var(--text-primary)] tracking-tight">
-              Club Studio
-            </h2>
-            <p className="text-sm text-[var(--text-secondary)]">
-              Create customizable community running clubs, delegate captains, enable modules, and review club applications.
-            </p>
-          </div>
-          {canManage && subTab === 'studio' && (
+      <AdminPageHeader
+        icon={<Building2 className="w-5 h-5" aria-hidden="true" />}
+        title="Club Studio"
+        subtitle="Create customizable community running clubs, delegate captains, attach verified club badges, and review club applications."
+        headerIdPrefix={baseId}
+        tabListLabel="Club Studio sections"
+        tabs={studioTabs}
+        activeTab={subTab}
+        onSelectTab={(tabId) => setSubTab(tabId as ClubStudioTab)}
+        actions={
+          canManage && subTab === 'studio' ? (
             <Button
               type="button"
               disabled={isMutating}
@@ -789,53 +915,9 @@ export default function ClubStudioPanel({ profile }: ClubStudioPanelProps) {
               <Plus className="w-4 h-4 shrink-0" aria-hidden="true" />
               <span>Create New Club</span>
             </Button>
-          )}
-        </div>
-
-        <div
-          role="tablist"
-          aria-label="Club Studio sections"
-          className="flex flex-wrap gap-2 pt-3 border-t border-[var(--border-subtle)]"
-        >
-          {studioTabs.map((item, idx) => {
-            const isSelected = subTab === item.id;
-            return (
-              <button
-                key={item.id}
-                ref={(el) => {
-                  tabRefs.current[item.id] = el;
-                }}
-                id={`${baseId}-tab-${item.id}`}
-                type="button"
-                role="tab"
-                aria-selected={isSelected}
-                aria-controls={`${baseId}-panel-${item.id}`}
-                tabIndex={isSelected ? 0 : -1}
-                onClick={() => setSubTab(item.id)}
-                onKeyDown={(ev) => handleTabKeyDown(ev, idx)}
-                className={`min-h-11 px-4 py-2 rounded-xl text-xs font-semibold inline-flex items-center gap-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400 ${
-                  isSelected
-                    ? 'bg-red-700 text-white'
-                    : 'border border-[var(--border-control)] bg-[var(--surface-inset)] text-[var(--text-primary)] hover:bg-[var(--surface-hover)]'
-                }`}
-              >
-                <span>{item.label}</span>
-                {typeof item.count === 'number' && item.count > 0 && (
-                  <span
-                    className={`px-2 py-0.5 rounded-full text-xs font-mono ${
-                      isSelected
-                        ? 'bg-white/20 text-white'
-                        : 'bg-red-700 text-white'
-                    }`}
-                  >
-                    {item.count}
-                  </span>
-                )}
-              </button>
-            );
-          })}
-        </div>
-      </header>
+          ) : undefined
+        }
+      />
 
       {subTab === 'studio' && (
         <div
@@ -844,7 +926,7 @@ export default function ClubStudioPanel({ profile }: ClubStudioPanelProps) {
           aria-labelledby={`${baseId}-tab-studio`}
           className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start"
         >
-          <aside className="xl:col-span-3 glass-panel p-4 sm:p-5 space-y-4 xl:sticky xl:top-20 xl:max-h-[calc(100dvh-6rem)] xl:flex xl:flex-col">
+          <aside className="xl:col-span-3 glass-panel p-4 sm:p-5 space-y-4 xl:sticky xl:top-4 xl:max-h-[calc(100dvh-2rem)] xl:flex xl:flex-col">
             <div className="flex items-center justify-between gap-2 shrink-0">
               <h3 className="text-base font-semibold font-display text-[var(--text-primary)]">
                 Clubs ({clubs.length})
@@ -874,7 +956,9 @@ export default function ClubStudioPanel({ profile }: ClubStudioPanelProps) {
                 ariaLabel="Filter clubs by status"
                 value={statusFilter}
                 options={statusFilterOptions}
-                onChange={(val) => setStatusFilter(val as 'all' | 'active' | 'archived')}
+                onChange={(val) =>
+                  setStatusFilter(val as 'all' | 'active' | 'verified' | 'archived')
+                }
               />
             </search>
 
@@ -930,9 +1014,12 @@ export default function ClubStudioPanel({ profile }: ClubStudioPanelProps) {
                         )}
                       </span>
                       <div className="min-w-0 flex-1 space-y-0.5">
-                        <p className="text-sm font-semibold text-[var(--text-primary)] truncate">
-                          {club.name}
-                        </p>
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <p className="text-sm font-semibold text-[var(--text-primary)] truncate">
+                            {club.name}
+                          </p>
+                          {club.verified === true && <ClubVerifiedBadge variant="icon" />}
+                        </div>
                         <p className="text-xs text-[var(--text-secondary)] truncate">
                           {club.city} ({club.memberCount} members)
                         </p>
@@ -952,15 +1039,37 @@ export default function ClubStudioPanel({ profile }: ClubStudioPanelProps) {
           <section className="xl:col-span-5 glass-panel p-4 sm:p-6">
             <form onSubmit={handleSaveClub} noValidate className="space-y-6">
               <div className="flex items-center justify-between gap-3">
-                <h3 className="text-lg font-semibold font-display text-[var(--text-primary)]">
+                <h2 className="text-lg font-semibold font-display text-[var(--text-primary)]">
                   {editingClub ? `Editing ${editingClub.name}` : 'New Running Club'}
-                </h3>
+                </h2>
                 {editingClub && (
                   <span className="font-mono text-xs text-[var(--text-secondary)]">
                     {editingClub.clubId}
                   </span>
                 )}
               </div>
+
+              {canManage && (
+                <DraftStatusBanner
+                  isOnline={clubFormDraft.isOnline}
+                  isDirty={isClubDraftDirty}
+                  lastSavedAt={clubFormDraft.lastSavedAt}
+                  hadOmittedLocalBinary={clubFormDraft.hadOmittedLocalBinary}
+                  pendingRecovery={clubFormDraft.pendingRecovery}
+                  serverNewerConflict={clubFormDraft.serverNewerConflict}
+                  otherSavedDrafts={clubFormDraft.otherSavedDrafts}
+                  entityNoun="club"
+                  onRestore={(targetKey) => {
+                    if (targetKey === 'new' && editingClubId !== null) {
+                      resetFormToNew();
+                      clubFormDraft.restoreDraft('new');
+                    } else {
+                      clubFormDraft.restoreDraft(targetKey);
+                    }
+                  }}
+                  onDiscard={(targetKey) => clubFormDraft.discardDraft(targetKey)}
+                />
+              )}
 
               {formError && (
                 <div
@@ -1059,26 +1168,25 @@ export default function ClubStudioPanel({ profile }: ClubStudioPanelProps) {
                     )}
                   </div>
 
-                  <div className="space-y-1.5">
+                  <div className="space-y-1.5 sm:col-span-2">
                     <label htmlFor={`${baseId}-schedule`} className="block text-xs font-semibold text-[var(--text-primary)]">
                       Weekly Schedule
                     </label>
-                    <Input
-                      ref={(el) => {
-                        fieldRefs.current.scheduleSummary = el;
-                      }}
+                    <WeeklySchedulePicker
                       id={`${baseId}-schedule`}
                       disabled={!canManage}
                       value={draft.scheduleSummary}
-                      aria-invalid={isFieldErrorShown('scheduleSummary') ? 'true' : 'false'}
-                      aria-describedby={
+                      invalid={isFieldErrorShown('scheduleSummary')}
+                      describedBy={
                         isFieldErrorShown('scheduleSummary') ? `${baseId}-schedule-err` : undefined
                       }
+                      inputRef={(el) => {
+                        fieldRefs.current.scheduleSummary = el;
+                      }}
                       onBlur={() => touchField('scheduleSummary')}
-                      onChange={(e) =>
-                        setDraft((prev) => ({ ...prev, scheduleSummary: e.target.value }))
+                      onChange={(nextSummary) =>
+                        setDraft((prev) => ({ ...prev, scheduleSummary: nextSummary }))
                       }
-                      placeholder="Tue & Sat 05:30 AM PHT"
                     />
                     {isFieldErrorShown('scheduleSummary') && (
                       <p id={`${baseId}-schedule-err`} className="text-xs font-semibold text-red-700 dark:text-red-400">
@@ -1113,6 +1221,42 @@ export default function ClubStudioPanel({ profile }: ClubStudioPanelProps) {
                     </p>
                   )}
                 </div>
+
+                <label
+                  htmlFor={`${baseId}-verified`}
+                  className="min-h-11 p-3.5 rounded-xl border border-[var(--border-control)] bg-[var(--surface-inset)] flex items-start justify-between gap-3 cursor-pointer"
+                >
+                  <span className="flex items-start gap-2.5 min-w-0">
+                    <BadgeCheck
+                      className="w-4 h-4 text-sky-600 dark:text-sky-400 shrink-0 mt-0.5"
+                      aria-hidden="true"
+                    />
+                    <span className="min-w-0 space-y-0.5">
+                      <span className="block text-xs font-semibold text-[var(--text-primary)]">
+                        Verified Club Badge
+                      </span>
+                      <span className="block text-xs text-[var(--text-secondary)] leading-snug">
+                        Mark this running club as an official RacePulsePH verified group across Club Directory, Hero cards, and runner profiles.
+                        {editingClub?.verified && editingClub.verifiedAt
+                          ? ` Verified since ${new Date(editingClub.verifiedAt).toLocaleDateString()}.`
+                          : ''}
+                      </span>
+                    </span>
+                  </span>
+                  <input
+                    id={`${baseId}-verified`}
+                    type="checkbox"
+                    role="switch"
+                    aria-checked={draft.verified}
+                    {...({ switch: '' } as Record<string, unknown>)}
+                    disabled={!canManage}
+                    checked={draft.verified}
+                    onChange={(e) =>
+                      setDraft((prev) => ({ ...prev, verified: e.target.checked }))
+                    }
+                    className="access-switch shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
+                  />
+                </label>
               </fieldset>
 
               <div className="border-t border-[var(--border-subtle)] pt-5">
@@ -1632,7 +1776,7 @@ export default function ClubStudioPanel({ profile }: ClubStudioPanelProps) {
             </form>
           </section>
 
-          <aside className="xl:col-span-4 glass-panel p-4 sm:p-5 space-y-4 xl:sticky xl:top-20">
+          <aside className="xl:col-span-4 glass-panel p-4 sm:p-5 space-y-4 xl:sticky xl:top-4">
             <div className="flex items-center justify-between gap-2">
               <h3 className="text-base font-semibold font-display text-[var(--text-primary)]">
                 Live Club Card Preview
@@ -1708,7 +1852,12 @@ export default function ClubStudioPanel({ profile }: ClubStudioPanelProps) {
                     )}
                   </div>
                   <div className="min-w-0 flex-1 space-y-0.5">
-                    <h4 className="text-base font-semibold font-display truncate">{previewClub.name}</h4>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <h4 className="text-base font-semibold font-display truncate">{previewClub.name}</h4>
+                      {previewClub.verified === true && (
+                        <ClubVerifiedBadge variant="pill" backdrop={previewBackdrop} />
+                      )}
+                    </div>
                     <p className={`text-xs ${previewBackdrop === 'dark' ? 'text-zinc-300' : 'text-zinc-600'}`}>
                       {previewClub.city} ({previewClub.scheduleSummary})
                     </p>
@@ -1936,6 +2085,84 @@ export default function ClubStudioPanel({ profile }: ClubStudioPanelProps) {
             </div>
           </div>
 
+          {canManage && selectedRosterClub && selectedRosterClub.status === 'active' && (
+            <div className="glass-inset p-4 space-y-3 border border-[var(--border-default)] rounded-2xl">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-semibold font-display text-[var(--text-primary)]">
+                    Force-Join Runner to Club
+                  </h3>
+                  <p className="text-xs text-[var(--text-secondary)]">
+                    Directly enroll any registered runner into {selectedRosterClub.name} without requiring a request or invite policy check.
+                  </p>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 items-end">
+                <div className="lg:col-span-6 space-y-1.5">
+                  <label htmlFor={`${baseId}-force-join-runner`} className="block text-xs font-semibold text-[var(--text-primary)]">
+                    Runner Account
+                  </label>
+                  {canViewUsers || isE2eFixtureMode ? (
+                    <Select
+                      id={`${baseId}-force-join-runner`}
+                      value={forceJoinTargetUid}
+                      options={forceJoinUserOptions}
+                      onChange={setForceJoinTargetUid}
+                      disabled={forceJoining}
+                      searchable
+                      searchPlaceholder="Search runner by name, @username, or email..."
+                      placeholder="Select a runner account"
+                      surface="card"
+                    />
+                  ) : (
+                    <Input
+                      id={`${baseId}-force-join-runner`}
+                      value={forceJoinManualUid}
+                      disabled={forceJoining}
+                      onChange={(e) => setForceJoinManualUid(e.target.value)}
+                      placeholder="Paste Runner UID"
+                      className="font-mono"
+                    />
+                  )}
+                </div>
+
+                <label
+                  htmlFor={`${baseId}-force-join-primary`}
+                  className="lg:col-span-3 min-h-11 flex items-center justify-between gap-2 px-3 rounded-xl border border-[var(--border-control)] bg-[var(--surface-card)] cursor-pointer"
+                >
+                  <span className="text-xs font-semibold text-[var(--text-primary)]">
+                    Set as primary club
+                  </span>
+                  <input
+                    id={`${baseId}-force-join-primary`}
+                    type="checkbox"
+                    role="switch"
+                    checked={forceJoinSetPrimary}
+                    onChange={(e) => setForceJoinSetPrimary(e.target.checked)}
+                    disabled={forceJoining}
+                    className="access-switch"
+                  />
+                </label>
+
+                <div className="lg:col-span-3">
+                  <Button
+                    type="button"
+                    disabled={
+                      forceJoining ||
+                      !(canViewUsers || isE2eFixtureMode ? forceJoinTargetUid.trim() : forceJoinManualUid.trim())
+                    }
+                    onClick={() => void handleForceJoinRunner()}
+                    className="w-full min-h-11 bg-red-700 hover:bg-red-600 text-white"
+                  >
+                    <Users className="w-4 h-4 shrink-0" aria-hidden="true" />
+                    <span>{forceJoining ? 'Adding Runner...' : 'Force Join Runner'}</span>
+                  </Button>
+                </div>
+              </div>
+            </div>
+          )}
+
           {!rosterLoaded ? (
             <p role="status" className="text-sm text-[var(--text-secondary)]">
               Loading club roster...
@@ -2035,6 +2262,6 @@ export default function ClubStudioPanel({ profile }: ClubStudioPanelProps) {
           )}
         </section>
       )}
-    </div>
+    </AdminPageShell>
   );
 }

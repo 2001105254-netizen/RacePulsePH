@@ -157,13 +157,14 @@ export default function WorkspaceShell({
                   <button
                     key={mode}
                     type="button"
+                    data-tour-target={`workspace-switch-${mode}`}
                     onClick={() => workspaceSwitch.onSelect(mode)}
                     onMouseEnter={() => workspaceSwitch.onPreload?.(mode)}
                     onFocus={() => workspaceSwitch.onPreload?.(mode)}
                     aria-pressed={active}
                     aria-label={meta.ariaLabel}
                     title={meta.label}
-                    className={`relative overflow-hidden min-h-[44px] w-full rounded-lg flex flex-col items-center justify-center gap-0.5 text-xs font-semibold transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400 ${
+                    className={`relative overflow-hidden min-h-[44px] w-full rounded-lg flex items-center justify-center transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400 ${
                       active
                         ? 'text-white'
                         : 'text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]'
@@ -177,9 +178,8 @@ export default function WorkspaceShell({
                         className="pointer-events-none absolute inset-0 rounded-lg bg-red-700"
                       />
                     )}
-                    <span className="relative z-10 flex flex-col items-center justify-center gap-0.5 max-w-full px-0.5">
-                      <Icon className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                      <span className="truncate max-w-full">{meta.railLabel}</span>
+                    <span className="relative z-10 flex items-center justify-center">
+                      <Icon className="w-4 h-4 shrink-0" aria-hidden="true" />
                     </span>
                   </button>
                 );
@@ -203,7 +203,7 @@ export default function WorkspaceShell({
                   aria-label={ariaLabel}
                   aria-current={item.active ? 'page' : undefined}
                   title={item.label}
-                  className={`relative w-full min-h-[48px] pl-1.5 pr-1 py-1.5 rounded-xl flex flex-col items-center justify-center gap-0.5 cursor-pointer transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400 shrink-0 ${
+                  className={`relative w-full min-h-[44px] px-1 rounded-xl flex items-center justify-center cursor-pointer transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400 shrink-0 ${
                     item.active
                       ? isPrimaryRecord
                         ? 'bg-red-700 text-white shadow-sm forced-colors:border forced-colors:border-current'
@@ -216,7 +216,7 @@ export default function WorkspaceShell({
                   {item.active && (
                     <span
                       aria-hidden="true"
-                      className="absolute left-0.5 top-1/2 -translate-y-1/2 w-[3px] h-5 rounded-full bg-white forced-colors:border forced-colors:border-current"
+                      className="absolute left-1 top-1/2 -translate-y-1/2 w-[3px] h-5 rounded-full bg-white forced-colors:border forced-colors:border-current"
                     />
                   )}
                   <span
@@ -224,8 +224,8 @@ export default function WorkspaceShell({
                     className={`relative inline-flex items-center justify-center shrink-0 ${
                       isPrimaryRecord
                         ? item.active
-                          ? 'px-2 py-0.5 rounded-full bg-white/15 text-white border border-white/25'
-                          : 'px-2 py-0.5 rounded-full bg-red-700/15 text-red-700 dark:bg-red-500/20 dark:text-red-300 border border-red-600/35'
+                          ? 'w-7 h-7 rounded-full bg-white/15 text-white border border-white/25'
+                          : 'w-7 h-7 rounded-full bg-red-700/15 text-red-700 dark:bg-red-500/20 dark:text-red-300 border border-red-600/35'
                         : ''
                     }`}
                   >
@@ -243,9 +243,6 @@ export default function WorkspaceShell({
                         {badgeText}
                       </span>
                     )}
-                  </span>
-                  <span className="w-full truncate text-center text-xs leading-tight font-semibold">
-                    {item.shortLabel || item.label}
                   </span>
                 </button>
               );
@@ -295,6 +292,7 @@ export default function WorkspaceShell({
                   <button
                     key={mode}
                     type="button"
+                    data-tour-target={`workspace-switch-${mode}`}
                     onClick={() => workspaceSwitch.onSelect(mode)}
                     onMouseEnter={() => workspaceSwitch.onPreload?.(mode)}
                     onFocus={() => workspaceSwitch.onPreload?.(mode)}

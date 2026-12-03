@@ -33,6 +33,7 @@ import { useFeedback } from '../ui/FeedbackProvider';
 import { Button } from '../ui/button';
 import { Input } from '../ui/input';
 import { Select, type SelectOption } from '../ui/Select';
+import { AdminPageShell } from './AdminPageChrome';
 
 interface ModerationQueuePanelProps {
   profile: UserProfile;
@@ -354,32 +355,40 @@ export default function ModerationQueuePanel({ profile }: ModerationQueuePanelPr
 
   if (!canModerate) {
     return (
-      <div className="w-full max-w-[1600px] mx-auto">
+      <AdminPageShell>
         <div className="glass-panel p-6 sm:p-8 flex items-start gap-4">
           <ShieldAlert className="w-6 h-6 text-red-700 dark:text-red-400 shrink-0 mt-0.5" aria-hidden="true" />
           <div className="space-y-1">
-            <h2 className="text-lg font-semibold font-display text-[var(--text-primary)]">
+            <h1 className="text-lg font-semibold font-display text-[var(--text-primary)]">
               Moderation access required
-            </h2>
+            </h1>
             <p className="text-sm text-[var(--text-secondary)]">
               UGC safety review requires the moderation.manage permission granted to Admins or Super Admins.
             </p>
           </div>
         </div>
-      </div>
+      </AdminPageShell>
     );
   }
 
   return (
-    <div className="w-full max-w-[1600px] mx-auto space-y-6">
+    <AdminPageShell>
       <header className="glass-panel p-4 sm:p-6 space-y-4">
-        <div className="space-y-1">
-          <h2 className="text-xl sm:text-2xl font-semibold font-display text-[var(--text-primary)] tracking-tight">
-            UGC Moderation
-          </h2>
-          <p className="text-sm text-[var(--text-secondary)]">
-            Review runner safety reports across posts, comments, chat messages, clubs, and accounts.
-          </p>
+        <div className="flex items-start gap-3 min-w-0">
+          <div
+            aria-hidden="true"
+            className="w-10 h-10 rounded-xl border border-red-600/25 bg-red-600/10 text-red-700 dark:text-red-400 flex items-center justify-center shrink-0 mt-0.5"
+          >
+            <ShieldAlert className="w-5 h-5" aria-hidden="true" />
+          </div>
+          <div className="space-y-1 min-w-0">
+            <h1 className="text-xl sm:text-2xl font-semibold font-display text-[var(--text-primary)] tracking-tight">
+              UGC Moderation
+            </h1>
+            <p className="text-sm text-[var(--text-secondary)]">
+              Review runner safety reports across posts, comments, chat messages, clubs, and accounts.
+            </p>
+          </div>
         </div>
 
         <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3 pt-3 border-t border-[var(--border-subtle)]">
@@ -706,6 +715,6 @@ export default function ModerationQueuePanel({ profile }: ModerationQueuePanelPr
           )}
         </section>
       </div>
-    </div>
+    </AdminPageShell>
   );
 }

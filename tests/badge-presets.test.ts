@@ -90,13 +90,25 @@ test('xpForLevel, computeLevelFromXp, and computeRunCompletionXp match server ba
   const samples = [
     { distanceM: 300, elevationGainM: 0, verificationStatus: 'verified' as const },
     { distanceM: 5000, elevationGainM: 45, verificationStatus: 'verified' as const },
-    { distanceM: 21100, elevationGainM: 420, verificationStatus: 'verified' as const },
-    { distanceM: 100000, elevationGainM: 6000, verificationStatus: 'verified' as const },
-    { distanceM: 10000, elevationGainM: 100, verificationStatus: 'flagged' as const },
+    { distanceM: 5000, avgPaceSecPerKm: 270, elevationGainM: 0, verificationStatus: 'verified' as const },
+    { distanceM: 5000, movingTimeMs: 1350_000, elevationGainM: 120, verificationStatus: 'verified' as const },
+    { distanceM: 21100, avgPaceSecPerKm: 300, elevationGainM: 420, verificationStatus: 'verified' as const },
+    { distanceM: 100000, avgPaceSecPerKm: 210, elevationGainM: 6000, verificationStatus: 'verified' as const },
+    { distanceM: 10000, avgPaceSecPerKm: 250, elevationGainM: 100, verificationStatus: 'flagged' as const },
   ];
   for (const run of samples) {
     assert.equal(presets.computeRunCompletionXp(run), engine.computeRunCompletionXp(run));
+    assert.deepEqual(presets.computeRunXpBreakdown(run), engine.computeRunXpBreakdown(run));
   }
+  assert.equal(
+    presets.computeRunXpBreakdown({
+      distanceM: 5000,
+      avgPaceSecPerKm: 270,
+      elevationGainM: 0,
+      verificationStatus: 'verified',
+    }).totalXp,
+    86,
+  );
 });
 
 test('sanitizeHexColor normalizes shorthand and lowercase colors to uppercase #RRGGBB', () => {
@@ -530,12 +542,12 @@ test('studioDraft slugifies badge IDs, builds all 17 rules, and enforces client 
 
 test('e2eFixtures performs deterministic offline catalog, artwork, grant, and sync mutations', () => {
   const seeded = e2eFixtures.seedDevBadgesFixture([], 'e2e-admin');
-  assert.equal(seeded.seededCount, 8);
-  assert.equal(seeded.catalog.length, 8);
+  assert.equal(seeded.seededCount, 37);
+  assert.equal(seeded.catalog.length, 37);
 
   const reseeded = e2eFixtures.seedDevBadgesFixture(seeded.catalog, 'e2e-admin');
   assert.equal(reseeded.seededCount, 0);
-  assert.equal(reseeded.catalog.length, 8);
+  assert.equal(reseeded.catalog.length, 37);
 
   const pngFile = new File([new Uint8Array([137, 80, 78, 71])], 'crest.png', {
     type: 'image/png',
@@ -567,7 +579,7 @@ test('e2eFixtures performs deterministic offline catalog, artwork, grant, and sy
   assert.equal(built.ok, true);
   if (built.ok) {
     const saved = e2eFixtures.saveDevBadgeFixture(seeded.catalog, built.payload, 'e2e-admin');
-    assert.equal(saved.catalog.length, 9);
+    assert.equal(saved.catalog.length, 38);
     const archived = e2eFixtures.archiveDevBadgeFixture(
       saved.catalog,
       'custom_e2e',
@@ -576,7 +588,7 @@ test('e2eFixtures performs deterministic offline catalog, artwork, grant, and sy
     );
     assert.equal(archived.updated.status, 'archived');
     const deleted = e2eFixtures.deleteDevBadgeFixture(archived.catalog, 'custom_e2e');
-    assert.equal(deleted.length, 8);
+    assert.equal(deleted.length, 37);
   }
 
   const grantRes = e2eFixtures.grantDevBadgeFixture(seeded.catalog[0], 'runner_1', []);
@@ -692,6 +704,56 @@ test('XP bar integer percentage, toast announcement formatting, and DEV runner b
     assert.equal(hydratedProg.badgesCount, 2);
     assert.equal(hydratedProg.runStreakWeeks, 4);
     assert.equal(hydratedProg.runStreakGraceRemaining, 1);
+  } finally {
+    if (prevWindow === undefined) {
+      delete (globalThis as Record<string, unknown>).window;
+    } else {
+      (globalThis as Record<string, unknown>).window = prevWindow;
+    }
+  }
+});
+
+test('37 ACHIEVEMENT_PRESET_PACK entries match backend starter pack and support DEV claim flow', () => {
+  const backendPack = engine.buildStarterBadgePack('system', '2026-12-03T00:00:00.000Z');
+  assert.equal(presets.ACHIEVEMENT_PRESET_PACK.length, 37);
+  assert.equal(presets.ACHIEVEMENT_PRESET_PACK.length, backendPack.length);
+
+  for (let i = 0; i < backendPack.length; i += 1) {
+    const front = presets.ACHIEVEMENT_PRESET_PACK[i];
+    const back = backendPack[i];
+    assert.equal(front.badgeId, back.badgeId);
+    assert.equal(front.name, back.name);
+    assert.equal(front.tier, back.tier);
+    assert.equal(front.category, back.category);
+    assert.equal(front.xpReward, back.xpReward);
+    assert.deepEqual(front.rule, back.rule);
+    assert.equal(JSON.stringify(front).includes('\u2014'), false);
+    const draft = studioDraft.presetToDraft(front);
+    assert.equal(draft.badgeId, front.badgeId);
+    assert.equal(draft.ruleType, front.rule.type);
+  }
+
+  const mem = new Map<string, string>();
+  const prevWindow = (globalThis as Record<string, unknown>).window;
+  (globalThis as Record<string, unknown>).window = {
+    sessionStorage: {
+      getItem: (k: string) => mem.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        mem.set(k, v);
+      },
+      removeItem: (k: string) => {
+        mem.delete(k);
+      },
+    },
+  };
+  try {
+    const seeded = e2eFixtures.seedDevBadgesFixture([], 'e2e-admin');
+    assert.equal(seeded.catalog.length, 37);
+    const clubPreset = seeded.catalog.find((b) => b.badgeId === 'club_member_first')!;
+    const claimed = e2eFixtures.claimDevBadgesFixture(seeded.catalog, [clubPreset.badgeId], 'e2e-runner-m3', []);
+    assert.equal(claimed.claimedBadges.length, 1);
+    assert.equal(claimed.claimedBadges[0].source, 'claim');
+    assert.equal(claimed.progression.badgesCount, 1);
   } finally {
     if (prevWindow === undefined) {
       delete (globalThis as Record<string, unknown>).window;

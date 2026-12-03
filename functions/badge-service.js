@@ -7,11 +7,16 @@ const {
   buildStarterBadgePack,
   computeLevelFromXp,
   computeRunCompletionXp,
+  computeRunXpBreakdown,
   computeRunStreakWeeksPht,
   evaluateBadgeRule,
   isBadgeWithinActiveWindow,
   validateBadgeDefinitionInput,
 } = require('./badge-engine');
+const {
+  sanitizePinnedBadgesList,
+  syncPrestigeToPublicAndLeaderboardInTx,
+} = require('./leaderboard-service');
 
 const VALID_BADGE_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 const VALID_UID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
@@ -26,7 +31,10 @@ const BADGE_ROUTES = new Set([
   '/badges/grant',
   '/badges/evaluate-retroactive',
   '/badges/sync-my',
+  '/badges/eligible',
+  '/badges/claim',
   '/badges/ack-seen',
+  '/badges/pin',
 ]);
 
 function fail(message, status = 400) {
@@ -106,6 +114,13 @@ function resolveProgressionFields({
     ? streak.runStreakGraceRemaining
     : toSafeInt(prevProgression?.runStreakGraceRemaining, 0);
 
+  const pinnedBadgeIds = Array.isArray(prevProgression?.pinnedBadgeIds)
+    ? prevProgression.pinnedBadgeIds.filter((id) => typeof id === 'string').slice(0, 3)
+    : undefined;
+  const pinnedBadges = Array.isArray(prevProgression?.pinnedBadges)
+    ? sanitizePinnedBadgesList(prevProgression.pinnedBadges)
+    : undefined;
+
   return {
     uid,
     totalXp: levelInfo.totalXp,
@@ -116,18 +131,29 @@ function resolveProgressionFields({
     badgesCount,
     runStreakWeeks,
     runStreakGraceRemaining,
+    ...(pinnedBadgeIds ? { pinnedBadgeIds } : {}),
+    ...(pinnedBadges ? { pinnedBadges } : {}),
     updatedAt: nowIso,
   };
 }
 
-function buildUserBadgeRecord({ uid, badge, source, nowIso, grantedBy, note, runId }) {
+function buildUserBadgeRecord({
+  uid,
+  badge,
+  source,
+  nowIso,
+  grantedBy,
+  note,
+  runId,
+  seenByUser = false,
+}) {
   const xpAwarded = toSafeInt(badge.xpReward, 0);
   return {
     id: `${uid}_${badge.badgeId}`,
     uid,
     badgeId: badge.badgeId,
     earnedAt: nowIso,
-    seenByUser: false,
+    seenByUser: Boolean(seenByUser),
     source,
     xpAwarded,
     ...(grantedBy ? { grantedBy } : {}),
@@ -317,6 +343,7 @@ async function prepareRunProgressionContext({ db, actor, actorUid, summary, nowI
     return {
       isVerified: false,
       runXp: 0,
+      xpBreakdown: computeRunXpBreakdown(summary),
       streak: null,
       candidateBadges: [],
       existingBadgeIds: new Set(),
@@ -332,7 +359,8 @@ async function prepareRunProgressionContext({ db, actor, actorUid, summary, nowI
   const existingBadgeIds = new Set(
     existingBadgeSnaps.map((snap) => snap.data()?.badgeId).filter(Boolean),
   );
-  const runXp = computeRunCompletionXp(summary);
+  const xpBreakdown = computeRunXpBreakdown(summary);
+  const runXp = xpBreakdown.totalXp;
   const streak = computeRunStreakWeeksPht(facts.verifiedRuns, nowIso);
   const candidateBadges = activeBadges.filter(
     (badge) => !existingBadgeIds.has(badge.badgeId) && evaluateBadgeRule(badge, facts, nowIso),
@@ -341,6 +369,7 @@ async function prepareRunProgressionContext({ db, actor, actorUid, summary, nowI
   return {
     isVerified: true,
     runXp,
+    xpBreakdown,
     streak,
     candidateBadges,
     existingBadgeIds,
@@ -378,6 +407,7 @@ function applyRunProgressionInTx({
   if (!isNewlyCreatedRun || storedRun.verificationStatus !== 'verified') {
     return {
       xpEarned: 0,
+      xpBreakdown: context.xpBreakdown || computeRunXpBreakdown(storedRun),
       newlyAwardedBadges: [],
       progression: prevProgression
         ? prevProgression
@@ -451,7 +481,12 @@ function applyRunProgressionInTx({
   });
   tx.set(refs.progressionRef, progression);
 
-  return { xpEarned, newlyAwardedBadges, progression };
+  return {
+    xpEarned,
+    xpBreakdown: context.xpBreakdown || computeRunXpBreakdown(storedRun),
+    newlyAwardedBadges,
+    progression,
+  };
 }
 
 async function awardRunCompletionXpAndBadges({
@@ -534,17 +569,29 @@ function createBadgeService(db, storage = null, options = {}) {
     liveResultsCache,
     idempCtx = null,
     syncProgressionWhenEmpty = false,
+    seenByUser = false,
+    targetBadgeIds = null,
+    existingSnapshot = null,
+    transformResponse = null,
   }) {
-    const [existingBadgeSnaps, facts] = await Promise.all([
-      queryCollectionDocs(db, 'userBadges', (c) => c.where('uid', '==', uid)),
-      collectUserBadgeFacts(db, uid, userData, { raceCache, liveResultsCache }),
-    ]);
+    const precomputed =
+      existingSnapshot ||
+      (await Promise.all([
+        queryCollectionDocs(db, 'userBadges', (c) => c.where('uid', '==', uid)),
+        collectUserBadgeFacts(db, uid, userData, { raceCache, liveResultsCache }),
+      ]).then(([existingBadgeSnaps, facts]) => {
+        const existingBadgeIds = new Set(
+          existingBadgeSnaps.map((snap) => snap.data()?.badgeId).filter(Boolean),
+        );
+        return { existingBadgeIds, facts };
+      }));
 
-    const existingBadgeIds = new Set(
-      existingBadgeSnaps.map((snap) => snap.data()?.badgeId).filter(Boolean),
-    );
+    const { existingBadgeIds, facts } = precomputed;
     const candidateBadges = activeBadges.filter(
-      (badge) => !existingBadgeIds.has(badge.badgeId) && evaluateBadgeRule(badge, facts, nowIso),
+      (badge) =>
+        !existingBadgeIds.has(badge.badgeId) &&
+        (!targetBadgeIds || targetBadgeIds.has(badge.badgeId)) &&
+        evaluateBadgeRule(badge, facts, nowIso),
     );
     const streak = computeRunStreakWeeksPht(facts.verifiedRuns, nowIso);
 
@@ -553,6 +600,8 @@ function createBadgeService(db, storage = null, options = {}) {
     }
 
     const progressionRef = db.doc(`athleteProgression/${uid}`);
+    const publicRef = db.doc(`publicProfiles/${uid}`);
+    const leaderboardRef = db.doc(`leaderboardProfiles/${uid}`);
     const candidateRefs = candidateBadges.map((badge) => ({
       badge,
       userBadgeRef: db.doc(`userBadges/${uid}_${badge.badgeId}`),
@@ -565,6 +614,8 @@ function createBadgeService(db, storage = null, options = {}) {
         userRef(uid),
         accessRef(uid),
         progressionRef,
+        publicRef,
+        leaderboardRef,
         ...candidateRefs.flatMap((c) => [c.userBadgeRef, c.badgeXpRef]),
       ];
       const snaps = await Promise.all(readRefs.map((r) => tx.get(r)));
@@ -573,6 +624,8 @@ function createBadgeService(db, storage = null, options = {}) {
       const userSnap = snaps[idx++];
       const accessSnap = snaps[idx++];
       const progressionSnap = snaps[idx++];
+      const publicSnap = snaps[idx++];
+      const leaderboardSnap = snaps[idx++];
 
       if (idempCtx) {
         const replayed = checkIdempotentReplay(idempSnap, idempCtx.reqDigest);
@@ -603,6 +656,7 @@ function createBadgeService(db, storage = null, options = {}) {
           badge: c.badge,
           source,
           nowIso,
+          seenByUser,
         });
         tx.create(c.userBadgeRef, userBadge);
         newlyAwarded.push(userBadge);
@@ -636,9 +690,21 @@ function createBadgeService(db, storage = null, options = {}) {
 
       if (newlyAwarded.length > 0 || syncProgressionWhenEmpty || !progressionSnap.exists) {
         tx.set(progressionRef, progression);
+        syncPrestigeToPublicAndLeaderboardInTx({
+          tx,
+          db,
+          uid,
+          userSnap,
+          publicProfileSnap: publicSnap,
+          leaderboardSnap,
+          progression,
+          nowIso,
+        });
       }
 
-      const response = { newlyAwarded, progression };
+      const baseResponse = { newlyAwarded, progression };
+      const response =
+        typeof transformResponse === 'function' ? transformResponse(baseResponse) : baseResponse;
       if (idempCtx) {
         tx.create(idempCtx.idempRef, {
           digest: idempCtx.reqDigest,
@@ -792,6 +858,8 @@ function createBadgeService(db, storage = null, options = {}) {
     const userBadgeRef = db.doc(`userBadges/${targetUid}_${badgeId}`);
     const xpEventRef = db.doc(`xpEvents/badge_${targetUid}_${badgeId}`);
     const progressionRef = db.doc(`athleteProgression/${targetUid}`);
+    const targetPublicRef = db.doc(`publicProfiles/${targetUid}`);
+    const targetLeaderboardRef = db.doc(`leaderboardProfiles/${targetUid}`);
 
     return db.runTransaction(async (tx) => {
       const [
@@ -802,6 +870,8 @@ function createBadgeService(db, storage = null, options = {}) {
         userBadgeSnap,
         xpEventSnap,
         progressionSnap,
+        targetPublicSnap,
+        targetLeaderboardSnap,
       ] = await Promise.all([
         tx.get(idempRef),
         tx.get(badgeRef),
@@ -810,6 +880,8 @@ function createBadgeService(db, storage = null, options = {}) {
         tx.get(userBadgeRef),
         tx.get(xpEventRef),
         tx.get(progressionRef),
+        tx.get(targetPublicRef),
+        tx.get(targetLeaderboardRef),
       ]);
 
       const replayed = checkIdempotentReplay(idempSnap, reqDigest);
@@ -862,6 +934,16 @@ function createBadgeService(db, storage = null, options = {}) {
         );
       }
       tx.set(progressionRef, progression);
+      syncPrestigeToPublicAndLeaderboardInTx({
+        tx,
+        db,
+        uid: targetUid,
+        userSnap: targetUserSnap,
+        publicProfileSnap: targetPublicSnap,
+        leaderboardSnap: targetLeaderboardSnap,
+        progression,
+        nowIso,
+      });
 
       const response = { userBadge, xpAwarded: userBadge.xpAwarded, progression };
       tx.create(idempRef, { digest: reqDigest, response, createdAt: nowIso });
@@ -988,6 +1070,210 @@ function createBadgeService(db, storage = null, options = {}) {
     });
   }
 
+  async function handlePinBadges({ actorUid, input, idempRef, reqDigest, nowIso }) {
+    if (!Array.isArray(input?.badgeIds) || input.badgeIds.length > 3) {
+      fail('badgeIds must be an array of up to 3 badge IDs.', 400);
+    }
+    const uniqueBadgeIds = [];
+    const seen = new Set();
+    for (const rawId of input.badgeIds) {
+      const cleanId = assertValidId(rawId, VALID_BADGE_ID_RE, 'badgeId');
+      if (!seen.has(cleanId)) {
+        seen.add(cleanId);
+        uniqueBadgeIds.push(cleanId);
+      }
+    }
+
+    const progressionRef = db.doc(`athleteProgression/${actorUid}`);
+    const publicRef = db.doc(`publicProfiles/${actorUid}`);
+    const leaderboardRef = db.doc(`leaderboardProfiles/${actorUid}`);
+    const userBadgeRefs = uniqueBadgeIds.map((badgeId) => db.doc(`userBadges/${actorUid}_${badgeId}`));
+    const badgeDefRefs = uniqueBadgeIds.map((badgeId) => db.doc(`badges/${badgeId}`));
+
+    return db.runTransaction(async (tx) => {
+      const [
+        idempSnap,
+        actorUserSnap,
+        progressionSnap,
+        publicSnap,
+        leaderboardSnap,
+        ...restSnaps
+      ] = await Promise.all([
+        tx.get(idempRef),
+        tx.get(userRef(actorUid)),
+        tx.get(progressionRef),
+        tx.get(publicRef),
+        tx.get(leaderboardRef),
+        ...userBadgeRefs.map((ref) => tx.get(ref)),
+        ...badgeDefRefs.map((ref) => tx.get(ref)),
+      ]);
+      const replayed = checkIdempotentReplay(idempSnap, reqDigest);
+      if (replayed) return replayed;
+      if (!actorUserSnap.exists || actorUserSnap.data()?.accessRemoved === true) {
+        fail('Your app account is unavailable.', 403);
+      }
+
+      const awardSnaps = restSnaps.slice(0, uniqueBadgeIds.length);
+      const defSnaps = restSnaps.slice(uniqueBadgeIds.length);
+      const pinnedBadgesRaw = [];
+
+      for (let i = 0; i < uniqueBadgeIds.length; i += 1) {
+        const awardSnap = awardSnaps[i];
+        if (!awardSnap?.exists || awardSnap.data()?.uid !== actorUid) {
+          fail('You can only pin badges you have earned.', 403);
+        }
+        const award = awardSnap.data();
+        const def = defSnaps[i]?.exists ? defSnaps[i].data() : null;
+        pinnedBadgesRaw.push({
+          badgeId: uniqueBadgeIds[i],
+          name: def?.name || award.badgeName || uniqueBadgeIds[i],
+          tier: def?.tier || award.tier || 'common',
+          ...(def?.emblemId ? { emblemId: def.emblemId } : {}),
+          ...(def?.artworkUrl ? { artworkUrl: def.artworkUrl } : {}),
+          ...(def?.primaryColor ? { primaryColor: def.primaryColor } : {}),
+          ...(def?.secondaryColor ? { secondaryColor: def.secondaryColor } : {}),
+          ...(def?.borderStyle ? { borderStyle: def.borderStyle } : {}),
+        });
+      }
+
+      const pinnedBadges = sanitizePinnedBadgesList(pinnedBadgesRaw);
+      const baseProgression = resolveProgressionFields({
+        uid: actorUid,
+        prevProgression: progressionSnap.exists ? progressionSnap.data() : null,
+        addedXp: 0,
+        addedBadgesCount: 0,
+        fallbackExistingBadgesCount: 0,
+        nowIso,
+      });
+      const nextProgression = {
+        ...baseProgression,
+        pinnedBadgeIds: uniqueBadgeIds,
+        pinnedBadges,
+      };
+      tx.set(progressionRef, nextProgression);
+      syncPrestigeToPublicAndLeaderboardInTx({
+        tx,
+        db,
+        uid: actorUid,
+        userSnap: actorUserSnap,
+        publicProfileSnap: publicSnap,
+        leaderboardSnap,
+        progression: nextProgression,
+        pinnedBadges,
+        nowIso,
+      });
+
+      const response = {
+        pinnedBadgeIds: uniqueBadgeIds,
+        pinnedBadges,
+        progression: nextProgression,
+      };
+      tx.create(idempRef, { digest: reqDigest, response, createdAt: nowIso });
+      return response;
+    });
+  }
+
+  async function loadEligibleBadgeState(uid, userData, nowIso) {
+    const [activeBadges, existingBadgeSnaps, facts] = await Promise.all([
+      loadActiveNonManualBadges(db, nowIso),
+      queryCollectionDocs(db, 'userBadges', (c) => c.where('uid', '==', uid)),
+      collectUserBadgeFacts(db, uid, userData, {
+        raceCache: new Map(),
+        liveResultsCache: new Map(),
+      }),
+    ]);
+    const existingBadgeIds = new Set(
+      existingBadgeSnaps.map((snap) => snap.data()?.badgeId).filter(Boolean),
+    );
+    const eligibleBadges = activeBadges.filter(
+      (badge) => !existingBadgeIds.has(badge.badgeId) && evaluateBadgeRule(badge, facts, nowIso),
+    );
+    return {
+      activeBadges,
+      existingBadgeIds,
+      facts,
+      eligibleBadges,
+      eligibleBadgeIds: eligibleBadges.map((b) => b.badgeId),
+    };
+  }
+
+  async function handleEligibleBadges({ actorUid, actor, nowIso }) {
+    const state = await loadEligibleBadgeState(actorUid, actor, nowIso);
+    return {
+      eligibleBadgeIds: state.eligibleBadgeIds,
+      eligibleBadges: state.eligibleBadges.map((b) => ({
+        badgeId: b.badgeId,
+        name: b.name,
+        tier: b.tier,
+        category: b.category,
+        xpReward: toSafeInt(b.xpReward, 0),
+        rule: b.rule,
+      })),
+      alreadyEarnedCount: state.existingBadgeIds.size,
+    };
+  }
+
+  async function handleClaimBadges({ actorUid, actor, input, idempRef, reqDigest, nowIso }) {
+    const claimAll = input?.claimAll === true;
+    const rawBadgeId = typeof input?.badgeId === 'string' ? input.badgeId.trim() : '';
+    if (!claimAll && !rawBadgeId) {
+      fail('badgeId or claimAll is required.', 400);
+    }
+    const targetBadgeId = rawBadgeId
+      ? assertValidId(rawBadgeId, VALID_BADGE_ID_RE, 'badgeId')
+      : null;
+
+    const existingIdemp = await idempRef.get();
+    const initialReplay = checkIdempotentReplay(existingIdemp, reqDigest);
+    if (initialReplay) return initialReplay;
+
+    const state = await loadEligibleBadgeState(actorUid, actor, nowIso);
+    let targetBadgeIds = null;
+
+    if (targetBadgeId) {
+      if (state.existingBadgeIds.has(targetBadgeId)) {
+        const progressionSnap = await db.doc(`athleteProgression/${actorUid}`).get();
+        return {
+          claimedBadges: [],
+          eligibleBadgeIds: state.eligibleBadgeIds,
+          alreadyEarned: true,
+          progression: progressionSnap.exists ? progressionSnap.data() : null,
+        };
+      }
+      const isEligible = state.eligibleBadgeIds.includes(targetBadgeId);
+      if (!isEligible) {
+        fail('This badge requirement has not been met yet.', 400);
+      }
+      targetBadgeIds = new Set([targetBadgeId]);
+    }
+
+    return awardEligibleBadgesForUser({
+      uid: actorUid,
+      userData: actor,
+      source: 'claim',
+      nowIso,
+      activeBadges: state.activeBadges,
+      raceCache: new Map(),
+      liveResultsCache: new Map(),
+      idempCtx: { idempRef, reqDigest },
+      syncProgressionWhenEmpty: true,
+      seenByUser: true,
+      targetBadgeIds,
+      existingSnapshot: {
+        existingBadgeIds: state.existingBadgeIds,
+        facts: state.facts,
+      },
+      transformResponse: ({ newlyAwarded, progression }) => {
+        const claimedIds = new Set(newlyAwarded.map((b) => b.badgeId));
+        return {
+          claimedBadges: newlyAwarded,
+          eligibleBadgeIds: state.eligibleBadgeIds.filter((id) => !claimedIds.has(id)),
+          progression,
+        };
+      },
+    });
+  }
+
   async function executeWithContext({
     actor,
     actorAccess,
@@ -1012,10 +1298,21 @@ function createBadgeService(db, storage = null, options = {}) {
       if (!policy.can(actor, actorAccess, 'badges.grant')) {
         fail('Badge granting permission is required.', 403);
       }
-    } else if (path !== '/badges/sync-my' && path !== '/badges/ack-seen') {
+    } else if (
+      path !== '/badges/sync-my' &&
+      path !== '/badges/eligible' &&
+      path !== '/badges/claim' &&
+      path !== '/badges/ack-seen' &&
+      path !== '/badges/pin'
+    ) {
       if (!policy.can(actor, actorAccess, 'badges.manage')) {
         fail('Badge management permission is required.', 403);
       }
+    }
+
+    const nowIso = now || getNowIso();
+    if (path === '/badges/eligible') {
+      return handleEligibleBadges({ actorUid, actor, nowIso });
     }
 
     const requestId = input?.requestId;
@@ -1023,11 +1320,11 @@ function createBadgeService(db, storage = null, options = {}) {
       fail('Valid requestId is required.', 400);
     }
 
-    const nowIso = now || getNowIso();
     const resolvedDigest = reqDigest || computeHash({ path, input });
     const resolvedIdempRef = idempRef || db.doc(`communityIdempotency/${actorUid}_${requestId}`);
     const ctx = {
       actorUid,
+      actor,
       input,
       idempRef: resolvedIdempRef,
       reqDigest: resolvedDigest,
@@ -1061,8 +1358,12 @@ function createBadgeService(db, storage = null, options = {}) {
           syncProgressionWhenEmpty: true,
         });
       }
+      case '/badges/claim':
+        return handleClaimBadges(ctx);
       case '/badges/ack-seen':
         return handleAckSeen(ctx);
+      case '/badges/pin':
+        return handlePinBadges(ctx);
       default:
         fail('Unknown badge command.', 404);
     }

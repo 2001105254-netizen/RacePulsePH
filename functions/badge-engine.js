@@ -61,6 +61,8 @@ const BADGE_RULE_TYPES = [
   'profile_complete',
   'race_joined',
   'race_finished',
+  'race_podium',
+  'race_champion',
   'run_count',
   'run_single_distance_km',
   'run_total_distance_km',
@@ -293,7 +295,12 @@ function validateBadgeRule(rawRule) {
     return { type };
   }
 
-  if (type === 'race_joined' || type === 'race_finished') {
+  if (
+    type === 'race_joined' ||
+    type === 'race_finished' ||
+    type === 'race_podium' ||
+    type === 'race_champion'
+  ) {
     const threshold =
       rawRule.threshold === undefined || rawRule.threshold === null
         ? 1
@@ -541,6 +548,24 @@ function buildStarterBadgePack(actorUid = 'system', nowIso = new Date().toISOStr
       sortOrder: 10,
     },
     {
+      badgeId: 'profile_runner_ready',
+      name: 'Profile Ready',
+      description: 'Completed your public runner profile details, handle, and emergency info.',
+      tier: 'common',
+      category: 'onboarding',
+      artworkType: 'emblem',
+      emblemId: 'heart-pulse',
+      borderStyle: 'solid-ring',
+      primaryColor: '#0EA5E9',
+      secondaryColor: '#38BDF8',
+      animationEffect: 'gentle-float',
+      xpReward: 75,
+      rule: { type: 'profile_complete' },
+      hiddenUntilEarned: false,
+      status: 'active',
+      sortOrder: 15,
+    },
+    {
       badgeId: 'first_gps_stride',
       name: 'First GPS Stride',
       description: 'Completed your first server-verified GPS run in the Record tracker.',
@@ -559,27 +584,387 @@ function buildStarterBadgePack(actorUid = 'system', nowIso = new Date().toISOStr
       sortOrder: 20,
     },
     {
-      badgeId: 'dawn_patrol_ph',
-      name: 'Dawn Patrol PH',
-      description: 'Started a verified run between 4:00 AM and 6:59 AM PHT before the morning heat.',
+      badgeId: 'ten_gps_runs',
+      name: 'Consistent Ten',
+      description: 'Logged 10 server-verified GPS runs in the Record tracker.',
       tier: 'rare',
-      category: 'special',
+      category: 'streaks',
       artworkType: 'emblem',
-      emblemId: 'sunrise-burst',
-      borderStyle: 'sunburst-ph',
-      primaryColor: '#F59E0B',
-      secondaryColor: '#EA580C',
-      animationEffect: 'pulse-glow',
-      xpReward: 150,
-      rule: { type: 'run_time_window', threshold: 1, startHourPht: 4, endHourPht: 6 },
+      emblemId: 'stopwatch-gold',
+      borderStyle: 'double-crest',
+      primaryColor: '#2563EB',
+      secondaryColor: '#60A5FA',
+      animationEffect: 'shimmer-sweep',
+      xpReward: 250,
+      rule: { type: 'run_count', threshold: 10 },
+      hiddenUntilEarned: false,
+      status: 'active',
+      sortOrder: 25,
+    },
+    {
+      badgeId: 'club_member_first',
+      name: 'Club Crew Member',
+      description: 'Joined an active Philippine running club community on RacePulsePH.',
+      tier: 'common',
+      category: 'community',
+      artworkType: 'emblem',
+      emblemId: 'shield-vanguard',
+      borderStyle: 'ribbon-medal',
+      primaryColor: '#DC2626',
+      secondaryColor: '#FB923C',
+      animationEffect: 'gentle-float',
+      xpReward: 100,
+      rule: { type: 'club_joined', threshold: 1 },
       hiddenUntilEarned: false,
       status: 'active',
       sortOrder: 30,
     },
     {
+      badgeId: 'club_double_crew',
+      name: 'Multi-Club Connector',
+      description: 'Became an active member of 2 running club crews.',
+      tier: 'rare',
+      category: 'community',
+      artworkType: 'emblem',
+      emblemId: 'jeepney-star',
+      borderStyle: 'sunburst-ph',
+      primaryColor: '#EA580C',
+      secondaryColor: '#FACC15',
+      animationEffect: 'shimmer-sweep',
+      xpReward: 220,
+      rule: { type: 'club_joined', threshold: 2 },
+      hiddenUntilEarned: false,
+      status: 'active',
+      sortOrder: 35,
+    },
+    {
+      badgeId: 'first_running_friend',
+      name: 'Pacer Buddy',
+      description: 'Connected with your first running friend on RacePulsePH.',
+      tier: 'common',
+      category: 'community',
+      artworkType: 'emblem',
+      emblemId: 'heart-pulse',
+      borderStyle: 'solid-ring',
+      primaryColor: '#EC4899',
+      secondaryColor: '#F472B6',
+      animationEffect: 'gentle-float',
+      xpReward: 80,
+      rule: { type: 'friends_count', threshold: 1 },
+      hiddenUntilEarned: false,
+      status: 'active',
+      sortOrder: 40,
+    },
+    {
+      badgeId: 'barkada_pack_five',
+      name: 'Barkada Run Pack',
+      description: 'Built a running barkada of 5 friends on RacePulsePH.',
+      tier: 'rare',
+      category: 'community',
+      artworkType: 'emblem',
+      emblemId: 'jeepney-star',
+      borderStyle: 'double-crest',
+      primaryColor: '#8B5CF6',
+      secondaryColor: '#C084FC',
+      animationEffect: 'pulse-glow',
+      xpReward: 200,
+      rule: { type: 'friends_count', threshold: 5 },
+      hiddenUntilEarned: false,
+      status: 'active',
+      sortOrder: 45,
+    },
+    {
+      badgeId: 'story_sharer_3',
+      name: 'Track Storyteller',
+      description: 'Shared 3 public run stories or route snaps with the community feed.',
+      tier: 'common',
+      category: 'community',
+      artworkType: 'emblem',
+      emblemId: 'compass-rose',
+      borderStyle: 'solid-ring',
+      primaryColor: '#14B8A6',
+      secondaryColor: '#5EEAD4',
+      animationEffect: 'gentle-float',
+      xpReward: 150,
+      rule: { type: 'social_posts_count', threshold: 3 },
+      hiddenUntilEarned: false,
+      status: 'active',
+      sortOrder: 50,
+    },
+    {
+      badgeId: 'kudos_magnet_25',
+      name: 'Community Kudos Star',
+      description: 'Earned 25 kudos reactions from fellow athletes across your posts.',
+      tier: 'special',
+      category: 'community',
+      artworkType: 'emblem',
+      emblemId: 'flame-spirit',
+      borderStyle: 'sunburst-ph',
+      primaryColor: '#F43F5E',
+      secondaryColor: '#FB923C',
+      animationEffect: 'pulse-glow',
+      xpReward: 300,
+      rule: { type: 'kudos_received', threshold: 25 },
+      hiddenUntilEarned: false,
+      status: 'active',
+      sortOrder: 55,
+    },
+    {
+      badgeId: 'first_race_registered',
+      name: 'Starting Corral',
+      description: 'Confirmed registration or claimed an official bib for your first event.',
+      tier: 'common',
+      category: 'races',
+      artworkType: 'emblem',
+      emblemId: 'flag-finish',
+      borderStyle: 'solid-ring',
+      primaryColor: '#DC2626',
+      secondaryColor: '#FCA5A5',
+      animationEffect: 'gentle-float',
+      xpReward: 100,
+      rule: { type: 'race_joined', threshold: 1 },
+      hiddenUntilEarned: false,
+      status: 'active',
+      sortOrder: 60,
+    },
+    {
+      badgeId: 'race_finisher_1',
+      name: '1st Official Finish',
+      description: 'Completed 1 finalized RacePulsePH event with a clean official timing record.',
+      tier: 'common',
+      category: 'races',
+      artworkType: 'emblem',
+      emblemId: 'flag-finish',
+      borderStyle: 'ribbon-medal',
+      primaryColor: '#B91C1C',
+      secondaryColor: '#F59E0B',
+      animationEffect: 'shimmer-sweep',
+      xpReward: 150,
+      rule: { type: 'race_finished', threshold: 1 },
+      hiddenUntilEarned: false,
+      status: 'active',
+      sortOrder: 65,
+    },
+    {
+      badgeId: 'race_finisher_2',
+      name: '2 Races Finished',
+      description: 'Crossed the official finish mat across 2 finalized RacePulsePH events.',
+      tier: 'rare',
+      category: 'races',
+      artworkType: 'emblem',
+      emblemId: 'trophy-crest',
+      borderStyle: 'double-crest',
+      primaryColor: '#DC2626',
+      secondaryColor: '#FBBF24',
+      animationEffect: 'shimmer-sweep',
+      xpReward: 250,
+      rule: { type: 'race_finished', threshold: 2 },
+      hiddenUntilEarned: false,
+      status: 'active',
+      sortOrder: 70,
+    },
+    {
+      badgeId: 'race_finisher_3',
+      name: '3 Races Finished',
+      description: 'Earned 3 clean official finishes across finalized RacePulsePH events.',
+      tier: 'rare',
+      category: 'races',
+      artworkType: 'emblem',
+      emblemId: 'trophy-crest',
+      borderStyle: 'ribbon-medal',
+      primaryColor: '#EA580C',
+      secondaryColor: '#FDE047',
+      animationEffect: 'pulse-glow',
+      xpReward: 350,
+      rule: { type: 'race_finished', threshold: 3 },
+      hiddenUntilEarned: false,
+      status: 'active',
+      sortOrder: 75,
+    },
+    {
+      badgeId: 'race_finisher_4',
+      name: '4 Races Finished',
+      description: 'Completed 4 finalized RacePulsePH events with verified official timing.',
+      tier: 'special',
+      category: 'races',
+      artworkType: 'emblem',
+      emblemId: 'laurel-crown',
+      borderStyle: 'laurel-wreath',
+      primaryColor: '#0D9488',
+      secondaryColor: '#FBBF24',
+      animationEffect: 'pulse-glow',
+      xpReward: 450,
+      rule: { type: 'race_finished', threshold: 4 },
+      hiddenUntilEarned: false,
+      status: 'active',
+      sortOrder: 80,
+    },
+    {
+      badgeId: 'race_finisher_5',
+      name: '5 Races Finisher Club',
+      description: 'Completed 5 finalized RacePulsePH events on official timing sheets.',
+      tier: 'epic',
+      category: 'races',
+      artworkType: 'emblem',
+      emblemId: 'laurel-crown',
+      borderStyle: 'sunburst-ph',
+      primaryColor: '#7C3AED',
+      secondaryColor: '#F59E0B',
+      animationEffect: 'prism-tilt',
+      xpReward: 600,
+      rule: { type: 'race_finished', threshold: 5 },
+      hiddenUntilEarned: false,
+      status: 'active',
+      sortOrder: 85,
+    },
+    {
+      badgeId: 'race_finisher_10',
+      name: '10 Races Legend',
+      description: 'Logged 10 clean official finishes across finalized RacePulsePH events.',
+      tier: 'legendary',
+      category: 'races',
+      artworkType: 'emblem',
+      emblemId: 'diamond-alamat',
+      borderStyle: 'diamond-cut',
+      primaryColor: '#B91C1C',
+      secondaryColor: '#FDE047',
+      animationEffect: 'sparkle-orbit',
+      xpReward: 1200,
+      rule: { type: 'race_finished', threshold: 10 },
+      hiddenUntilEarned: false,
+      status: 'active',
+      sortOrder: 90,
+    },
+    {
+      badgeId: 'official_finisher',
+      name: 'Official Finisher',
+      description: 'Crossed the finish mat in a finalized RacePulsePH event with a clean timing record.',
+      tier: 'special',
+      category: 'races',
+      artworkType: 'emblem',
+      emblemId: 'trophy-crest',
+      borderStyle: 'ribbon-medal',
+      primaryColor: '#B91C1C',
+      secondaryColor: '#FBBF24',
+      animationEffect: 'pulse-glow',
+      xpReward: 400,
+      rule: { type: 'race_finished', threshold: 1 },
+      hiddenUntilEarned: false,
+      status: 'active',
+      sortOrder: 95,
+    },
+    {
+      badgeId: 'race_podium_first',
+      name: 'Podium Breaker',
+      description: 'Finished inside the overall Top 3 podium in an official finalized race.',
+      tier: 'special',
+      category: 'races',
+      artworkType: 'emblem',
+      emblemId: 'trophy-crest',
+      borderStyle: 'sunburst-ph',
+      primaryColor: '#D97706',
+      secondaryColor: '#FEF08A',
+      animationEffect: 'pulse-glow',
+      xpReward: 400,
+      rule: { type: 'race_podium', threshold: 1 },
+      hiddenUntilEarned: false,
+      status: 'active',
+      sortOrder: 105,
+    },
+    {
+      badgeId: 'race_podium_three',
+      name: 'Three-Time Podiumist',
+      description: 'Earned 3 Top 3 podium finishes in official finalized RacePulsePH events.',
+      tier: 'epic',
+      category: 'races',
+      artworkType: 'emblem',
+      emblemId: 'laurel-crown',
+      borderStyle: 'diamond-cut',
+      primaryColor: '#EA580C',
+      secondaryColor: '#FDE047',
+      animationEffect: 'sparkle-orbit',
+      xpReward: 850,
+      rule: { type: 'race_podium', threshold: 3 },
+      hiddenUntilEarned: false,
+      status: 'active',
+      sortOrder: 110,
+    },
+    {
+      badgeId: 'race_champion_first',
+      name: 'Overall Race Champion',
+      description: 'Captured 1st Overall victory in a finalized RacePulsePH event.',
+      tier: 'epic',
+      category: 'races',
+      artworkType: 'emblem',
+      emblemId: 'laurel-crown',
+      borderStyle: 'alamat-gold',
+      primaryColor: '#F59E0B',
+      secondaryColor: '#DC2626',
+      animationEffect: 'flame-aura',
+      xpReward: 500,
+      rule: { type: 'race_champion', threshold: 1 },
+      hiddenUntilEarned: false,
+      status: 'active',
+      sortOrder: 115,
+    },
+    {
+      badgeId: 'race_champion_multi',
+      name: '2x Race Champion',
+      description: 'Claimed 1st Overall victory in 2 finalized RacePulsePH races.',
+      tier: 'legendary',
+      category: 'races',
+      artworkType: 'emblem',
+      emblemId: 'diamond-alamat',
+      borderStyle: 'alamat-gold',
+      primaryColor: '#DC2626',
+      secondaryColor: '#FACC15',
+      animationEffect: 'flame-aura',
+      xpReward: 1200,
+      rule: { type: 'race_champion', threshold: 2 },
+      hiddenUntilEarned: false,
+      status: 'active',
+      sortOrder: 120,
+    },
+    {
+      badgeId: 'three_k_spark',
+      name: '3K Spark',
+      description: 'Completed a verified 3 km run or official 3K race distance.',
+      tier: 'common',
+      category: 'distance',
+      artworkType: 'emblem',
+      emblemId: 'lightning-bolt',
+      borderStyle: 'solid-ring',
+      primaryColor: '#0EA5E9',
+      secondaryColor: '#7DD3FC',
+      animationEffect: 'gentle-float',
+      xpReward: 80,
+      rule: { type: 'run_single_distance_km', threshold: 3 },
+      hiddenUntilEarned: false,
+      status: 'active',
+      sortOrder: 125,
+    },
+    {
+      badgeId: 'five_k_finisher',
+      name: '5K Strider',
+      description: 'Completed a verified 5 km run or official 5K race distance.',
+      tier: 'common',
+      category: 'distance',
+      artworkType: 'emblem',
+      emblemId: 'shoe-wings',
+      borderStyle: 'double-crest',
+      primaryColor: '#10B981',
+      secondaryColor: '#6EE7B7',
+      animationEffect: 'shimmer-sweep',
+      xpReward: 120,
+      rule: { type: 'run_single_distance_km', threshold: 5 },
+      hiddenUntilEarned: false,
+      status: 'active',
+      sortOrder: 130,
+    },
+    {
       badgeId: 'ten_k_club',
       name: '10K Club',
-      description: 'Logged a verified single run of at least 10 km on road or trail.',
+      description: 'Logged a verified single run or official finish of at least 10 km.',
       tier: 'rare',
       category: 'distance',
       artworkType: 'emblem',
@@ -592,7 +977,115 @@ function buildStarterBadgePack(actorUid = 'system', nowIso = new Date().toISOStr
       rule: { type: 'run_single_distance_km', threshold: 10 },
       hiddenUntilEarned: false,
       status: 'active',
-      sortOrder: 40,
+      sortOrder: 135,
+    },
+    {
+      badgeId: 'fifteen_k_endurance',
+      name: '15K Trail Blazer',
+      description: 'Conquered a verified 15 km long run or official trail race.',
+      tier: 'special',
+      category: 'distance',
+      artworkType: 'emblem',
+      emblemId: 'mountain-peak',
+      borderStyle: 'hex-tactical',
+      primaryColor: '#0D9488',
+      secondaryColor: '#2DD4BF',
+      animationEffect: 'prism-tilt',
+      xpReward: 350,
+      rule: { type: 'run_single_distance_km', threshold: 15 },
+      hiddenUntilEarned: false,
+      status: 'active',
+      sortOrder: 140,
+    },
+    {
+      badgeId: 'half_marathon_21k',
+      name: 'Half Marathoner 21K',
+      description: 'Completed a verified 21 km run or official Half Marathon race finish.',
+      tier: 'epic',
+      category: 'distance',
+      artworkType: 'emblem',
+      emblemId: 'stopwatch-gold',
+      borderStyle: 'laurel-wreath',
+      primaryColor: '#2563EB',
+      secondaryColor: '#F59E0B',
+      animationEffect: 'sparkle-orbit',
+      xpReward: 550,
+      rule: { type: 'run_single_distance_km', threshold: 21 },
+      hiddenUntilEarned: false,
+      status: 'active',
+      sortOrder: 145,
+    },
+    {
+      badgeId: 'marathon_legend_42k',
+      name: 'Full Marathon 42K',
+      description: 'Conquered the full 42 km marathon distance on GPS or official race sheet.',
+      tier: 'legendary',
+      category: 'distance',
+      artworkType: 'emblem',
+      emblemId: 'diamond-alamat',
+      borderStyle: 'diamond-cut',
+      primaryColor: '#7C3AED',
+      secondaryColor: '#FDE047',
+      animationEffect: 'flame-aura',
+      xpReward: 1100,
+      rule: { type: 'run_single_distance_km', threshold: 42 },
+      hiddenUntilEarned: false,
+      status: 'active',
+      sortOrder: 150,
+    },
+    {
+      badgeId: 'cumulative_50km',
+      name: '50K Road Apprentice',
+      description: 'Accumulated 50 km of verified GPS runs and official race finishes.',
+      tier: 'rare',
+      category: 'distance',
+      artworkType: 'emblem',
+      emblemId: 'wave-runner',
+      borderStyle: 'double-crest',
+      primaryColor: '#0284C7',
+      secondaryColor: '#38BDF8',
+      animationEffect: 'shimmer-sweep',
+      xpReward: 200,
+      rule: { type: 'run_total_distance_km', threshold: 50 },
+      hiddenUntilEarned: false,
+      status: 'active',
+      sortOrder: 155,
+    },
+    {
+      badgeId: 'cumulative_100km',
+      name: 'Century Runner 100K',
+      description: 'Accumulated 100 km across verified runs and official race finishes.',
+      tier: 'special',
+      category: 'distance',
+      artworkType: 'emblem',
+      emblemId: 'flame-spirit',
+      borderStyle: 'sunburst-ph',
+      primaryColor: '#EA580C',
+      secondaryColor: '#FACC15',
+      animationEffect: 'pulse-glow',
+      xpReward: 400,
+      rule: { type: 'run_total_distance_km', threshold: 100 },
+      hiddenUntilEarned: false,
+      status: 'active',
+      sortOrder: 160,
+    },
+    {
+      badgeId: 'cumulative_250km',
+      name: 'Quarter-Millennium 250K',
+      description: 'Logged 250 km across verified GPS runs and official race finishes.',
+      tier: 'epic',
+      category: 'distance',
+      artworkType: 'emblem',
+      emblemId: 'volcano-summit',
+      borderStyle: 'cyber-bezel',
+      primaryColor: '#4F46E5',
+      secondaryColor: '#22D3EE',
+      animationEffect: 'sparkle-orbit',
+      xpReward: 800,
+      rule: { type: 'run_total_distance_km', threshold: 250 },
+      hiddenUntilEarned: false,
+      status: 'active',
+      sortOrder: 165,
     },
     {
       badgeId: 'cordillera_climber',
@@ -610,7 +1103,61 @@ function buildStarterBadgePack(actorUid = 'system', nowIso = new Date().toISOStr
       rule: { type: 'run_total_elevation_m', threshold: 1000 },
       hiddenUntilEarned: false,
       status: 'active',
-      sortOrder: 50,
+      sortOrder: 170,
+    },
+    {
+      badgeId: 'dawn_patrol_ph',
+      name: 'Dawn Patrol PH',
+      description: 'Started a verified run between 4:00 AM and 6:59 AM PHT before the morning heat.',
+      tier: 'rare',
+      category: 'special',
+      artworkType: 'emblem',
+      emblemId: 'sunrise-burst',
+      borderStyle: 'sunburst-ph',
+      primaryColor: '#F59E0B',
+      secondaryColor: '#EA580C',
+      animationEffect: 'pulse-glow',
+      xpReward: 150,
+      rule: { type: 'run_time_window', threshold: 1, startHourPht: 4, endHourPht: 6 },
+      hiddenUntilEarned: false,
+      status: 'active',
+      sortOrder: 175,
+    },
+    {
+      badgeId: 'night_owl_strider',
+      name: 'BGC Night Strider',
+      description: 'Started a verified evening run between 7:00 PM and 11:59 PM PHT.',
+      tier: 'rare',
+      category: 'special',
+      artworkType: 'emblem',
+      emblemId: 'moon-night',
+      borderStyle: 'cyber-bezel',
+      primaryColor: '#312E81',
+      secondaryColor: '#38BDF8',
+      animationEffect: 'gentle-float',
+      xpReward: 150,
+      rule: { type: 'run_time_window', threshold: 1, startHourPht: 19, endHourPht: 23 },
+      hiddenUntilEarned: false,
+      status: 'active',
+      sortOrder: 180,
+    },
+    {
+      badgeId: 'weekly_streak_4',
+      name: 'Four-Week Fire',
+      description: 'Maintained at least one verified GPS run every week for 4 consecutive PHT weeks.',
+      tier: 'special',
+      category: 'streaks',
+      artworkType: 'emblem',
+      emblemId: 'flame-spirit',
+      borderStyle: 'ribbon-medal',
+      primaryColor: '#E11D48',
+      secondaryColor: '#FBBF24',
+      animationEffect: 'pulse-glow',
+      xpReward: 400,
+      rule: { type: 'run_streak_weeks', threshold: 4 },
+      hiddenUntilEarned: false,
+      status: 'active',
+      sortOrder: 185,
     },
     {
       badgeId: 'archipelago_explorer',
@@ -632,25 +1179,7 @@ function buildStarterBadgePack(actorUid = 'system', nowIso = new Date().toISOStr
       },
       hiddenUntilEarned: false,
       status: 'active',
-      sortOrder: 60,
-    },
-    {
-      badgeId: 'official_finisher',
-      name: 'Official Finisher',
-      description: 'Crossed the finish mat in a finalized RacePulsePH event with a clean timing record.',
-      tier: 'special',
-      category: 'races',
-      artworkType: 'emblem',
-      emblemId: 'trophy-crest',
-      borderStyle: 'ribbon-medal',
-      primaryColor: '#B91C1C',
-      secondaryColor: '#FBBF24',
-      animationEffect: 'pulse-glow',
-      xpReward: 400,
-      rule: { type: 'race_finished', threshold: 1 },
-      hiddenUntilEarned: false,
-      status: 'active',
-      sortOrder: 70,
+      sortOrder: 190,
     },
     {
       badgeId: 'alamat_founder',
@@ -668,7 +1197,7 @@ function buildStarterBadgePack(actorUid = 'system', nowIso = new Date().toISOStr
       rule: { type: 'manual_grant' },
       hiddenUntilEarned: true,
       status: 'active',
-      sortOrder: 80,
+      sortOrder: 200,
     },
   ];
 
@@ -716,8 +1245,25 @@ function computeLevelFromXp(totalXp) {
   };
 }
 
-function computeRunCompletionXp(runSummary) {
-  if (!runSummary || runSummary.verificationStatus !== 'verified') return 0;
+const SPEED_XP_BASELINE_PACE_SEC = 420;
+const SPEED_XP_CAP_PACE_SEC = 210;
+const SPEED_XP_MIN_FLOOR_PACE_SEC = 150;
+const SPEED_XP_MIN_DISTANCE_M = 1000;
+const MIN_RUN_COMPLETION_XP = 15;
+const MAX_RUN_COMPLETION_XP = 2000;
+
+function computeRunXpBreakdown(runSummary) {
+  if (!runSummary || runSummary.verificationStatus !== 'verified') {
+    return {
+      totalXp: 0,
+      baseDistanceXp: 0,
+      speedBonusXp: 0,
+      speedBonusPct: 0,
+      elevationXp: 0,
+      paceSecPerKm: null,
+      paceTierLabel: 'Unverified',
+    };
+  }
   const distanceM =
     typeof runSummary.distanceM === 'number' &&
     Number.isFinite(runSummary.distanceM) &&
@@ -730,9 +1276,67 @@ function computeRunCompletionXp(runSummary) {
     runSummary.elevationGainM > 0
       ? runSummary.elevationGainM
       : 0;
-  const distanceXp = Math.round((distanceM / 1000) * 10);
+
+  let paceSecPerKm = null;
+  if (
+    typeof runSummary.avgPaceSecPerKm === 'number' &&
+    Number.isFinite(runSummary.avgPaceSecPerKm) &&
+    runSummary.avgPaceSecPerKm > 0
+  ) {
+    paceSecPerKm = Math.round(runSummary.avgPaceSecPerKm * 10) / 10;
+  } else if (
+    distanceM > 0 &&
+    typeof runSummary.movingTimeMs === 'number' &&
+    Number.isFinite(runSummary.movingTimeMs) &&
+    runSummary.movingTimeMs > 0
+  ) {
+    paceSecPerKm = Math.round(((runSummary.movingTimeMs / 1000 / distanceM) * 1000) * 10) / 10;
+  }
+
+  const baseDistanceXp = Math.round((distanceM / 1000) * 10);
   const elevationXp = Math.floor(elevationGainM / 10);
-  return Math.min(1500, Math.max(15, distanceXp + elevationXp));
+
+  let speedBonusPct = 0;
+  if (
+    distanceM >= SPEED_XP_MIN_DISTANCE_M &&
+    paceSecPerKm !== null &&
+    paceSecPerKm >= SPEED_XP_MIN_FLOOR_PACE_SEC
+  ) {
+    const clampedPace = Math.max(
+      SPEED_XP_CAP_PACE_SEC,
+      Math.min(SPEED_XP_BASELINE_PACE_SEC, Math.round(paceSecPerKm)),
+    );
+    speedBonusPct = Math.round(
+      ((SPEED_XP_BASELINE_PACE_SEC - clampedPace) * 100) /
+        (SPEED_XP_BASELINE_PACE_SEC - SPEED_XP_CAP_PACE_SEC),
+    );
+  }
+
+  const speedBonusXp = Math.round((baseDistanceXp * speedBonusPct) / 100);
+  const totalXp = Math.min(
+    MAX_RUN_COMPLETION_XP,
+    Math.max(MIN_RUN_COMPLETION_XP, baseDistanceXp + speedBonusXp + elevationXp),
+  );
+
+  let paceTierLabel = 'Base Effort';
+  if (speedBonusPct >= 95) paceTierLabel = 'Elite Pace';
+  else if (speedBonusPct >= 65) paceTierLabel = 'Tempo Pace';
+  else if (speedBonusPct >= 30) paceTierLabel = 'Strong Pace';
+  else if (speedBonusPct > 0) paceTierLabel = 'Steady Pace';
+
+  return {
+    totalXp,
+    baseDistanceXp,
+    speedBonusXp,
+    speedBonusPct,
+    elevationXp,
+    paceSecPerKm,
+    paceTierLabel,
+  };
+}
+
+function computeRunCompletionXp(runSummary) {
+  return computeRunXpBreakdown(runSummary).totalXp;
 }
 
 function parseTimestampMs(isoString) {
@@ -887,10 +1491,34 @@ function buildRaceLookup(races) {
   return byId;
 }
 
-function collectVerifiedFinishedRaceIds(races, liveResultsByRaceId, userRegistrations) {
-  const finishedRaceIds = new Set();
+function parseOfficialFinishDistanceKm(distanceLabel, raceDistances = []) {
+  const rawLabel = String(distanceLabel || '').trim();
+  const normalizedLabel = rawLabel.toLowerCase();
+  if (Array.isArray(raceDistances)) {
+    const matched = raceDistances.find((item) => {
+      if (!item || typeof item !== 'object') return false;
+      const itemLabel = String(item.label || item.name || item.id || '').trim().toLowerCase();
+      return Boolean(itemLabel) && itemLabel === normalizedLabel;
+    });
+    if (matched && typeof matched.km === 'number' && Number.isFinite(matched.km) && matched.km > 0) {
+      return matched.km;
+    }
+  }
+  const kmMatch = /(\d+(?:\.\d+)?)\s*k(?:m)?\b/i.exec(rawLabel);
+  if (kmMatch) {
+    const parsed = Number(kmMatch[1]);
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  if (/half\s*marathon/i.test(rawLabel)) return 21.1;
+  if (/\bmarathon\b/i.test(rawLabel)) return 42.2;
+  return 0;
+}
+
+function collectVerifiedOfficialFinishes(races, liveResultsByRaceId, userRegistrations) {
+  const raceIds = new Set();
+  const finishes = [];
   const raceById = buildRaceLookup(races);
-  const bibsByRaceId = new Map();
+  const regsByRaceBib = new Map();
 
   for (const reg of userRegistrations || []) {
     if (!reg || typeof reg !== 'object') continue;
@@ -900,15 +1528,17 @@ function collectVerifiedFinishedRaceIds(races, liveResultsByRaceId, userRegistra
       .trim()
       .toUpperCase();
     if (!raceId || !bibNumber) continue;
-    let bibs = bibsByRaceId.get(raceId);
-    if (!bibs) {
-      bibs = new Set();
-      bibsByRaceId.set(raceId, bibs);
+    let raceRegs = regsByRaceBib.get(raceId);
+    if (!raceRegs) {
+      raceRegs = new Map();
+      regsByRaceBib.set(raceId, raceRegs);
     }
-    bibs.add(bibNumber);
+    if (!raceRegs.has(bibNumber)) {
+      raceRegs.set(bibNumber, reg);
+    }
   }
 
-  for (const [raceId, userBibs] of bibsByRaceId.entries()) {
+  for (const [raceId, userBibMap] of regsByRaceBib.entries()) {
     const race = raceById.get(raceId);
     const hasCompletedAt =
       Boolean(race?.completedAt) &&
@@ -920,21 +1550,33 @@ function collectVerifiedFinishedRaceIds(races, liveResultsByRaceId, userRegistra
       ? liveResults.officialResults
       : [];
 
-    const hasCleanFinish = officialResults.some((entry) => {
+    let cleanMatch = null;
+    for (const entry of officialResults) {
       if (!entry || entry.isFreeSlot === true || entry.disqualified || entry.finishReviewRequired) {
-        return false;
+        continue;
       }
-      const bib = String(entry.bibNumber || '')
-        .trim()
-        .toUpperCase();
-      return Boolean(bib) && userBibs.has(bib);
-    });
-    if (hasCleanFinish) {
-      finishedRaceIds.add(raceId);
+      const bib = String(entry.bibNumber || '').trim().toUpperCase();
+      if (!bib || !userBibMap.has(bib)) continue;
+      cleanMatch = { entry, reg: userBibMap.get(bib) };
+      break;
+    }
+
+    if (cleanMatch) {
+      raceIds.add(raceId);
+      const { entry, reg } = cleanMatch;
+      const distanceLabel = entry.distance || reg.distance || reg.runner?.distance || '';
+      const distanceKm = parseOfficialFinishDistanceKm(distanceLabel, race?.distances);
+      const rawRank = Number(entry.overallRank ?? entry.rank ?? 0);
+      const rank = Number.isInteger(rawRank) && rawRank > 0 ? rawRank : 0;
+      finishes.push({ raceId, distanceKm, rank });
     }
   }
 
-  return finishedRaceIds;
+  return { raceIds, finishes };
+}
+
+function collectVerifiedFinishedRaceIds(races, liveResultsByRaceId, userRegistrations) {
+  return collectVerifiedOfficialFinishes(races, liveResultsByRaceId, userRegistrations).raceIds;
 }
 
 function isUserProfileComplete(facts) {
@@ -974,6 +1616,21 @@ function collectJoinedRaceIds(facts) {
     if (raceId) joined.add(raceId);
   }
   return joined;
+}
+
+function collectOfficialFinishes(facts) {
+  if (Array.isArray(facts?.officialFinishes)) {
+    return facts.officialFinishes.filter((item) => item && typeof item === 'object');
+  }
+  const regs = [
+    ...(facts?.userRegistrations || []),
+    ...(facts?.runners || []),
+    ...(facts?.runnerClaims || []),
+  ];
+  if (!facts?.races || !facts?.liveResultsByRaceId || regs.length === 0) {
+    return [];
+  }
+  return collectVerifiedOfficialFinishes(facts.races, facts.liveResultsByRaceId, regs).finishes;
 }
 
 function collectFinishedRaceIds(facts) {
@@ -1082,16 +1739,39 @@ function evaluateBadgeRule(badge, facts = {}, nowIso = new Date().toISOString())
       return finished.size >= (rule.threshold || 1);
     }
 
+    case 'race_podium': {
+      const finishes = collectOfficialFinishes(facts).filter(
+        (f) => f.rank >= 1 && f.rank <= 3 && (!rule.raceId || f.raceId === rule.raceId),
+      );
+      if (rule.raceId) return finishes.length > 0;
+      return finishes.length >= (rule.threshold || 1);
+    }
+
+    case 'race_champion': {
+      const wins = collectOfficialFinishes(facts).filter(
+        (f) => f.rank === 1 && (!rule.raceId || f.raceId === rule.raceId),
+      );
+      if (rule.raceId) return wins.length > 0;
+      return wins.length >= (rule.threshold || 1);
+    }
+
     case 'run_count':
       return verifiedRuns.length >= rule.threshold;
 
     case 'run_single_distance_km': {
       const minDistanceM = Math.round(rule.threshold * 1000);
-      return verifiedRuns.some(
-        (run) =>
-          typeof run.distanceM === 'number' &&
-          Number.isFinite(run.distanceM) &&
-          run.distanceM >= minDistanceM,
+      if (
+        verifiedRuns.some(
+          (run) =>
+            typeof run.distanceM === 'number' &&
+            Number.isFinite(run.distanceM) &&
+            run.distanceM >= minDistanceM,
+        )
+      ) {
+        return true;
+      }
+      return collectOfficialFinishes(facts).some(
+        (f) => typeof f.distanceKm === 'number' && Math.round(f.distanceKm * 1000) >= minDistanceM,
       );
     }
 
@@ -1101,6 +1781,11 @@ function evaluateBadgeRule(badge, facts = {}, nowIso = new Date().toISOString())
       for (const run of verifiedRuns) {
         if (typeof run.distanceM === 'number' && Number.isFinite(run.distanceM) && run.distanceM > 0) {
           totalM += run.distanceM;
+        }
+      }
+      for (const finish of collectOfficialFinishes(facts)) {
+        if (typeof finish.distanceKm === 'number' && Number.isFinite(finish.distanceKm) && finish.distanceKm > 0) {
+          totalM += Math.round(finish.distanceKm * 1000);
         }
       }
       return totalM >= requiredM;
@@ -1226,9 +1911,17 @@ module.exports = {
   BADGE_TIERS,
   buildStarterBadgePack,
   collectVerifiedFinishedRaceIds,
+  collectVerifiedOfficialFinishes,
   computeLevelFromXp,
   computeRunCompletionXp,
+  computeRunXpBreakdown,
   computeRunStreakWeeksPht,
+  SPEED_XP_BASELINE_PACE_SEC,
+  SPEED_XP_CAP_PACE_SEC,
+  SPEED_XP_MIN_FLOOR_PACE_SEC,
+  SPEED_XP_MIN_DISTANCE_M,
+  MIN_RUN_COMPLETION_XP,
+  MAX_RUN_COMPLETION_XP,
   evaluateBadgeRule,
   getPhtHour,
   getPhtWeekIndex,

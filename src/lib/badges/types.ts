@@ -61,6 +61,8 @@ export type BadgeRuleType =
   | 'profile_complete'
   | 'race_joined'
   | 'race_finished'
+  | 'race_podium'
+  | 'race_champion'
   | 'run_count'
   | 'run_single_distance_km'
   | 'run_total_distance_km'
@@ -77,7 +79,7 @@ export type BadgeRuleType =
 
 export type BadgeArtworkType = 'emblem' | 'upload';
 export type BadgeStatus = 'active' | 'archived';
-export type BadgeAwardSource = 'auto' | 'manual' | 'retroactive' | 'run';
+export type BadgeAwardSource = 'auto' | 'manual' | 'retroactive' | 'run' | 'claim';
 export type XpEventSourceType = 'run' | 'badge';
 export type AthleteRankTitle =
   | 'Pacer'
@@ -158,12 +160,43 @@ export interface LevelProgressSummary {
   rankTitle: AthleteRankTitle;
 }
 
+export type RunXpPaceTierLabel =
+  | 'Unverified'
+  | 'Base Effort'
+  | 'Steady Pace'
+  | 'Strong Pace'
+  | 'Tempo Pace'
+  | 'Elite Pace';
+
+export interface RunXpBreakdown {
+  totalXp: number;
+  baseDistanceXp: number;
+  speedBonusXp: number;
+  speedBonusPct: number;
+  elevationXp: number;
+  paceSecPerKm: number | null;
+  paceTierLabel: RunXpPaceTierLabel;
+}
+
+export interface PinnedBadgeSnapshot {
+  badgeId: string;
+  name: string;
+  tier: BadgeTier;
+  emblemId?: BadgeEmblemId | '';
+  artworkUrl?: string;
+  primaryColor?: string;
+  secondaryColor?: string;
+  borderStyle?: BadgeBorderStyle;
+}
+
 export interface AthleteProgression extends LevelProgressSummary {
   uid: string;
   badgesCount: number;
   runStreakWeeks: number;
   runStreakGraceRemaining: number;
   inboxStreakDays?: number;
+  pinnedBadgeIds?: string[];
+  pinnedBadges?: PinnedBadgeSnapshot[];
   updatedAt: string;
 }
 
@@ -229,4 +262,45 @@ export interface BadgeEmblemPreset {
   summary: string;
   viewBox: string;
   primitives: readonly SvgPrimitive[];
+}
+
+export interface EligibleBadgeSummary {
+  badgeId: string;
+  name: string;
+  tier: BadgeTier;
+  category: BadgeCategory;
+  xpReward: number;
+  rule: BadgeRuleConfig;
+}
+
+export interface EligibleBadgesResult {
+  eligibleBadgeIds: string[];
+  eligibleBadges: EligibleBadgeSummary[];
+  alreadyEarnedCount: number;
+}
+
+export interface ClaimBadgesResult {
+  claimedBadges: UserBadgeAward[];
+  eligibleBadgeIds: string[];
+  alreadyEarned?: boolean;
+  progression: AthleteProgression | null;
+}
+
+export interface BadgePresetTemplate {
+  badgeId: string;
+  name: string;
+  description: string;
+  tier: BadgeTier;
+  category: BadgeCategory;
+  artworkType: 'emblem';
+  emblemId: BadgeEmblemId;
+  borderStyle: BadgeBorderStyle;
+  primaryColor: string;
+  secondaryColor: string;
+  animationEffect: BadgeAnimationEffect;
+  xpReward: number;
+  rule: BadgeRuleConfig;
+  hiddenUntilEarned: boolean;
+  status: 'active';
+  sortOrder: number;
 }

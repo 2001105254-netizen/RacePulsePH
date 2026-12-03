@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
@@ -27,7 +28,9 @@ namespace RacePulseRfidBridge
     public sealed class RfidBridgeService : IDisposable
     {
         private const int MaxSpoolQueuedEvents = 25000;
-        private const int DeliveryBatchSize = 50;
+        private const int DeliveryBatchSize = 100;
+        private const int SpoolFlushBatchSize = 100;
+        private const int SpoolFlushIntervalMs = 40;
         private const int AckCompactionThreshold = 250;
 
         static RfidBridgeService()
@@ -66,9 +69,11 @@ namespace RacePulseRfidBridge
         private readonly HttpClient _http = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
         private readonly object _queueLock = new object();
         private readonly Queue<BridgeEvent> _pendingEvents = new Queue<BridgeEvent>();
+        private readonly ConcurrentQueue<BridgeEvent> _spoolWriteQueue = new ConcurrentQueue<BridgeEvent>();
         private readonly object _spoolFileLock = new object();
         private readonly object _readerLock = new object();
         private readonly AutoResetEvent _queueSignal = new AutoResetEvent(false);
+        private readonly AutoResetEvent _spoolSignal = new AutoResetEvent(false);
         private readonly object _dedupeLock = new object();
         private readonly Dictionary<string, long> _lastSeen = new Dictionary<string, long>();
         private readonly Random _jitter = new Random();
@@ -87,6 +92,7 @@ namespace RacePulseRfidBridge
         private VupReader _reader;
         private CancellationTokenSource _stopSource;
         private Task _senderTask;
+        private Task _spoolWriterTask;
         private Task _watchdogTask;
         private volatile bool _isRunning;
         private volatile BridgeHealthState _healthState = BridgeHealthState.Stopped;
@@ -158,8 +164,10 @@ namespace RacePulseRfidBridge
                 ConnectReaderPipeline();
                 _isRunning = true;
                 SetHealth(BridgeHealthState.Connected, "Listening on " + _config.ReaderIp + ":" + _config.ReaderPort);
+                _spoolWriterTask = Task.Run(() => SpoolWriterLoop(_stopSource.Token));
                 _senderTask = Task.Run(() => SendLoop(_stopSource.Token));
                 _watchdogTask = Task.Run(() => WatchdogLoop(_stopSource.Token));
+                _spoolSignal.Set();
                 _queueSignal.Set();
                 WriteLog("Listening on " + _config.ReaderIp + ":" + _config.ReaderPort + " | ANT " + string.Join(", ", _config.Antennas));
             }
@@ -258,11 +266,19 @@ namespace RacePulseRfidBridge
             var wasRunning = _isRunning;
             _isRunning = false;
             if (_stopSource != null) _stopSource.Cancel();
+            _spoolSignal.Set();
             _queueSignal.Set();
 
             lock (_readerLock)
             {
                 DisconnectReaderLocked();
+            }
+            if (_spoolWriterTask != null)
+            {
+                try { _spoolWriterTask.Wait(TimeSpan.FromSeconds(3)); }
+                catch (AggregateException ex) { WriteLog("Spool drain warning: " + ex.Flatten().InnerException?.Message, true); }
+                catch (Exception ex) { WriteLog("Spool drain warning: " + ex.Message, true); }
+                _spoolWriterTask = null;
             }
             if (_senderTask != null)
             {
@@ -401,12 +417,64 @@ namespace RacePulseRfidBridge
                     AppendDeadLetterLine(dropped, "spool_capacity_overflow");
                 }
                 _pendingEvents.Enqueue(read);
-                AppendSpoolLineLocked(read);
             }
 
+            _spoolWriteQueue.Enqueue(read);
+            _spoolSignal.Set();
             _queueSignal.Set();
             WriteLog("ANT" + antenna + "  " + epc);
             RaiseTagRead(read);
+        }
+
+        /// <summary>
+        /// Clears the in-memory duplicate guard right before a wave gun start so
+        /// front-row runners standing near ANT1-ANT4 are never suppressed at the horn.
+        /// </summary>
+        public int ResetDedupeCache()
+        {
+            int cleared;
+            lock (_dedupeLock)
+            {
+                cleared = _lastSeen.Count;
+                _lastSeen.Clear();
+            }
+            WriteLog("Cleared duplicate guard cache (" + cleared + " tag(s)); ready for wave start.");
+            return cleared;
+        }
+
+        private void SpoolWriterLoop(CancellationToken stopToken)
+        {
+            while (!stopToken.IsCancellationRequested || !_spoolWriteQueue.IsEmpty)
+            {
+                if (!stopToken.IsCancellationRequested && _spoolWriteQueue.IsEmpty)
+                {
+                    _spoolSignal.WaitOne(SpoolFlushIntervalMs);
+                }
+
+                if (_spoolWriteQueue.IsEmpty)
+                {
+                    if (stopToken.IsCancellationRequested) break;
+                    continue;
+                }
+
+                // Coalesce a brief burst before flushing once to disk so OnTagRead never blocks.
+                if (!stopToken.IsCancellationRequested && _spoolWriteQueue.Count < SpoolFlushBatchSize)
+                {
+                    stopToken.WaitHandle.WaitOne(SpoolFlushIntervalMs);
+                }
+
+                var batch = new List<BridgeEvent>(SpoolFlushBatchSize);
+                BridgeEvent item;
+                while (batch.Count < SpoolFlushBatchSize && _spoolWriteQueue.TryDequeue(out item))
+                {
+                    batch.Add(item);
+                }
+
+                if (batch.Count > 0)
+                {
+                    AppendSpoolBatchDurable(batch);
+                }
+            }
         }
 
         private void SendLoop(CancellationToken stopToken)
@@ -746,19 +814,29 @@ namespace RacePulseRfidBridge
             }
         }
 
-        private void AppendSpoolLineLocked(BridgeEvent read)
+        private void AppendSpoolBatchDurable(List<BridgeEvent> batch)
         {
-            if (string.IsNullOrEmpty(_spoolPath)) return;
-            var serialized = NewJson().Serialize(read);
+            if (string.IsNullOrEmpty(_spoolPath) || batch == null || batch.Count == 0) return;
+            var json = NewJson();
+            var sb = new StringBuilder(batch.Count * 240);
+            foreach (var read in batch)
+            {
+                sb.AppendLine(json.Serialize(read));
+            }
+            var bytes = Encoding.UTF8.GetBytes(sb.ToString());
             lock (_spoolFileLock)
             {
                 try
                 {
-                    AppendLineDurable(_spoolPath, serialized);
+                    using (var fs = new FileStream(_spoolPath, FileMode.Append, FileAccess.Write, FileShare.Read))
+                    {
+                        fs.Write(bytes, 0, bytes.Length);
+                        fs.Flush(true);
+                    }
                 }
                 catch (Exception ex)
                 {
-                    WriteLog("Could not persist scan to spool: " + ex.Message, true);
+                    WriteLog("Could not persist scan batch to spool: " + ex.Message, true);
                 }
             }
         }
@@ -880,6 +958,7 @@ namespace RacePulseRfidBridge
             Stop();
             _http.Dispose();
             _queueSignal.Dispose();
+            _spoolSignal.Dispose();
         }
     }
 }

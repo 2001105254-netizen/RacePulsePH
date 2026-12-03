@@ -17,6 +17,7 @@ import {
   Square,
   Trash2,
 } from 'lucide-react';
+import { computeRunXpBreakdown } from '../../lib/badges/presets';
 import type { ProcessedRoute } from '../../lib/routes/geometry';
 import type {
   CourseMapLayerProvenance,
@@ -41,6 +42,7 @@ const RouteMapCanvas = lazy(() => import('../routes/RouteMapCanvas'));
 export interface RecordLiveViewProps {
   session: ActiveRunSession;
   theme: 'light' | 'dark';
+  onToggleMapTheme?: (next: 'light' | 'dark') => void;
   mapRoute: ProcessedRoute;
   routeIdentityKey: string;
   markers: RouteMarker[];
@@ -82,6 +84,7 @@ export interface RecordLiveViewProps {
 export function RecordLiveView({
   session,
   theme,
+  onToggleMapTheme,
   mapRoute,
   routeIdentityKey,
   markers,
@@ -113,6 +116,7 @@ export function RecordLiveView({
   onFinishRun,
   onDiscardRun,
 }: RecordLiveViewProps) {
+  const [cardCollapsed, setCardCollapsed] = React.useState(false);
   const isPaused = session.status === 'paused';
   const activeRunTitle =
     session.mode === 'course' && session.courseRef
@@ -145,8 +149,8 @@ export function RecordLiveView({
       <div
         aria-label={
           session.mode === 'course' && liveCorridor
-            ? 'Course corridor tracking'
-            : 'Live GPS signal'
+            ? 'Route progress'
+            : 'Location signal'
         }
         className="rounded-2xl border border-[var(--border-default)] bg-[var(--surface-card)]/95 px-3 py-2 shadow-sm flex items-center gap-2.5 max-w-[260px]"
       >
@@ -166,12 +170,12 @@ export function RecordLiveView({
               <p className="font-mono text-xs font-semibold tabular-nums text-[var(--text-primary)] truncate">
                 {liveCorridor.onCourse
                   ? `${formatShortDistance(liveCorridor.distanceRemainingM)} left`
-                  : `Off +${Math.round(liveCorridor.offRouteMeters)} m`}
+                  : `Off route +${Math.round(liveCorridor.offRouteMeters)} m`}
               </p>
               <p className="text-[11px] text-[var(--text-secondary)] truncate">
                 {liveCorridor.nextMarker
                   ? `Next: ${liveCorridor.nextMarker.name}`
-                  : `On Course · ${liveCorridor.progressPct.toFixed(1)}%`}
+                  : `On Route · ${liveCorridor.progressPct.toFixed(0)}%`}
               </p>
             </div>
           </>
@@ -192,13 +196,13 @@ export function RecordLiveView({
             <div className="min-w-0">
               <p className="font-mono text-xs font-semibold tabular-nums text-[var(--text-primary)] truncate">
                 {liveGpsPosition
-                  ? `GPS ±${liveGpsPosition.accuracyM} m${liveGpsPosition.isStale ? ' (Stale)' : ''}`
+                  ? `Signal ±${liveGpsPosition.accuracyM} m`
                   : isPaused
-                    ? 'GPS paused'
-                    : 'Acquiring GPS...'}
+                    ? 'Paused'
+                    : 'Finding location...'}
               </p>
               <p className="font-mono text-[11px] tabular-nums text-[var(--text-secondary)] truncate">
-                Now {formatPace(liveCurrentPaceSecPerKm)}
+                Pace {formatPace(liveCurrentPaceSecPerKm)}
               </p>
             </div>
           </>
@@ -249,6 +253,7 @@ export function RecordLiveView({
             markers={markers}
             selection={selection}
             theme={theme}
+            onToggleMapTheme={onToggleMapTheme}
             heightClassName="h-full rounded-none! border-0!"
             editable={false}
             cursorVisible={false}
@@ -274,15 +279,15 @@ export function RecordLiveView({
         </Suspense>
       </div>
 
-      {/* Obsidian Floating Telemetry Card (Reference Screen 1 Layout) */}
+      {/* Collapsible Floating Run Card (stays unobtrusive on the map) */}
       <div className="relative z-10 -mt-6 px-3 pb-[max(0.75rem,var(--rp-safe-bottom))] md:mt-0 md:p-3 md:flex md:flex-col md:justify-center md:bg-[var(--surface-page)] md:border-l md:border-[var(--border-default)] md:overflow-y-auto lg:p-0 lg:bg-transparent lg:border-0 lg:overflow-visible lg:absolute lg:bottom-5 lg:left-5 lg:w-[440px] lg:max-w-[calc(100%-2.5rem)] lg:z-20">
         <section
-          aria-label="Live run telemetry"
+          aria-label="Live run progress"
           className="rounded-[24px] bg-[#121316] dark:bg-[#0e0f12] text-white border border-white/12 shadow-xl p-4 space-y-3.5"
         >
-          {/* Title & Live Recording Pill */}
+          {/* Title, Live Status Pill & Collapse Toggle */}
           <div className="flex items-center justify-between gap-2">
-            <h2 className="font-display font-semibold text-base text-white truncate min-w-0">
+            <h2 className="font-display font-semibold text-base text-white truncate min-w-0 flex-1">
               {activeRunTitle}
             </h2>
             <span
@@ -300,169 +305,213 @@ export function RecordLiveView({
                 }`}
                 aria-hidden="true"
               />
-              <span>{isPaused ? 'Paused' : 'Recording'}</span>
+              <span>{isPaused ? 'Paused' : 'Live'}</span>
             </span>
-          </div>
-
-          {/* 3-Column Live Metrics */}
-          <dl className="grid grid-cols-3 gap-2 text-left">
-            <div className="min-w-0">
-              <dt className="text-xs text-zinc-400">Distance</dt>
-              <dd className="mt-0.5 flex items-baseline gap-1 font-display text-2xl sm:text-3xl leading-none font-semibold tabular-nums text-white">
-                <span>{(session.distanceM / 1000).toFixed(2)}</span>
-                <span className="text-xs font-sans font-normal text-zinc-400">km</span>
-              </dd>
-            </div>
-            <div className="min-w-0">
-              <dt className="text-xs text-zinc-400">Elapsed</dt>
-              <dd className="mt-0.5 font-mono text-lg sm:text-xl leading-tight font-semibold tabular-nums text-white truncate">
-                {formatDuration(liveElapsedMs)}
-              </dd>
-              <dd className="font-mono text-[11px] tabular-nums text-zinc-400 truncate">
-                Mov {formatDuration(session.movingTimeMs)}
-              </dd>
-            </div>
-            <div className="min-w-0">
-              <dt className="text-xs text-zinc-400">Avg Pace</dt>
-              <dd className="mt-0.5 font-mono text-lg sm:text-xl leading-tight font-semibold tabular-nums text-white truncate">
-                {formatPace(liveAvgPaceSecPerKm)}
-              </dd>
-              <dd className="font-mono text-[11px] tabular-nums text-zinc-400 truncate">
-                Now {formatPace(liveCurrentPaceSecPerKm)}
-              </dd>
-            </div>
-          </dl>
-
-          {/* Route / Current-KM Progress Track */}
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between gap-2 font-mono text-[11px] tabular-nums text-zinc-400">
-              <span>{progressLeftLabel}</span>
-              <span>
-                +{Math.round(session.elevationGainM)} m · {session.totalKcal.toFixed(0)} kcal
-              </span>
-            </div>
-            <div
-              role="progressbar"
-              aria-label="Run distance progress"
-              aria-valuemin={0}
-              aria-valuemax={100}
-              aria-valuenow={Math.round(progressPct)}
-              className="relative h-1.5 w-full rounded-full bg-white/15"
-            >
-              <div
-                style={{ width: `${progressPct}%` }}
-                className="h-full rounded-full bg-red-500 motion-safe:transition-[width] motion-safe:duration-200"
-              />
-              <span
-                style={{ left: `${knobPct}%` }}
-                aria-hidden="true"
-                className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 size-3.5 rounded-full bg-white shadow ring-2 ring-red-600/80"
-              />
-            </div>
-          </div>
-
-          {/* Expandable Per-KM Splits Drawer */}
-          {splitsOpen && (
-            <div className="rounded-2xl border border-white/10 bg-white/5 max-h-40 overflow-y-auto px-3 py-2">
-              {liveSplits.length === 0 ? (
-                <p className="text-xs text-zinc-300 py-1">
-                  Per-kilometer splits appear after recording 50 meters of movement.
-                </p>
-              ) : (
-                <table className="w-full text-left text-xs font-mono tabular-nums">
-                  <thead className="text-zinc-400 border-b border-white/10">
-                    <tr>
-                      <th scope="col" className="py-1 pr-2 font-semibold">
-                        KM
-                      </th>
-                      <th scope="col" className="py-1 pr-2 font-semibold">
-                        Pace
-                      </th>
-                      <th scope="col" className="py-1 pr-2 font-semibold">
-                        Elev
-                      </th>
-                      <th scope="col" className="py-1 font-semibold text-right">
-                        kcal
-                      </th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-white/10 text-zinc-100">
-                    {liveSplits.map((split) => (
-                      <tr key={split.kmIndex}>
-                        <td className="py-1.5 pr-2">
-                          {split.kmIndex}
-                          {split.distanceM < 990 ? ` (${Math.round(split.distanceM)}m)` : ''}
-                        </td>
-                        <td className="py-1.5 pr-2">{formatPace(split.paceSecPerKm)}</td>
-                        <td className="py-1.5 pr-2">+{Math.round(split.elevationGainM)}m</td>
-                        <td className="py-1.5 text-right">{split.caloriesKcal.toFixed(1)}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              )}
-            </div>
-          )}
-
-          {/* Bottom Control Row */}
-          <div className="flex items-center justify-between gap-2 pt-2.5 border-t border-white/10">
             <button
               type="button"
-              onClick={onToggleSplits}
-              aria-expanded={splitsOpen}
-              className="min-h-11 px-3 rounded-full bg-white/10 hover:bg-white/15 text-xs font-semibold text-zinc-100 inline-flex items-center gap-1.5 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-400"
+              onClick={() => setCardCollapsed((c) => !c)}
+              aria-expanded={!cardCollapsed}
+              aria-label={cardCollapsed ? 'Expand run details' : 'Collapse run details'}
+              className="min-h-11 min-w-11 -mr-1 rounded-full bg-white/10 hover:bg-white/15 text-zinc-200 inline-flex items-center justify-center shrink-0 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-400"
             >
-              <span className="font-mono tabular-nums">Splits ({liveSplits.length})</span>
-              {splitsOpen ? (
-                <ChevronUp className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              {cardCollapsed ? (
+                <ChevronUp className="w-4 h-4" aria-hidden="true" />
               ) : (
-                <ChevronDown className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                <ChevronDown className="w-4 h-4" aria-hidden="true" />
               )}
             </button>
+          </div>
 
-            <div className="flex items-center gap-2 shrink-0">
-              {isPaused && (
-                <button
-                  type="button"
-                  onClick={onDiscardRun}
-                  aria-label="Discard Run"
-                  title="Discard Run"
-                  className="size-11 rounded-full bg-white/10 hover:bg-red-600/35 text-zinc-200 hover:text-white inline-flex items-center justify-center cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-400"
-                >
-                  <Trash2 className="w-4 h-4" aria-hidden="true" />
-                </button>
-              )}
-
-              {isPaused ? (
-                <button
-                  type="button"
-                  onClick={onResumeRun}
-                  className="min-h-11 px-4 rounded-full bg-red-700 hover:bg-red-600 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-400"
-                >
-                  <Play className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                  <span>Resume</span>
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={onPauseRun}
-                  className="min-h-11 px-4 rounded-full bg-red-700 hover:bg-red-600 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-400"
-                >
-                  <Pause className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                  <span>Pause</span>
-                </button>
-              )}
-
+          {cardCollapsed ? (
+            <div className="flex items-center justify-between gap-3">
+              <div className="min-w-0 flex items-center gap-3 font-mono text-xs tabular-nums">
+                <span className="font-semibold text-white">
+                  {(session.distanceM / 1000).toFixed(2)} km
+                </span>
+                <span className="text-zinc-300">{formatDuration(liveElapsedMs)}</span>
+                <span className="text-zinc-400 truncate">{formatPace(liveAvgPaceSecPerKm)}</span>
+              </div>
               <button
                 type="button"
-                onClick={onFinishRun}
-                className="min-h-11 px-4 rounded-full bg-white hover:bg-zinc-200 text-zinc-950 text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
+                onClick={isPaused ? onResumeRun : onPauseRun}
+                className="min-h-11 px-3.5 rounded-full bg-red-700 hover:bg-red-600 text-white text-xs font-semibold inline-flex items-center gap-1.5 shrink-0 cursor-pointer transition-colors"
               >
-                <Square className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                <span>Finish</span>
+                {isPaused ? (
+                  <>
+                    <Play className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                    <span>Resume</span>
+                  </>
+                ) : (
+                  <>
+                    <Pause className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                    <span>Pause</span>
+                  </>
+                )}
               </button>
             </div>
-          </div>
+          ) : (
+            <>
+              {/* 3-Column Live Metrics */}
+              <dl className="grid grid-cols-3 gap-2 text-left">
+                <div className="min-w-0">
+                  <dt className="text-xs text-zinc-400">Distance</dt>
+                  <dd className="mt-0.5 flex items-baseline gap-1 font-display text-2xl sm:text-3xl leading-none font-semibold tabular-nums text-white">
+                    <span>{(session.distanceM / 1000).toFixed(2)}</span>
+                    <span className="text-xs font-sans font-normal text-zinc-400">km</span>
+                  </dd>
+                </div>
+                <div className="min-w-0">
+                  <dt className="text-xs text-zinc-400">Time</dt>
+                  <dd className="mt-0.5 font-mono text-lg sm:text-xl leading-tight font-semibold tabular-nums text-white truncate">
+                    {formatDuration(liveElapsedMs)}
+                  </dd>
+                  <dd className="font-mono text-[11px] tabular-nums text-zinc-400 truncate">
+                    Moving {formatDuration(session.movingTimeMs)}
+                  </dd>
+                </div>
+                <div className="min-w-0">
+                  <dt className="text-xs text-zinc-400">Avg Pace</dt>
+                  <dd className="mt-0.5 font-mono text-lg sm:text-xl leading-tight font-semibold tabular-nums text-white truncate">
+                    {formatPace(liveAvgPaceSecPerKm)}
+                  </dd>
+                  <dd className="font-mono text-[11px] tabular-nums text-zinc-400 truncate">
+                    Now {formatPace(liveCurrentPaceSecPerKm)}
+                  </dd>
+                </div>
+              </dl>
+
+              {/* Route / Current-KM Progress Track */}
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2 font-mono text-[11px] tabular-nums text-zinc-400">
+                  <span>{progressLeftLabel}</span>
+                  <span>
+                    +{Math.round(session.elevationGainM)} m · {session.totalKcal.toFixed(0)} kcal
+                  </span>
+                </div>
+                <div
+                  role="progressbar"
+                  aria-label="Run distance progress"
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-valuenow={Math.round(progressPct)}
+                  className="relative h-1.5 w-full rounded-full bg-white/15"
+                >
+                  <div
+                    style={{ width: `${progressPct}%` }}
+                    className="h-full rounded-full bg-red-500 motion-safe:transition-[width] motion-safe:duration-200"
+                  />
+                  <span
+                    style={{ left: `${knobPct}%` }}
+                    aria-hidden="true"
+                    className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 size-3.5 rounded-full bg-white shadow ring-2 ring-red-600/80"
+                  />
+                </div>
+              </div>
+
+              {/* Expandable Per-KM Splits Drawer */}
+              {splitsOpen && (
+                <div className="rounded-2xl border border-white/10 bg-white/5 max-h-40 overflow-y-auto px-3 py-2">
+                  {liveSplits.length === 0 ? (
+                    <p className="text-xs text-zinc-300 py-1">
+                      Kilometer splits appear once you start moving.
+                    </p>
+                  ) : (
+                    <table className="w-full text-left text-xs font-mono tabular-nums">
+                      <thead className="text-zinc-400 border-b border-white/10">
+                        <tr>
+                          <th scope="col" className="py-1 pr-2 font-semibold">
+                            KM
+                          </th>
+                          <th scope="col" className="py-1 pr-2 font-semibold">
+                            Pace
+                          </th>
+                          <th scope="col" className="py-1 pr-2 font-semibold">
+                            Climb
+                          </th>
+                          <th scope="col" className="py-1 font-semibold text-right">
+                            kcal
+                          </th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-white/10 text-zinc-100">
+                        {liveSplits.map((split) => (
+                          <tr key={split.kmIndex}>
+                            <td className="py-1.5 pr-2">
+                              {split.kmIndex}
+                              {split.distanceM < 990 ? ` (${Math.round(split.distanceM)}m)` : ''}
+                            </td>
+                            <td className="py-1.5 pr-2">{formatPace(split.paceSecPerKm)}</td>
+                            <td className="py-1.5 pr-2">+{Math.round(split.elevationGainM)}m</td>
+                            <td className="py-1.5 text-right">{split.caloriesKcal.toFixed(1)}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  )}
+                </div>
+              )}
+
+              {/* Bottom Control Row */}
+              <div className="flex items-center justify-between gap-2 pt-2.5 border-t border-white/10">
+                <button
+                  type="button"
+                  onClick={onToggleSplits}
+                  aria-expanded={splitsOpen}
+                  className="min-h-11 px-3 rounded-full bg-white/10 hover:bg-white/15 text-xs font-semibold text-zinc-100 inline-flex items-center gap-1.5 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-400"
+                >
+                  <span className="font-mono tabular-nums">Splits ({liveSplits.length})</span>
+                  {splitsOpen ? (
+                    <ChevronUp className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  ) : (
+                    <ChevronDown className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  )}
+                </button>
+
+                <div className="flex items-center gap-2 shrink-0">
+                  {isPaused && (
+                    <button
+                      type="button"
+                      onClick={onDiscardRun}
+                      aria-label="Discard Run"
+                      title="Discard Run"
+                      className="size-11 rounded-full bg-white/10 hover:bg-red-600/35 text-zinc-200 hover:text-white inline-flex items-center justify-center cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-400"
+                    >
+                      <Trash2 className="w-4 h-4" aria-hidden="true" />
+                    </button>
+                  )}
+
+                  {isPaused ? (
+                    <button
+                      type="button"
+                      onClick={onResumeRun}
+                      className="min-h-11 px-4 rounded-full bg-red-700 hover:bg-red-600 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-400"
+                    >
+                      <Play className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                      <span>Resume</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={onPauseRun}
+                      className="min-h-11 px-4 rounded-full bg-red-700 hover:bg-red-600 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-400"
+                    >
+                      <Pause className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                      <span>Pause</span>
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={onFinishRun}
+                    className="min-h-11 px-4 rounded-full bg-white hover:bg-zinc-200 text-zinc-950 text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
+                  >
+                    <Square className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                    <span>Finish</span>
+                  </button>
+                </div>
+              </div>
+            </>
+          )}
         </section>
       </div>
     </div>
@@ -511,6 +560,14 @@ export function RecordSummaryView({
       ? (summaryData.movingTimeMs / 1000 / summaryData.clientDistanceM) * 1000
       : null;
 
+  const xpPreview = computeRunXpBreakdown({
+    distanceM: summaryData.clientDistanceM,
+    elevationGainM: summaryData.elevationGainM,
+    movingTimeMs: summaryData.movingTimeMs,
+    avgPaceSecPerKm: avgPaceSec,
+    verificationStatus: 'verified',
+  });
+
   return (
     <div className="flex-1 min-h-0 h-full overflow-y-auto overscroll-y-contain rp-runner-scroll px-3 sm:px-4 py-3 pb-[max(1.5rem,var(--rp-safe-bottom))]">
       <div className="w-full max-w-4xl mx-auto space-y-4">
@@ -539,9 +596,9 @@ export function RecordSummaryView({
               <span>
                 {summaryData.homePrivacyTrimEnabled
                   ? summaryData.trimmedPoints.length === 0
-                    ? 'Short run: GPS omitted'
-                    : `200m trim (${Math.round(summaryData.trimmedHeadM)}m / ${Math.round(summaryData.trimmedTailM)}m)`
-                  : 'Full track kept'}
+                    ? 'Short run: location hidden'
+                    : `Start & finish hidden (${Math.round(summaryData.trimmedHeadM)}m / ${Math.round(summaryData.trimmedTailM)}m)`
+                  : 'Full route saved'}
               </span>
             </span>
           </div>
@@ -556,7 +613,7 @@ export function RecordSummaryView({
                 className="w-3.5 h-3.5 motion-safe:animate-spin shrink-0"
                 aria-hidden="true"
               />
-              <span>Enriching Philippine DEM elevation and kilometer splits...</span>
+              <span>Calculating elevation and kilometer splits...</span>
             </div>
           )}
 
@@ -682,6 +739,28 @@ export function RecordSummaryView({
               </dd>
             </div>
           </dl>
+
+          {/* Estimated Run XP Breakdown */}
+          <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/5 p-3 space-y-1.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-[var(--text-primary)]">
+                Estimated Run XP ({xpPreview.paceTierLabel})
+              </span>
+              <span className="font-mono text-sm font-semibold tabular-nums text-emerald-700 dark:text-emerald-300">
+                +{xpPreview.totalXp} XP
+              </span>
+            </div>
+            <p className="text-xs font-mono tabular-nums text-[var(--text-secondary)]">
+              +{xpPreview.baseDistanceXp} Distance
+              {xpPreview.speedBonusXp > 0
+                ? ` · +${xpPreview.speedBonusXp} Speed Bonus (+${xpPreview.speedBonusPct}%)`
+                : ' · +0 Speed Bonus'}
+              {` · +${xpPreview.elevationXp} Climb`}
+            </p>
+            <p className="text-[11px] text-[var(--text-secondary)]">
+              Private and friends runs earn full XP. Public verified runs also count toward Fastest KM rankings.
+            </p>
+          </div>
 
           {summaryData.splits.length > 0 && (
             <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-inset)] p-3 space-y-2">

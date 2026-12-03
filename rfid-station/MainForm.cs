@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -17,10 +18,14 @@ namespace RacePulseTimingStation
         private readonly RfidBridgeService _bridge = new RfidBridgeService();
         private readonly Dictionary<int, Label> _antennaStatus = new Dictionary<int, Label>();
         private readonly Dictionary<int, int> _antennaReadCounts = new Dictionary<int, int>();
+        private readonly ConcurrentDictionary<int, int> _pendingAntennaIncrements = new ConcurrentDictionary<int, int>();
+        private readonly ConcurrentQueue<string> _pendingLogLines = new ConcurrentQueue<string>();
+        private readonly Timer _uiRefreshTimer = new Timer();
 
         private readonly TextBox _readerIp = new TextBox();
         private readonly NumericUpDown _readerPort = new NumericUpDown();
         private readonly TextBox _endpoint = new TextBox();
+        private readonly ComboBox _stationProfile = new ComboBox();
         private readonly NumericUpDown _dedupe = new NumericUpDown();
         private readonly CheckBox _dedupeAcrossAntennas = new CheckBox();
         private readonly TextBox _raceId = new TextBox();
@@ -33,11 +38,13 @@ namespace RacePulseTimingStation
         private readonly Button _testButton = new Button();
         private readonly Button _startBridgeButton = new Button();
         private readonly Button _stopBridgeButton = new Button();
+        private readonly Button _clearDedupeButton = new Button();
         private readonly Button _replayDeadLetterButton = new Button();
         private readonly Button _startConsoleButton = new Button();
         private readonly Button _openConsoleButton = new Button();
         private Process _localConsoleProcess;
         private string _spoolDirectory = "";
+        private bool _applyingPreset;
 
         private string SettingsPath
         {
@@ -65,6 +72,9 @@ namespace RacePulseTimingStation
 
             BuildInterface();
             LoadSettings();
+            _uiRefreshTimer.Interval = 100;
+            _uiRefreshTimer.Tick += (sender, args) => FlushPendingUiUpdates();
+            _uiRefreshTimer.Start();
             _bridge.LogReceived += BridgeOnLogReceived;
             _bridge.TagRead += BridgeOnTagRead;
             _bridge.HealthChanged += BridgeOnHealthChanged;
@@ -96,7 +106,7 @@ namespace RacePulseTimingStation
         private Control BuildSettingsPanel()
         {
             var panel = NewPanel();
-            var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(18), ColumnCount = 2, RowCount = 11 };
+            var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(18), ColumnCount = 2, RowCount = 12 };
             layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 140));
             layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             panel.Controls.Add(layout);
@@ -108,20 +118,34 @@ namespace RacePulseTimingStation
             _readerPort.Value = 1969;
             AddField(layout, "TCP port", _readerPort, 2);
             AddField(layout, "RacePulse API", _endpoint, 3);
-            _dedupe.Minimum = 500;
+
+            _stationProfile.DropDownStyle = ComboBoxStyle.DropDownList;
+            _stationProfile.BackColor = Color.FromArgb(18, 18, 21);
+            _stationProfile.ForeColor = Color.White;
+            _stationProfile.Items.AddRange(new object[]
+            {
+                "Finish Line (4000 ms, ANT1-ANT2)",
+                "Mass Start + Mat (750 ms, ANT1-ANT4)",
+                "Custom"
+            });
+            _stationProfile.SelectedIndex = 0;
+            _stationProfile.SelectedIndexChanged += (sender, args) => ApplyStationProfileSelection();
+            AddField(layout, "Station preset", _stationProfile, 4);
+
+            _dedupe.Minimum = 250;
             _dedupe.Maximum = 60000;
-            _dedupe.Increment = 500;
+            _dedupe.Increment = 250;
             _dedupe.Value = 4000;
-            AddField(layout, "Duplicate guard", _dedupe, 4, "milliseconds");
+            AddField(layout, "Duplicate guard", _dedupe, 5, "milliseconds");
 
             _dedupeAcrossAntennas.Text = "Dedupe across all active antennas";
             _dedupeAcrossAntennas.AutoSize = true;
             _dedupeAcrossAntennas.Checked = true;
             _dedupeAcrossAntennas.ForeColor = Color.FromArgb(205, 205, 212);
             _dedupeAcrossAntennas.Margin = new Padding(0, 0, 0, 8);
-            layout.Controls.Add(_dedupeAcrossAntennas, 1, 5);
+            layout.Controls.Add(_dedupeAcrossAntennas, 1, 6);
 
-            AddField(layout, "Active Race ID", _raceId, 6, "required unless bound in console");
+            AddField(layout, "Active Race ID", _raceId, 7, "required unless bound in console");
 
             _bridgeKeyBox.UseSystemPasswordChar = true;
             _bridgeKeyBox.Width = 210;
@@ -145,8 +169,8 @@ namespace RacePulseTimingStation
             keyWrap.Controls.Add(_bridgeKeyBox);
             keyWrap.Controls.Add(_toggleKeyButton);
             keyWrap.Controls.Add(_generateKeyButton);
-            layout.Controls.Add(new Label { Text = "Bridge Key", AutoSize = true, Anchor = AnchorStyles.Left, ForeColor = Color.FromArgb(205, 205, 212) }, 0, 7);
-            layout.Controls.Add(keyWrap, 1, 7);
+            layout.Controls.Add(new Label { Text = "Bridge Key", AutoSize = true, Anchor = AnchorStyles.Left, ForeColor = Color.FromArgb(205, 205, 212) }, 0, 8);
+            layout.Controls.Add(keyWrap, 1, 8);
 
             var antennaBox = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, FlowDirection = FlowDirection.LeftToRight };
             for (var antenna = 1; antenna <= 8; antenna++) _antennas.Items.Add(antenna, antenna <= 2);
@@ -156,33 +180,37 @@ namespace RacePulseTimingStation
             _antennas.ForeColor = Color.White;
             _antennas.BorderStyle = BorderStyle.FixedSingle;
             antennaBox.Controls.Add(_antennas);
-            AddField(layout, "Active antennas", antennaBox, 8);
+            AddField(layout, "Active antennas", antennaBox, 9);
 
             var helper = new Label
             {
-                Text = "Normal race-day setup: ANT1 and ANT2 with cross-antenna dedupe enabled. Status cards at right show real tag activity.",
+                Text = "Mass Start + Mat preset: ANT1-ANT2 side stands + ANT3-ANT4 ground scanner mat at 750 ms dedupe. Finish preset: ANT1-ANT2 at 4000 ms.",
                 AutoSize = true,
                 MaximumSize = new Size(380, 0),
                 ForeColor = Color.FromArgb(182, 182, 191),
                 Padding = new Padding(0, 5, 0, 8)
             };
-            layout.Controls.Add(helper, 1, 9);
+            layout.Controls.Add(helper, 1, 10);
 
             var actionFlow = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, FlowDirection = FlowDirection.LeftToRight, Padding = new Padding(0, 8, 0, 0) };
             ConfigureButton(_testButton, "Test reader", Color.FromArgb(62, 88, 154));
             ConfigureButton(_startBridgeButton, "Start bridge", Color.FromArgb(212, 62, 50));
             ConfigureButton(_stopBridgeButton, "Stop bridge", Color.FromArgb(80, 80, 88));
+            ConfigureButton(_clearDedupeButton, "Clear dedupe (pre-gun)", Color.FromArgb(40, 114, 152));
             ConfigureButton(_replayDeadLetterButton, "Replay failed", Color.FromArgb(130, 88, 28));
+            _clearDedupeButton.Enabled = false;
             _replayDeadLetterButton.Enabled = false;
             _testButton.Click += async (sender, args) => await TestReaderAsync();
             _startBridgeButton.Click += async (sender, args) => await StartBridgeAsync();
             _stopBridgeButton.Click += (sender, args) => StopBridge();
+            _clearDedupeButton.Click += (sender, args) => _bridge.ResetDedupeCache();
             _replayDeadLetterButton.Click += (sender, args) => ReplayDeadLetter();
             actionFlow.Controls.Add(_testButton);
             actionFlow.Controls.Add(_startBridgeButton);
             actionFlow.Controls.Add(_stopBridgeButton);
+            actionFlow.Controls.Add(_clearDedupeButton);
             actionFlow.Controls.Add(_replayDeadLetterButton);
-            layout.Controls.Add(actionFlow, 1, 10);
+            layout.Controls.Add(actionFlow, 1, 11);
             return panel;
         }
 
@@ -308,18 +336,64 @@ namespace RacePulseTimingStation
             ApplyConfig(config);
         }
 
+        private void ApplyStationProfileSelection()
+        {
+            if (_applyingPreset) return;
+            _applyingPreset = true;
+            try
+            {
+                if (_stationProfile.SelectedIndex == 1)
+                {
+                    _dedupe.Value = 750;
+                    _dedupeAcrossAntennas.Checked = true;
+                    for (var index = 0; index < _antennas.Items.Count; index++)
+                        _antennas.SetItemChecked(index, (int)_antennas.Items[index] <= 4);
+                    AddLog("Applied Mass Start + Mat preset (750 ms dedupe, ANT1-ANT4).", false);
+                }
+                else if (_stationProfile.SelectedIndex == 0)
+                {
+                    _dedupe.Value = 4000;
+                    _dedupeAcrossAntennas.Checked = true;
+                    for (var index = 0; index < _antennas.Items.Count; index++)
+                        _antennas.SetItemChecked(index, (int)_antennas.Items[index] <= 2);
+                    AddLog("Applied Finish Line preset (4000 ms dedupe, ANT1-ANT2).", false);
+                }
+            }
+            finally
+            {
+                _applyingPreset = false;
+            }
+        }
+
+        private string SelectedStationProfileKey()
+        {
+            if (_stationProfile.SelectedIndex == 1) return "start-burst";
+            if (_stationProfile.SelectedIndex == 0) return "finish-standard";
+            return "custom";
+        }
+
         private void ApplyConfig(BridgeConfig config)
         {
-            _spoolDirectory = config.SpoolDirectory ?? "";
-            _bridgeKeyBox.Text = config.BridgeKey ?? "";
-            _readerIp.Text = config.ReaderIp ?? "192.168.0.128";
-            _readerPort.Value = Math.Max(_readerPort.Minimum, Math.Min(_readerPort.Maximum, config.ReaderPort));
-            _endpoint.Text = config.RacePulseEndpoint ?? "http://127.0.0.1:3000/api/rfid-events";
-            _dedupe.Value = Math.Max(_dedupe.Minimum, Math.Min(_dedupe.Maximum, config.DedupeMilliseconds));
-            _dedupeAcrossAntennas.Checked = config.DedupeAcrossAntennas;
-            _raceId.Text = config.RaceId ?? "";
-            for (var index = 0; index < _antennas.Items.Count; index++)
-                _antennas.SetItemChecked(index, (config.Antennas ?? new int[0]).Contains((int)_antennas.Items[index]));
+            _applyingPreset = true;
+            try
+            {
+                _spoolDirectory = config.SpoolDirectory ?? "";
+                _bridgeKeyBox.Text = config.BridgeKey ?? "";
+                _readerIp.Text = config.ReaderIp ?? "192.168.0.128";
+                _readerPort.Value = Math.Max(_readerPort.Minimum, Math.Min(_readerPort.Maximum, config.ReaderPort));
+                _endpoint.Text = config.RacePulseEndpoint ?? "http://127.0.0.1:3000/api/rfid-events";
+                _dedupe.Value = Math.Max(_dedupe.Minimum, Math.Min(_dedupe.Maximum, config.DedupeMilliseconds));
+                _dedupeAcrossAntennas.Checked = config.DedupeAcrossAntennas;
+                _raceId.Text = config.RaceId ?? "";
+                var profile = (config.StationProfile ?? "finish-standard").Trim().ToLowerInvariant();
+                _stationProfile.SelectedIndex = profile == "start-burst" ? 1 : profile == "custom" ? 2 : 0;
+                for (var index = 0; index < _antennas.Items.Count; index++)
+                    _antennas.SetItemChecked(index, (config.Antennas ?? new int[0]).Contains((int)_antennas.Items[index]));
+            }
+            finally
+            {
+                _applyingPreset = false;
+            }
         }
 
         private BridgeConfig ReadConfig()
@@ -331,6 +405,7 @@ namespace RacePulseTimingStation
                 RacePulseEndpoint = _endpoint.Text.Trim(),
                 DedupeMilliseconds = Decimal.ToInt32(_dedupe.Value),
                 DedupeAcrossAntennas = _dedupeAcrossAntennas.Checked,
+                StationProfile = SelectedStationProfileKey(),
                 RaceId = _raceId.Text.Trim(),
                 Antennas = _antennas.CheckedItems.Cast<int>().OrderBy(antenna => antenna).ToArray(),
                 BridgeKey = _bridgeKeyBox.Text.Trim(),
@@ -416,6 +491,8 @@ namespace RacePulseTimingStation
             _bridgeStatus.ForeColor = isRunning ? Color.FromArgb(74, 238, 171) : Color.FromArgb(255, 160, 153);
             _startBridgeButton.Enabled = !isRunning;
             _stopBridgeButton.Enabled = isRunning;
+            _clearDedupeButton.Enabled = isRunning;
+            _stationProfile.Enabled = !isRunning;
             _testButton.Enabled = !isRunning;
             _replayDeadLetterButton.Enabled = _bridge.DeadLetterCount > 0;
         }
@@ -518,28 +595,60 @@ namespace RacePulseTimingStation
 
         private void BridgeOnTagRead(object sender, TagReadEventArgs args)
         {
-            SafeUi(() =>
+            _pendingAntennaIncrements.AddOrUpdate(args.Read.Antenna, 1, (key, existing) => existing + 1);
+        }
+
+        private void AddLog(string message, bool isError)
+        {
+            _pendingLogLines.Enqueue("[" + DateTime.Now.ToString("HH:mm:ssfffff") + "] " + (isError ? "ERROR  " : "") + message);
+        }
+
+        private void FlushPendingUiUpdates()
+        {
+            if (IsDisposed || Disposing) return;
+
+            var antennasUpdated = false;
+            foreach (var antenna in _pendingAntennaIncrements.Keys.ToArray())
             {
-                var antenna = args.Read.Antenna;
-                _antennaReadCounts[antenna] = _antennaReadCounts.ContainsKey(antenna) ? _antennaReadCounts[antenna] + 1 : 1;
+                int delta;
+                if (!_pendingAntennaIncrements.TryRemove(antenna, out delta) || delta <= 0) continue;
+                _antennaReadCounts[antenna] = (_antennaReadCounts.ContainsKey(antenna) ? _antennaReadCounts[antenna] : 0) + delta;
                 Label card;
                 if (_antennaStatus.TryGetValue(antenna, out card))
                 {
                     card.Text = "ANT" + antenna + "\r\n" + _antennaReadCounts[antenna] + " read(s)";
                     card.BackColor = Color.FromArgb(17, 78, 56);
                     card.ForeColor = Color.FromArgb(92, 240, 178);
+                    antennasUpdated = true;
                 }
-            });
-        }
+            }
 
-        private void AddLog(string message, bool isError)
-        {
-            SafeUi(() =>
+            if (!_pendingLogLines.IsEmpty)
             {
-                _logs.Items.Add("[" + DateTime.Now.ToString("HH:mm:ssfffff") + "] " + (isError ? "ERROR  " : "") + message);
-                while (_logs.Items.Count > 400) _logs.Items.RemoveAt(0);
-                _logs.TopIndex = _logs.Items.Count - 1;
-            });
+                _logs.BeginUpdate();
+                try
+                {
+                    var added = 0;
+                    string line;
+                    while (added < 150 && _pendingLogLines.TryDequeue(out line))
+                    {
+                        _logs.Items.Add(line);
+                        added += 1;
+                    }
+                    while (_logs.Items.Count > 400) _logs.Items.RemoveAt(0);
+                    if (_logs.Items.Count > 0)
+                        _logs.TopIndex = _logs.Items.Count - 1;
+                }
+                finally
+                {
+                    _logs.EndUpdate();
+                }
+            }
+
+            if (antennasUpdated)
+            {
+                // Intentionally coalesced at 100 ms intervals so mass-start bursts keep WinForms responsive.
+            }
         }
 
         private void SafeUi(Action action)
@@ -555,6 +664,8 @@ namespace RacePulseTimingStation
 
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
+            _uiRefreshTimer.Stop();
+            _uiRefreshTimer.Dispose();
             _bridge.Dispose();
             if (_localConsoleProcess != null && !_localConsoleProcess.HasExited)
             {

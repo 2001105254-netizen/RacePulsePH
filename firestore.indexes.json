@@ -187,6 +187,245 @@
         { "fieldPath": "kind", "order": "ASCENDING" },
         { "fieldPath": "dayKey", "order": "ASCENDING" }
       ]
+    },
+    {
+      "collectionGroup": "leaderboardProfiles",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "leaderboardOptIn", "order": "ASCENDING" },
+        { "fieldPath": "level", "order": "DESCENDING" },
+        { "fieldPath": "totalXp", "order": "DESCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "leaderboardProfiles",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "leaderboardOptIn", "order": "ASCENDING" },
+        { "fieldPath": "monthKey", "order": "ASCENDING" },
+        { "fieldPath": "monthXp", "order": "DESCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "leaderboardProfiles",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "leaderboardOptIn", "order": "ASCENDING" },
+        { "fieldPath": "best1kPaceSec", "order": "ASCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "leaderboardProfiles",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "leaderboardOptIn", "order": "ASCENDING" },
+        { "fieldPath": "best5kPaceSec", "order": "ASCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "leaderboardProfiles",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "leaderboardOptIn", "order": "ASCENDING" },
+        { "fieldPath": "best10kPaceSec", "order": "ASCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "leaderboardProfiles",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "leaderboardOptIn", "order": "ASCENDING" },
+        { "fieldPath": "best21kPaceSec", "order": "ASCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "leaderboardProfiles",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "leaderboardOptIn", "order": "ASCENDING" },
+        { "fieldPath": "best42kPaceSec", "order": "ASCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "leaderboardProfiles",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "leaderboardOptIn", "order": "ASCENDING" },
+        { "fieldPath": "monthKey", "order": "ASCENDING" },
+        { "fieldPath": "monthBest1kPaceSec", "order": "ASCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "leaderboardProfiles",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "leaderboardOptIn", "order": "ASCENDING" },
+        { "fieldPath": "monthKey", "order": "ASCENDING" },
+        { "fieldPath": "monthBest5kPaceSec", "order": "ASCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "leaderboardProfiles",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "leaderboardOptIn", "order": "ASCENDING" },
+        { "fieldPath": "monthKey", "order": "ASCENDING" },
+        { "fieldPath": "monthBest10kPaceSec", "order": "ASCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "leaderboardProfiles",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "leaderboardOptIn", "order": "ASCENDING" },
+        { "fieldPath": "monthKey", "order": "ASCENDING" },
+        { "fieldPath": "monthBest21kPaceSec", "order": "ASCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "leaderboardProfiles",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "leaderboardOptIn", "order": "ASCENDING" },
+        { "fieldPath": "monthKey", "order": "ASCENDING" },
+        { "fieldPath": "monthBest42kPaceSec", "order": "ASCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "leaderboardProfiles",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "leaderboardOptIn", "order": "ASCENDING" },
+        { "fieldPath": "best3kPaceSec", "order": "ASCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "leaderboardProfiles",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "leaderboardOptIn", "order": "ASCENDING" },
+        { "fieldPath": "best15kPaceSec", "order": "ASCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "leaderboardProfiles",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "leaderboardOptIn", "order": "ASCENDING" },
+        { "fieldPath": "best16kPaceSec", "order": "ASCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "leaderboardProfiles",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "leaderboardOptIn", "order": "ASCENDING" },
+        { "fieldPath": "best32kPaceSec", "order": "ASCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "leaderboardProfiles",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "leaderboardOptIn", "order": "ASCENDING" },
+        { "fieldPath": "best50kPaceSec", "order": "ASCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "leaderboardProfiles",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "leaderboardOptIn", "order": "ASCENDING" },
+        { "fieldPath": "best100kPaceSec", "order": "ASCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "leaderboardProfiles",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "leaderboardOptIn", "order": "ASCENDING" },
+        { "fieldPath": "monthKey", "order": "ASCENDING" },
+        { "fieldPath": "monthBest3kPaceSec", "order": "ASCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "leaderboardProfiles",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "leaderboardOptIn", "order": "ASCENDING" },
+        { "fieldPath": "monthKey", "order": "ASCENDING" },
+        { "fieldPath": "monthBest15kPaceSec", "order": "ASCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "leaderboardProfiles",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "leaderboardOptIn", "order": "ASCENDING" },
+        { "fieldPath": "monthKey", "order": "ASCENDING" },
+        { "fieldPath": "monthBest16kPaceSec", "order": "ASCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "leaderboardProfiles",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "leaderboardOptIn", "order": "ASCENDING" },
+        { "fieldPath": "monthKey", "order": "ASCENDING" },
+        { "fieldPath": "monthBest32kPaceSec", "order": "ASCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "leaderboardProfiles",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "leaderboardOptIn", "order": "ASCENDING" },
+        { "fieldPath": "monthKey", "order": "ASCENDING" },
+        { "fieldPath": "monthBest50kPaceSec", "order": "ASCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "leaderboardProfiles",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "leaderboardOptIn", "order": "ASCENDING" },
+        { "fieldPath": "monthKey", "order": "ASCENDING" },
+        { "fieldPath": "monthBest100kPaceSec", "order": "ASCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "leaderboardProfiles",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "leaderboardOptIn", "order": "ASCENDING" },
+        { "fieldPath": "totalDistanceM", "order": "DESCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "leaderboardProfiles",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "leaderboardOptIn", "order": "ASCENDING" },
+        { "fieldPath": "monthKey", "order": "ASCENDING" },
+        { "fieldPath": "monthDistanceM", "order": "DESCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "leaderboardProfiles",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "leaderboardOptIn", "order": "ASCENDING" },
+        { "fieldPath": "totalElevationGainM", "order": "DESCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "leaderboardProfiles",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "leaderboardOptIn", "order": "ASCENDING" },
+        { "fieldPath": "monthKey", "order": "ASCENDING" },
+        { "fieldPath": "monthElevationGainM", "order": "DESCENDING" }
+      ]
     }
   ],
   "fieldOverrides": [

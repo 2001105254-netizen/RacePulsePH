@@ -95,6 +95,9 @@ export function buildDevStarterClubs(nowIso = new Date().toISOString()): ClubDef
       subscriptionStatus: 'active',
       billingProvider: 'admin_manual',
       status: 'active',
+      verified: true,
+      verifiedAt: nowIso,
+      verifiedBy: 'e2e-admin',
       memberCount: 2,
       requestCount: 0,
       createdAt: nowIso,
@@ -120,6 +123,19 @@ export function saveDevClubFixture(
   const saved: ClubDefinition = {
     ...preview,
     ...checked.payload,
+    verified: checked.payload.verified === true,
+    verifiedAt:
+      checked.payload.verified === true
+        ? prev?.verified === true && prev.verifiedAt
+          ? prev.verifiedAt
+          : nowIso
+        : null,
+    verifiedBy:
+      checked.payload.verified === true
+        ? prev?.verified === true && prev.verifiedBy
+          ? prev.verifiedBy
+          : actorUid
+        : null,
     memberCount: Math.max(prev?.memberCount ?? 0, checked.payload.captainUids.length),
     requestCount: prev?.requestCount ?? 0,
     createdAt: prev?.createdAt ?? nowIso,
@@ -220,8 +236,9 @@ export function manageDevClubMemberFixture(
   input: {
     clubId: string;
     targetUid: string;
-    action: 'approve' | 'reject' | 'remove' | 'invite' | 'promote_captain' | 'demote_captain';
+    action: 'approve' | 'reject' | 'remove' | 'invite' | 'force_join' | 'promote_captain' | 'demote_captain';
     displayName?: string;
+    setAsPrimary?: boolean;
     nowIso?: string;
   },
 ): { members: ClubMemberRecord[]; clubs: ClubDefinition[] } {
@@ -230,7 +247,7 @@ export function manageDevClubMemberFixture(
   const current = existingMembers.find((m) => m.id === docId || (m.clubId === input.clubId && m.uid === input.targetUid));
   let nextMembers = existingMembers.filter((m) => !(m.clubId === input.clubId && m.uid === input.targetUid));
 
-  if (input.action === 'approve' || input.action === 'invite') {
+  if (input.action === 'approve' || input.action === 'invite' || input.action === 'force_join') {
     nextMembers = [
       ...nextMembers,
       {
@@ -340,7 +357,10 @@ export function buildDevStarterSocialPosts(
       repostOfPostId: null,
       authorDisplayName: 'Maya Santos',
       authorUsername: 'maya_pacers',
+      authorLevel: 11,
+      authorRankTitle: 'Marathoner',
       kudosCount: 4,
+      reactionCounts: { lakas: 2, speed: 1, kudos: 1 },
       commentsCount: 1,
       repostsCount: 0,
       createdAt: nowIso,
@@ -597,23 +617,59 @@ export function toggleDevKudosFixture(
   existingPosts: readonly SocialPostRecord[],
   likedPostIds: ReadonlySet<string>,
   postId: string,
-): { posts: SocialPostRecord[]; likedPostIds: Set<string>; liked: boolean } {
+  reactionType: 'kudos' | 'lakas' | 'speed' | 'climb' | 'milestone' = 'kudos',
+  switchReaction = false,
+): { posts: SocialPostRecord[]; likedPostIds: Set<string>; liked: boolean; reactionType: 'kudos' | 'lakas' | 'speed' | 'climb' | 'milestone' | null } {
   const nextLiked = new Set(likedPostIds);
   const wasLiked = nextLiked.has(postId);
-  if (wasLiked) nextLiked.delete(postId);
-  else nextLiked.add(postId);
+  let nextReaction: 'kudos' | 'lakas' | 'speed' | 'climb' | 'milestone' | null = reactionType;
+  let liked = !wasLiked;
 
-  const posts = existingPosts.map((p) =>
-    p.postId === postId
-      ? {
-          ...p,
-          kudosCount: Math.max(0, (p.kudosCount || 0) + (wasLiked ? -1 : 1)),
-        }
-      : p,
-  );
+  const posts = existingPosts.map((p) => {
+    if (p.postId !== postId) return p;
+    const prevReaction = p.viewerReaction || (wasLiked ? 'kudos' : null);
+    const counts = { ...(p.reactionCounts || {}) };
+    const adjust = (k: 'kudos' | 'lakas' | 'speed' | 'climb' | 'milestone' | null | undefined, d: number) => {
+      if (!k) return;
+      const v = Math.max(0, Math.floor(Number(counts[k] || 0)) + d);
+      if (v > 0) counts[k] = v;
+      else delete counts[k];
+    };
+
+    if (wasLiked && switchReaction && prevReaction && prevReaction !== reactionType) {
+      adjust(prevReaction, -1);
+      adjust(reactionType, 1);
+      liked = true;
+      nextReaction = reactionType;
+      nextLiked.add(postId);
+      return { ...p, reactionCounts: counts, viewerReaction: reactionType };
+    }
+    if (wasLiked) {
+      nextLiked.delete(postId);
+      adjust(prevReaction || 'kudos', -1);
+      liked = false;
+      nextReaction = null;
+      return {
+        ...p,
+        kudosCount: Math.max(0, (p.kudosCount || 0) - 1),
+        reactionCounts: counts,
+        viewerReaction: null,
+      };
+    }
+    nextLiked.add(postId);
+    adjust(reactionType, 1);
+    liked = true;
+    nextReaction = reactionType;
+    return {
+      ...p,
+      kudosCount: (p.kudosCount || 0) + 1,
+      reactionCounts: counts,
+      viewerReaction: reactionType,
+    };
+  });
   writeDevSessionJson(E2E_SOCIAL_POSTS_KEY, posts);
   writeDevSessionJson(E2E_SOCIAL_KUDOS_KEY, Array.from(nextLiked));
-  return { posts, likedPostIds: nextLiked, liked: !wasLiked };
+  return { posts, likedPostIds: nextLiked, liked, reactionType: nextReaction };
 }
 
 export function createDevCommentFixture(
@@ -711,15 +767,69 @@ export function toggleDevUserBlockFixture(
 export function buildDevPublicRunnerProfileFixture(
   targetUid: string,
 ): PublicRunnerProfile {
+  if (targetUid === 'e2e-marky') {
+    return {
+      uid: targetUid,
+      displayName: 'Marky Santos',
+      username: 'marky_tempo',
+      primaryClubId: 'manila_sunrise_pacers',
+      primaryClubName: 'Manila Sunrise Pacers',
+      primaryClubVerified: true,
+      bio: 'BGC tempo blocks and weekend 5K time trials.',
+      location: 'Taguig, Metro Manila',
+      favoriteDistance: '5K',
+      level: 9,
+      totalXp: 3980,
+      rankTitle: 'Trail Blazer',
+      badgesCount: 8,
+      pinnedBadges: [
+        {
+          badgeId: 'ten_k_club',
+          name: '10K Club',
+          tier: 'special',
+          emblemId: 'trophy-crest',
+          primaryColor: '#DC2626',
+          secondaryColor: '#FBBF24',
+          borderStyle: 'ribbon-medal',
+        },
+        {
+          badgeId: 'dawn_patrol_ph',
+          name: 'Dawn Patrol',
+          tier: 'rare',
+          emblemId: 'sunrise-burst',
+          primaryColor: '#0EA5E9',
+          secondaryColor: '#38BDF8',
+          borderStyle: 'sunburst-ph',
+        },
+      ],
+      updatedAt: new Date().toISOString(),
+    };
+  }
   return {
     uid: targetUid,
-    displayName: targetUid === 'e2e-friend-1' ? 'Maya Santos' : 'Runner Member',
-    username: targetUid === 'e2e-friend-1' ? 'maya_pacers' : 'runner_ph',
+    displayName: targetUid === 'e2e-friend-1' ? 'Maya Santos' : targetUid === 'e2e-cebu-1' ? 'Carlo Abella' : 'Runner Member',
+    username: targetUid === 'e2e-friend-1' ? 'maya_pacers' : targetUid === 'e2e-cebu-1' ? 'carlo_cebu' : 'runner_ph',
     primaryClubId: 'manila_sunrise_pacers',
     primaryClubName: 'Manila Sunrise Pacers',
+    primaryClubVerified: true,
     bio: 'Tempo mornings and weekend ridge loops across the Philippines.',
     location: 'Manila, Philippines',
     favoriteDistance: '21K',
+    level: targetUid === 'e2e-cebu-1' ? 15 : 11,
+    totalXp: targetUid === 'e2e-cebu-1' ? 10850 : 5120,
+    rankTitle: targetUid === 'e2e-cebu-1' ? 'Ultra Strider' : 'Marathoner',
+    badgesCount: 12,
+    pinnedBadges: [
+      {
+        badgeId: 'manila_half_finisher',
+        name: 'Half Marathoner',
+        tier: 'epic',
+        emblemId: 'laurel-crown',
+        primaryColor: '#10B981',
+        secondaryColor: '#A3E635',
+        borderStyle: 'laurel-wreath',
+      },
+    ],
     updatedAt: new Date().toISOString(),
   };
 }

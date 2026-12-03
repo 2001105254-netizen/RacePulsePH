@@ -55,5 +55,7 @@ Both laptops must be on the same trusted LAN. Allow port `3000` through the host
 ## Important limits
 
 - This first bridge connects to a **local RacePulse server**, not the public Firebase-hosted PWA by itself.
-- The Timing Console must be open and on the intended checkpoint before the tag crosses the reader.
-- Each runner must already have the exact EPC assigned. Unknown EPCs are rejected safely and shown to the operator.
+- The Timing Console must be open (or armed via **Start Roll Call**) and on the intended checkpoint. Mass-start gun openings automatically replay `[gunStartTime - 5000 ms, now]` from the local RFID WAL, and operators can replay missed windows at any time using **Recover Start Window**.
+- The bridge spools incoming tag sightings via a non-blocking `ConcurrentQueue` flushed to `spool.ndjson` in 40 ms / 100-event batches and delivers up to 100 events per signed `/api/rfid-events/batch` request.
+- For mass-start antenna layouts (side stands + ground RFID scanner mat), Gen2 Dynamic Q / Session S2 tuning, and `dedupeMilliseconds: 750`, see [`docs/mass-start-rfid-playbook.md`](../docs/mass-start-rfid-playbook.md).
+- Each runner must already have the exact EPC assigned. Unknown EPCs are held safely in the Unmatched RFID queue at their original crossing time.

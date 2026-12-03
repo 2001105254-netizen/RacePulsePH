@@ -20,6 +20,7 @@ import {
   validateSocialVideoMetadata,
 } from './mediaValidation';
 import type {
+  CheerReactionType,
   CloseFriendEdgeRecord,
   ContentReportReason,
   ContentReportRecord,
@@ -296,13 +297,26 @@ export async function deleteSocialPost(
 
 export async function togglePostKudos(
   postId: string,
-  requestId?: string,
-): Promise<{ postId: string; liked: boolean; kudosCount: number }> {
+  optionsOrRequestId?:
+    | string
+    | { reactionType?: CheerReactionType; requestId?: string },
+): Promise<{
+  postId: string;
+  liked: boolean;
+  kudosCount: number;
+  reactionType?: CheerReactionType | null;
+  reactionCounts?: Partial<Record<CheerReactionType, number>>;
+}> {
+  const opts =
+    typeof optionsOrRequestId === 'string'
+      ? { requestId: optionsOrRequestId }
+      : (optionsOrRequestId ?? {});
   return postSocialApi(
     '/social/post/kudos',
     {
-      requestId: resolveRequestId(requestId),
+      requestId: resolveRequestId(opts.requestId),
       postId,
+      ...(opts.reactionType ? { reactionType: opts.reactionType } : {}),
     },
     'Toggle kudos',
   );

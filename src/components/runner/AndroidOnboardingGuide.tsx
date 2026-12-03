@@ -3,18 +3,41 @@ import { createPortal } from 'react-dom';
 import { AnimatePresence, m, useReducedMotion } from 'motion/react';
 import {
   ArrowLeft,
+  ArrowLeftRight,
   ArrowRight,
+  Award,
+  BarChart3,
+  BellRing,
+  Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   ClipboardList,
   CreditCard,
+  Flag,
+  Flame,
   Landmark,
+  Map as MapIcon,
+  MessageCircle,
+  Navigation,
+  Newspaper,
+  QrCode,
+  Route,
+  Settings,
   ShieldCheck,
+  Sparkles,
   Ticket,
+  Trophy,
+  UserPlus,
+  Users2,
   X,
+  Zap,
+  type LucideIcon,
 } from 'lucide-react';
 import {
   ANDROID_GUIDE_STEPS,
   computeSpotlightPlacement,
+  type AndroidGuidePreviewIcon,
   type AndroidGuideStepId,
   type CursorPoint,
   type RectLike,
@@ -30,69 +53,35 @@ export interface AndroidOnboardingGuideProps {
   onStepChange: (stepId: AndroidGuideStepId) => void;
 }
 
-interface DetailsPreviewItem {
-  id: string;
-  title: string;
-  summary: string;
-  badge: string;
-}
-
-const DETAILS_PREVIEW_ITEMS: readonly DetailsPreviewItem[] = [
-  {
-    id: 'distance',
-    title: 'Distance & Entry',
-    summary: 'Pick 5K, 10K, 21K, or 42K and Solo, Duo, Trio, or Group.',
-    badge: '10K Solo',
-  },
-  {
-    id: 'runner',
-    title: 'Runner & Emergency',
-    summary: 'Enter your full name, age, emergency contact, and shirt size.',
-    badge: 'Required',
-  },
-  {
-    id: 'terms',
-    title: 'Terms & Consent',
-    summary: 'Check the event policy consent box to unlock registration.',
-    badge: 'Accept',
-  },
-];
-
-interface PaymentPreviewItem {
-  id: string;
-  title: string;
-  badge: string;
-  actionCue: string;
-  detail: string;
-  icon: 'online' | 'manual' | 'free';
-}
-
-const PAYMENT_PREVIEW_ITEMS: readonly PaymentPreviewItem[] = [
-  {
-    id: 'online',
-    title: 'Online Checkout',
-    badge: 'Instant',
-    actionCue: 'Checkout · Paid',
-    detail: 'Pay via PayMongo (GCash, Maya, QRPh, or card). Your bib confirms automatically when checkout finishes.',
-    icon: 'online',
-  },
-  {
-    id: 'manual',
-    title: 'Manual Transfer',
-    badge: 'Verify Ref',
-    actionCue: 'Paste Ref · Reserve',
-    detail: 'Scan the organizer QR or transfer via GCash/bank, paste your reference number, then tap Reserve Slot.',
-    icon: 'manual',
-  },
-  {
-    id: 'free',
-    title: 'Free Race Event',
-    badge: 'No Fee',
-    actionCue: 'Save · Confirmed',
-    detail: 'Free events skip payment and assign your official bib number right away.',
-    icon: 'free',
-  },
-];
+const PREVIEW_ICON_MAP: Readonly<Record<AndroidGuidePreviewIcon, LucideIcon>> = {
+  qr: QrCode,
+  bell: BellRing,
+  switch: ArrowLeftRight,
+  flag: Flag,
+  clipboard: ClipboardList,
+  invite: UserPlus,
+  shield: ShieldCheck,
+  online: CreditCard,
+  manual: Landmark,
+  free: CheckCircle2,
+  route: Route,
+  club: Users2,
+  ranking: BarChart3,
+  map: MapIcon,
+  gps: Navigation,
+  xp: Zap,
+  feed: Newspaper,
+  cheer: Flame,
+  message: MessageCircle,
+  friends: Users2,
+  streak: Flame,
+  ticket: Ticket,
+  results: Award,
+  engrave: Sparkles,
+  trophy: Trophy,
+  rewind: Sparkles,
+  settings: Settings,
+};
 
 function isElementVisible(el: HTMLElement): boolean {
   const rect = el.getBoundingClientRect();
@@ -230,15 +219,17 @@ export default function AndroidOnboardingGuide({
 }: AndroidOnboardingGuideProps) {
   const titleId = useId();
   const bodyId = useId();
+  const topicsPanelId = useId();
   const prefersReducedMotion = Boolean(useReducedMotion());
 
   const [stepIndex, setStepIndex] = useState(0);
+  const [topicsOpen, setTopicsOpen] = useState(false);
+  const [visitedIndices, setVisitedIndices] = useState<Set<number>>(() => new Set([0]));
   const [targetRect, setTargetRect] = useState<RectLike | null>(null);
   const [viewport, setViewport] = useState<ViewportSize>(() => readViewportSize());
 
-  // Mini-stage state for Step 3 (details) and Step 4 (payment)
-  const [activeDetailsIdx, setActiveDetailsIdx] = useState(0);
-  const [activePaymentIdx, setActivePaymentIdx] = useState(0);
+  // Accordion state for steps that include feature preview items
+  const [activePreviewIdx, setActivePreviewIdx] = useState(0);
   const [stagePaused, setStagePaused] = useState(false);
   const [stageCursorPoint, setStageCursorPoint] = useState<CursorPoint | null>(null);
 
@@ -249,6 +240,7 @@ export default function AndroidOnboardingGuide({
   const targetElementRef = useRef<HTMLElement | null>(null);
 
   const currentStep = ANDROID_GUIDE_STEPS[stepIndex] ?? ANDROID_GUIDE_STEPS[0];
+  const currentPreviewItems = currentStep.previewItems ?? [];
   const isLastStep = stepIndex === ANDROID_GUIDE_STEPS.length - 1;
 
   // Reset step state, save/restore focus, and focus primary action whenever opened fresh
@@ -268,9 +260,11 @@ export default function AndroidOnboardingGuide({
     const requestedIdx = initialStepId
       ? ANDROID_GUIDE_STEPS.findIndex((step) => step.id === initialStepId)
       : -1;
-    setStepIndex(requestedIdx >= 0 ? requestedIdx : 0);
-    setActiveDetailsIdx(0);
-    setActivePaymentIdx(0);
+    const startIdx = requestedIdx >= 0 ? requestedIdx : 0;
+    setStepIndex(startIdx);
+    setVisitedIndices(new Set([startIdx]));
+    setTopicsOpen(false);
+    setActivePreviewIdx(0);
     setStagePaused(false);
     setStageCursorPoint(null);
     const rafId = window.requestAnimationFrame(() => {
@@ -279,6 +273,17 @@ export default function AndroidOnboardingGuide({
     return () => window.cancelAnimationFrame(rafId);
   }, [open, initialStepId]);
 
+  // Track visited steps cleanly when stepping forward/backward or jumping topics
+  useEffect(() => {
+    if (!open) return;
+    setVisitedIndices((prev) => {
+      if (prev.has(stepIndex)) return prev;
+      const next = new Set(prev);
+      next.add(stepIndex);
+      return next;
+    });
+  }, [open, stepIndex]);
+
   // Notify parent when active step changes so underlying UI navigates into position
   useEffect(() => {
     if (!open) return;
@@ -286,22 +291,36 @@ export default function AndroidOnboardingGuide({
   }, [open, currentStep.id, onStepChange]);
 
   const handleBack = useCallback(() => {
+    setTopicsOpen(false);
     setStepIndex((idx) => Math.max(0, idx - 1));
   }, []);
 
   const handleNext = useCallback(() => {
+    setTopicsOpen(false);
     if (stepIndex >= ANDROID_GUIDE_STEPS.length - 1) {
-      onComplete('finish');
+      onComplete('finish', { navigateToExplore: false });
       return;
     }
     setStepIndex((idx) => Math.min(ANDROID_GUIDE_STEPS.length - 1, idx + 1));
   }, [stepIndex, onComplete]);
 
   const handleSkip = useCallback(() => {
+    setTopicsOpen(false);
     onComplete('skip');
   }, [onComplete]);
 
+  const handleJumpTopic = useCallback((idx: number) => {
+    setStepIndex(idx);
+    setTopicsOpen(false);
+    setActivePreviewIdx(0);
+    setStagePaused(false);
+  }, []);
+
   useAndroidBackHandler(open, () => {
+    if (topicsOpen) {
+      setTopicsOpen(false);
+      return true;
+    }
     if (stepIndex > 0) {
       handleBack();
     } else {
@@ -316,7 +335,11 @@ export default function AndroidOnboardingGuide({
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         event.preventDefault();
-        handleSkip();
+        if (topicsOpen) {
+          setTopicsOpen(false);
+        } else {
+          handleSkip();
+        }
       } else if (event.key === 'Tab' && dialogRef.current) {
         const focusable = Array.from(
           dialogRef.current.querySelectorAll<HTMLElement>(
@@ -348,38 +371,28 @@ export default function AndroidOnboardingGuide({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open, stepIndex, handleBack, handleNext, handleSkip]);
+  }, [open, stepIndex, topicsOpen, handleBack, handleNext, handleSkip]);
 
-  // Reset mini-stage auto-walk whenever entering step 3 or step 4
+  // Reset accordion highlight whenever changing step
   useEffect(() => {
     if (!open) return;
-    if (currentStep.id === 'details') {
-      setActiveDetailsIdx(0);
-      setStagePaused(false);
-    } else if (currentStep.id === 'payment') {
-      setActivePaymentIdx(0);
-      setStagePaused(false);
-    }
+    setActivePreviewIdx(0);
+    setStagePaused(false);
   }, [open, currentStep.id]);
 
-  // Choreographed one-pass cursor walk across the 3 rows in Step 3 / Step 4
+  // Choreographed one-pass cursor walk across interactive preview rows for stage steps
   useEffect(() => {
-    if (!open || prefersReducedMotion || stagePaused) return;
-    if (currentStep.id !== 'details' && currentStep.id !== 'payment') return;
-
-    const currentIdx = currentStep.id === 'details' ? activeDetailsIdx : activePaymentIdx;
-    if (currentIdx >= 2) return;
+    if (!open || prefersReducedMotion || stagePaused || topicsOpen) return;
+    if (currentStep.mode !== 'stage') return;
+    const maxIdx = currentPreviewItems.length - 1;
+    if (maxIdx <= 0 || activePreviewIdx >= maxIdx) return;
 
     const timer = window.setTimeout(() => {
-      if (currentStep.id === 'details') {
-        setActiveDetailsIdx((prev) => Math.min(2, prev + 1));
-      } else {
-        setActivePaymentIdx((prev) => Math.min(2, prev + 1));
-      }
+      setActivePreviewIdx((prev) => Math.min(maxIdx, prev + 1));
     }, 1350);
 
     return () => window.clearTimeout(timer);
-  }, [open, currentStep.id, activeDetailsIdx, activePaymentIdx, prefersReducedMotion, stagePaused]);
+  }, [open, currentStep.mode, currentPreviewItems.length, activePreviewIdx, prefersReducedMotion, stagePaused, topicsOpen]);
 
   // Measure live DOM spotlight target for spotlight steps
   useLayoutEffect(() => {
@@ -478,35 +491,34 @@ export default function AndroidOnboardingGuide({
     };
   }, [open, currentStep.id, currentStep.mode, currentStep.targetSelector, currentStep.fallbackSelector, prefersReducedMotion]);
 
-  // Allow tapping the real spotlighted button to advance naturally on Explore, Register, and You
+  // Allow tapping the real spotlighted control to advance or finish when switching workspaces/end
   useEffect(() => {
     if (!open || currentStep.mode !== 'spotlight') return;
     const el = targetElementRef.current;
     if (!el) return;
 
     const onTargetClick = () => {
-      if (currentStep.id === 'explore' || currentStep.id === 'register') {
-        window.setTimeout(() => {
-          setStepIndex((idx) => (idx < ANDROID_GUIDE_STEPS.length - 1 ? idx + 1 : idx));
-        }, 120);
-      } else if (currentStep.id === 'passes') {
+      if (currentStep.id === 'socials' || currentStep.id === 'profile') {
         onComplete('finish', { navigateToExplore: false });
+        return;
       }
+      window.setTimeout(() => {
+        setStepIndex((idx) => (idx < ANDROID_GUIDE_STEPS.length - 1 ? idx + 1 : idx));
+      }, 120);
     };
 
     el.addEventListener('click', onTargetClick, { once: true });
     return () => el.removeEventListener('click', onTargetClick);
   }, [open, currentStep.id, currentStep.mode, targetRect, onComplete]);
 
-  // Measure the active interactive mini-stage row inside Step 3 / Step 4 so the guiding cursor points right at it
+  // Measure the active interactive row inside stage steps so the guiding cursor points right at it
   useLayoutEffect(() => {
-    if (!open || currentStep.mode !== 'stage') {
+    if (!open || currentStep.mode !== 'stage' || topicsOpen || currentPreviewItems.length === 0) {
       setStageCursorPoint(null);
       return;
     }
-    const activeIdx = currentStep.id === 'details' ? activeDetailsIdx : activePaymentIdx;
     const updateStageCursor = () => {
-      const rowEl = stageRowRefs.current[activeIdx];
+      const rowEl = stageRowRefs.current[activePreviewIdx];
       if (!rowEl) {
         setStageCursorPoint(null);
         return;
@@ -534,7 +546,7 @@ export default function AndroidOnboardingGuide({
       window.removeEventListener('resize', updateStageCursor);
       window.removeEventListener('scroll', updateStageCursor, true);
     };
-  }, [open, currentStep.id, currentStep.mode, activeDetailsIdx, activePaymentIdx]);
+  }, [open, currentStep.id, currentStep.mode, currentPreviewItems.length, activePreviewIdx, topicsOpen]);
 
   const placement = useMemo(
     () =>
@@ -546,11 +558,9 @@ export default function AndroidOnboardingGuide({
 
   const activeCursorPoint = currentStep.mode === 'spotlight' ? placement.cursorPoint : stageCursorPoint;
   const activeTapKey =
-    currentStep.id === 'details'
-      ? `details-${activeDetailsIdx}`
-      : currentStep.id === 'payment'
-        ? `payment-${activePaymentIdx}`
-        : `${currentStep.id}-${Boolean(placement.cursorPoint)}`;
+    currentStep.mode === 'stage'
+      ? `${currentStep.id}-${activePreviewIdx}`
+      : `${currentStep.id}-${Boolean(placement.cursorPoint)}`;
 
   const cardDockClass = useMemo(() => {
     if (placement.cardPlacement === 'top') {
@@ -567,6 +577,18 @@ export default function AndroidOnboardingGuide({
   }
 
   const box = placement.spotlightBox;
+  const dialogWidthEstimate = Math.min(400, Math.max(0, viewport.width - 24));
+  const dialogLeft = Math.max(12, (viewport.width - dialogWidthEstimate) / 2);
+  const dialogRight = Math.min(viewport.width - 12, dialogLeft + dialogWidthEstimate);
+  const boxOverlapsDialogBand = Boolean(
+    box && box.left + box.width > dialogLeft && box.left < dialogRight,
+  );
+  const dynamicMaxHeightPx =
+    boxOverlapsDialogBand && box && placement.cardPlacement === 'top'
+      ? Math.max(240, box.top - 24)
+      : boxOverlapsDialogBand && box && placement.cardPlacement === 'bottom'
+        ? Math.max(240, viewport.height - (box.top + box.height) - 24)
+        : null;
 
   return createPortal(
     <div
@@ -641,14 +663,15 @@ export default function AndroidOnboardingGuide({
         initial={prefersReducedMotion ? false : { opacity: 0, y: 8, scale: 0.98 }}
         animate={{ opacity: 1, y: 0, scale: 1 }}
         transition={{ duration: 0.2, ease: EMIL_EASE }}
-        className={`fixed ${cardDockClass} z-[72] pointer-events-auto w-[min(24rem,calc(100vw-1.5rem-var(--rp-safe-left)-var(--rp-safe-right)))] max-h-[calc(100dvh-1.5rem-var(--rp-safe-top)-var(--rp-safe-bottom))] overflow-y-auto overscroll-y-contain rounded-2xl border border-[var(--border-control)] bg-[var(--surface-card)] text-[var(--text-primary)] p-4 shadow-[0_16px_40px_-8px_rgba(0,0,0,0.45)] space-y-3`}
+        style={dynamicMaxHeightPx ? { maxHeight: `${dynamicMaxHeightPx}px` } : undefined}
+        className={`fixed ${cardDockClass} z-[72] pointer-events-auto w-[min(25rem,calc(100vw-1.5rem-var(--rp-safe-left)-var(--rp-safe-right)))] max-h-[calc(100dvh-1.5rem-var(--rp-safe-top)-var(--rp-safe-bottom))] overflow-y-auto overscroll-y-contain rounded-2xl border border-[var(--border-control)] bg-[var(--surface-card)] text-[var(--text-primary)] p-4 shadow-[0_16px_40px_-8px_rgba(0,0,0,0.45)] space-y-3`}
       >
-        {/* Top progress + skip */}
+        {/* Top progress + Topics drawer toggle + Skip */}
         <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2 min-w-0">
-            <ol className="flex items-center gap-1" aria-label="Guide steps">
+          <div className="flex items-center gap-1.5 min-w-0">
+            <ol className="flex items-center gap-1 shrink-0" aria-label="Guide steps">
               {ANDROID_GUIDE_STEPS.map((s, idx) => {
-                const done = idx < stepIndex;
+                const done = idx < stepIndex || (visitedIndices.has(idx) && idx !== stepIndex);
                 const current = idx === stepIndex;
                 return (
                   <li
@@ -656,30 +679,92 @@ export default function AndroidOnboardingGuide({
                     aria-current={current ? 'step' : undefined}
                     className={`h-1.5 rounded-full transition-all duration-200 ${
                       current
-                        ? 'w-5 bg-red-600 dark:bg-red-500'
+                        ? 'w-4 bg-red-600 dark:bg-red-500'
                         : done
-                          ? 'w-2.5 bg-emerald-600 dark:bg-emerald-400'
-                          : 'w-2 bg-[var(--border-default)]'
+                          ? 'w-1.5 bg-emerald-600 dark:bg-emerald-400'
+                          : 'w-1.5 bg-[var(--border-default)]'
                     }`}
                   />
                 );
               })}
             </ol>
-            <span className="font-mono text-xs font-semibold tabular-nums text-[var(--text-secondary)] whitespace-nowrap">
-              {currentStep.stepNumber}/{ANDROID_GUIDE_STEPS.length}
-            </span>
+
+            <button
+              type="button"
+              onClick={() => setTopicsOpen((prev) => !prev)}
+              aria-expanded={topicsOpen}
+              aria-controls={topicsPanelId}
+              className="min-h-11 px-2.5 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] hover:bg-[var(--surface-hover)] font-mono text-xs font-semibold tabular-nums text-[var(--text-primary)] inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
+            >
+              <span>
+                {currentStep.stepNumber}/{ANDROID_GUIDE_STEPS.length} Topics
+              </span>
+              {topicsOpen ? (
+                <ChevronUp className="w-3.5 h-3.5 text-[var(--text-secondary)] shrink-0" aria-hidden="true" />
+              ) : (
+                <ChevronDown className="w-3.5 h-3.5 text-[var(--text-secondary)] shrink-0" aria-hidden="true" />
+              )}
+            </button>
           </div>
 
           <button
             type="button"
             onClick={handleSkip}
-            aria-label="Skip race guide"
+            aria-label="Close runner guide"
             className="min-h-11 min-w-11 px-3 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center justify-center gap-1.5 shrink-0 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
           >
             <X className="w-3.5 h-3.5" aria-hidden="true" />
             <span>Skip</span>
           </button>
         </div>
+
+        {/* Interactive Topics Quick-Jump Drawer */}
+        <AnimatePresence initial={false}>
+          {topicsOpen && (
+            <m.div
+              id={topicsPanelId}
+              initial={prefersReducedMotion ? false : { opacity: 0, height: 0 }}
+              animate={{ opacity: 1, height: 'auto' }}
+              exit={prefersReducedMotion ? undefined : { opacity: 0, height: 0 }}
+              transition={{ duration: 0.16, ease: EMIL_EASE }}
+              className="overflow-hidden"
+            >
+              <div
+                role="group"
+                aria-label="Jump to Runner guide topic"
+                className="grid grid-cols-2 gap-1.5 p-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)]/90"
+              >
+                {ANDROID_GUIDE_STEPS.map((s, idx) => {
+                  const isCurrent = idx === stepIndex;
+                  const isVisited = visitedIndices.has(idx) && !isCurrent;
+                  return (
+                    <button
+                      key={s.id}
+                      type="button"
+                      onClick={() => handleJumpTopic(idx)}
+                      aria-current={isCurrent ? 'step' : undefined}
+                      className={`min-h-11 px-2.5 py-1.5 rounded-lg border text-left flex items-center justify-between gap-1.5 text-xs font-semibold cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400 ${
+                        isCurrent
+                          ? 'border-red-600 bg-red-700 text-white'
+                          : 'border-[var(--border-subtle)] bg-[var(--surface-card)] text-[var(--text-primary)] hover:bg-[var(--surface-hover)]'
+                      }`}
+                    >
+                      <span className="truncate">
+                        {s.stepNumber}. {s.shortLabel}
+                      </span>
+                      {isVisited && (
+                        <Check
+                          className="w-3.5 h-3.5 text-emerald-700 dark:text-emerald-400 shrink-0"
+                          aria-hidden="true"
+                        />
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            </m.div>
+          )}
+        </AnimatePresence>
 
         {/* Title & straightforward copy */}
         <div className="space-y-1">
@@ -697,15 +782,16 @@ export default function AndroidOnboardingGuide({
           </p>
         </div>
 
-        {/* Interactive Mini-Stage for Step 3: Registration Form Details */}
-        {currentStep.id === 'details' && (
+        {/* Data-driven Feature Preview Accordion */}
+        {currentPreviewItems.length > 0 && (
           <div
             role="group"
-            aria-label="Registration form steps preview"
-            className="space-y-2 pt-1"
+            aria-label={`${currentStep.shortLabel} features preview`}
+            className="space-y-2 pt-0.5"
           >
-            {DETAILS_PREVIEW_ITEMS.map((item, idx) => {
-              const active = activeDetailsIdx === idx;
+            {currentPreviewItems.map((item, idx) => {
+              const active = activePreviewIdx === idx;
+              const Icon = PREVIEW_ICON_MAP[item.icon] ?? ClipboardList;
               return (
                 <button
                   key={item.id}
@@ -715,78 +801,9 @@ export default function AndroidOnboardingGuide({
                   type="button"
                   onClick={() => {
                     setStagePaused(true);
-                    setActiveDetailsIdx(idx);
+                    setActivePreviewIdx(idx);
                   }}
-                  aria-pressed={active}
-                  className={`w-full min-h-11 rounded-xl border px-3 py-2 text-left flex items-center justify-between gap-2.5 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400 ${
-                    active
-                      ? 'border-red-600 bg-red-600/10 text-[var(--text-primary)]'
-                      : 'border-[var(--border-default)] bg-[var(--surface-inset)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                  }`}
-                >
-                  <div className="flex items-start gap-2 min-w-0">
-                    {idx === 2 ? (
-                      <ShieldCheck
-                        className={`w-4 h-4 shrink-0 mt-0.5 ${active ? 'text-red-700 dark:text-red-400' : 'text-[var(--text-secondary)]'}`}
-                        aria-hidden="true"
-                      />
-                    ) : (
-                      <ClipboardList
-                        className={`w-4 h-4 shrink-0 mt-0.5 ${active ? 'text-red-700 dark:text-red-400' : 'text-[var(--text-secondary)]'}`}
-                        aria-hidden="true"
-                      />
-                    )}
-                    <div className="min-w-0">
-                      <span className="block text-xs font-semibold text-[var(--text-primary)] truncate">
-                        {idx + 1}. {item.title}
-                      </span>
-                      <span className="block text-xs text-[var(--text-secondary)] leading-snug">
-                        {item.summary}
-                      </span>
-                    </div>
-                  </div>
-                  <span
-                    className={`shrink-0 px-2 py-0.5 rounded-md font-mono text-xs font-semibold border ${
-                      active
-                        ? 'border-red-600/40 bg-red-700 text-white'
-                        : 'border-[var(--border-default)] bg-[var(--surface-card)] text-[var(--text-secondary)]'
-                    }`}
-                  >
-                    {item.badge}
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-        )}
-
-        {/* Interactive Mini-Stage for Step 4: Payment Methods */}
-        {currentStep.id === 'payment' && (
-          <div
-            role="group"
-            aria-label="Race payment options preview"
-            className="space-y-2 pt-1"
-          >
-            {PAYMENT_PREVIEW_ITEMS.map((item, idx) => {
-              const active = activePaymentIdx === idx;
-              const Icon =
-                item.icon === 'online'
-                  ? CreditCard
-                  : item.icon === 'manual'
-                    ? Landmark
-                    : CheckCircle2;
-              return (
-                <button
-                  key={item.id}
-                  ref={(el) => {
-                    stageRowRefs.current[idx] = el;
-                  }}
-                  type="button"
-                  onClick={() => {
-                    setStagePaused(true);
-                    setActivePaymentIdx(idx);
-                  }}
-                  aria-pressed={active}
+                  aria-expanded={active}
                   className={`w-full min-h-11 rounded-xl border px-3 py-2 text-left cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400 ${
                     active
                       ? 'border-red-600 bg-red-600/10'
@@ -812,7 +829,7 @@ export default function AndroidOnboardingGuide({
                           : 'bg-[var(--surface-card)] border border-[var(--border-default)] text-[var(--text-secondary)]'
                       }`}
                     >
-                      {item.actionCue}
+                      {item.badge}
                     </span>
                   </div>
                   <AnimatePresence initial={false}>
@@ -824,21 +841,13 @@ export default function AndroidOnboardingGuide({
                         transition={{ duration: 0.16, ease: EMIL_EASE }}
                         className="mt-1.5 text-xs text-[var(--text-secondary)] leading-relaxed overflow-hidden"
                       >
-                        {item.detail}
+                        {item.summary}
                       </m.p>
                     )}
                   </AnimatePresence>
                 </button>
               );
             })}
-          </div>
-        )}
-
-        {/* Step 5 compact pass reminder */}
-        {currentStep.id === 'passes' && (
-          <div className="rounded-xl border border-emerald-600/30 bg-emerald-500/10 px-3 py-2 flex items-center gap-2.5 text-xs text-[var(--text-primary)]">
-            <Ticket className="w-4 h-4 text-emerald-700 dark:text-emerald-400 shrink-0" aria-hidden="true" />
-            <span>Open My Races anytime to view your Bib # and QR check-in pass.</span>
           </div>
         )}
 

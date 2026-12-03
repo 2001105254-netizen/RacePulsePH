@@ -348,6 +348,25 @@ function validateClubDefinitionInput(input, actorUid, nowIso = new Date().toISOS
       ? existingDoc.requestCount
       : 0;
 
+  const verified =
+    input.verified !== undefined
+      ? input.verified === true
+      : existingDoc?.verified === true;
+  const verifiedAt = verified
+    ? existingDoc?.verified === true &&
+      typeof existingDoc.verifiedAt === 'string' &&
+      existingDoc.verifiedAt.trim()
+      ? existingDoc.verifiedAt.trim()
+      : nowParsed.iso
+    : null;
+  const verifiedBy = verified
+    ? existingDoc?.verified === true &&
+      typeof existingDoc.verifiedBy === 'string' &&
+      existingDoc.verifiedBy.trim()
+      ? existingDoc.verifiedBy.trim()
+      : actor
+    : null;
+
   return {
     clubId,
     name,
@@ -373,6 +392,9 @@ function validateClubDefinitionInput(input, actorUid, nowIso = new Date().toISOS
     ...(paymongoCustomerId ? { paymongoCustomerId } : {}),
     ...(paymongoSubscriptionId ? { paymongoSubscriptionId } : {}),
     status,
+    verified,
+    verifiedAt,
+    verifiedBy,
     memberCount,
     requestCount,
     createdAt:

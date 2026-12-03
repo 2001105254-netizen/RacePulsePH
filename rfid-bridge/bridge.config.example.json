@@ -5,5 +5,6 @@
   "racePulseEndpoint": "http://127.0.0.1:3000/api/rfid-events",
   "dedupeMilliseconds": 4000,
   "dedupeAcrossAntennas": true,
+  "stationProfile": "finish-standard",
   "bridgeKey": ""
 }

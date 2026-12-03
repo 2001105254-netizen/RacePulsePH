@@ -1,5 +1,10 @@
 import { useEffect, useId, useRef, useState } from 'react';
-import { Flag, MapPin, MessageSquare, ShieldBan, Trophy, Users2, X } from 'lucide-react';
+import { Award, Flag, MapPin, MessageSquare, ShieldBan, Trophy, Users2, X } from 'lucide-react';
+import { BADGE_TIER_META } from '../../lib/badges/presets';
+import type { BadgeDefinition, PinnedBadgeSnapshot } from '../../lib/badges/types';
+import type { LeaderboardEntry } from '../../lib/community/leaderboardClient';
+import BadgeArtwork from '../badges/BadgeArtwork';
+import ClubVerifiedBadge from '../clubs/ClubVerifiedBadge';
 import {
   E2E_SOCIAL_POSTS_KEY,
   E2E_USER_BLOCKS_KEY,
@@ -22,14 +27,24 @@ import { RunnerQueueSkeleton } from './RunnerMobilePrimitives';
 export interface PublicRunnerProfileDialogProps {
   targetUid: string | null;
   viewerUid: string;
+  leaderboardEntry?: LeaderboardEntry | null;
   onClose: () => void;
   onStartDm?: (targetUid: string) => void;
   onBlockedUser?: (blockedUid: string) => void;
 }
 
+function formatSecPerKm(paceSec: number): string {
+  if (!Number.isFinite(paceSec) || paceSec <= 0) return '--:-- /km';
+  const rounded = Math.round(paceSec);
+  const mins = Math.floor(rounded / 60);
+  const secs = rounded % 60;
+  return `${mins}:${String(secs).padStart(2, '0')} /km`;
+}
+
 export default function PublicRunnerProfileDialog({
   targetUid,
   viewerUid,
+  leaderboardEntry = null,
   onClose,
   onStartDm,
   onBlockedUser,
@@ -54,8 +69,25 @@ export default function PublicRunnerProfileDialog({
 
   useEffect(() => {
     if (!targetUid) return;
+    const isUnclaimedOfficial = targetUid.startsWith('official_');
     const isE2e = import.meta.env.DEV && viewerUid.startsWith('e2e-');
     let cancelled = false;
+
+    if (isUnclaimedOfficial) {
+      setProfile({
+        uid: targetUid,
+        displayName: leaderboardEntry?.displayName || 'Official Race Athlete',
+        primaryClubId: leaderboardEntry?.primaryClubId ?? null,
+        primaryClubName: leaderboardEntry?.primaryClubName || '',
+        primaryClubVerified: Boolean(leaderboardEntry?.primaryClubVerified),
+        location: leaderboardEntry?.islandGroups?.join(', ') || 'Philippines',
+        updatedAt: '',
+      });
+      setRecentPosts([]);
+      setLoading(false);
+      setLoadError('');
+      return;
+    }
 
     if (isE2e) {
       setProfile(buildDevPublicRunnerProfileFixture(targetUid));
@@ -111,8 +143,9 @@ export default function PublicRunnerProfileDialog({
   if (!targetUid) return null;
 
   const isSelf = targetUid === viewerUid;
+  const isUnclaimedOfficial = targetUid.startsWith('official_');
   const isE2e = import.meta.env.DEV && viewerUid.startsWith('e2e-');
-  const displayName = profile?.displayName || 'Runner';
+  const displayName = profile?.displayName || leaderboardEntry?.displayName || 'Runner';
 
   const handleBlockRunner = async () => {
     if (isSelf || blocking) return;
@@ -206,6 +239,7 @@ export default function PublicRunnerProfileDialog({
                 <span className="px-2.5 py-1 rounded-lg border border-[var(--border-default)] bg-[var(--surface-inset)] font-semibold text-[var(--text-primary)] inline-flex items-center gap-1.5">
                   <Users2 className="w-3.5 h-3.5 text-red-700 dark:text-red-400" aria-hidden="true" />
                   <span>{profile.primaryClubName}</span>
+                  {profile.primaryClubVerified === true && <ClubVerifiedBadge variant="icon" />}
                 </span>
               )}
               {profile?.location && (
@@ -228,7 +262,77 @@ export default function PublicRunnerProfileDialog({
               </p>
             )}
 
-            {!isSelf && (
+            {(typeof profile?.level === 'number' || (profile?.pinnedBadges && profile.pinnedBadges.length > 0)) && (
+              <section
+                aria-label="Prestige and pinned trophies"
+                className="rounded-2xl border border-[var(--border-default)] bg-[var(--surface-inset)] p-3.5 space-y-3"
+              >
+                {typeof profile?.level === 'number' && (
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]">
+                      <Award className="w-4 h-4 text-red-600 dark:text-red-400 shrink-0" aria-hidden="true" />
+                      <span>
+                        Level {profile.level} · {profile.rankTitle || 'Pacer'}
+                      </span>
+                    </span>
+                    <span className="text-xs font-mono tabular-nums text-[var(--text-secondary)]">
+                      {(profile.totalXp ?? 0).toLocaleString('en-US')} XP · {profile.badgesCount ?? 0} trophies
+                    </span>
+                  </div>
+                )}
+
+                {profile?.pinnedBadges && profile.pinnedBadges.length > 0 && (
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    {profile.pinnedBadges.slice(0, 3).map((pin: PinnedBadgeSnapshot) => {
+                      const tierMeta = BADGE_TIER_META[pin.tier] ?? BADGE_TIER_META.common;
+                      const artBadge: BadgeDefinition = {
+                        badgeId: pin.badgeId,
+                        name: pin.name,
+                        description: '',
+                        tier: pin.tier,
+                        category: 'special',
+                        artworkType: pin.artworkUrl ? 'upload' : 'emblem',
+                        emblemId: pin.emblemId || 'trophy-crest',
+                        artworkUrl: pin.artworkUrl || '',
+                        borderStyle: pin.borderStyle || 'double-crest',
+                        primaryColor: pin.primaryColor || tierMeta.defaultPrimary,
+                        secondaryColor: pin.secondaryColor || tierMeta.defaultSecondary,
+                        animationEffect: 'none',
+                        xpReward: 0,
+                        rule: { type: 'welcome' },
+                        hiddenUntilEarned: false,
+                        status: 'active',
+                        sortOrder: 0,
+                        createdAt: '',
+                        createdBy: 'system',
+                        updatedAt: '',
+                        updatedBy: 'system',
+                      };
+                      return (
+                        <div
+                          key={pin.badgeId}
+                          className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-card)] px-2.5 py-2 flex items-center gap-2 min-w-0"
+                        >
+                          <div className="shrink-0">
+                            <BadgeArtwork badge={artBadge} size="sm" />
+                          </div>
+                          <div className="min-w-0">
+                            <p className="text-xs font-semibold text-[var(--text-primary)] truncate">
+                              {pin.name}
+                            </p>
+                            <p className="text-[11px] text-[var(--text-secondary)] truncate">
+                              {tierMeta.label}
+                            </p>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </section>
+            )}
+
+            {!isSelf && !isUnclaimedOfficial && (
               <div className="flex flex-wrap items-center gap-2">
                 {onStartDm && (
                   <button
@@ -263,29 +367,71 @@ export default function PublicRunnerProfileDialog({
               </div>
             )}
 
-            <div className="pt-3 border-t border-[var(--border-subtle)] space-y-2.5">
-              <h3 className="text-xs font-semibold text-[var(--text-primary)]">
-                Recent Public Updates ({recentPosts.length})
-              </h3>
-              {recentPosts.length === 0 ? (
-                <p className="text-xs font-normal text-[var(--text-secondary)]">
-                  No public updates shared yet.
-                </p>
-              ) : (
-                <div className="space-y-2">
-                  {recentPosts.map((post) => (
-                    <article key={post.postId} className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-inset)] p-3 space-y-1">
-                      <p className="text-xs font-normal text-[var(--text-primary)] whitespace-pre-wrap">
-                        {post.text || '[Media update]'}
-                      </p>
-                      <p className="text-xs font-mono text-[var(--text-secondary)]">
-                        {post.createdAt.slice(0, 10)} · {post.kudosCount} kudos
-                      </p>
-                    </article>
-                  ))}
+            {leaderboardEntry?.officialRaceHighlights &&
+              leaderboardEntry.officialRaceHighlights.length > 0 && (
+                <div className="pt-3 border-t border-[var(--border-subtle)] space-y-2.5">
+                  <h3 className="text-xs font-semibold text-[var(--text-primary)]">
+                    Official Verified Race Finishes ({leaderboardEntry.verifiedRaceFinishes ?? leaderboardEntry.officialRaceHighlights.length})
+                  </h3>
+                  <div className="space-y-2">
+                    {leaderboardEntry.officialRaceHighlights.map((item) => (
+                      <div
+                        key={`${item.raceId}-${item.distance}-${item.finishTime}`}
+                        className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-inset)] p-3 flex items-center justify-between gap-3"
+                      >
+                        <div className="min-w-0">
+                          <p className="text-xs font-semibold text-[var(--text-primary)] truncate">
+                            {item.raceName}
+                          </p>
+                          <p className="text-[11px] font-mono text-[var(--text-secondary)]">
+                            {item.raceDate || 'Finalized'} · {item.distance}
+                            {item.rank > 0 ? ` · #${item.rank} Overall` : ''}
+                          </p>
+                        </div>
+                        <div className="text-right shrink-0">
+                          <p className="text-xs font-mono font-semibold text-[var(--text-primary)]">
+                            {item.finishTime || '--:--:--'}
+                          </p>
+                          <p className="text-[11px] font-mono text-[var(--text-secondary)]">
+                            {formatSecPerKm(item.paceSecPerKm)}
+                          </p>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                  {isUnclaimedOfficial && (
+                    <p className="text-xs text-[var(--text-secondary)]">
+                      Is this your result? Open Scan Race / Bib QR to claim your bib and link official finishes to your personal RacePulsePH account.
+                    </p>
+                  )}
                 </div>
               )}
-            </div>
+
+            {!isUnclaimedOfficial && (
+              <div className="pt-3 border-t border-[var(--border-subtle)] space-y-2.5">
+                <h3 className="text-xs font-semibold text-[var(--text-primary)]">
+                  Recent Public Updates ({recentPosts.length})
+                </h3>
+                {recentPosts.length === 0 ? (
+                  <p className="text-xs font-normal text-[var(--text-secondary)]">
+                    No public updates shared yet.
+                  </p>
+                ) : (
+                  <div className="space-y-2">
+                    {recentPosts.map((post) => (
+                      <article key={post.postId} className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-inset)] p-3 space-y-1">
+                        <p className="text-xs font-normal text-[var(--text-primary)] whitespace-pre-wrap">
+                          {post.text || '[Media update]'}
+                        </p>
+                        <p className="text-xs font-mono text-[var(--text-secondary)]">
+                          {post.createdAt.slice(0, 10)} · {post.kudosCount} kudos
+                        </p>
+                      </article>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         )}
       </DialogSurface>

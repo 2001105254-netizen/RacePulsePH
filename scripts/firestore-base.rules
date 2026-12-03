@@ -66,7 +66,7 @@ service cloud.firestore {
         && (
           get(/databases/$(database)/documents/races/$(raceId)).data.createdBy == request.auth.uid
           || (
-            get(/databases/$(database)/documents/races/$(raceId)).data.keys().hasAny(['organizerIds'])
+            'organizerIds' in get(/databases/$(database)/documents/races/$(raceId)).data
             && get(/databases/$(database)/documents/races/$(raceId)).data.organizerIds is list
             && get(/databases/$(database)/documents/races/$(raceId)).data.organizerIds.hasAny([request.auth.uid])
           )
@@ -283,8 +283,8 @@ service cloud.firestore {
         && data.uid == uid && data.username == username
         && isValidUsername(data.username)
         && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100
-        && (!data.keys().hasAny(['nickname']) || (data.nickname is string && data.nickname.size() <= 30))
-        && (!data.keys().hasAny(['photoURL']) || (data.photoURL is string && data.photoURL.size() <= 100000))
+        && (!('nickname' in data) || (data.nickname is string && data.nickname.size() <= 30))
+        && (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 100000))
         && data.updatedAt is string;
     }
 
@@ -424,8 +424,8 @@ service cloud.firestore {
         && (
           resource.data.createdBy == request.auth.uid
           || (
-            request.resource.data.keys().hasAny(['organizerIds']) == resource.data.keys().hasAny(['organizerIds'])
-            && (!resource.data.keys().hasAny(['organizerIds']) || request.resource.data.organizerIds == resource.data.organizerIds)
+            ('organizerIds' in request.resource.data) == ('organizerIds' in resource.data)
+            && (!('organizerIds' in resource.data) || request.resource.data.organizerIds == resource.data.organizerIds)
           )
         )
       );
@@ -457,7 +457,7 @@ service cloud.firestore {
             && data.paymentMethod == 'manual'
             // Older pending reservations predate the reference-number field;
             // keep them operable while requiring it for all new reservations.
-            && (!data.keys().hasAny(['paymentReference']) || (data.paymentReference is string && data.paymentReference.size() >= 4 && data.paymentReference.size() <= 100))
+            && (!('paymentReference' in data) || (data.paymentReference is string && data.paymentReference.size() >= 4 && data.paymentReference.size() <= 100))
             && !data.keys().hasAny(['paymentId', 'paymentPaidAt']))
           ||
           (data.paymentStatus == 'paid'
@@ -465,7 +465,7 @@ service cloud.firestore {
             && data.paymentPaidAt is string
             // Online payments do not carry a manual reference, while a paid
             // manual reservation must retain the reference supplied by runner.
-            && (!data.keys().hasAny(['paymentReference']) || (data.paymentReference is string && data.paymentReference.size() >= 4 && data.paymentReference.size() <= 100)))
+            && (!('paymentReference' in data) || (data.paymentReference is string && data.paymentReference.size() >= 4 && data.paymentReference.size() <= 100)))
         )
       );
     }
@@ -481,7 +481,7 @@ service cloud.firestore {
         && request.resource.data.paymentStatus == 'paid'
         && request.resource.data.paymentMethod == 'manual'
         && request.resource.data.paymentAmount == resource.data.paymentAmount
-        && (!resource.data.keys().hasAny(['paymentReference'])
+        && (!('paymentReference' in resource.data)
           || request.resource.data.paymentReference == resource.data.paymentReference)
         && request.resource.data.paymentId is string
         && request.resource.data.paymentId.size() >= 8 && request.resource.data.paymentId.size() <= 120
@@ -640,34 +640,34 @@ service cloud.firestore {
         && (
           data.fullName.size() <= 100
           || (
-            data.keys().hasAny(['entryCategory'])
+            'entryCategory' in data
             && data.entryCategory is string
             && (data.entryCategory == 'duo' || data.entryCategory == 'trio' || data.entryCategory == 'group')
             && data.fullName.size() <= 500
           )
         )
-        && (!data.keys().hasAny(['firstName']) || (data.firstName is string && data.firstName.size() <= 50))
-        && (!data.keys().hasAny(['middleInitial']) || (data.middleInitial is string && data.middleInitial.size() <= 4))
-        && (!data.keys().hasAny(['lastName']) || (data.lastName is string && data.lastName.size() <= 50))
+        && (!('firstName' in data) || (data.firstName is string && data.firstName.size() <= 50))
+        && (!('middleInitial' in data) || (data.middleInitial is string && data.middleInitial.size() <= 4))
+        && (!('lastName' in data) || (data.lastName is string && data.lastName.size() <= 50))
         && data.bibNumber is string && data.bibNumber.size() >= 1 && data.bibNumber.size() <= 20
         && data.distance is string
         && data.gender is string && (data.gender == 'male' || data.gender == 'female')
         && data.age is int && data.age >= 1 && data.age <= 120
-        && (!data.keys().hasAny(['ageNotProvided']) || data.ageNotProvided is bool)
-        && (!data.keys().hasAny(['isFreeSlot']) || data.isFreeSlot is bool)
+        && (!('ageNotProvided' in data) || data.ageNotProvided is bool)
+        && (!('isFreeSlot' in data) || data.isFreeSlot is bool)
         && data.createdAt is string
-        && (!data.keys().hasAny(['emergencyContactName']) || (data.emergencyContactName is string && data.emergencyContactName.size() >= 1 && data.emergencyContactName.size() <= 100))
-        && (!data.keys().hasAny(['emergencyContactPhone']) || (data.emergencyContactPhone is string && data.emergencyContactPhone.size() >= 4 && data.emergencyContactPhone.size() <= 30))
-        && (!data.keys().hasAny(['chipId']) || data.chipId is string)
-        && (!data.keys().hasAny(['startsAfterBib']) || (data.startsAfterBib is string && data.startsAfterBib.size() >= 1 && data.startsAfterBib.size() <= 20 && data.startsAfterBib != data.bibNumber))
-        && (!data.keys().hasAny(['kitClaimedAt']) || data.kitClaimedAt is string)
-        && (!data.keys().hasAny(['shirtSize']) || (data.shirtSize is string && data.shirtSize.size() <= 20))
-        && (!data.keys().hasAny(['entryCategory']) || (data.entryCategory is string && (data.entryCategory == 'solo' || data.entryCategory == 'duo' || data.entryCategory == 'trio' || data.entryCategory == 'group')))
-        && (!data.keys().hasAny(['teamName']) || (data.teamName is string && data.teamName.size() >= 1 && data.teamName.size() <= 100))
+        && (!('emergencyContactName' in data) || (data.emergencyContactName is string && data.emergencyContactName.size() >= 1 && data.emergencyContactName.size() <= 100))
+        && (!('emergencyContactPhone' in data) || (data.emergencyContactPhone is string && data.emergencyContactPhone.size() >= 4 && data.emergencyContactPhone.size() <= 30))
+        && (!('chipId' in data) || data.chipId is string)
+        && (!('startsAfterBib' in data) || (data.startsAfterBib is string && data.startsAfterBib.size() >= 1 && data.startsAfterBib.size() <= 20 && data.startsAfterBib != data.bibNumber))
+        && (!('kitClaimedAt' in data) || data.kitClaimedAt is string)
+        && (!('shirtSize' in data) || (data.shirtSize is string && data.shirtSize.size() <= 20))
+        && (!('entryCategory' in data) || (data.entryCategory is string && (data.entryCategory == 'solo' || data.entryCategory == 'duo' || data.entryCategory == 'trio' || data.entryCategory == 'group')))
+        && (!('teamName' in data) || (data.teamName is string && data.teamName.size() >= 1 && data.teamName.size() <= 100))
         // Imported Group rosters can have more than the four members used by
         // the standard online-registration form. Keep a practical cap while
         // allowing five-member (and other larger) shared-bib Group teams.
-        && (!data.keys().hasAny(['teamMembers']) || (data.teamMembers is list && data.teamMembers.size() >= 2 && data.teamMembers.size() <= 12))
+        && (!('teamMembers' in data) || (data.teamMembers is list && data.teamMembers.size() >= 2 && data.teamMembers.size() <= 12))
         && hasValidPaymentMetadata(data);
     }
 
@@ -681,7 +681,7 @@ service cloud.firestore {
         || managesRace(resource.data.raceId);
 
       allow create: if isValidRunnerProfile(request.resource.data)
-        && (!request.resource.data.keys().hasAny(['startsAfterBib']) || isStaff() || managesRace(request.resource.data.raceId))
+        && (!('startsAfterBib' in request.resource.data) || isStaff() || managesRace(request.resource.data.raceId))
         && hasValidRegistrationId(regId, request.resource.data)
         && (hasNoPaymentMetadata(request.resource.data) || createsManualPaymentReservation(request.resource.data))
         && (isStaff()
@@ -730,7 +730,7 @@ service cloud.firestore {
           'recordedBy', 'createdAt', 'bridgeEventId', 'antenna', 'readerSequence',
           'monotonicTicks', 'monotonicFrequency', 'clockSource'
         ])
-        && (!data.keys().hasAny(['id']) || (data.id is string && data.id.size() >= 1 && data.id.size() <= 128))
+        && (!('id' in data) || (data.id is string && data.id.size() >= 1 && data.id.size() <= 128))
         && data.raceId is string && data.raceId.size() >= 1 && data.raceId.size() <= 128
         && data.bibNumber is string && data.bibNumber.size() >= 1 && data.bibNumber.size() <= 20
         && data.checkpointId is string && data.checkpointId.size() >= 1 && data.checkpointId.size() <= 128
@@ -738,13 +738,13 @@ service cloud.firestore {
         && data.source is string && (data.source == 'manual' || data.source == 'rfid-bridge')
         && data.recordedBy is string && data.recordedBy.size() >= 1 && data.recordedBy.size() <= 128
         && data.createdAt is string && data.createdAt.size() >= 1 && data.createdAt.size() <= 128
-        && (!data.keys().hasAny(['chipId']) || (data.chipId is string && data.chipId.size() <= 128))
-        && (!data.keys().hasAny(['bridgeEventId']) || (data.bridgeEventId is string && data.bridgeEventId.size() <= 80))
-        && (!data.keys().hasAny(['antenna']) || (data.antenna is int && data.antenna >= 1 && data.antenna <= 8))
-        && (!data.keys().hasAny(['readerSequence']) || (data.readerSequence is int && data.readerSequence >= 0))
-        && (!data.keys().hasAny(['monotonicTicks']) || (data.monotonicTicks is string && data.monotonicTicks.size() <= 32))
-        && (!data.keys().hasAny(['monotonicFrequency']) || (data.monotonicFrequency is string && data.monotonicFrequency.size() <= 32))
-        && (!data.keys().hasAny(['clockSource']) || (data.clockSource is string && data.clockSource.size() <= 64));
+        && (!('chipId' in data) || (data.chipId is string && data.chipId.size() <= 128))
+        && (!('bridgeEventId' in data) || (data.bridgeEventId is string && data.bridgeEventId.size() <= 80))
+        && (!('antenna' in data) || (data.antenna is int && data.antenna >= 1 && data.antenna <= 8))
+        && (!('readerSequence' in data) || (data.readerSequence is int && data.readerSequence >= 0))
+        && (!('monotonicTicks' in data) || (data.monotonicTicks is string && data.monotonicTicks.size() <= 32))
+        && (!('monotonicFrequency' in data) || (data.monotonicFrequency is string && data.monotonicFrequency.size() <= 32))
+        && (!('clockSource' in data) || (data.clockSource is string && data.clockSource.size() <= 64));
     }
 
     match /chipReads/{readId} {
@@ -772,7 +772,7 @@ service cloud.firestore {
         && (isStaff() || (
           managesRace(raceId)
           && (
-            !getAfter(/databases/$(database)/documents/races/$(raceId)).data.keys().hasAny(['completedAt'])
+            !('completedAt' in getAfter(/databases/$(database)/documents/races/$(raceId)).data)
             || request.resource.data.updatedAt == getAfter(/databases/$(database)/documents/races/$(raceId)).data.completedAt
           )
         ));
@@ -784,7 +784,7 @@ service cloud.firestore {
     function isValidOrder(data) {
       return data.keys().hasAll(['runnerName', 'bibNumber', 'distance', 'finishingTime', 'status', 'createdAt', 'updatedAt'])
         && data.keys().hasOnly(['id', 'runnerName', 'bibNumber', 'distance', 'finishingTime', 'status', 'createdAt', 'updatedAt', 'rank', 'customInscription', 'ownerUid'])
-        && (!data.keys().hasAny(['id']) || (data.id is string && data.id.size() >= 1 && data.id.size() <= 64))
+        && (!('id' in data) || (data.id is string && data.id.size() >= 1 && data.id.size() <= 64))
         && data.runnerName is string && data.runnerName.size() >= 1 && data.runnerName.size() <= 100
         && data.bibNumber is string && data.bibNumber.size() >= 1 && data.bibNumber.size() <= 20
         && data.distance is string && data.distance.size() >= 1 && data.distance.size() <= 50
@@ -792,9 +792,9 @@ service cloud.firestore {
         && data.status is string && (data.status == 'queued' || data.status == 'inprogress' || data.status == 'ready' || data.status == 'completed')
         && data.createdAt is string && data.createdAt.size() <= 64
         && data.updatedAt is string && data.updatedAt.size() <= 64
-        && (!data.keys().hasAny(['rank']) || (data.rank is string && data.rank.size() <= 50))
-        && (!data.keys().hasAny(['customInscription']) || (data.customInscription is string && data.customInscription.size() <= 150))
-        && (!data.keys().hasAny(['ownerUid']) || (data.ownerUid is string && data.ownerUid.size() <= 128));
+        && (!('rank' in data) || (data.rank is string && data.rank.size() <= 50))
+        && (!('customInscription' in data) || (data.customInscription is string && data.customInscription.size() <= 150))
+        && (!('ownerUid' in data) || (data.ownerUid is string && data.ownerUid.size() <= 128));
     }
 
     match /orders/{orderId} {
@@ -809,27 +809,22 @@ service cloud.firestore {
 
     function isSafeHighlightPhoto(url) {
       return url is string
-        && url.size() >= 1 && url.size() <= 900000
+        && url.size() <= 900000
         && url.matches('^(https://[^\\s]+|http://(127\\.0\\.0\\.1|localhost)(:[0-9]+)?/[^\\s]+|data:image/(jpeg|jpg|png|webp|gif|avif);base64,[A-Za-z0-9+/=]+)$');
     }
 
     function isValidHighlight(data) {
-      return data.keys().hasAll([
-          'id', 'mode', 'runnerName', 'bibNumber', 'placement', 'distance',
-          'chipTime', 'pace', 'raceName', 'raceDate', 'photoUrl',
-          'borderPreset', 'cornerGeometry', 'accentColor', 'glowIntensity',
-          'surfaceFinish', 'createdAt', 'updatedAt'
-        ])
-        && data.id is string && data.id.size() >= 1 && data.id.size() <= 64
+      return data.keys().hasAll(['id','mode','runnerName','bibNumber','placement','distance','chipTime','pace','raceName','raceDate','photoUrl','borderPreset','cornerGeometry','accentColor','glowIntensity','surfaceFinish','createdAt','updatedAt'])
+        && data.id is string && data.id != '' && data.id.size() <= 64
         && data.mode in ['solo', 'duo', 'group']
-        && data.runnerName is string && data.runnerName.size() >= 1 && data.runnerName.size() <= 80
-        && data.bibNumber is string && data.bibNumber.size() >= 1 && data.bibNumber.size() <= 24
-        && data.placement is string && data.placement.size() >= 1 && data.placement.size() <= 40
-        && data.distance is string && data.distance.size() >= 1 && data.distance.size() <= 30
-        && data.chipTime is string && data.chipTime.size() >= 1 && data.chipTime.size() <= 30
-        && data.pace is string && data.pace.size() >= 1 && data.pace.size() <= 30
-        && data.raceName is string && data.raceName.size() >= 1 && data.raceName.size() <= 100
-        && data.raceDate is string && data.raceDate.size() >= 1 && data.raceDate.size() <= 30
+        && data.runnerName is string && data.runnerName != '' && data.runnerName.size() <= 80
+        && data.bibNumber is string && data.bibNumber != '' && data.bibNumber.size() <= 24
+        && data.placement is string && data.placement != '' && data.placement.size() <= 40
+        && data.distance is string && data.distance != '' && data.distance.size() <= 30
+        && data.chipTime is string && data.chipTime != '' && data.chipTime.size() <= 30
+        && data.pace is string && data.pace != '' && data.pace.size() <= 30
+        && data.raceName is string && data.raceName != '' && data.raceName.size() <= 100
+        && data.raceDate is string && data.raceDate != '' && data.raceDate.size() <= 30
         && isSafeHighlightPhoto(data.photoUrl)
         && data.borderPreset in [
           'liquid-gold', 'cyber-hud', 'sonic-wave', 'holo-foil', 'carbon-minimal',
@@ -841,31 +836,31 @@ service cloud.firestore {
         && data.glowIntensity is number && data.glowIntensity >= 0 && data.glowIntensity <= 100
         && data.surfaceFinish in ['matte', 'glossy', 'topo', 'carbon-weave', 'halftone']
         && data.createdAt is string && data.updatedAt is string
-        && (!data.keys().hasAny(['secondaryAccentColor']) || (data.secondaryAccentColor is string && data.secondaryAccentColor.size() >= 4 && data.secondaryAccentColor.size() <= 20))
-        && (!data.keys().hasAny(['cardEffect']) || data.cardEffect in ['sheen-sweep', 'prism-glint', 'ember-rise', 'radar-scan', 'pulse-aura', 'none'])
-        && (!data.keys().hasAny(['headerStyle']) || data.headerStyle in ['crown-bezel', 'floating-notch', 'bottom-dock'])
-        && (!data.keys().hasAny(['borderWidthPx']) || (data.borderWidthPx is number && data.borderWidthPx >= 2 && data.borderWidthPx <= 6))
-        && (!data.keys().hasAny(['scrimStrength']) || (data.scrimStrength is number && data.scrimStrength >= 30 && data.scrimStrength <= 95))
-        && (!data.keys().hasAny(['partnerName']) || (data.partnerName is string && data.partnerName.size() <= 80))
-        && (!data.keys().hasAny(['partnerBibNumber']) || (data.partnerBibNumber is string && data.partnerBibNumber.size() <= 24))
-        && (!data.keys().hasAny(['partnerPhotoUrl']) || data.partnerPhotoUrl == '' || isSafeHighlightPhoto(data.partnerPhotoUrl))
-        && (!data.keys().hasAny(['teamName']) || (data.teamName is string && data.teamName.size() <= 80))
-        && (!data.keys().hasAny(['groupPhotoLayout']) || data.groupPhotoLayout in ['collage', 'single'])
-        && (!data.keys().hasAny(['groupMembers']) || (data.groupMembers is list && data.groupMembers.size() <= 6))
-        && (!data.keys().hasAny(['soloSplitTime']) || (data.soloSplitTime is string && data.soloSplitTime.size() <= 30))
-        && (!data.keys().hasAny(['partnerSplitTime']) || (data.partnerSplitTime is string && data.partnerSplitTime.size() <= 30))
-        && (!data.keys().hasAny(['combinedAvgPace']) || (data.combinedAvgPace is string && data.combinedAvgPace.size() <= 30))
-        && (!data.keys().hasAny(['gunTime']) || (data.gunTime is string && data.gunTime.size() <= 30))
-        && (!data.keys().hasAny(['splitPace']) || (data.splitPace is string && data.splitPace.size() <= 30))
-        && (!data.keys().hasAny(['runClub']) || (data.runClub is string && data.runClub.size() <= 60))
-        && (!data.keys().hasAny(['raceId']) || (data.raceId is string && data.raceId.size() <= 64))
-        && (!data.keys().hasAny(['raceCode']) || (data.raceCode is string && data.raceCode.size() <= 30))
-        && (!data.keys().hasAny(['badgeStamp']) || (data.badgeStamp is string && data.badgeStamp.size() <= 30))
-        && (!data.keys().hasAny(['achievements']) || (data.achievements is list && data.achievements.size() <= 10))
-        && (!data.keys().hasAny(['participatedEvents']) || (data.participatedEvents is list && data.participatedEvents.size() <= 12))
-        && (!data.keys().hasAny(['pinned']) || data.pinned is bool)
-        && (!data.keys().hasAny(['expiresAt']) || (data.expiresAt is string && data.expiresAt.size() <= 30))
-        && (!data.keys().hasAny(['createdBy']) || (data.createdBy is string && data.createdBy.size() <= 128));
+        && (!('secondaryAccentColor' in data) || (data.secondaryAccentColor is string && data.secondaryAccentColor.size() >= 4 && data.secondaryAccentColor.size() <= 20))
+        && data.get('cardEffect', 'none') in ['sheen-sweep', 'prism-glint', 'ember-rise', 'radar-scan', 'pulse-aura', 'none']
+        && data.get('headerStyle', 'crown-bezel') in ['crown-bezel', 'floating-notch', 'bottom-dock']
+        && (!('borderWidthPx' in data) || (data.borderWidthPx is number && data.borderWidthPx >= 2 && data.borderWidthPx <= 6))
+        && (!('scrimStrength' in data) || (data.scrimStrength is number && data.scrimStrength >= 30 && data.scrimStrength <= 95))
+        && (!('partnerName' in data) || (data.partnerName is string && data.partnerName.size() <= 80))
+        && (!('partnerBibNumber' in data) || (data.partnerBibNumber is string && data.partnerBibNumber.size() <= 24))
+        && (data.get('partnerPhotoUrl', '') == '' || isSafeHighlightPhoto(data.partnerPhotoUrl))
+        && (!('teamName' in data) || (data.teamName is string && data.teamName.size() <= 80))
+        && data.get('groupPhotoLayout', 'collage') in ['collage', 'single']
+        && (!('groupMembers' in data) || (data.groupMembers is list && data.groupMembers.size() <= 6))
+        && (!('soloSplitTime' in data) || (data.soloSplitTime is string && data.soloSplitTime.size() <= 30))
+        && (!('partnerSplitTime' in data) || (data.partnerSplitTime is string && data.partnerSplitTime.size() <= 30))
+        && (!('combinedAvgPace' in data) || (data.combinedAvgPace is string && data.combinedAvgPace.size() <= 30))
+        && (!('gunTime' in data) || (data.gunTime is string && data.gunTime.size() <= 30))
+        && (!('splitPace' in data) || (data.splitPace is string && data.splitPace.size() <= 30))
+        && (!('runClub' in data) || (data.runClub is string && data.runClub.size() <= 60))
+        && (!('raceId' in data) || (data.raceId is string && data.raceId.size() <= 64))
+        && (!('raceCode' in data) || (data.raceCode is string && data.raceCode.size() <= 30))
+        && (!('badgeStamp' in data) || (data.badgeStamp is string && data.badgeStamp.size() <= 30))
+        && (!('achievements' in data) || (data.achievements is list && data.achievements.size() <= 10))
+        && (!('participatedEvents' in data) || (data.participatedEvents is list && data.participatedEvents.size() <= 12))
+        && data.get('pinned', false) is bool
+        && (!('expiresAt' in data) || (data.expiresAt is string && data.expiresAt.size() <= 30))
+        && (!('createdBy' in data) || (data.createdBy is string && data.createdBy.size() <= 128));
     }
 
     match /runnerHighlights/{highlightId} {
@@ -954,7 +949,17 @@ service cloud.firestore {
     // through communityApi via Firebase Admin SDK):
     // - publicProfiles/{uid}: Non-PII public runner card (uid, displayName,
     //   username?, photoURL?, bio?, location?, favoriteDistance?,
-    //   primaryClubId, primaryClubName, updatedAt).
+    //   primaryClubId, primaryClubName, updatedAt; leaderboard projections live
+    //   separately in backend-only leaderboardProfiles/{uid}).
+    // - leaderboardProfiles/{uid}: Backend-only leaderboard projection (read
+    //   and written exclusively by communityApi via Admin SDK so runners cannot
+    //   read unblocked/opted-out raw docs or forge pace/XP stats; fields: uid,
+    //   displayName, username?, photoURL?, primaryClubId, primaryClubName,
+    //   islandGroups, division, leaderboardOptIn, level, totalXp, rankTitle,
+    //   badgesCount, pinnedBadges, best1kPaceSec, best5kPaceSec,
+    //   best10kPaceSec, best21kPaceSec, best42kPaceSec, monthKey,
+    //   monthBest1kPaceSec, monthBest5kPaceSec, monthBest10kPaceSec,
+    //   monthBest21kPaceSec, monthBest42kPaceSec, monthXp, updatedAt).
     // - clubs/{clubId}: Running club catalog/settings (clubId, name,
     //   description, city, scheduleSummary, joinPolicy, modules, primaryColor,
     //   accentColor, logoUrl, logoStoragePath, coverUrl, coverStoragePath,
@@ -1141,6 +1146,13 @@ service cloud.firestore {
     match /publicProfiles/{uid} {
       allow read: if isSignedIn() && !isRemovedAccount(request.auth.uid);
       allow create, update, delete: if false;
+    }
+
+    // Backend-only leaderboard projection read and written exclusively by
+    // communityApi via Admin SDK so runners cannot read unblocked/opted-out
+    // raw docs or forge leaderboard pace/XP stats.
+    match /leaderboardProfiles/{uid} {
+      allow read, write: if false;
     }
 
     match /clubs/{clubId} {

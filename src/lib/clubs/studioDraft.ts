@@ -67,6 +67,7 @@ export interface ClubFormDraft {
   paymongoCustomerId: string;
   paymongoSubscriptionId: string;
   status: ClubStatus;
+  verified: boolean;
 }
 
 export type ClubDraftValidationResult =
@@ -113,6 +114,7 @@ export function createBlankClubDraft(): ClubFormDraft {
     paymongoCustomerId: '',
     paymongoSubscriptionId: '',
     status: 'active',
+    verified: false,
   };
 }
 
@@ -145,6 +147,7 @@ export function clubDefinitionToDraft(club: ClubDefinition): ClubFormDraft {
     paymongoCustomerId: club.paymongoCustomerId || '',
     paymongoSubscriptionId: club.paymongoSubscriptionId || '',
     status: club.status || 'active',
+    verified: club.verified === true,
   };
 }
 
@@ -195,6 +198,9 @@ export function draftToPreviewClub(draft: ClubFormDraft, actorUid = 'admin'): Cl
     paymongoCustomerId: draft.paymongoCustomerId.trim() || undefined,
     paymongoSubscriptionId: draft.paymongoSubscriptionId.trim() || undefined,
     status: draft.status,
+    verified: draft.verified === true,
+    verifiedAt: draft.verified === true ? nowIso : null,
+    verifiedBy: draft.verified === true ? actorUid : null,
     memberCount: draft.captainUids.length,
     requestCount: 0,
     createdAt: nowIso,
@@ -333,6 +339,7 @@ export function validateAndBuildClubSavePayload(draft: ClubFormDraft): ClubDraft
         ? { paymongoSubscriptionId: draft.paymongoSubscriptionId.trim().slice(0, 128) }
         : {}),
       status: draft.status,
+      verified: draft.verified === true,
     },
   };
 }

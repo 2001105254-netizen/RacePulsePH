@@ -147,6 +147,99 @@ test('runnerHighlights and system/highlightsConfig enforce Highlights RBAC permi
  await assertFails(setDoc(doc(db('admin'),'runnerHighlights','hl_view_denied'),{...validHighlight,id:'hl_view_denied'}));
  await assertFails(setDoc(doc(db('superadmin'),'runnerHighlights','hl_xss_photo'),{...validHighlight,id:'hl_xss_photo',photoUrl:'data:image/svg+xml;base64,PHN2Zz4='}));
 });
+
+test('production-scale 74-key userAccess and maximal highlight/order writes stay under Firestore expression limit', async () => {
+ const fullAdminUser = {
+  uid: 'admin_full_74',
+  role: 'admin',
+  approved: true,
+  email: 'admin74@example.com',
+  displayName: 'Full Preset Admin',
+  createdAt: '2026-01-01',
+ };
+ const fullAdminState = policy.accessFor(fullAdminUser);
+ fullAdminState.permissions = Object.fromEntries(policy.keys.map((key) => [key, policy.can(fullAdminUser, fullAdminState, key)]));
+ await env.withSecurityRulesDisabled(async (ctx) => {
+  const root = ctx.firestore();
+  await setDoc(doc(root, 'users', 'admin_full_74'), fullAdminUser);
+  await setDoc(doc(root, 'userAccess', 'admin_full_74'), fullAdminState);
+ });
+
+ const fullAdminDb = env.authenticatedContext('admin_full_74', { email: 'admin74@example.com', email_verified: true }).firestore();
+ const fullMarkyHighlight = {
+  id: 'hl_marky_full',
+  mode: 'solo',
+  runnerName: 'MARKY LLANDRES',
+  bibNumber: '18-196',
+  placement: '1st',
+  distance: '18K Solo',
+  chipTime: '01:35:32',
+  gunTime: '03:56:03',
+  pace: '5:18 /km',
+  splitPace: '05:31:35',
+  raceId: 'race_1792419020054',
+  raceName: 'DABEST SUMILAO TRAIL RUN 2026',
+  raceDate: '2026-10-25',
+  raceCode: 'DAB-SUM-TRA-2026',
+  runClub: 'Loud & Clear',
+  photoUrl: 'https://firebasestorage.googleapis.com/v0/b/racepulseph.firebasestorage.app/o/highlight-assets%2Fadmin_full_74%2Fhl_marky_full%2Fprimary.jpg?alt=media&token=1234',
+  borderPreset: 'sonic-wave',
+  cornerGeometry: 'tactical',
+  accentColor: '#ff3b30',
+  secondaryAccentColor: '#fb7185',
+  glowIntensity: 100,
+  surfaceFinish: 'carbon-weave',
+  cardEffect: 'sheen-sweep',
+  headerStyle: 'crown-bezel',
+  borderWidthPx: 4,
+  scrimStrength: 95,
+  badgeStamp: 'CHAMPION',
+  achievements: ['CHAMPION', '2X RACE CHAMPION', '2X PODIUM', '2 EVENTS COMPLETED', 'MULTI-DISTANCE'],
+  participatedEvents: [
+   { raceId: 'race_1792419020054', raceName: 'DABEST SUMILAO TRAIL RUN 2026', raceDate: '2026-10-25', distance: '18K Solo', placement: '1st', chipTime: '01:35:32', pace: '5:18 /km', bibNumber: '18-196', rank: 1 },
+   { raceId: 'race_1789483559427', raceName: 'PERSEVERE RUN 2026', raceDate: '2026-09-19', distance: '10K Solo', placement: '1st', chipTime: '00:39:59', pace: '4:00 /km', bibNumber: '10-142', rank: 1 },
+  ],
+  pinned: false,
+  expiresAt: '2027-12-31',
+  createdBy: 'admin_full_74',
+  createdAt: '2026-12-03T09:04:56.000Z',
+  updatedAt: '2026-12-03T09:04:56.000Z',
+ };
+ await assertSucceeds(setDoc(doc(fullAdminDb, 'runnerHighlights', 'hl_marky_full'), fullMarkyHighlight));
+ await assertSucceeds(setDoc(doc(fullAdminDb, 'runnerHighlights', 'hl_marky_full'), { ...fullMarkyHighlight, pinned: true }));
+ await assertSucceeds(setDoc(doc(fullAdminDb, 'runnerHighlights', 'hl_duo_full'), {
+  ...fullMarkyHighlight,
+  id: 'hl_duo_full',
+  mode: 'duo',
+  partnerName: 'Partner Two',
+  partnerBibNumber: '18-197',
+  partnerPhotoUrl: 'data:image/jpeg;base64,abc123==',
+  soloSplitTime: '01:35:32',
+  partnerSplitTime: '01:38:00',
+  combinedAvgPace: '5:22 /km',
+ }));
+ await assertSucceeds(setDoc(doc(fullAdminDb, 'runnerHighlights', 'hl_group_full'), {
+  ...fullMarkyHighlight,
+  id: 'hl_group_full',
+  mode: 'group',
+  teamName: 'Bukidnon Express',
+  groupPhotoLayout: 'collage',
+  groupMembers: Array.from({ length: 6 }, (_, i) => ({ name: `Member ${i + 1}`, bibNumber: `10-${i + 1}`, photoUrl: 'data:image/jpeg;base64,abc' })),
+ }));
+ await assertSucceeds(setDoc(doc(fullAdminDb, 'orders', 'ord_full_74'), {
+  id: 'ord_full_74',
+  runnerName: 'Marky Llandres',
+  bibNumber: '18-196',
+  distance: '18K Solo',
+  finishingTime: '01:35:32',
+  rank: '1st Overall',
+  customInscription: '2026 Champion',
+  status: 'queued',
+  ownerUid: 'runner',
+  createdAt: '2026-12-03T09:00:00Z',
+  updatedAt: '2026-12-03T09:00:00Z',
+ }));
+});
 test('friendDirectory prevents hijacking another UID handle and runner rules block paid self-registration bypass',async()=>{
  await env.withSecurityRulesDisabled(async ctx=>{
   const root=ctx.firestore();
@@ -1169,6 +1262,36 @@ test('Milestone 4 clubs, social, inbox, moderation, and notifications enforce le
       updatedAt: '2026-11-25T00:00:00Z',
     });
 
+    // 1b. leaderboardProfiles (backend-only projection)
+    await setDoc(doc(root, 'leaderboardProfiles', 'm4_author'), {
+      uid: 'm4_author',
+      displayName: 'M4 Author',
+      username: 'm4author',
+      primaryClubId: 'club_open',
+      primaryClubName: 'Open Run Club',
+      islandGroups: ['luzon'],
+      division: 'open',
+      leaderboardOptIn: true,
+      level: 5,
+      totalXp: 1200,
+      rankTitle: 'Strider',
+      badgesCount: 3,
+      pinnedBadges: [],
+      best1kPaceSec: 250,
+      best5kPaceSec: 280,
+      best10kPaceSec: 300,
+      best21kPaceSec: 320,
+      best42kPaceSec: null,
+      monthKey: '2026-11',
+      monthBest1kPaceSec: 250,
+      monthBest5kPaceSec: 280,
+      monthBest10kPaceSec: 300,
+      monthBest21kPaceSec: 320,
+      monthBest42kPaceSec: null,
+      monthXp: 400,
+      updatedAt: '2026-11-25T00:00:00Z',
+    });
+
     // 2. clubs + 3. clubMembers + 4. clubRequests + 5-7. meetups/announcements/spotlights
     await setDoc(doc(root, 'clubs', 'club_open'), {
       clubId: 'club_open',
@@ -1564,6 +1687,7 @@ test('Milestone 4 clubs, social, inbox, moderation, and notifications enforce le
   // Baseline auth & removed account barriers across M4 collections
   for (const [colName, docId] of [
     ['publicProfiles', 'm4_author'],
+    ['leaderboardProfiles', 'm4_author'],
     ['clubs', 'club_open'],
     ['clubMembers', 'club_open_m4_club_member'],
     ['clubRequests', 'creq_1'],
@@ -1594,6 +1718,14 @@ test('Milestone 4 clubs, social, inbox, moderation, and notifications enforce le
   // 1. publicProfiles
   await assertSucceeds(getDoc(doc(db('m4_stranger'), 'publicProfiles', 'm4_author')));
   await assertSucceeds(getDocs(collection(db('m4_stranger'), 'publicProfiles')));
+
+  // 1b. leaderboardProfiles (backend-only; denied to anonymous, owner, signed-in users, and superadmins)
+  await assertFails(getDocs(collection(anonDb, 'leaderboardProfiles')));
+  await assertFails(setDoc(doc(anonDb, 'leaderboardProfiles', 'm4_anon'), { uid: 'm4_anon', totalXp: 99999 }));
+  for (const readerUid of ['m4_author', 'm4_stranger', 'm4_org_mod', 'm4_admin_default', 'm4_sa_active']) {
+    await assertFails(getDoc(doc(db(readerUid), 'leaderboardProfiles', 'm4_author')));
+    await assertFails(getDocs(collection(db(readerUid), 'leaderboardProfiles')));
+  }
 
   // 2. clubs
   await assertSucceeds(getDoc(doc(db('m4_stranger'), 'clubs', 'club_open')));
@@ -1809,9 +1941,10 @@ test('Milestone 4 clubs, social, inbox, moderation, and notifications enforce le
   await assertFails(getDoc(doc(db('m4_sa_suspended'), 'userPushTokens', 'm4_author_tok1')));
   await assertSucceeds(getDoc(doc(db('m4_sa_active'), 'userPushTokens', 'm4_author_tok1')));
 
-  // Client writes MUST be denied across ALL 19 M4 collections/subcollections (even for owner & active Super Admin)
+  // Client writes MUST be denied across ALL M4 collections/subcollections (even for owner & active Super Admin)
   const writePayloads = [
     ['publicProfiles', 'm4_author', { uid: 'm4_author', displayName: 'Tampered' }],
+    ['leaderboardProfiles', 'm4_author', { uid: 'm4_author', totalXp: 999999, best5kPaceSec: 120 }],
     ['clubs', 'club_forged', { clubId: 'club_forged', name: 'Forged', status: 'active' }],
     ['clubMembers', 'club_open_m4_stranger', { clubId: 'club_open', uid: 'm4_stranger', status: 'active' }],
     ['clubRequests', 'creq_forged', { requestId: 'creq_forged', requesterUid: 'm4_stranger', status: 'approved' }],
@@ -1834,6 +1967,8 @@ test('Milestone 4 clubs, social, inbox, moderation, and notifications enforce le
     for (const [colName, docId, payload] of writePayloads) {
       await assertFails(setDoc(doc(db(writerUid), colName, docId), payload));
     }
+    await assertFails(updateDoc(doc(db(writerUid), 'leaderboardProfiles', 'm4_author'), { totalXp: 999999 }));
+    await assertFails(deleteDoc(doc(db(writerUid), 'leaderboardProfiles', 'm4_author')));
     await assertFails(updateDoc(doc(db(writerUid), 'clubs', 'club_open'), { name: 'Hijacked' }));
     await assertFails(deleteDoc(doc(db(writerUid), 'socialPosts', 'post_public')));
     await assertFails(updateDoc(doc(db(writerUid), 'activityNotifications', 'noti_1'), { read: true }));
@@ -2175,6 +2310,68 @@ test('staggered multi-wave gun starts allow timing.start without timing.reset wh
   await assertSucceeds(updateDoc(doc(db('superadmin'), 'races', 'race_multi_wave'), {
     gunStartTime: wave2Start,
     waveStartTimes: { '21K': wave2Start },
+  }));
+});
+
+test('full 28-field runnerHighlights payload succeeds for admin with full 74-key userAccess permissions map', async () => {
+  await env.withSecurityRulesDisabled(async (ctx) => {
+    const root = ctx.firestore();
+    const user = {
+      uid: 'admin_full_hl',
+      role: 'admin',
+      approved: true,
+      email: 'admin_full_hl@example.com',
+      displayName: 'Full Admin',
+      createdAt: '2026-01-01',
+    };
+    await setDoc(doc(root, 'users', 'admin_full_hl'), user);
+    const state = policy.accessFor(user);
+    state.permissions = Object.fromEntries(policy.keys.map((key) => [key, policy.can(user, state, key)]));
+    await setDoc(doc(root, 'userAccess', 'admin_full_hl'), state);
+  });
+
+  const full28FieldPayload = {
+    id: 'hl_mx7bhwdd',
+    mode: 'solo',
+    runnerName: 'Marky Llandres',
+    bibNumber: '21-088',
+    placement: '1st Overall',
+    distance: '21K',
+    chipTime: '01:18:42',
+    pace: '3:44 /km',
+    raceName: 'Manila Bay Half Marathon',
+    raceDate: '2026-12-03',
+    photoUrl: 'data:image/jpeg;base64,' + 'a'.repeat(50000),
+    borderPreset: 'liquid-gold',
+    cornerGeometry: 'rounded',
+    accentColor: '#f5b731',
+    glowIntensity: 85,
+    surfaceFinish: 'glossy',
+    createdAt: '2026-12-03T09:00:00Z',
+    updatedAt: '2026-12-03T09:00:00Z',
+    secondaryAccentColor: '#ff3b30',
+    cardEffect: 'sheen-sweep',
+    headerStyle: 'crown-bezel',
+    borderWidthPx: 4,
+    scrimStrength: 70,
+    gunTime: '01:18:50',
+    splitPace: '3:41 /km',
+    runClub: 'RacePulse Track Club',
+    raceId: 'race_a',
+    createdBy: 'admin_full_hl',
+  };
+
+  const fullAdminDb = db('admin_full_hl');
+  await assertSucceeds(setDoc(doc(fullAdminDb, 'runnerHighlights', 'hl_mx7bhwdd'), full28FieldPayload));
+  await assertSucceeds(updateDoc(doc(fullAdminDb, 'runnerHighlights', 'hl_mx7bhwdd'), {
+    pinned: true,
+    raceCode: 'MBHM26',
+    badgeStamp: 'PODIUM',
+    updatedAt: '2026-12-03T09:05:00Z',
+  }));
+  await assertFails(setDoc(doc(db('runner'), 'runnerHighlights', 'hl_mx7bhwdd_runner'), {
+    ...full28FieldPayload,
+    id: 'hl_mx7bhwdd_runner',
   }));
 });
 

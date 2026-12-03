@@ -189,6 +189,7 @@ async function purgeAndAnonymizeUserAccount({ db, auth, storage = null, uid }) {
     db.doc(`friendProfiles/${uid}`),
     db.doc(`friendActivities/${uid}`),
     db.doc(`publicProfiles/${uid}`),
+    db.doc(`leaderboardProfiles/${uid}`),
     db.doc(`athleteProgression/${uid}`),
     db.doc(`userAccess/${uid}`),
     db.doc(`users/${uid}`),

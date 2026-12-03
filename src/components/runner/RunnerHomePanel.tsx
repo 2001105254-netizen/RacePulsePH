@@ -16,6 +16,7 @@ import {
   Newspaper,
   QrCode,
   Trophy,
+  UserPlus,
   Users2,
   X,
 } from 'lucide-react';
@@ -38,7 +39,7 @@ import {
 } from '../../lib/runnerShell';
 import { formatDuration, formatPace } from '../../lib/runs/runLiveHelpers';
 import type { RecordedRunSummary } from '../../lib/runs/types';
-import type { Race, RunnerProfile, UserProfile } from '../../types';
+import type { FriendProfile, Race, RunnerProfile, UserProfile } from '../../types';
 import {
   KineticRaceCard,
   OdometerNumber,
@@ -47,6 +48,7 @@ import {
   TopographicContoursSvg,
   isTrailRace,
 } from '../ui/KineticTelemetry';
+import InviteFriendSheet from './InviteFriendSheet';
 import { RunnerQueueSkeleton } from './RunnerMobilePrimitives';
 import { formatFeeRangePH, philippineTodayStr, sortedRaceDistances } from './runnerUtils';
 
@@ -66,6 +68,9 @@ export interface RunnerHomePanelProps {
   canRegister?: boolean;
   canFriends?: boolean;
   canEngraving?: boolean;
+  canInvite?: boolean;
+  friendIdentity?: { username?: string; displayName: string };
+  sharedFriends?: FriendProfile[];
   onOpenSocials?: () => void;
   onOpenPass?: (raceId: string) => void;
   onOpenExplore?: (section?: ExploreSection, filter?: ExploreRacesFilter, raceId?: string) => void;
@@ -107,6 +112,9 @@ export default function RunnerHomePanel({
   canRegister = true,
   canFriends = true,
   canEngraving = true,
+  canInvite = false,
+  friendIdentity,
+  sharedFriends,
   onOpenSocials,
   onOpenPass,
   onOpenExplore,
@@ -124,6 +132,7 @@ export default function RunnerHomePanel({
   const todayStr = philippineTodayStr();
   const [feedTab, setFeedTab] = useState<FeedTab>('discover');
   const [failedPosterSrc, setFailedPosterSrc] = useState<string | null>(null);
+  const [inviteModalRace, setInviteModalRace] = useState<Race | null>(null);
   const [trailDismissed, setTrailDismissed] = useState<boolean>(() => readStarterTrailDismissed(profile.uid));
   const feedTabRefs = useRef<Record<FeedTab, HTMLButtonElement | null>>({
     discover: null,
@@ -236,7 +245,7 @@ export default function RunnerHomePanel({
       ? [
           {
             id: 'first_run' as const,
-            label: 'Track a GPS Run on Map',
+            label: 'Try your first run on the Map',
             done: trailProgress.completed.includes('first_run'),
             onClick: onOpenRecord,
           },
@@ -311,7 +320,7 @@ export default function RunnerHomePanel({
               <p className="text-xs font-normal text-[var(--text-secondary)]">
                 {subtitleParts.length > 0
                   ? subtitleParts.join(' · ')
-                  : 'Your Philippine race passes, live timing splits, and GPS training log.'}
+                  : 'Your race passes, live race times, and run log in one place.'}
               </p>
             </div>
 
@@ -456,7 +465,7 @@ export default function RunnerHomePanel({
                     ? 'Race Day'
                     : raceWeekMatch.daysUntil === 1
                       ? 'Tomorrow'
-                      : `T-${raceWeekMatch.daysUntil} days`}
+                      : `${raceWeekMatch.daysUntil} days to go`}
                 </span>
               </span>
               <span className="font-mono text-xs font-semibold tabular-nums text-red-300">
@@ -475,7 +484,7 @@ export default function RunnerHomePanel({
             </h2>
 
             <p className="text-xs font-normal text-zinc-300 tabular-nums">
-              {raceWeekMatch.race.date}. Keep your digital bib and check-in QR ready at the start chute.
+              {raceWeekMatch.race.date}. Keep your race bib and QR code ready at the start line.
             </p>
           </div>
 
@@ -523,7 +532,7 @@ export default function RunnerHomePanel({
               )}
             </div>
             <p className="text-xs font-normal text-[var(--text-secondary)]">
-              Official Philippine races accepting runner entries and instant QR bib passes.
+              Open Philippine races you can join now.
             </p>
           </div>
 
@@ -561,7 +570,7 @@ export default function RunnerHomePanel({
                 No open race registrations right now
               </h3>
               <p className="text-xs font-normal text-[var(--text-secondary)] max-w-md mx-auto">
-                Browse All Races for upcoming calendars and official results, or scan an organizer event QR code.
+                Browse All Races for upcoming events and results, or scan an event QR code.
               </p>
             </div>
             <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
@@ -705,6 +714,14 @@ export default function RunnerHomePanel({
                         >
                           <span>Event Details</span>
                         </button>
+                        <button
+                          type="button"
+                          onClick={() => setInviteModalRace(featuredEvent)}
+                          className="min-h-11 px-3.5 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] hover:border-red-600/45 hover:text-red-700 dark:hover:text-red-400 text-xs font-semibold text-[var(--text-primary)] inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
+                        >
+                          <UserPlus className="w-3.5 h-3.5 text-red-700 dark:text-red-400 shrink-0" aria-hidden="true" />
+                          <span>Invite a friend</span>
+                        </button>
                       </div>
                     </div>
                   </article>
@@ -772,24 +789,34 @@ export default function RunnerHomePanel({
                           </p>
                         </div>
 
-                        <div className="relative z-10 flex items-center gap-2 pt-1">
-                          <button
-                            type="button"
-                            onClick={() => openRaceDetails(race.id)}
-                            className="min-h-11 flex-1 px-3 rounded-xl border border-[var(--border-button)] bg-[var(--surface-inset)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-primary)] inline-flex items-center justify-center whitespace-nowrap cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
-                          >
-                            Details
-                          </button>
-                          {canRegister && (
+                        <div className="relative z-10 space-y-2 pt-1">
+                          <div className="flex items-center gap-2">
                             <button
                               type="button"
-                              onClick={() => openRaceRegistration(race.id)}
-                              className="min-h-11 flex-1 px-3 rounded-xl border border-red-600/35 bg-red-600/10 hover:bg-red-700 hover:text-white text-red-700 dark:text-red-300 text-xs font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
+                              onClick={() => openRaceDetails(race.id)}
+                              className="min-h-11 flex-1 px-3 rounded-xl border border-[var(--border-button)] bg-[var(--surface-inset)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-primary)] inline-flex items-center justify-center whitespace-nowrap cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
                             >
-                              <span>{isJoined ? 'Edit Entry' : 'Register'}</span>
-                              <ArrowRight className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                              Details
                             </button>
-                          )}
+                            {canRegister && (
+                              <button
+                                type="button"
+                                onClick={() => openRaceRegistration(race.id)}
+                                className="min-h-11 flex-1 px-3 rounded-xl border border-red-600/35 bg-red-600/10 hover:bg-red-700 hover:text-white text-red-700 dark:text-red-300 text-xs font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
+                              >
+                                <span>{isJoined ? 'Edit Entry' : 'Register'}</span>
+                                <ArrowRight className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                              </button>
+                            )}
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setInviteModalRace(race)}
+                            className="min-h-11 w-full px-3 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] hover:border-red-600/45 hover:text-red-700 dark:hover:text-red-400 text-xs font-semibold text-[var(--text-primary)] inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
+                          >
+                            <UserPlus className="w-3.5 h-3.5 text-red-700 dark:text-red-400 shrink-0" aria-hidden="true" />
+                            <span>Invite a friend</span>
+                          </button>
                         </div>
                       </article>
                     </KineticRaceCard>
@@ -829,12 +856,12 @@ export default function RunnerHomePanel({
                     id={`${baseId}-latest-run-heading`}
                     className="font-display font-semibold text-base text-[var(--text-primary)] truncate"
                   >
-                    {latestRun ? `Latest Run: ${latestRun.title}` : 'GPS Run Log'}
+                    {latestRun ? `Latest Run: ${latestRun.title}` : 'Your Runs'}
                   </h2>
                   <p className="text-xs font-normal text-[var(--text-secondary)]">
                     {latestRun
-                      ? 'Verified GPS track with 200 m home privacy trim.'
-                      : 'Track Free Runs or pace a published Philippine course on the Map.'}
+                      ? 'Saved run with start and finish hidden near home.'
+                      : 'Go for a Free Run or pick a race route on the Map.'}
                   </p>
                 </div>
                 {onOpenRecord && (
@@ -897,7 +924,7 @@ export default function RunnerHomePanel({
                   >
                     <span className="inline-flex items-center gap-2">
                       <Compass className="w-3.5 h-3.5 text-red-700 dark:text-red-400 shrink-0" aria-hidden="true" />
-                      <span>Browse published Philippine routes</span>
+                      <span>Explore race routes</span>
                     </span>
                     <ChevronRight className="w-3.5 h-3.5 text-[var(--text-secondary)] shrink-0" aria-hidden="true" />
                   </button>
@@ -924,7 +951,7 @@ export default function RunnerHomePanel({
                       </span>
                     </div>
                     <p className="text-xs font-normal text-[var(--text-secondary)]">
-                      Checklist to set up passes, routes, and crew.
+                      Quick steps to get started.
                     </p>
                   </div>
 
@@ -1181,7 +1208,7 @@ export default function RunnerHomePanel({
                         No friend race finishes yet
                       </h3>
                       <p className="text-xs font-normal text-[var(--text-secondary)] max-w-sm mx-auto">
-                        Friend updates, run photos, and route snaps appear in the Socials stream.
+                        Friend updates, run photos, and route photos show up in Socials.
                       </p>
                     </div>
                     {canSocial && onOpenSocials && (
@@ -1275,6 +1302,16 @@ export default function RunnerHomePanel({
           </section>
         </div>
       </div>
+      <InviteFriendSheet
+        open={Boolean(inviteModalRace)}
+        race={inviteModalRace}
+        uid={profile.uid}
+        senderName={friendIdentity?.displayName || profile.nickname || profile.displayName || 'A runner friend'}
+        hasUsername={Boolean(friendIdentity?.username ?? profile.username)}
+        canInvite={canInvite}
+        sharedFriends={sharedFriends}
+        onClose={() => setInviteModalRace(null)}
+      />
     </div>
   );
 }

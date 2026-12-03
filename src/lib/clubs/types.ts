@@ -45,6 +45,9 @@ export interface ClubDefinition {
   paymongoCustomerId?: string;
   paymongoSubscriptionId?: string;
   status: ClubStatus;
+  verified?: boolean;
+  verifiedAt?: string | null;
+  verifiedBy?: string | null;
   memberCount: number;
   requestCount: number;
   createdAt: string;

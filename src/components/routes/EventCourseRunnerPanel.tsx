@@ -65,28 +65,6 @@ interface SnapshotGalleryEntry {
   index: number;
 }
 
-function useDocumentMapTheme(): MapThemeMode {
-  const [theme, setTheme] = useState<MapThemeMode>(() =>
-    typeof document !== 'undefined' && document.documentElement.classList.contains('dark')
-      ? 'dark'
-      : 'light',
-  );
-
-  useEffect(() => {
-    if (typeof document === 'undefined' || typeof MutationObserver === 'undefined') return;
-    const root = document.documentElement;
-    const sync = () => {
-      setTheme(root.classList.contains('dark') ? 'dark' : 'light');
-    };
-    sync();
-    const observer = new MutationObserver(sync);
-    observer.observe(root, { attributes: true, attributeFilter: ['class'] });
-    return () => observer.disconnect();
-  }, []);
-
-  return theme;
-}
-
 function formatDurationMinutes(totalMin: number): string {
   const rounded = Math.max(1, Math.round(totalMin));
   const hrs = Math.floor(rounded / 60);
@@ -154,7 +132,7 @@ export default function EventCourseRunnerPanel({
   preferredDistance,
   compact = false,
 }: EventCourseRunnerPanelProps) {
-  const theme = useDocumentMapTheme();
+  const [mapStyleTheme, setMapStyleTheme] = useState<MapThemeMode>('light');
   const [courses, setCourses] = useState<PublishedRaceRoute[]>([]);
   const [selectedDistanceId, setSelectedDistanceId] = useState<string>('');
   const [legacyGpx, setLegacyGpx] = useState<{
@@ -450,7 +428,7 @@ export default function EventCourseRunnerPanel({
           role="status"
           className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] p-4 text-xs text-[var(--text-secondary)]"
         >
-          Loading published GPX course map and elevation profile...
+          Loading route map and hills...
         </div>
       );
     }
@@ -499,8 +477,8 @@ export default function EventCourseRunnerPanel({
     : `/?race=${encodeURIComponent(race.id)}&view=course`;
 
   const distanceTitle = activePub
-    ? `${activePub.distanceLabel} (v${activePub.versionNumber})`
-    : preferredDistance || race.routeGpxFileName || 'GPX Course';
+    ? activePub.distanceLabel
+    : preferredDistance || race.routeGpxFileName || 'Route Map';
 
   const gpsLivePosition = geo.position
     ? {
@@ -517,11 +495,11 @@ export default function EventCourseRunnerPanel({
       id: 'trailmarks',
       label:
         snapshotEntries.length > 0
-          ? `Snapshots & Trailmarks (${activeMarkers.length})`
-          : `Trailmarks & Splits (${activeMarkers.length})`,
+          ? `Photos & Checkpoints (${activeMarkers.length})`
+          : `Checkpoints (${activeMarkers.length})`,
     },
-    { id: 'terrain', label: 'Surface & Climbs' },
-    { id: 'pace', label: 'Pace & Kit' },
+    { id: 'terrain', label: 'Terrain & Hills' },
+    { id: 'pace', label: 'Pace & Gear' },
   ];
 
   const handleTabKeyDown = (event: React.KeyboardEvent, idx: number) => {
@@ -571,51 +549,6 @@ export default function EventCourseRunnerPanel({
           </div>
         )}
 
-        {/* Horizontal Divide-X Telemetry Strip (< 96px height) */}
-        <div className="overflow-x-auto racepulse-horizontal-scroll rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)]">
-          <dl
-            className="grid grid-flow-col auto-cols-[minmax(102px,1fr)] divide-x divide-[var(--border-subtle)]"
-            aria-label="Key race course statistics"
-          >
-            <div className="px-2.5 py-2">
-              <dt className="text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] truncate">Distance</dt>
-              <dd className="mt-0.5 font-mono text-xs sm:text-sm font-semibold tabular-nums text-[var(--text-primary)] truncate">
-                {activeRoute.distanceKm.toFixed(2)} km
-              </dd>
-            </div>
-            <div className="px-2.5 py-2">
-              <dt className="text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] truncate">Elev Gain / Loss</dt>
-              <dd className="mt-0.5 font-mono text-xs sm:text-sm font-semibold tabular-nums text-[var(--text-primary)] truncate">
-                {activeRoute.elevationProvenance.status === 'unavailable'
-                  ? 'Unavailable'
-                  : `+${Math.round(activeRoute.elevationGainM)}m / -${Math.round(activeRoute.elevationLossM)}m`}
-              </dd>
-            </div>
-            <div className="px-2.5 py-2">
-              <dt className="text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] truncate">Alt &amp; Grade</dt>
-              <dd className="mt-0.5 font-mono text-xs sm:text-sm font-semibold tabular-nums text-[var(--text-primary)] truncate">
-                {terrainSummary.minEleM !== null && terrainSummary.maxEleM !== null
-                  ? `${terrainSummary.minEleM}-${terrainSummary.maxEleM}m (${terrainSummary.maxGradePct}%)`
-                  : `Max ${terrainSummary.maxGradePct}%`}
-              </dd>
-            </div>
-            <div className="px-2.5 py-2">
-              <dt className="text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] truncate">Surface</dt>
-              <dd className="mt-0.5 font-mono text-xs sm:text-sm font-semibold tabular-nums text-[var(--text-primary)] truncate">
-                {terrainSummary.roadPct}% Rd · {terrainSummary.offRoadPct}% Trl
-              </dd>
-            </div>
-            <div className="px-2.5 py-2">
-              <dt className="text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] truncate">
-                Est. ({formatPaceMinKm(targetPaceMinPerKm)})
-              </dt>
-              <dd className="mt-0.5 font-mono text-xs sm:text-sm font-semibold tabular-nums text-[var(--text-primary)] truncate">
-                {formatDurationMinutes(analytics.estimatedFinishMinutes)}
-              </dd>
-            </div>
-          </dl>
-        </div>
-
         {/* Layer Switcher & Live Location Bar */}
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] p-2">
           <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Course layer color mode">
@@ -655,7 +588,7 @@ export default function EventCourseRunnerPanel({
               <LocateFixed className="h-3.5 w-3.5" aria-hidden="true" />
               <span>
                 {geo.status === 'locating'
-                  ? 'Locating...'
+                  ? 'Finding...'
                   : geo.status === 'active'
                     ? 'Center on me'
                     : 'My location'}
@@ -710,7 +643,7 @@ export default function EventCourseRunnerPanel({
                     onClick={handleLocateMe}
                     className="min-h-11 rounded-lg border border-[var(--border-control)] bg-[var(--surface-card)] px-3 font-semibold hover:border-red-600/50"
                   >
-                    Retry GPS
+                    Try again
                   </button>
                   <button
                     type="button"
@@ -723,7 +656,7 @@ export default function EventCourseRunnerPanel({
               </>
             ) : geo.status === 'locating' ? (
               <>
-                <span>Waiting for GPS coordinate fix...</span>
+                <span>Finding your location...</span>
                 <button
                   type="button"
                   onClick={geo.stopTracking}
@@ -738,11 +671,11 @@ export default function EventCourseRunnerPanel({
                   <span className="inline-flex items-center gap-1 font-semibold text-sky-700 dark:text-sky-300">
                     <span className="h-2 w-2 rounded-full bg-sky-600" aria-hidden="true" />
                     {locationProjection.onCourse
-                      ? `On course (±${geo.position.accuracyM}m)`
-                      : `${formatDistanceOffset(locationProjection.offRouteMeters)} from route (±${geo.position.accuracyM}m)`}
+                      ? `On route (±${geo.position.accuracyM}m)`
+                      : `${formatDistanceOffset(locationProjection.offRouteMeters)} off route (±${geo.position.accuracyM}m)`}
                   </span>
                   <span className="font-mono text-[var(--text-secondary)]">
-                    Nearest {(locationProjection.chainageM / 1000).toFixed(2)} km
+                    {(locationProjection.chainageM / 1000).toFixed(2)} km mark
                     {locationProjection.nearestElevationM !== undefined
                       ? ` · ${Math.round(locationProjection.nearestElevationM)} m`
                       : ''}
@@ -779,14 +712,14 @@ export default function EventCourseRunnerPanel({
                     }
                     className="min-h-11 rounded-lg border border-sky-600/40 bg-[var(--surface-card)] px-3 font-semibold text-sky-700 hover:border-sky-600 dark:text-sky-300"
                   >
-                    Jump cursor here
+                    Show on chart
                   </button>
                   <button
                     type="button"
                     onClick={geo.stopTracking}
                     className="min-h-11 rounded-lg border border-[var(--border-control)] bg-[var(--surface-card)] px-3 font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                   >
-                    Stop GPS
+                    Stop
                   </button>
                 </div>
               </>
@@ -794,7 +727,7 @@ export default function EventCourseRunnerPanel({
           </div>
         )}
 
-        {/* Synchronized Interactive Map + Elevation Profile */}
+        {/* Unobstructed Interactive Map + Elevation Profile & Stats Below */}
         <div className={isExpandedView ? 'grid gap-3 xl:grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)]' : 'space-y-3'}>
           <div className="space-y-2.5">
             {isExpandedView || !expandOpen ? (
@@ -805,9 +738,12 @@ export default function EventCourseRunnerPanel({
                 selection={selection}
                 selectedMarkerId={selectedMarkerId}
                 activePass={activePass}
-                theme={theme}
+                theme={mapStyleTheme}
+                onToggleMapTheme={setMapStyleTheme}
                 colorMode={colorMode}
                 editable={false}
+                hideHud
+                compactControls
                 gpsLivePosition={gpsLivePosition}
                 locateStatus={geo.status}
                 onLocateMe={handleLocateMe}
@@ -823,10 +759,10 @@ export default function EventCourseRunnerPanel({
                 }
                 heightClassName={
                   isExpandedView
-                    ? 'h-[320px] sm:h-[400px]'
+                    ? 'h-[340px] sm:h-[420px]'
                     : compact
-                      ? 'h-[230px] sm:h-[268px]'
-                      : 'h-[300px] sm:h-[360px]'
+                      ? 'h-[280px] sm:h-[340px]'
+                      : 'h-[320px] sm:h-[400px]'
                 }
                 flyToTrigger={flyToTrigger}
                 onSelectChainage={(chainageM, passNum) => handleSelectChainage(chainageM, passNum)}
@@ -837,11 +773,51 @@ export default function EventCourseRunnerPanel({
               />
             ) : (
               <div className="flex h-[200px] items-center justify-center rounded-2xl border border-[var(--border-default)] bg-[var(--surface-inset)] text-xs text-[var(--text-secondary)]">
-                Course map active in expanded explorer
+                Course map open in expanded view
               </div>
             )}
 
-            {/* Synchronized Cursor Readout Strip */}
+            {colorMode !== 'default' && (
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 px-1 text-xs text-[var(--text-secondary)]">
+                {colorMode === 'surface' ? (
+                  <>
+                    <span className="inline-flex items-center gap-1.5">
+                      <span className="size-2 rounded-full bg-zinc-500" aria-hidden="true" />
+                      <span>Paved</span>
+                    </span>
+                    <span className="inline-flex items-center gap-1.5">
+                      <span className="size-2 rounded-full bg-amber-500" aria-hidden="true" />
+                      <span>Gravel</span>
+                    </span>
+                    <span className="inline-flex items-center gap-1.5">
+                      <span className="size-2 rounded-full bg-emerald-600" aria-hidden="true" />
+                      <span>Trail</span>
+                    </span>
+                    <span className="inline-flex items-center gap-1.5">
+                      <span className="size-2 rounded-full bg-red-600" aria-hidden="true" />
+                      <span>Rocky / Steep</span>
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <span className="inline-flex items-center gap-1.5">
+                      <span className="size-2 rounded-full bg-emerald-600" aria-hidden="true" />
+                      <span>Easy (&lt;3%)</span>
+                    </span>
+                    <span className="inline-flex items-center gap-1.5">
+                      <span className="size-2 rounded-full bg-amber-500" aria-hidden="true" />
+                      <span>Moderate (3-10%)</span>
+                    </span>
+                    <span className="inline-flex items-center gap-1.5">
+                      <span className="size-2 rounded-full bg-red-600" aria-hidden="true" />
+                      <span>Steep (&gt;10%)</span>
+                    </span>
+                  </>
+                )}
+              </div>
+            )}
+
+            {/* Synchronized Point Readout Strip */}
             <div
               className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-inset)] px-3 py-2 text-xs"
               aria-live="polite"
@@ -851,13 +827,13 @@ export default function EventCourseRunnerPanel({
                   <strong className="text-[var(--text-primary)]">
                     {(selection.chainageM / 1000).toFixed(2)} km
                   </strong>{' '}
-                  <span className="text-[var(--text-secondary)]">spot</span>
+                  <span className="text-[var(--text-secondary)]">point</span>
                 </span>
                 <span>
                   <strong className="text-[var(--text-primary)]">
-                    {selection.elevation !== undefined ? `${Math.round(selection.elevation)} m` : 'Unavailable'}
+                    {selection.elevation !== undefined ? `${Math.round(selection.elevation)} m` : 'N/A'}
                   </strong>{' '}
-                  <span className="text-[var(--text-secondary)]">elev</span>
+                  <span className="text-[var(--text-secondary)]">height</span>
                 </span>
                 <span>
                   <strong className="text-[var(--text-primary)]">
@@ -865,16 +841,61 @@ export default function EventCourseRunnerPanel({
                       ? `${selection.gradePct > 0 ? '+' : ''}${selection.gradePct.toFixed(1)}%`
                       : '0.0%'}
                   </strong>{' '}
-                  <span className="text-[var(--text-secondary)]">grade</span>
+                  <span className="text-[var(--text-secondary)]">slope</span>
                 </span>
               </div>
               <span className="rounded-lg border border-[var(--border-default)] bg-[var(--surface-card)] px-2.5 py-0.5 font-semibold text-[var(--text-primary)]">
-                Surface: {cursorSurfaceLabel}
+                {cursorSurfaceLabel}
               </span>
             </div>
           </div>
 
           <div className="space-y-3">
+            {/* Compact Course Summary Stats Strip Below Map */}
+            <div className="overflow-x-auto racepulse-horizontal-scroll rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)]">
+              <dl
+                className="grid grid-flow-col auto-cols-[minmax(102px,1fr)] divide-x divide-[var(--border-subtle)]"
+                aria-label="Key race course statistics"
+              >
+                <div className="px-2.5 py-2">
+                  <dt className="text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] truncate">Distance</dt>
+                  <dd className="mt-0.5 font-mono text-xs sm:text-sm font-semibold tabular-nums text-[var(--text-primary)] truncate">
+                    {activeRoute.distanceKm.toFixed(2)} km
+                  </dd>
+                </div>
+                <div className="px-2.5 py-2">
+                  <dt className="text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] truncate">Climb / Drop</dt>
+                  <dd className="mt-0.5 font-mono text-xs sm:text-sm font-semibold tabular-nums text-[var(--text-primary)] truncate">
+                    {activeRoute.elevationProvenance.status === 'unavailable'
+                      ? 'Unavailable'
+                      : `+${Math.round(activeRoute.elevationGainM)}m / -${Math.round(activeRoute.elevationLossM)}m`}
+                  </dd>
+                </div>
+                <div className="px-2.5 py-2">
+                  <dt className="text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] truncate">Height &amp; Steepness</dt>
+                  <dd className="mt-0.5 font-mono text-xs sm:text-sm font-semibold tabular-nums text-[var(--text-primary)] truncate">
+                    {terrainSummary.minEleM !== null && terrainSummary.maxEleM !== null
+                      ? `${terrainSummary.minEleM}-${terrainSummary.maxEleM}m (${terrainSummary.maxGradePct}%)`
+                      : `Max ${terrainSummary.maxGradePct}%`}
+                  </dd>
+                </div>
+                <div className="px-2.5 py-2">
+                  <dt className="text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] truncate">Terrain</dt>
+                  <dd className="mt-0.5 font-mono text-xs sm:text-sm font-semibold tabular-nums text-[var(--text-primary)] truncate">
+                    {terrainSummary.roadPct}% Road · {terrainSummary.offRoadPct}% Trail
+                  </dd>
+                </div>
+                <div className="px-2.5 py-2">
+                  <dt className="text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] truncate">
+                    Est. ({formatPaceMinKm(targetPaceMinPerKm)})
+                  </dt>
+                  <dd className="mt-0.5 font-mono text-xs sm:text-sm font-semibold tabular-nums text-[var(--text-primary)] truncate">
+                    {formatDurationMinutes(analytics.estimatedFinishMinutes)}
+                  </dd>
+                </div>
+              </dl>
+            </div>
+
             <RouteElevationProfile
               route={activeRoute}
               selectedChainageM={selection.chainageM}

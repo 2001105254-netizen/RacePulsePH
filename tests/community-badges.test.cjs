@@ -497,8 +497,8 @@ test('/badges/save, /badges/seed-defaults (no-overwrite), /badges/archive, and /
   const seedRes = await service.execute('u_admin', '/badges/seed-defaults', {
     requestId: 'req-seed-defaults-1234',
   });
-  assert.equal(seedRes.seededCount, 7);
-  assert.equal(seedRes.badgeIds.length, 7);
+  assert.equal(seedRes.seededCount, 36);
+  assert.equal(seedRes.badgeIds.length, 36);
   assert.equal(seedRes.badgeIds.includes('welcome_ka_racepulse'), false);
   assert.equal(store.docs.get('badges/welcome_ka_racepulse').name, 'Customized Welcome Title');
   assert.equal(store.docs.get('badges/welcome_ka_racepulse').xpReward, 999);
@@ -688,17 +688,24 @@ test('/runs/complete awards integer run XP, auto-unlocks eligible badges, update
   const res = await service.execute('u_runner', '/runs/complete', payload10k);
   const expectedRunXp = computeRunCompletionXp(res.run);
   assert.equal(res.run.verificationStatus, 'verified');
-  assert.equal(expectedRunXp, 112); // 10km * 10 = 100 distance XP + 12 elevation XP
+  assert.equal(expectedRunXp, 169); // 10km * 10 = 100 distance + 57 speed bonus (5:00/km) + 12 elevation XP
 
   const earnedIds = res.newlyAwardedBadges.map((b) => b.badgeId).sort();
-  assert.deepEqual(earnedIds, ['dawn_patrol_ph', 'first_gps_stride', 'ten_k_club', 'welcome_ka_racepulse']);
+  assert.deepEqual(earnedIds, [
+    'dawn_patrol_ph',
+    'first_gps_stride',
+    'five_k_finisher',
+    'ten_k_club',
+    'three_k_spark',
+    'welcome_ka_racepulse',
+  ]);
 
-  // Expected XP: run (112) + welcome (50) + first_gps_stride (100) + dawn_patrol_ph (150) + ten_k_club (250) = 662
-  const expectedTotalXp = expectedRunXp + 550;
+  // Expected XP: run (169) + welcome (50) + first_gps_stride (100) + dawn_patrol_ph (150) + ten_k_club (250) + three_k_spark (80) + five_k_finisher (120) = 919
+  const expectedTotalXp = expectedRunXp + 750;
   assert.equal(res.xpEarned, expectedTotalXp);
   assert.equal(res.progression.totalXp, expectedTotalXp);
   assert.equal(res.progression.level, 4);
-  assert.equal(res.progression.badgesCount, 4);
+  assert.equal(res.progression.badgesCount, 6);
   assert.equal(res.progression.runStreakWeeks, 1);
   assert.equal(res.progression.runStreakGraceRemaining, 0);
   assert.equal(store.docs.get('xpEvents/run_u_runner_run_dawn_10k').xp, expectedRunXp);
@@ -792,21 +799,31 @@ test('/badges/sync-my awards welcome, clean race_finished (excluding DQ), run_ti
   const runnerEarned = syncRunner.newlyAwarded.map((a) => a.badgeId).sort();
   assert.deepEqual(runnerEarned, [
     'archipelago_explorer',
+    'club_member_first',
     'dawn_patrol_ph',
     'first_gps_stride',
+    'first_race_registered',
+    'first_running_friend',
+    'five_k_finisher',
     'official_finisher',
+    'race_champion_first',
+    'race_finisher_1',
+    'race_podium_first',
+    'three_k_spark',
     'welcome_ka_racepulse',
   ]);
-  // welcome (50) + first_gps_stride (100) + dawn_patrol_ph (150) + archipelago_explorer (1000) + official_finisher (400) = 1700
-  assert.equal(syncRunner.progression.totalXp, 1700);
-  assert.equal(syncRunner.progression.badgesCount, 5);
+  assert.equal(syncRunner.progression.totalXp, 3230);
+  assert.equal(syncRunner.progression.badgesCount, 13);
   assert.equal(syncRunner.progression.runStreakWeeks, 3);
 
-  // DQ runner does NOT receive official_finisher, only welcome
+  // DQ runner does NOT receive official_finisher, only welcome + race_joined
   const syncDq = await service.execute('u_dq', '/badges/sync-my', {
     requestId: 'req-sync-dq-123456789',
   });
-  assert.deepEqual(syncDq.newlyAwarded.map((a) => a.badgeId), ['welcome_ka_racepulse']);
+  assert.deepEqual(syncDq.newlyAwarded.map((a) => a.badgeId).sort(), [
+    'first_race_registered',
+    'welcome_ka_racepulse',
+  ]);
 
   // Ack-seen updates owned existing badges and ignores non-owned/missing ones
   const ackRes = await service.execute('u_runner', '/badges/ack-seen', {
@@ -1240,4 +1257,90 @@ test('hardening: /badges/save cleans up replaced artworkStoragePath, unapproved 
   assert.equal(store.docs.has('userBadges/u_z_welcome_ka_racepulse'), true);
   assert.equal(retroRes.processedUsers >= 4, true);
   assert.equal(retroRes.newlyAwardedCount, 3);
+});
+
+test('/badges/eligible and /badges/claim allow runners to inspect and claim earned achievement presets safely', async () => {
+  const store = createMockDb({
+    'users/u_admin': { uid: 'u_admin', role: 'admin', approved: true, displayName: 'Admin' },
+    'userAccess/u_admin': { status: 'active', scope: 'all', raceIds: [], overrides: {} },
+    'users/u_claim': { uid: 'u_claim', role: 'runner', approved: true, displayName: 'Marky Runner' },
+    'userAccess/u_claim': { status: 'active', scope: 'owned-assigned', raceIds: [], overrides: {} },
+    'users/u_suspended': { uid: 'u_suspended', role: 'runner', approved: true, displayName: 'Suspended' },
+    'userAccess/u_suspended': { status: 'suspended', scope: 'owned-assigned', raceIds: [], overrides: {} },
+    'clubMembers/loud_clear_u_claim': { id: 'loud_clear_u_claim', clubId: 'loud_clear', uid: 'u_claim', status: 'active', role: 'member' },
+    'races/race_p': {
+      id: 'race_p',
+      name: 'Persevere Run',
+      completedAt: '2026-09-19T11:00:00Z',
+      distances: [{ id: '10k', label: '10K Solo', km: 10 }],
+    },
+    'liveResults/race_p': {
+      raceId: 'race_p',
+      officialResults: [{ bibNumber: '10-142', distance: '10K Solo', rank: 1, overallRank: 1, finishTime: '00:36:55' }],
+    },
+    'runners/race_p__10_142': {
+      uid: 'u_claim',
+      raceId: 'race_p',
+      bibNumber: '10-142',
+      distance: '10K Solo',
+    },
+  });
+
+  const service = createCommunityService(store.db, null, { now: () => '2026-12-03T10:00:00.000Z' });
+  const seeded = await service.execute('u_admin', '/badges/seed-defaults', {
+    requestId: 'req-seed-37-presets-12',
+  });
+  assert.equal(seeded.seededCount, 37);
+
+  // /badges/eligible returns unearned qualifying badges without writing userBadges
+  const eligible = await service.execute('u_claim', '/badges/eligible', {
+    requestId: 'req-eligible-check-123',
+  });
+  assert.ok(eligible.eligibleBadgeIds.includes('club_member_first'));
+  assert.ok(eligible.eligibleBadgeIds.includes('race_finisher_1'));
+  assert.ok(eligible.eligibleBadgeIds.includes('race_champion_first'));
+  assert.equal(eligible.eligibleBadgeIds.includes('race_finisher_5'), false);
+  assert.equal(store.docs.has('userBadges/u_claim_club_member_first'), false);
+
+  // Ineligible badge claim must be rejected (400)
+  await assert.rejects(
+    () => service.execute('u_claim', '/badges/claim', { requestId: 'req-claim-bad-123456', badgeId: 'race_finisher_5' }),
+    (err) => err.status === 400,
+  );
+
+  // Single badge claim awards userBadge (source: 'claim', seenByUser: true) and XP
+  const singleClaim = await service.execute('u_claim', '/badges/claim', {
+    requestId: 'req-claim-club-123456',
+    badgeId: 'club_member_first',
+  });
+  assert.deepEqual(singleClaim.claimedBadges.map((b) => b.badgeId), ['club_member_first']);
+  const clubAward = store.docs.get('userBadges/u_claim_club_member_first');
+  assert.equal(clubAward.source, 'claim');
+  assert.equal(clubAward.seenByUser, true);
+  assert.ok((singleClaim.progression?.totalXp || 0) > 0);
+  assert.equal(store.docs.get('leaderboardProfiles/u_claim').badgesCount, 1);
+
+  // claimAll claims all remaining eligible badges cleanly & replays idempotently
+  const claimAllPayload = { requestId: 'req-claim-all-1234567', claimAll: true };
+  const allClaim = await service.execute('u_claim', '/badges/claim', claimAllPayload);
+  assert.ok(allClaim.claimedBadges.some((b) => b.badgeId === 'race_champion_first'));
+  assert.equal(allClaim.claimedBadges.some((b) => b.badgeId === 'club_member_first'), false);
+  const allClaimReplay = await service.execute('u_claim', '/badges/claim', claimAllPayload);
+  assert.deepEqual(allClaimReplay, allClaim);
+
+  // After claiming everything eligible, /badges/eligible returns empty
+  const afterEligible = await service.execute('u_claim', '/badges/eligible', {
+    requestId: 'req-eligible-after-123',
+  });
+  assert.deepEqual(afterEligible.eligibleBadgeIds, []);
+
+  // Suspended user blocked (403)
+  await assert.rejects(
+    () => service.execute('u_suspended', '/badges/eligible', { requestId: 'req-elig-susp-123456' }),
+    (err) => err.status === 403,
+  );
+  await assert.rejects(
+    () => service.execute('u_suspended', '/badges/claim', { requestId: 'req-claim-susp-12345', claimAll: true }),
+    (err) => err.status === 403,
+  );
 });

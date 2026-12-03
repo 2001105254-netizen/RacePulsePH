@@ -792,27 +792,93 @@ test('sortHomeDiscoverRaces prioritizes open registrations, excludes completed r
   );
 });
 
-test('classifyRecordGnssStatus maps geolocation status and quality to exact pill labels', () => {
-  assert.deepEqual(runnerShell.classifyRecordGnssStatus('idle', null), { label: 'Idle', tone: 'neutral' });
-  assert.deepEqual(runnerShell.classifyRecordGnssStatus('locating', null), { label: 'Locating...', tone: 'amber' });
-  assert.deepEqual(runnerShell.classifyRecordGnssStatus('denied', null), { label: 'Denied', tone: 'red' });
-  assert.deepEqual(runnerShell.classifyRecordGnssStatus('unavailable', null), { label: 'Unavailable', tone: 'red' });
-  assert.deepEqual(runnerShell.classifyRecordGnssStatus('error', null), { label: 'Error', tone: 'red' });
+test('classifyRecordGnssStatus maps geolocation status and quality to plain-language pill labels', () => {
+  assert.deepEqual(runnerShell.classifyRecordGnssStatus('idle', null), { label: 'Ready', tone: 'neutral' });
+  assert.deepEqual(runnerShell.classifyRecordGnssStatus('locating', null), { label: 'Finding location...', tone: 'amber' });
+  assert.deepEqual(runnerShell.classifyRecordGnssStatus('denied', null), { label: 'Location off', tone: 'red' });
+  assert.deepEqual(runnerShell.classifyRecordGnssStatus('unavailable', null), { label: 'Location unavailable', tone: 'red' });
+  assert.deepEqual(runnerShell.classifyRecordGnssStatus('error', null), { label: 'Signal issue', tone: 'red' });
   assert.deepEqual(
     runnerShell.classifyRecordGnssStatus('active', { quality: 'high', isStale: false, accuracyM: 8 }),
-    { label: 'High (<=15m)', tone: 'emerald' },
+    { label: 'Strong signal', tone: 'emerald' },
   );
   assert.deepEqual(
     runnerShell.classifyRecordGnssStatus('active', { quality: 'good', isStale: false, accuracyM: 28 }),
-    { label: 'Good (<=35m)', tone: 'emerald' },
+    { label: 'Good signal', tone: 'emerald' },
   );
   assert.deepEqual(
     runnerShell.classifyRecordGnssStatus('active', { quality: 'coarse', isStale: false, accuracyM: 52 }),
-    { label: 'Canopy', tone: 'amber' },
+    { label: 'Weak signal', tone: 'amber' },
   );
   assert.deepEqual(
     runnerShell.classifyRecordGnssStatus('active', { quality: 'high', isStale: true, accuracyM: 10 }),
-    { label: 'Canopy', tone: 'amber' },
+    { label: 'Weak signal', tone: 'amber' },
+  );
+});
+
+test('sortRunnerMapCourses puts joined races first and sorts by date, name, and distance without mutating input', () => {
+  const routes: RaceRouteCatalogEntry[] = [
+    makeRouteCatalogEntry({
+      id: 'b_30k',
+      raceId: 'b',
+      raceName: 'Bravo Trail',
+      raceDate: '2026-12-10',
+      distanceId: '30k',
+      distanceLabel: '30K',
+      advertisedKm: 30,
+    }),
+    makeRouteCatalogEntry({
+      id: 'a_21k',
+      raceId: 'a',
+      raceName: 'Alpha Run',
+      raceDate: '2026-12-15',
+      distanceId: '21k',
+      distanceLabel: '21K',
+      advertisedKm: 21,
+    }),
+    makeRouteCatalogEntry({
+      id: 'b_8k',
+      raceId: 'b',
+      raceName: 'Bravo Trail',
+      raceDate: '2026-12-10',
+      distanceId: '8k',
+      distanceLabel: '8K',
+      advertisedKm: 8,
+    }),
+    makeRouteCatalogEntry({
+      id: 'c_10k',
+      raceId: 'c',
+      raceName: 'Charlie Classic',
+      raceDate: '2026-12-20',
+      distanceId: '10k',
+      distanceLabel: '10K',
+      advertisedKm: 10,
+    }),
+  ];
+
+  const sorted = runnerShell.sortRunnerMapCourses(routes, new Set(['c', 'a']));
+  assert.deepEqual(
+    sorted.map((r: RaceRouteCatalogEntry) => r.id),
+    ['a_21k', 'c_10k', 'b_8k', 'b_30k'],
+  );
+  assert.deepEqual(
+    routes.map((r) => r.id),
+    ['b_30k', 'a_21k', 'b_8k', 'c_10k'],
+  );
+});
+
+test('buildRaceInviteUrl formats shareable invite links safely with default or explicit origin', () => {
+  assert.equal(
+    runnerShell.buildRaceInviteUrl('race asturias/1'),
+    'https://racepulseph.web.app/?race=race%20asturias%2F1',
+  );
+  assert.equal(
+    runnerShell.buildRaceInviteUrl('race_1', 'https://example.org/'),
+    'https://example.org/?race=race_1',
+  );
+  assert.equal(
+    runnerShell.buildRaceInviteUrl('race_1', ''),
+    'https://racepulseph.web.app/?race=race_1',
   );
 });
 

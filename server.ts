@@ -161,6 +161,7 @@ try {
 }
 const DB_FILE = path.join(DATA_DIRECTORY, "local_orders.json");
 const CHIP_READS_DB_FILE = path.join(DATA_DIRECTORY, "local_chip_reads.json");
+const CHIP_READS_WAL_FILE = path.join(DATA_DIRECTORY, "local_chip_reads.ndjson");
 const RFID_EVENTS_DB_FILE = path.join(DATA_DIRECTORY, "local_rfid_events.json");
 const RFID_EVENTS_WAL_FILE = path.join(DATA_DIRECTORY, "local_rfid_events.ndjson");
 const WAVE_STARTS_DB_FILE = path.join(DATA_DIRECTORY, "local_wave_starts.json");
@@ -289,13 +290,97 @@ async function saveDB(): Promise<void> {
 // Load initial chip reads (timing checkpoint scans - manual today, RFID bridge later)
 let chipReads: Record<string, ChipRead> = loadJsonStore<ChipRead>(CHIP_READS_DB_FILE, "[Local Server DB ChipReads]");
 
-const persistChipReads = createSerializedStorePersister(CHIP_READS_DB_FILE, () => chipReads, false);
-async function saveChipReadsDB(): Promise<void> {
+type ChipReadWalEntry =
+  | { op: 'upsert'; record: ChipRead }
+  | { op: 'delete'; id: string }
+  | { op: 'reset' };
+
+if (fs.existsSync(CHIP_READS_WAL_FILE)) {
   try {
-    await persistChipReads();
+    const walRaw = fs.readFileSync(CHIP_READS_WAL_FILE, 'utf8');
+    let replayedOps = 0;
+    for (const line of walRaw.split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      try {
+        const parsed = JSON.parse(line) as unknown;
+        if (!isPlainRecord(parsed)) continue;
+        if (parsed.op === 'reset') {
+          chipReads = {};
+          replayedOps += 1;
+        } else if (parsed.op === 'delete' && isValidRecordId(parsed.id)) {
+          delete chipReads[parsed.id];
+          replayedOps += 1;
+        } else if (parsed.op === 'upsert' && isPlainRecord(parsed.record) && isValidRecordId(parsed.record.id)) {
+          chipReads[parsed.record.id] = stripPrototypeKeys(parsed.record) as unknown as ChipRead;
+          replayedOps += 1;
+        }
+      } catch {
+        // Ignore partial trailing WAL line after an unexpected power loss.
+      }
+    }
+    if (replayedOps > 0) {
+      console.log(`[Local Server DB ChipReads] Replayed ${replayedOps} WAL operation(s).`);
+    }
   } catch (err) {
-    console.error("[Local Server DB] Chip reads write failed:", err);
-    throw err;
+    console.warn("[Local Server DB ChipReads] Failed reading WAL:", err);
+  }
+}
+
+const persistChipReads = createSerializedStorePersister(CHIP_READS_DB_FILE, () => chipReads, false);
+let chipReadWalUncompactedCount = 0;
+let chipReadCompactTimer: NodeJS.Timeout | null = null;
+
+function saveChipReadsDBNowSync(): void {
+  if (chipReadCompactTimer) {
+    clearTimeout(chipReadCompactTimer);
+    chipReadCompactTimer = null;
+  }
+  try {
+    writeJsonAtomicSync(CHIP_READS_DB_FILE, JSON.stringify(chipReads));
+    if (fs.existsSync(CHIP_READS_WAL_FILE)) {
+      fs.writeFileSync(CHIP_READS_WAL_FILE, '', 'utf8');
+    }
+    chipReadWalUncompactedCount = 0;
+  } catch (err) {
+    console.error("[Local Server DB] Chip reads shutdown write failed:", err);
+  }
+}
+
+async function compactChipReadsStore(): Promise<void> {
+  try {
+    await withChipReadsLock(async () => {
+      await persistChipReads();
+      await fs.promises.writeFile(CHIP_READS_WAL_FILE, '', 'utf8');
+      chipReadWalUncompactedCount = 0;
+    });
+  } catch (err) {
+    console.error("[Local Server DB] Chip reads compaction failed:", err);
+  }
+}
+
+async function appendChipReadsWalLocked(entries: ChipReadWalEntry[]): Promise<void> {
+  if (entries.length === 0) return;
+  try {
+    const st = await fs.promises.stat(CHIP_READS_DB_FILE);
+    if (st.isDirectory()) {
+      throw new Error('Chip reads DB path is a directory, not a file.');
+    }
+  } catch (err: unknown) {
+    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+      throw err;
+    }
+  }
+  const payload = entries.map((entry) => JSON.stringify(entry)).join('\n') + '\n';
+  await fs.promises.appendFile(CHIP_READS_WAL_FILE, payload, 'utf8');
+  chipReadWalUncompactedCount += entries.length;
+  if (chipReadWalUncompactedCount >= 250) {
+    void compactChipReadsStore();
+  } else if (!chipReadCompactTimer) {
+    chipReadCompactTimer = setTimeout(() => {
+      chipReadCompactTimer = null;
+      void compactChipReadsStore();
+    }, 30_000);
+    chipReadCompactTimer.unref?.();
   }
 }
 
@@ -1250,7 +1335,7 @@ async function startServer() {
 
       chipReads[record.id] = record;
       try {
-        await saveChipReadsDB();
+        await appendChipReadsWalLocked([{ op: 'upsert', record }]);
       } catch {
         if (previous) chipReads[record.id] = previous;
         else delete chipReads[record.id];
@@ -1296,13 +1381,15 @@ async function startServer() {
       if (Object.keys(chipReads).length + newCount > MAX_LOCAL_CHIP_READS) {
         return { ok: false as const, status: 507, error: "Local chip-reads capacity reached." };
       }
+      const walEntries: ChipReadWalEntry[] = [];
       for (const item of rawList) {
         const record = buildChipReadRecord(item, nowIso);
         chipReads[record.id] = record;
         saved.push(record);
+        walEntries.push({ op: 'upsert', record });
       }
       try {
-        await saveChipReadsDB();
+        await appendChipReadsWalLocked(walEntries);
       } catch {
         for (const snap of snapshots) {
           if (snap.prev) chipReads[snap.id] = snap.prev;
@@ -1394,7 +1481,7 @@ async function startServer() {
       }
       delete chipReads[readId];
       try {
-        await saveChipReadsDB();
+        await appendChipReadsWalLocked([{ op: 'delete', id: readId }]);
       } catch {
         chipReads[readId] = existing;
         return { status: 503 as const, body: { error: "Failed to persist chip read deletion locally." } };
@@ -1410,7 +1497,7 @@ async function startServer() {
       const prevReads = chipReads;
       chipReads = {};
       try {
-        await saveChipReadsDB();
+        await appendChipReadsWalLocked([{ op: 'reset' }]);
       } catch {
         chipReads = prevReads;
         return { status: 503 as const, body: { error: "Failed to persist chip reads reset locally." } };
@@ -1492,11 +1579,24 @@ async function startServer() {
     }
     const afterSeqRaw = typeof req.query.afterSeq === 'string' ? Number.parseInt(req.query.afterSeq, 10) : Number.NaN;
     const hasAfterSeq = Number.isInteger(afterSeqRaw) && afterSeqRaw >= 0;
+    const afterTimestampRaw = typeof req.query.afterTimestamp === 'string' ? req.query.afterTimestamp : '';
+    const beforeTimestampRaw = typeof req.query.beforeTimestamp === 'string' ? req.query.beforeTimestamp : '';
+    const afterTsMs = afterTimestampRaw ? Date.parse(afterTimestampRaw) : Number.NaN;
+    const beforeTsMs = beforeTimestampRaw ? Date.parse(beforeTimestampRaw) : Number.NaN;
+    const hasAfterTs = !Number.isNaN(afterTsMs);
+    const hasBeforeTs = !Number.isNaN(beforeTsMs);
     const afterRaw = typeof req.query.after === 'string' ? req.query.after : '';
     const after = Date.parse(afterRaw);
     const events = Object.values(rfidEvents)
       .filter((event) => {
         if (event.raceId !== raceId) return false;
+        if (hasAfterTs || hasBeforeTs) {
+          const eventTsMs = Date.parse(event.timestamp);
+          if (Number.isNaN(eventTsMs)) return false;
+          if (hasAfterTs && eventTsMs < afterTsMs) return false;
+          if (hasBeforeTs && eventTsMs > beforeTsMs) return false;
+          return true;
+        }
         if (hasAfterSeq) return (event.serverSeq ?? 0) > afterSeqRaw;
         return Number.isNaN(after) || eventReceivedMs(event) >= after;
       })
@@ -1770,6 +1870,7 @@ async function startServer() {
   const shutdownGracefully = () => {
     if (shuttingDown) return;
     shuttingDown = true;
+    saveChipReadsDBNowSync();
     saveRfidEventsDBNowSync();
     for (const client of rfidStreamClients) {
       try { client.res.end(); } catch {}

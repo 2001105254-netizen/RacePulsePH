@@ -19,6 +19,7 @@ import {
   LocateFixed,
   Lock,
   MapPin,
+  MapPinned,
   Maximize2,
   Minimize2,
   Mountain,
@@ -42,6 +43,7 @@ import {
 } from 'lucide-react';
 import { fetchGpxText, parseGpxRoute } from '../../lib/gpxRoute';
 import { useAccess, useScopedRaces } from '../../lib/access';
+import { useFormDraft } from '../../hooks/useFormDraft';
 import { locateAtChainage, projectCoordinateToRoute, reanchorMarkersForRoute } from '../../lib/routes/anchoring';
 import { buildCourseAnalytics } from '../../lib/routes/courseAnalytics';
 import {
@@ -122,6 +124,7 @@ import {
   watchDeviceLocation,
 } from '../../lib/routes/deviceGeolocation';
 import { Select } from '../ui/Select';
+import DraftStatusBanner from '../ui/DraftStatusBanner';
 import { useFeedback } from '../ui/FeedbackProvider';
 
 type StudioTab = 'course' | 'markers' | 'photos' | 'analytics' | 'versions' | 'publish';
@@ -621,6 +624,38 @@ export default function RouteStudioPanel({
     setMarkers(nextMarkers);
     setDirty(true);
   };
+
+  const routeBufferKey = `${targetRace?.id || 'unassigned'}_${targetDistanceId || 'default'}_${selectedPresetId || 'new'}`;
+  const routeBufferData = useMemo(
+    () => ({
+      draftTitle,
+      draftRegion,
+      editSummary,
+      geometry,
+      markers,
+      checkpointLinks,
+    }),
+    [draftTitle, draftRegion, editSummary, geometry, markers, checkpointLinks],
+  );
+  const routeBufferDraft = useFormDraft<typeof routeBufferData>({
+    uid: profile.uid,
+    scope: 'route-studio',
+    entityKey: routeBufferKey,
+    data: routeBufferData,
+    isDirty: canEditRoute && dirty,
+    label: draftTitle.trim() || targetRace?.name || 'Course draft',
+    baseServerUpdatedAt: activeDraft?.updatedAt ?? null,
+    enabled: canEditRoute,
+    onRestore: (restored) => {
+      setDraftTitle(restored.draftTitle ?? '');
+      setDraftRegion(restored.draftRegion ?? '');
+      setEditSummary(restored.editSummary ?? '');
+      if (restored.geometry) setGeometry(restored.geometry);
+      if (Array.isArray(restored.markers)) setMarkers(restored.markers);
+      if (restored.checkpointLinks) setCheckpointLinks(restored.checkpointLinks);
+      setDirty(true);
+    },
+  });
 
   const handleUndo = () => {
     if (undoStack.length === 0) return;
@@ -1382,6 +1417,7 @@ export default function RouteStudioPanel({
       });
       setExpectedRevision(saved.revision);
       setDirty(false);
+      routeBufferDraft.clearCurrentDraft();
       setStatusNotice(`Saved draft revision ${saved.revision}.`);
     } catch (err) {
       setErrorNotice(err instanceof Error ? err.message : 'Save failed.');
@@ -1604,6 +1640,7 @@ export default function RouteStudioPanel({
       });
       setPublishReason('');
       setOverrideFreeze(false);
+      routeBufferDraft.clearCurrentDraft();
       setStatusNotice(
         `Published ${res.publication.raceName} ${res.publication.distanceLabel} (v${res.publication.versionNumber}). Runners can now view this map and course stats on the event.`,
       );
@@ -1736,6 +1773,7 @@ export default function RouteStudioPanel({
       });
       setPublishReason('');
       setOverrideFreeze(false);
+      routeBufferDraft.clearCurrentDraft();
       setStatusNotice(
         `Attached and published to ${res.publication.raceName} (${res.publication.distanceLabel} v${res.publication.versionNumber}). Runners can now inspect the map and stats on the event.`,
       );
@@ -2193,9 +2231,17 @@ export default function RouteStudioPanel({
           <div className="flex flex-wrap items-center justify-between gap-1.5">
             <div className="flex flex-wrap items-center gap-1.5 min-w-0">
               {!onBackHome && (
-                <h1 className="mr-1 text-sm sm:text-base font-semibold text-[var(--text-primary)]">
-                  Route Studio
-                </h1>
+                <div className="inline-flex items-center gap-2 mr-1">
+                  <span
+                    aria-hidden="true"
+                    className="w-8 h-8 rounded-lg border border-red-600/25 bg-red-600/10 text-red-700 dark:text-red-400 inline-flex items-center justify-center shrink-0"
+                  >
+                    <MapPinned className="w-4 h-4" />
+                  </span>
+                  <h1 className="text-sm sm:text-base font-semibold font-display text-[var(--text-primary)] tracking-tight">
+                    Route Studio
+                  </h1>
+                </div>
               )}
               <div className="inline-flex items-center">
                 <label htmlFor="route-studio-race-select" className="sr-only">
@@ -2561,6 +2607,27 @@ export default function RouteStudioPanel({
           )}
         </div>
       </div>
+
+      {canEditRoute && (routeBufferDraft.pendingRecovery || (!routeBufferDraft.isOnline && dirty)) && (
+        <div className="shrink-0 mx-2 mt-1.5">
+          <DraftStatusBanner
+            isOnline={routeBufferDraft.isOnline}
+            isDirty={dirty}
+            lastSavedAt={routeBufferDraft.lastSavedAt}
+            hadOmittedLocalBinary={routeBufferDraft.hadOmittedLocalBinary}
+            pendingRecovery={routeBufferDraft.pendingRecovery}
+            serverNewerConflict={routeBufferDraft.serverNewerConflict}
+            otherSavedDrafts={routeBufferDraft.otherSavedDrafts}
+            onRestore={(key) => {
+              routeBufferDraft.restoreDraft(key);
+            }}
+            onDiscard={(key) => {
+              routeBufferDraft.discardDraft(key);
+            }}
+            entityNoun="route"
+          />
+        </div>
+      )}
 
       {statusNotice && (
         <div

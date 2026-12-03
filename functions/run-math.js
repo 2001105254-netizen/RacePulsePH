@@ -778,6 +778,15 @@ function validateAndVerifyRecordedRun({ input, actorUid, profileWeightKg, nowIso
   }
 
   const verificationStatus = verificationFlags.length > 0 ? 'flagged' : 'verified';
+  const fastestEfforts = computeFastestKmEfforts({
+    trackPoints,
+    splits: trackMetrics.splits,
+    distanceM: authoritativeDistanceM,
+    movingTimeMs,
+    avgPaceSecPerKm,
+    pointCount: trackPoints.length,
+    verificationStatus,
+  });
 
   return {
     runId,
@@ -798,6 +807,7 @@ function validateAndVerifyRecordedRun({ input, actorUid, profileWeightKg, nowIso
     avgSpeedMps: avgSpeedMps === 0 ? 0 : avgSpeedMps,
     maxSpeedMps: trackMetrics.maxSpeedMps,
     splits: trackMetrics.splits,
+    fastestEfforts,
     previewPolyline: trackMetrics.previewPolyline,
     islandGroups: trackMetrics.islandGroups,
     ...(courseRef ? { courseRef } : {}),
@@ -812,10 +822,212 @@ function validateAndVerifyRecordedRun({ input, actorUid, profileWeightKg, nowIso
   };
 }
 
+const FASTEST_EFFORT_CATEGORIES = Object.freeze({
+  '1k': Object.freeze({ key: '1k', field: 'best1kPaceSec', targetM: 1000, minPaceSecPerKm: 150, minGradePct: -12 }),
+  '3k': Object.freeze({ key: '3k', field: 'best3kPaceSec', targetM: 3000, minPaceSecPerKm: 160, minGradePct: -12 }),
+  '5k': Object.freeze({ key: '5k', field: 'best5kPaceSec', targetM: 5000, minPaceSecPerKm: 165, minGradePct: -12 }),
+  '10k': Object.freeze({ key: '10k', field: 'best10kPaceSec', targetM: 10000, minPaceSecPerKm: 175, minGradePct: -12 }),
+  '15k': Object.freeze({ key: '15k', field: 'best15kPaceSec', targetM: 15000, minPaceSecPerKm: 178, minGradePct: -12 }),
+  '16k': Object.freeze({ key: '16k', field: 'best16kPaceSec', targetM: 16000, minPaceSecPerKm: 178, minGradePct: -12 }),
+  '21k': Object.freeze({ key: '21k', field: 'best21kPaceSec', targetM: 21000, minPaceSecPerKm: 180, minGradePct: -12 }),
+  '32k': Object.freeze({ key: '32k', field: 'best32kPaceSec', targetM: 32000, minPaceSecPerKm: 183, minGradePct: -12 }),
+  '42k': Object.freeze({ key: '42k', field: 'best42kPaceSec', targetM: 42000, minPaceSecPerKm: 185, minGradePct: -12 }),
+  '50k': Object.freeze({ key: '50k', field: 'best50kPaceSec', targetM: 50000, minPaceSecPerKm: 190, minGradePct: -12 }),
+  '100k': Object.freeze({ key: '100k', field: 'best100kPaceSec', targetM: 100000, minPaceSecPerKm: 210, minGradePct: -12 }),
+});
+
+function buildEffortSegmentRuns(trackPoints) {
+  const runs = [];
+  if (!Array.isArray(trackPoints) || trackPoints.length < 2) {
+    return runs;
+  }
+  let current = [];
+  for (let i = 1; i < trackPoints.length; i += 1) {
+    const prev = trackPoints[i - 1];
+    const curr = trackPoints[i];
+    if (
+      curr?.segmentBreak === true ||
+      !Number.isFinite(prev?.lat) ||
+      !Number.isFinite(prev?.lon) ||
+      !Number.isFinite(curr?.lat) ||
+      !Number.isFinite(curr?.lon) ||
+      !Number.isFinite(prev?.timestampMs) ||
+      !Number.isFinite(curr?.timestampMs)
+    ) {
+      if (current.length > 0) {
+        runs.push(current);
+        current = [];
+      }
+      continue;
+    }
+
+    const segDistM = geodesicDistanceM(
+      { latitude: prev.lat, longitude: prev.lon },
+      { latitude: curr.lat, longitude: curr.lon },
+    );
+    const segElapsedSec = Math.max(0, (curr.timestampMs - prev.timestampMs) / 1000);
+    if (segElapsedSec <= 0 || segElapsedSec > MAX_ACTIVE_STATIONARY_GAP_SEC) {
+      if (current.length > 0) {
+        runs.push(current);
+        current = [];
+      }
+      continue;
+    }
+
+    const rawSpeedMps = segDistM / segElapsedSec;
+    const reportedSpeedMps =
+      curr.speedMps !== undefined && curr.speedMps !== null && Number.isFinite(curr.speedMps)
+        ? curr.speedMps
+        : rawSpeedMps;
+    if (rawSpeedMps > 7.5 || reportedSpeedMps > 7.5) {
+      if (current.length > 0) {
+        runs.push(current);
+        current = [];
+      }
+      continue;
+    }
+
+    const hasPrevEle = typeof prev.ele === 'number' && Number.isFinite(prev.ele);
+    const hasCurrEle = typeof curr.ele === 'number' && Number.isFinite(curr.ele);
+    const segDeltaEle = hasPrevEle && hasCurrEle ? curr.ele - prev.ele : 0;
+
+    if (segDistM > 0) {
+      current.push({
+        distM: segDistM,
+        sec: segElapsedSec,
+        deltaEleM: segDeltaEle,
+      });
+    }
+  }
+  if (current.length > 0) {
+    runs.push(current);
+  }
+  return runs;
+}
+
+function findBestWindowPaceForRun(segments, targetM, minPaceSecPerKm, minGradePct) {
+  if (!Array.isArray(segments) || segments.length === 0) return null;
+  let bestPaceSec = null;
+  let left = 0;
+  let winDistM = 0;
+  let winSec = 0;
+  let winEleM = 0;
+
+  for (let right = 0; right < segments.length; right += 1) {
+    winDistM += segments[right].distM;
+    winSec += segments[right].sec;
+    winEleM += segments[right].deltaEleM;
+
+    while (left <= right && winDistM - segments[left].distM >= targetM) {
+      winDistM -= segments[left].distM;
+      winSec -= segments[left].sec;
+      winEleM -= segments[left].deltaEleM;
+      left += 1;
+    }
+
+    if (winDistM >= targetM - 0.05 && segments[left].distM > 0) {
+      const excessM = Math.max(0, winDistM - targetM);
+      const trimFrac = Math.min(1, Math.max(0, excessM / segments[left].distM));
+      const usedDistM = Math.max(1, winDistM - segments[left].distM * trimFrac);
+      const trimmedSec = Math.max(0, winSec - segments[left].sec * trimFrac);
+      const trimmedEleM = winEleM - segments[left].deltaEleM * trimFrac;
+      const paceSec = round1((trimmedSec / usedDistM) * 1000);
+      const avgGradePct = (trimmedEleM / usedDistM) * 100;
+      if (
+        paceSec >= minPaceSecPerKm &&
+        avgGradePct >= minGradePct &&
+        (bestPaceSec === null || paceSec < bestPaceSec)
+      ) {
+        bestPaceSec = paceSec;
+      }
+    }
+  }
+
+  return bestPaceSec;
+}
+
+function computeFastestKmEfforts({
+  trackPoints,
+  splits,
+  distanceM,
+  movingTimeMs,
+  avgPaceSecPerKm,
+  pointCount,
+  verificationStatus,
+} = {}) {
+  const empty = Object.fromEntries(
+    Object.values(FASTEST_EFFORT_CATEGORIES).map((cat) => [cat.field, null]),
+  );
+  if (verificationStatus !== 'verified' || (Number(pointCount) || 0) < 10) {
+    return empty;
+  }
+
+  const segmentRuns = buildEffortSegmentRuns(trackPoints);
+  const out = { ...empty };
+  const safeDistanceM =
+    typeof distanceM === 'number' && Number.isFinite(distanceM) && distanceM > 0 ? distanceM : 0;
+  const resolvedAvgPace =
+    typeof avgPaceSecPerKm === 'number' && Number.isFinite(avgPaceSecPerKm) && avgPaceSecPerKm > 0
+      ? round1(avgPaceSecPerKm)
+      : safeDistanceM > 0 &&
+          typeof movingTimeMs === 'number' &&
+          Number.isFinite(movingTimeMs) &&
+          movingTimeMs > 0
+        ? round1(((movingTimeMs / 1000) / safeDistanceM) * 1000)
+        : null;
+
+  for (const cat of Object.values(FASTEST_EFFORT_CATEGORIES)) {
+    let best = null;
+    for (const segRun of segmentRuns) {
+      const candidate = findBestWindowPaceForRun(
+        segRun,
+        cat.targetM,
+        cat.minPaceSecPerKm,
+        cat.minGradePct,
+      );
+      if (candidate !== null && (best === null || candidate < best)) {
+        best = candidate;
+      }
+    }
+
+    if (best === null && cat.key === '1k' && Array.isArray(splits)) {
+      for (const split of splits) {
+        const splitDist = Number(split?.distanceM) || 0;
+        const splitPace = Number(split?.paceSecPerKm) || 0;
+        const splitGrade = Number(split?.avgGradePct ?? 0);
+        if (
+          splitDist >= 990 &&
+          splitPace >= cat.minPaceSecPerKm &&
+          splitGrade >= cat.minGradePct &&
+          (best === null || splitPace < best)
+        ) {
+          best = round1(splitPace);
+        }
+      }
+    }
+
+    if (
+      cat.key !== '1k' &&
+      safeDistanceM >= cat.targetM - 0.05 &&
+      resolvedAvgPace !== null &&
+      resolvedAvgPace >= cat.minPaceSecPerKm
+    ) {
+      if (best === null || resolvedAvgPace < best) {
+        best = resolvedAvgPace;
+      }
+    }
+
+    out[cat.field] = best;
+  }
+
+  return out;
+}
+
 module.exports = {
   CALORIE_METHOD_VERSION,
   DEFAULT_REFERENCE_WEIGHT_KG,
   ELEVATION_HYSTERESIS_M,
+  FASTEST_EFFORT_CATEGORIES,
   JOULES_PER_KCAL,
   MAX_ACTIVE_STATIONARY_GAP_SEC,
   MAX_SERVER_TRACK_POINTS,
@@ -825,6 +1037,7 @@ module.exports = {
   RESTING_KCAL_PER_KG_HR,
   RUNNING_SPEED_THRESHOLD_MPS,
   buildPreviewPolyline,
+  computeFastestKmEfforts,
   computeMinettiNetCostJPerKgM,
   computePerKmSplits,
   computeSegmentCaloriesKcal,

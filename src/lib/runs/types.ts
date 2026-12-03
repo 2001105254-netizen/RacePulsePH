@@ -45,6 +45,20 @@ export interface RecordedRunCourseRef {
   region?: string;
 }
 
+export interface FastestKmEfforts {
+  best1kPaceSec: number | null;
+  best3kPaceSec?: number | null;
+  best5kPaceSec: number | null;
+  best10kPaceSec: number | null;
+  best15kPaceSec?: number | null;
+  best16kPaceSec?: number | null;
+  best21kPaceSec: number | null;
+  best32kPaceSec?: number | null;
+  best42kPaceSec: number | null;
+  best50kPaceSec?: number | null;
+  best100kPaceSec?: number | null;
+}
+
 export interface RecordedRunSummary {
   runId: string;
   uid: string;
@@ -64,6 +78,7 @@ export interface RecordedRunSummary {
   avgSpeedMps: number;
   maxSpeedMps: number;
   splits: RunSplitKm[];
+  fastestEfforts?: FastestKmEfforts;
   previewPolyline: Array<[number, number]>;
   islandGroups: Array<'Luzon' | 'Visayas' | 'Mindanao'>;
   courseRef?: RecordedRunCourseRef;

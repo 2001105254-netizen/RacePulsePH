@@ -7,7 +7,7 @@ import {
   normalizeAthleteProgression,
   validateBadgeAssetUploadFile,
 } from './client';
-import { computeLevelFromXp } from './presets';
+import { ACHIEVEMENT_PRESET_PACK, computeLevelFromXp } from './presets';
 import type { AthleteProgression, BadgeDefinition, BadgeStatus, UserBadgeAward } from './types';
 
 export const E2E_BADGES_KEY = 'racepulse_e2e_badges';
@@ -16,6 +16,7 @@ export const E2E_RACES_KEY = 'racepulse_e2e_races';
 export const E2E_GRANTS_KEY = 'racepulse_e2e_badge_grants';
 export const E2E_USER_BADGES_KEY = 'racepulse_e2e_user_badges';
 export const E2E_PROGRESSION_KEY = 'racepulse_e2e_progression';
+export const E2E_ELIGIBLE_BADGE_IDS_KEY = 'racepulse_e2e_eligible_badge_ids';
 
 export interface DevBadgeGrantRecord {
   uid: string;
@@ -63,163 +64,20 @@ export function buildDevStarterPack(
     artworkStoragePath: '',
     activeFrom: null,
     activeUntil: null,
-    status: 'active' as const,
     createdAt: nowIso,
     createdBy: actor,
     updatedAt: nowIso,
     updatedBy: actor,
   };
 
-  return [
-    {
-      ...commonMeta,
-      badgeId: 'welcome_ka_racepulse',
-      name: 'Welcome, Ka-RacePulse',
-      description: 'Joined the RacePulsePH running community and started your Starter Trail.',
-      tier: 'common',
-      category: 'onboarding',
-      artworkType: 'emblem',
-      emblemId: 'shield-vanguard',
-      borderStyle: 'solid-ring',
-      primaryColor: '#DC2626',
-      secondaryColor: '#F59E0B',
-      animationEffect: 'shimmer-sweep',
-      xpReward: 50,
-      rule: { type: 'welcome' },
-      hiddenUntilEarned: false,
-      sortOrder: 10,
+  return ACHIEVEMENT_PRESET_PACK.map((preset) => ({
+    ...commonMeta,
+    ...preset,
+    rule: {
+      ...preset.rule,
+      ...(preset.rule.targetRegions ? { targetRegions: [...preset.rule.targetRegions] } : {}),
     },
-    {
-      ...commonMeta,
-      badgeId: 'first_gps_stride',
-      name: 'First GPS Stride',
-      description: 'Completed your first server-verified GPS run in the Record tracker.',
-      tier: 'common',
-      category: 'onboarding',
-      artworkType: 'emblem',
-      emblemId: 'shoe-wings',
-      borderStyle: 'double-crest',
-      primaryColor: '#10B981',
-      secondaryColor: '#34D399',
-      animationEffect: 'gentle-float',
-      xpReward: 100,
-      rule: { type: 'run_count', threshold: 1 },
-      hiddenUntilEarned: false,
-      sortOrder: 20,
-    },
-    {
-      ...commonMeta,
-      badgeId: 'dawn_patrol_ph',
-      name: 'Dawn Patrol PH',
-      description: 'Started a verified run between 4:00 AM and 6:59 AM PHT before the morning heat.',
-      tier: 'rare',
-      category: 'special',
-      artworkType: 'emblem',
-      emblemId: 'sunrise-burst',
-      borderStyle: 'sunburst-ph',
-      primaryColor: '#F59E0B',
-      secondaryColor: '#EA580C',
-      animationEffect: 'pulse-glow',
-      xpReward: 150,
-      rule: { type: 'run_time_window', threshold: 1, startHourPht: 4, endHourPht: 6 },
-      hiddenUntilEarned: false,
-      sortOrder: 30,
-    },
-    {
-      ...commonMeta,
-      badgeId: 'ten_k_club',
-      name: '10K Club',
-      description: 'Logged a verified single run of at least 10 km on road or trail.',
-      tier: 'rare',
-      category: 'distance',
-      artworkType: 'emblem',
-      emblemId: 'lightning-bolt',
-      borderStyle: 'hex-tactical',
-      primaryColor: '#0EA5E9',
-      secondaryColor: '#38BDF8',
-      animationEffect: 'shimmer-sweep',
-      xpReward: 250,
-      rule: { type: 'run_single_distance_km', threshold: 10 },
-      hiddenUntilEarned: false,
-      sortOrder: 40,
-    },
-    {
-      ...commonMeta,
-      badgeId: 'cordillera_climber',
-      name: 'Cordillera Climber',
-      description: 'Accumulated 1,000 m of verified elevation gain across your recorded climbs.',
-      tier: 'epic',
-      category: 'elevation',
-      artworkType: 'emblem',
-      emblemId: 'mountain-peak',
-      borderStyle: 'laurel-wreath',
-      primaryColor: '#059669',
-      secondaryColor: '#A3E635',
-      animationEffect: 'prism-tilt',
-      xpReward: 500,
-      rule: { type: 'run_total_elevation_m', threshold: 1000 },
-      hiddenUntilEarned: false,
-      sortOrder: 50,
-    },
-    {
-      ...commonMeta,
-      badgeId: 'archipelago_explorer',
-      name: 'Archipelago Explorer',
-      description: 'Completed verified runs across Luzon, Visayas, and Mindanao.',
-      tier: 'legendary',
-      category: 'exploration',
-      artworkType: 'emblem',
-      emblemId: 'island-archipelago',
-      borderStyle: 'diamond-cut',
-      primaryColor: '#2563EB',
-      secondaryColor: '#22D3EE',
-      animationEffect: 'sparkle-orbit',
-      xpReward: 1000,
-      rule: {
-        type: 'regions_explored',
-        threshold: 3,
-        targetRegions: ['Luzon', 'Visayas', 'Mindanao'],
-      },
-      hiddenUntilEarned: false,
-      sortOrder: 60,
-    },
-    {
-      ...commonMeta,
-      badgeId: 'official_finisher',
-      name: 'Official Finisher',
-      description: 'Crossed the finish mat in a finalized RacePulsePH event with a clean timing record.',
-      tier: 'special',
-      category: 'races',
-      artworkType: 'emblem',
-      emblemId: 'trophy-crest',
-      borderStyle: 'ribbon-medal',
-      primaryColor: '#B91C1C',
-      secondaryColor: '#FBBF24',
-      animationEffect: 'pulse-glow',
-      xpReward: 400,
-      rule: { type: 'race_finished', threshold: 1 },
-      hiddenUntilEarned: false,
-      sortOrder: 70,
-    },
-    {
-      ...commonMeta,
-      badgeId: 'alamat_founder',
-      name: 'Alamat Founder',
-      description: 'Awarded by RacePulsePH stewards to founding athletes and community builders.',
-      tier: 'alamat',
-      category: 'special',
-      artworkType: 'emblem',
-      emblemId: 'diamond-alamat',
-      borderStyle: 'alamat-gold',
-      primaryColor: '#F59E0B',
-      secondaryColor: '#EF4444',
-      animationEffect: 'flame-aura',
-      xpReward: 1500,
-      rule: { type: 'manual_grant' },
-      hiddenUntilEarned: true,
-      sortOrder: 80,
-    },
-  ];
+  }));
 }
 
 export function seedDevBadgesFixture(
@@ -417,6 +275,82 @@ export function acknowledgeDevSeenBadgesFixture(badgeIds: readonly string[]): Us
   );
   writeDevUserBadgesFixture(updated);
   return updated;
+}
+
+export function readDevEligibleBadgeIdsFixture(): string[] {
+  const stored = readDevSessionJson<string>(E2E_ELIGIBLE_BADGE_IDS_KEY);
+  if (stored !== null) return stored;
+  return ['club_member_first', 'race_finisher_1', 'race_finisher_2', 'race_podium_first'];
+}
+
+export function writeDevEligibleBadgeIdsFixture(ids: readonly string[]): void {
+  writeDevSessionJson(E2E_ELIGIBLE_BADGE_IDS_KEY, ids);
+}
+
+export function claimDevBadgesFixture(
+  badges: readonly BadgeDefinition[],
+  targetBadgeIds: readonly string[],
+  uid: string,
+  existingAwards: readonly UserBadgeAward[],
+): {
+  claimedBadges: UserBadgeAward[];
+  nextAwards: UserBadgeAward[];
+  remainingEligibleIds: string[];
+  progression: AthleteProgression;
+} {
+  const nowIso = new Date().toISOString();
+  const earnedIds = new Set(existingAwards.map((a) => a.badgeId));
+  const targetSet = new Set(targetBadgeIds);
+  const claimedBadges: UserBadgeAward[] = [];
+
+  for (const badge of badges) {
+    if (!targetSet.has(badge.badgeId) || earnedIds.has(badge.badgeId)) continue;
+    earnedIds.add(badge.badgeId);
+    claimedBadges.push({
+      id: `${uid}_${badge.badgeId}`,
+      uid,
+      badgeId: badge.badgeId,
+      earnedAt: nowIso,
+      seenByUser: true,
+      source: 'claim',
+      xpAwarded: badge.xpReward,
+      badgeName: badge.name,
+      tier: badge.tier,
+      category: badge.category,
+    });
+  }
+
+  const nextAwards = [...existingAwards, ...claimedBadges];
+  writeDevUserBadgesFixture(nextAwards);
+
+  const eligibleBefore = readDevEligibleBadgeIdsFixture();
+  const remainingEligibleIds = eligibleBefore.filter((id) => !earnedIds.has(id));
+  writeDevEligibleBadgeIdsFixture(remainingEligibleIds);
+
+  const prevProg = readDevProgressionFixture(uid);
+  const addedXp = claimedBadges.reduce((sum, item) => sum + (item.xpAwarded || 0), 0);
+  const totalXp = Math.max(0, prevProg.totalXp + addedXp);
+  const levelInfo = computeLevelFromXp(totalXp);
+  const progression: AthleteProgression = {
+    uid,
+    ...levelInfo,
+    badgesCount: nextAwards.length,
+    runStreakWeeks: prevProg.runStreakWeeks,
+    runStreakGraceRemaining: prevProg.runStreakGraceRemaining,
+    inboxStreakDays: prevProg.inboxStreakDays,
+    pinnedBadgeIds: prevProg.pinnedBadgeIds,
+    pinnedBadges: prevProg.pinnedBadges,
+    updatedAt: nowIso,
+  };
+  if (typeof window !== 'undefined') {
+    try {
+      window.sessionStorage.setItem(E2E_PROGRESSION_KEY, JSON.stringify(progression));
+    } catch {
+      // Ignore storage quota errors in ephemeral DEV test runs.
+    }
+  }
+
+  return { claimedBadges, nextAwards, remainingEligibleIds, progression };
 }
 
 export function readDevProgressionFixture(uid: string): AthleteProgression {

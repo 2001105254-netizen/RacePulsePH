@@ -9,6 +9,7 @@ import {
   isAndroidGuideEnabled,
   markAndroidGuideCompleted,
   resetAndroidGuide,
+  resolveInitialGuideStep,
   shouldAutoLaunchAndroidGuide,
 } from '../src/lib/androidGuide.ts';
 
@@ -57,18 +58,147 @@ function createThrowingStorage(): Storage {
   };
 }
 
-test('ANDROID_GUIDE_STEPS defines 5 canonical steps without em dashes', () => {
+const BANNED_AI_BUZZWORDS = [
+  'unlock',
+  'elevate',
+  'empower',
+  'seamless',
+  'journey',
+  'showcase',
+  'next-level',
+  'robust',
+  'delve',
+  'cutting-edge',
+] as const;
+
+test('ANDROID_GUIDE_STEPS defines 11 canonical steps covering all Runner features without em dashes or AI buzzwords', () => {
   assert.deepEqual(
     ANDROID_GUIDE_STEPS.map((s) => s.id),
-    ['explore', 'register', 'details', 'payment', 'passes'],
+    ['home', 'explore', 'register', 'details', 'payment', 'discover', 'map', 'socials', 'inbox', 'passes', 'profile'],
   );
+
+  const combinedTextParts: string[] = [];
+
   ANDROID_GUIDE_STEPS.forEach((step, index) => {
     assert.equal(step.stepNumber, index + 1);
-    assert.ok(step.title.length > 0);
-    assert.ok(step.body.length > 0);
+    assert.ok(step.shortLabel.trim().length > 0, `Step ${step.id} missing shortLabel`);
+    assert.ok(step.title.trim().length > 0, `Step ${step.id} missing title`);
+    assert.ok(step.body.trim().length > 0, `Step ${step.id} missing body`);
+    assert.ok((step.actionLabel ?? '').trim().length > 0, `Step ${step.id} missing actionLabel`);
+    assert.equal(step.shortLabel.includes('—'), false, `Step ${step.id} shortLabel contains forbidden em dash`);
     assert.equal(step.title.includes('—'), false, `Step ${step.id} title contains forbidden em dash`);
     assert.equal(step.body.includes('—'), false, `Step ${step.id} body contains forbidden em dash`);
+
+    combinedTextParts.push(step.shortLabel, step.title, step.body, step.actionLabel ?? '');
+
+    if (step.previewItems) {
+      assert.ok(step.previewItems.length > 0, `Step ${step.id} previewItems should not be empty`);
+      step.previewItems.forEach((item) => {
+        assert.ok(item.id.trim().length > 0);
+        assert.ok(item.title.trim().length > 0);
+        assert.ok(item.badge.trim().length > 0);
+        assert.ok(item.summary.trim().length > 0);
+        assert.ok(item.icon.trim().length > 0);
+        assert.equal(item.title.includes('—'), false, `Preview ${item.id} title contains forbidden em dash`);
+        assert.equal(item.badge.includes('—'), false, `Preview ${item.id} badge contains forbidden em dash`);
+        assert.equal(item.summary.includes('—'), false, `Preview ${item.id} summary contains forbidden em dash`);
+        combinedTextParts.push(item.title, item.badge, item.summary);
+      });
+    }
   });
+
+  const combined = combinedTextParts.join(' ');
+  const combinedLower = combined.toLowerCase();
+
+  for (const word of BANNED_AI_BUZZWORDS) {
+    assert.equal(combinedLower.includes(word), false, `Guide copy contains banned AI buzzword: ${word}`);
+  }
+
+  // Verify coverage of every Runner Portal feature
+  for (const requiredConcept of [
+    'QR',
+    'Invite a Friend',
+    'Online Checkout',
+    'Manual Transfer',
+    'Free',
+    'Routes',
+    'Clubs',
+    'Rankings',
+    'Fastest KM',
+    '1K Split',
+    '5K',
+    '42K',
+    'Overall Level',
+    '86 XP',
+    '200 m',
+    'Socials',
+    'Lakas!',
+    'Kudos',
+    'Inbox',
+    'streak',
+    'My Races',
+    'Medal Engraving',
+    '3',
+    'Running Rewind',
+    '9:16',
+    '1:1',
+  ]) {
+    assert.equal(
+      combined.includes(requiredConcept),
+      true,
+      `Expanded Runner guide must teach feature keyword: ${requiredConcept}`,
+    );
+  }
+});
+
+test('resolveInitialGuideStep selects contextual step from current Runner view', () => {
+  assert.equal(
+    resolveInitialGuideStep({ eventsInFormFlow: true, tab: 'explore', exploreSection: 'races' }),
+    'details',
+  );
+  assert.equal(resolveInitialGuideStep({ eventsInFormFlow: false, tab: 'home' }), 'home');
+  assert.equal(
+    resolveInitialGuideStep({ eventsInFormFlow: false, tab: 'explore', exploreSection: 'races' }),
+    'explore',
+  );
+  assert.equal(
+    resolveInitialGuideStep({ eventsInFormFlow: false, tab: 'explore', exploreSection: 'routes' }),
+    'discover',
+  );
+  assert.equal(
+    resolveInitialGuideStep({ eventsInFormFlow: false, tab: 'explore', exploreSection: 'clubs' }),
+    'discover',
+  );
+  assert.equal(
+    resolveInitialGuideStep({ eventsInFormFlow: false, tab: 'explore', exploreSection: 'rankings' }),
+    'discover',
+  );
+  assert.equal(resolveInitialGuideStep({ eventsInFormFlow: false, tab: 'record' }), 'map');
+  assert.equal(resolveInitialGuideStep({ eventsInFormFlow: false, tab: 'inbox' }), 'inbox');
+  assert.equal(
+    resolveInitialGuideStep({ eventsInFormFlow: false, tab: 'you', youSection: 'passes' }),
+    'passes',
+  );
+  assert.equal(
+    resolveInitialGuideStep({ eventsInFormFlow: false, tab: 'you', youSection: 'engraving' }),
+    'passes',
+  );
+  assert.equal(
+    resolveInitialGuideStep({ eventsInFormFlow: false, tab: 'you', youSection: 'friends' }),
+    'inbox',
+  );
+  assert.equal(
+    resolveInitialGuideStep({ eventsInFormFlow: false, tab: 'you', youSection: 'overview' }),
+    'profile',
+  );
+  assert.equal(
+    resolveInitialGuideStep({ eventsInFormFlow: false, tab: 'you', youSection: 'runs' }),
+    'profile',
+  );
+  assert.equal(
+    resolveInitialGuideStep({ eventsInFormFlow: false, tab: 'you', youSection: 'badges' }),
+    'profile',
+  );
 });
 
 test('androidGuideStorageKey builds prefix with trimmed UID', () => {

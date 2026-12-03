@@ -61,6 +61,9 @@ export interface UserProfile {
   onboardingSteps?: string[];
   primaryClubId?: string | null;
   allowMessageRequests?: boolean;
+  division?: 'open' | 'male' | 'female';
+  ageGroup?: 'unspecified' | 'u18' | '18-29' | '30-39' | '40-49' | '50-59' | '60-69' | '70+';
+  leaderboardOptIn?: boolean;
 }
 
 // Deliberately separate from UserProfile: this is the small, consent-based
@@ -524,6 +527,9 @@ export interface RunnerResult {
   disqualified?: boolean;
   dqReason?: string;
   missingStartScan?: boolean;
+  ignoredPreGunStartReads?: number;
+  corralVerified?: boolean;
+  startStatus?: 'scanned' | 'corral-fallback' | 'course-fallback' | 'pending';
   missingIntermediateLabels?: string[];
   finishTime?: string; // formatted HH:MM:SSfffff elapsed from 'start' checkpoint to 'finish'
   finishSeconds?: number;

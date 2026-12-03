@@ -11,7 +11,7 @@ import {
   X,
 } from 'lucide-react';
 import { isClientNavigationClick } from '../../lib/appRouting';
-import type { BadgeDefinition } from '../../lib/badges/types';
+import type { AthleteProgression, BadgeDefinition } from '../../lib/badges/types';
 import { isRaceRegistrationOpen } from '../../lib/raceRegistration';
 import { buildRaceCoursePath } from '../../lib/routes/routing';
 import {
@@ -32,6 +32,7 @@ import {
   type ExploreSection,
   type FilterExploreRoutesOptions,
 } from '../../lib/runnerShell';
+import { useAccess } from '../../lib/access';
 import type { FriendProfile, Race, RunnerProfile, UserProfile } from '../../types';
 import type { CatalogStatusFilter } from './RunnerAllRacesPanel';
 import RunnerEventsPanel, { type OpenEventsFilter } from './RunnerEventsPanel';
@@ -40,6 +41,7 @@ import { philippineTodayStr } from './runnerUtils';
 
 const RunnerAllRacesPanel = lazy(() => import('./RunnerAllRacesPanel'));
 const RunnerClubsPanel = lazy(() => import('./RunnerClubsPanel'));
+const RunnerLeaderboardPanel = lazy(() => import('./RunnerLeaderboardPanel'));
 
 export {
   buildClubRequestMailtoHref,
@@ -94,6 +96,9 @@ export interface RunnerExplorePanelProps {
   onOpenProfile?: () => void;
   onStartCourseRun?: (course: ExploreCourseRunTarget) => void;
   onOpenClubChat?: (clubId: string) => void;
+  onOpenRecord?: () => void;
+  onStartDm?: (targetUid: string) => void;
+  athleteProgression?: AthleteProgression;
   races: Race[];
   racesLoaded: boolean;
   racesError: string | null;
@@ -111,6 +116,7 @@ const EXPLORE_SECTIONS: readonly { key: ExploreSection; label: string }[] = [
   { key: 'races', label: 'Races' },
   { key: 'routes', label: 'Routes' },
   { key: 'clubs', label: 'Clubs' },
+  { key: 'rankings', label: 'Rankings' },
 ];
 
 const RACE_FILTER_OPTIONS: readonly { key: ExploreRacesFilter; label: string }[] = [
@@ -164,6 +170,9 @@ export default function RunnerExplorePanel({
   onOpenProfile,
   onStartCourseRun,
   onOpenClubChat,
+  onOpenRecord,
+  onStartDm,
+  athleteProgression,
   races,
   racesLoaded,
   racesError,
@@ -176,6 +185,7 @@ export default function RunnerExplorePanel({
   onFormViewChange,
   desktopSearchRef,
 }: RunnerExplorePanelProps) {
+  const { can } = useAccess();
   const resolvedSplitPane = isSplitPane ?? isDesktop;
   const resolvedCompact = isCompact ?? !resolvedSplitPane;
   const baseId = useId();
@@ -211,6 +221,7 @@ export default function RunnerExplorePanel({
     races: null,
     routes: null,
     clubs: null,
+    rankings: null,
   });
   const prevSectionRef = useRef<ExploreSection>(section);
 
@@ -252,7 +263,7 @@ export default function RunnerExplorePanel({
   const showMobileSearchBar = supportsMobileSearch && (mobileSearchOpen || Boolean(searchQuery));
 
   useEffect(() => {
-    if (isDesktop || section === 'clubs') {
+    if (isDesktop || section === 'clubs' || section === 'rankings') {
       setMobileSearchOpen(false);
     }
   }, [isDesktop, section]);
@@ -529,6 +540,7 @@ export default function RunnerExplorePanel({
             <div
               role="tablist"
               aria-label="Explore sections"
+              data-tour-target="explore-section-tabs"
               onKeyDown={handleSectionTabKeyDown}
               className="rp-anchor-tablist rp-tablist-scroll items-center gap-1 min-w-0 flex-1"
             >
@@ -578,7 +590,7 @@ export default function RunnerExplorePanel({
               })}
             </div>
 
-            {(supportsMobileSearch || (section === 'races' && Boolean(onOpenGuide))) && (
+            {(supportsMobileSearch || Boolean(onOpenGuide)) && (
               <div className="flex items-center gap-1 shrink-0 pb-1">
                 {supportsMobileSearch && (
                   <button
@@ -602,7 +614,7 @@ export default function RunnerExplorePanel({
                   </button>
                 )}
 
-                {section === 'races' && onOpenGuide && (
+                {Boolean(onOpenGuide) && (
                   <button
                     type="button"
                     onClick={onOpenGuide}
@@ -757,6 +769,10 @@ export default function RunnerExplorePanel({
                 racesLoaded={racesLoaded}
                 racesError={racesError}
                 registeredRaceIds={registeredRaceIds}
+                uid={uid}
+                friendIdentity={friendIdentity}
+                sharedFriends={sharedFriends}
+                canInvite={can('personal.invites')}
                 requestedRaceId={requestedRaceId}
                 onRequestedRaceHandled={handleRequestedRaceHandled}
                 onRegister={handleCatalogRegister}
@@ -1010,6 +1026,22 @@ export default function RunnerExplorePanel({
               isSplitPane={resolvedSplitPane}
             />
           </Suspense>
+        )}
+
+        {section === 'rankings' && (
+          <div className="flex-1 min-h-0 overflow-y-auto overscroll-y-contain rp-runner-scroll px-3 sm:px-4 py-3 pb-[max(1.5rem,var(--rp-safe-bottom))]">
+            <div className="max-w-5xl mx-auto">
+              <Suspense fallback={<RunnerQueueSkeleton rows={5} label="Loading rankings" />}>
+                <RunnerLeaderboardPanel
+                  uid={uid}
+                  profile={profile}
+                  athleteProgression={athleteProgression}
+                  onOpenRecord={onOpenRecord}
+                  onStartDm={onStartDm}
+                />
+              </Suspense>
+            </div>
+          </div>
         )}
       </div>
     </div>

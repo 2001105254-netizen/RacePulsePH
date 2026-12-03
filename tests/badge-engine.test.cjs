@@ -18,6 +18,7 @@ const {
   xpForLevel,
   computeLevelFromXp,
   computeRunCompletionXp,
+  computeRunXpBreakdown,
   getPhtHour,
   getPhtWeekIndex,
   computeRunStreakWeeksPht,
@@ -128,12 +129,14 @@ test('canonical badge engine constants match exact enumerations and counts', () 
     'moon-night',
     'diamond-alamat',
   ]);
-  assert.equal(BADGE_RULE_TYPES.length, 17);
+  assert.equal(BADGE_RULE_TYPES.length, 19);
   assert.deepEqual(BADGE_RULE_TYPES, [
     'welcome',
     'profile_complete',
     'race_joined',
     'race_finished',
+    'race_podium',
+    'race_champion',
     'run_count',
     'run_single_distance_km',
     'run_total_distance_km',
@@ -454,22 +457,22 @@ test('validateBadgeDefinitionInput rejects invalid bounds, XSS/SVG/private URLs,
   expect400({ rule: { type: 'regions_explored', threshold: 4, targetRegions: ['Luzon', 'Visayas', 'Mindanao'] } }, 'threshold exceeding targetRegions');
 });
 
-test('buildStarterBadgePack creates 8 valid PH starter badges with zero em dashes', () => {
+test('buildStarterBadgePack creates 37 valid PH starter badges with zero em dashes', () => {
   const pack = buildStarterBadgePack('superadmin_1', '2026-11-25T00:00:00.000Z');
-  assert.equal(pack.length, 8);
-  assert.deepEqual(
-    pack.map((b) => b.badgeId),
-    [
-      'welcome_ka_racepulse',
-      'first_gps_stride',
-      'dawn_patrol_ph',
-      'ten_k_club',
-      'cordillera_climber',
-      'archipelago_explorer',
-      'official_finisher',
-      'alamat_founder',
-    ],
-  );
+  assert.equal(pack.length, 37);
+  const ids = new Set(pack.map((b) => b.badgeId));
+  for (const originalId of [
+    'welcome_ka_racepulse',
+    'first_gps_stride',
+    'dawn_patrol_ph',
+    'ten_k_club',
+    'cordillera_climber',
+    'archipelago_explorer',
+    'official_finisher',
+    'alamat_founder',
+  ]) {
+    assert.equal(ids.has(originalId), true, `Missing original starter badge ${originalId}`);
+  }
   for (const badge of pack) {
     const serialized = JSON.stringify(badge);
     assert.equal(serialized.includes('\u2014'), false, `Em dash found in starter badge ${badge.badgeId}`);
@@ -544,13 +547,41 @@ test('xpForLevel, computeLevelFromXp, and computeRunCompletionXp use exact integ
     rankTitle: 'Alamat',
   });
 
-  // Integer run XP tests
+  // Integer run XP tests (legacy without pace keeps exact baseline)
   assert.equal(computeRunCompletionXp({ distanceM: 5000, elevationGainM: 0, verificationStatus: 'flagged' }), 0);
   assert.equal(computeRunCompletionXp(null), 0);
   assert.equal(computeRunCompletionXp({ distanceM: 400, elevationGainM: 0, verificationStatus: 'verified' }), 15);
   assert.equal(computeRunCompletionXp({ distanceM: 5000, elevationGainM: 0, verificationStatus: 'verified' }), 50);
   assert.equal(computeRunCompletionXp({ distanceM: 10000, elevationGainM: 129, verificationStatus: 'verified' }), 112);
-  assert.equal(computeRunCompletionXp({ distanceM: 120000, elevationGainM: 4500, verificationStatus: 'verified' }), 1500);
+  assert.equal(computeRunCompletionXp({ distanceM: 120000, elevationGainM: 4500, verificationStatus: 'verified' }), 1650);
+  assert.equal(computeRunCompletionXp({ distanceM: 250000, elevationGainM: 4500, verificationStatus: 'verified' }), 2000);
+
+  // Speed-relative run XP tests (Marky 5km @ 4:30/km = 86 XP)
+  assert.deepEqual(
+    computeRunXpBreakdown({ distanceM: 5000, avgPaceSecPerKm: 270, elevationGainM: 0, verificationStatus: 'verified' }),
+    {
+      totalXp: 86,
+      baseDistanceXp: 50,
+      speedBonusXp: 36,
+      speedBonusPct: 71,
+      elevationXp: 0,
+      paceSecPerKm: 270,
+      paceTierLabel: 'Tempo Pace',
+    },
+  );
+  assert.equal(computeRunCompletionXp({ distanceM: 5000, avgPaceSecPerKm: 270, elevationGainM: 0, verificationStatus: 'verified' }), 86);
+  assert.equal(computeRunCompletionXp({ distanceM: 5000, movingTimeMs: 1350_000, elevationGainM: 0, verificationStatus: 'verified' }), 86);
+  assert.equal(computeRunCompletionXp({ distanceM: 5000, avgPaceSecPerKm: 480, elevationGainM: 0, verificationStatus: 'verified' }), 50);
+  assert.equal(computeRunCompletionXp({ distanceM: 5000, avgPaceSecPerKm: 360, elevationGainM: 0, verificationStatus: 'verified' }), 65);
+  assert.equal(computeRunCompletionXp({ distanceM: 5000, avgPaceSecPerKm: 300, elevationGainM: 0, verificationStatus: 'verified' }), 79);
+  assert.equal(computeRunCompletionXp({ distanceM: 5000, avgPaceSecPerKm: 240, elevationGainM: 0, verificationStatus: 'verified' }), 93);
+  assert.equal(computeRunCompletionXp({ distanceM: 5000, avgPaceSecPerKm: 210, elevationGainM: 0, verificationStatus: 'verified' }), 100);
+  // Below 2:30/km human floor gets zero speed bonus; distance < 1000m gets zero speed bonus
+  assert.equal(computeRunCompletionXp({ distanceM: 5000, avgPaceSecPerKm: 120, elevationGainM: 0, verificationStatus: 'verified' }), 50);
+  assert.equal(computeRunCompletionXp({ distanceM: 800, avgPaceSecPerKm: 210, elevationGainM: 0, verificationStatus: 'verified' }), 15);
+  assert.equal(computeRunCompletionXp({ distanceM: 10000, avgPaceSecPerKm: 270, elevationGainM: 0, verificationStatus: 'verified' }), 171);
+  assert.equal(computeRunCompletionXp({ distanceM: 21100, avgPaceSecPerKm: 300, elevationGainM: 150, verificationStatus: 'verified' }), 346);
+  assert.equal(computeRunCompletionXp({ distanceM: 120000, avgPaceSecPerKm: 210, elevationGainM: 4500, verificationStatus: 'verified' }), 2000);
 });
 
 test('getPhtHour, getPhtWeekIndex, and isBadgeWithinActiveWindow obey PHT UTC+8 calendar math', () => {
@@ -1040,4 +1071,101 @@ test('evaluateBadgeRule accurately evaluates all 17 declarative rule types and r
     evaluateBadgeRule(badgeForRule({ type: 'manual_grant' }), { user: { displayName: 'Juan', username: 'juan' } }, nowIso),
     false,
   );
+});
+
+test('37 starter achievement presets validate cleanly and support race_podium, race_champion, and official distance credit', () => {
+  const { buildStarterBadgePack } = require('../functions/badge-engine');
+  const pack = buildStarterBadgePack('u_admin', '2026-12-03T08:00:00.000Z');
+  assert.equal(pack.length, 37);
+
+  const ids = new Set(pack.map((b) => b.badgeId));
+  assert.equal(ids.size, 37);
+  for (const requiredId of [
+    'welcome_ka_racepulse',
+    'first_gps_stride',
+    'dawn_patrol_ph',
+    'ten_k_club',
+    'cordillera_climber',
+    'archipelago_explorer',
+    'official_finisher',
+    'alamat_founder',
+    'club_member_first',
+    'race_finisher_1',
+    'race_finisher_2',
+    'race_finisher_3',
+    'race_finisher_4',
+    'race_finisher_5',
+    'race_finisher_10',
+    'race_podium_first',
+    'race_champion_first',
+  ]) {
+    assert.equal(ids.has(requiredId), true, `Missing expected preset ${requiredId}`);
+  }
+  for (const badge of pack) {
+    assert.equal(JSON.stringify(badge).includes('\u2014'), false, `Em dash found in ${badge.badgeId}`);
+  }
+
+  const races = [
+    {
+      id: 'race_p',
+      name: 'Persevere Run',
+      completedAt: '2026-09-19T11:00:00Z',
+      distances: [{ id: '10k', label: '10K Solo', km: 10 }],
+    },
+    {
+      id: 'race_s',
+      name: 'Sumilao Trail',
+      completedAt: '2026-10-25T13:00:00Z',
+      distances: [{ id: '18k', label: '18K Solo', km: 18 }],
+    },
+    {
+      id: 'race_dq',
+      name: 'DQ Event',
+      completedAt: '2026-11-01T13:00:00Z',
+      distances: [{ id: '21k', label: '21K', km: 21 }],
+    },
+  ];
+  const liveResultsByRaceId = {
+    race_p: {
+      officialResults: [
+        { bibNumber: '10-142', distance: '10K Solo', rank: 1, overallRank: 1, finishTime: '00:36:55' },
+      ],
+    },
+    race_s: {
+      officialResults: [
+        { bibNumber: '18-196', distance: '18K Solo', rank: 2, overallRank: 2, finishTime: '01:35:32' },
+      ],
+    },
+    race_dq: {
+      officialResults: [
+        { bibNumber: '21-009', distance: '21K', rank: 1, overallRank: 1, disqualified: true, finishTime: '01:10:00' },
+      ],
+    },
+  };
+  const facts = {
+    races,
+    liveResultsByRaceId,
+    userRegistrations: [
+      { raceId: 'race_p', bibNumber: '10-142', distance: '10K Solo' },
+      { raceId: 'race_s', bibNumber: '18-196', distance: '18K Solo' },
+      { raceId: 'race_dq', bibNumber: '21-009', distance: '21K' },
+    ],
+    verifiedRuns: [],
+  };
+
+  const makeRuleBadge = (rule) => ({
+    badgeId: `test_${rule.type}`,
+    status: 'active',
+    activeFrom: null,
+    activeUntil: null,
+    rule,
+  });
+
+  assert.equal(evaluateBadgeRule(makeRuleBadge({ type: 'race_finished', threshold: 2 }), facts, '2026-12-03T08:00:00Z'), true);
+  assert.equal(evaluateBadgeRule(makeRuleBadge({ type: 'race_finished', threshold: 3 }), facts, '2026-12-03T08:00:00Z'), false);
+  assert.equal(evaluateBadgeRule(makeRuleBadge({ type: 'race_podium', threshold: 2 }), facts, '2026-12-03T08:00:00Z'), true);
+  assert.equal(evaluateBadgeRule(makeRuleBadge({ type: 'race_champion', threshold: 1 }), facts, '2026-12-03T08:00:00Z'), true);
+  assert.equal(evaluateBadgeRule(makeRuleBadge({ type: 'race_champion', threshold: 2 }), facts, '2026-12-03T08:00:00Z'), false);
+  assert.equal(evaluateBadgeRule(makeRuleBadge({ type: 'run_single_distance_km', threshold: 15 }), facts, '2026-12-03T08:00:00Z'), true);
+  assert.equal(evaluateBadgeRule(makeRuleBadge({ type: 'run_total_distance_km', threshold: 28 }), facts, '2026-12-03T08:00:00Z'), true);
 });

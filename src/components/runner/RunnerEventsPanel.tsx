@@ -60,6 +60,7 @@ import { useAndroidBackHandler } from '../../lib/capacitorAndroid';
 import EventCourseRunnerPanel from '../routes/EventCourseRunnerPanel';
 import DialogSurface from '../ui/DialogSurface';
 import { Select } from '../ui/Select';
+import InviteFriendSheet from './InviteFriendSheet';
 import {
   RunnerBottomSheetDetent,
   RunnerFilterRail,
@@ -764,7 +765,7 @@ function OpenEventCanvasView({
           className="rounded-xl border border-[var(--border-default)]"
           items={[
             { key: 'cats', label: 'Categories', value: String(raceDistances.length || 1) },
-            { key: 'splits', label: 'Splits', value: String((race.checkpoints || []).length) },
+            { key: 'splits', label: 'Checkpoints', value: String((race.checkpoints || []).length) },
             { key: 'fee', label: 'Entry Fee', value: formatFeeRangePH(raceDistances), accent: 'red', wide: true },
           ]}
         />
@@ -955,6 +956,7 @@ export default function RunnerEventsPanel({
   const [marketingOptIn, setMarketingOptIn] = useState(false);
 
   const [lightboxMedia, setLightboxMedia] = useState<{ title: string; subtitle: string; src: string; alt: string } | null>(null);
+  const [inviteModalRace, setInviteModalRace] = useState<Race | null>(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   const [confirmation, setConfirmation] = useState<{ registration: RunnerProfile; wasUpdate: boolean } | null>(null);
@@ -1191,7 +1193,7 @@ export default function RunnerEventsPanel({
       setShowForm(false);
       setDeepLinkNotice(
         closedMatch
-          ? `Registration for "${closedMatch.name}" is closed. Inspect its standings in All Races or choose an open event below.`
+          ? `Registration for "${closedMatch.name}" is closed. Check its results in All Races or choose an open event below.`
           : 'That race link is not available or registration has closed. Choose an open event below.',
       );
     }
@@ -3174,28 +3176,38 @@ export default function RunnerEventsPanel({
                               </p>
                             )}
 
-                            <div className="pt-1 flex items-center gap-2">
+                            <div className="pt-1 space-y-2">
+                              <div className="flex items-center gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setSelectedRaceId(race.id);
+                                    if (isCompact) setMobileInspecting(true);
+                                  }}
+                                  className="min-h-11 flex-1 px-3 rounded-xl border border-[var(--border-button)] bg-[var(--surface-inset)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-primary)] cursor-pointer"
+                                >
+                                  Event details
+                                </button>
+                                <button
+                                  type="button"
+                                  data-tour-target={raceIndex === 0 ? 'race-register-btn' : undefined}
+                                  onClick={() => {
+                                    setSelectedRaceId(race.id);
+                                    setShowForm(true);
+                                  }}
+                                  className="min-h-11 flex-1 px-3 rounded-xl bg-red-700 hover:bg-red-600 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                                >
+                                  <span>{isJoined ? 'Edit entry' : 'Register'}</span>
+                                  <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
+                                </button>
+                              </div>
                               <button
                                 type="button"
-                                onClick={() => {
-                                  setSelectedRaceId(race.id);
-                                  if (isCompact) setMobileInspecting(true);
-                                }}
-                                className="min-h-11 flex-1 px-3 rounded-xl border border-[var(--border-button)] bg-[var(--surface-inset)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-primary)] cursor-pointer"
+                                onClick={() => setInviteModalRace(race)}
+                                className="min-h-11 w-full px-3 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] hover:border-red-600/45 hover:text-red-700 dark:hover:text-red-400 text-xs font-semibold text-[var(--text-primary)] inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
                               >
-                                Event details
-                              </button>
-                              <button
-                                type="button"
-                                data-tour-target={raceIndex === 0 ? 'race-register-btn' : undefined}
-                                onClick={() => {
-                                  setSelectedRaceId(race.id);
-                                  setShowForm(true);
-                                }}
-                                className="min-h-11 flex-1 px-3 rounded-xl bg-red-700 hover:bg-red-600 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
-                              >
-                                <span>{isJoined ? 'Edit entry' : 'Register'}</span>
-                                <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
+                                <UserPlus className="w-3.5 h-3.5 text-red-700 dark:text-red-400 shrink-0" aria-hidden="true" />
+                                <span>Invite a friend</span>
                               </button>
                             </div>
                           </div>
@@ -3348,29 +3360,39 @@ export default function RunnerEventsPanel({
                               </div>
                             </div>
 
-                            <div className="px-4 pb-4 flex items-center gap-2">
+                            <div className="px-4 pb-4 space-y-2">
+                              <div className="flex items-center gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => setSelectedRaceId(race.id)}
+                                  className="min-h-10 flex-1 px-3 rounded-xl border border-[var(--border-button)] bg-[var(--surface-inset)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-primary)] cursor-pointer"
+                                >
+                                  {isSelected ? 'Viewing' : 'View details'}
+                                </button>
+                                <button
+                                  type="button"
+                                  data-tour-target={raceIndex === 0 ? 'race-register-btn' : undefined}
+                                  onClick={() => {
+                                    setSelectedRaceId(race.id);
+                                    setShowForm(true);
+                                  }}
+                                  className={`min-h-10 px-3.5 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
+                                    isJoined
+                                      ? 'border border-[var(--border-button)] bg-[var(--surface-card)] hover:border-red-600 text-[var(--text-primary)]'
+                                      : 'bg-red-700 hover:bg-red-600 text-white'
+                                  }`}
+                                >
+                                  <span>{isJoined ? 'Update' : 'Register'}</span>
+                                  <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
+                                </button>
+                              </div>
                               <button
                                 type="button"
-                                onClick={() => setSelectedRaceId(race.id)}
-                                className="min-h-9 flex-1 px-3 rounded-xl border border-[var(--border-button)] bg-[var(--surface-inset)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-primary)] cursor-pointer"
+                                onClick={() => setInviteModalRace(race)}
+                                className="min-h-10 w-full px-3 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] hover:border-red-600/45 hover:text-red-700 dark:hover:text-red-400 text-xs font-semibold text-[var(--text-primary)] inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
                               >
-                                {isSelected ? 'Selected' : 'Inspect'}
-                              </button>
-                              <button
-                                type="button"
-                                data-tour-target={raceIndex === 0 ? 'race-register-btn' : undefined}
-                                onClick={() => {
-                                  setSelectedRaceId(race.id);
-                                  setShowForm(true);
-                                }}
-                                className={`min-h-9 px-3.5 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
-                                  isJoined
-                                    ? 'border border-[var(--border-button)] bg-[var(--surface-card)] hover:border-red-600 text-[var(--text-primary)]'
-                                    : 'bg-red-700 hover:bg-red-600 text-white'
-                                }`}
-                              >
-                                <span>{isJoined ? 'Update' : 'Register'}</span>
-                                <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
+                                <UserPlus className="w-3.5 h-3.5 text-red-700 dark:text-red-400 shrink-0" aria-hidden="true" />
+                                <span>Invite a friend</span>
                               </button>
                             </div>
                           </article>
@@ -3485,7 +3507,7 @@ export default function RunnerEventsPanel({
                     className="rounded-xl border border-[var(--border-default)]"
                     items={[
                       { key: 'cats', label: 'Categories', value: String(raceDistances.length || 1) },
-                      { key: 'splits', label: 'Splits', value: String((selectedRace.checkpoints || []).length) },
+                      { key: 'splits', label: 'Checkpoints', value: String((selectedRace.checkpoints || []).length) },
                       { key: 'fee', label: 'Entry Fee', value: formatFeeRangePH(raceDistances), accent: 'red', wide: true },
                     ]}
                   />
@@ -3528,9 +3550,9 @@ export default function RunnerEventsPanel({
             ) : (
               <div className="flex-1 flex flex-col items-center justify-center p-4 text-center">
                 <LayoutGrid className="w-7 h-7 text-[var(--text-secondary)] mb-2" aria-hidden="true" />
-                <h2 className="text-sm font-semibold text-[var(--text-primary)]">Event Inspector Ready</h2>
+                <h2 className="text-sm font-semibold text-[var(--text-primary)]">Select an event</h2>
                 <p className="text-xs text-[var(--text-secondary)] mt-1 max-w-xs">
-                  Select an open race from the directory to review distances, kit design, route checkpoints, and register.
+                  Select an open race from the list to view distances, kit design, route checkpoints, and register.
                 </p>
               </div>
             )}
@@ -3582,6 +3604,16 @@ export default function RunnerEventsPanel({
           </div>
         </DialogSurface>
       )}
+      <InviteFriendSheet
+        open={Boolean(inviteModalRace)}
+        race={inviteModalRace}
+        uid={uid}
+        senderName={friendIdentity?.displayName || composedFullName || 'A runner friend'}
+        hasUsername={Boolean(friendIdentity?.username)}
+        canInvite={can('personal.invites')}
+        sharedFriends={sharedFriends}
+        onClose={() => setInviteModalRace(null)}
+      />
     </>
   );
 }

@@ -1,5 +1,5 @@
 import { useId, useMemo, useState } from 'react';
-import { Award, CalendarClock, Lock, RotateCcw, ShieldQuestion, Sparkles, X } from 'lucide-react';
+import { Award, CalendarClock, Lock, Pin, RotateCcw, Share2, ShieldQuestion, Sparkles, X } from 'lucide-react';
 import {
   BADGE_CATEGORY_META,
   BADGE_TIER_META,
@@ -22,7 +22,7 @@ import { RunnerQueueSkeleton } from './RunnerMobilePrimitives';
 
 export { buildAwardFallbackBadge };
 
-type BadgeStatusFilter = 'all' | 'earned' | 'locked';
+type BadgeStatusFilter = 'all' | 'claimable' | 'earned' | 'locked';
 
 export interface RunnerBadgesPanelProps {
   badges: BadgeDefinition[];
@@ -31,6 +31,14 @@ export interface RunnerBadgesPanelProps {
   userBadges: UserBadgeAward[];
   userBadgesLoaded: boolean;
   athleteProgression: AthleteProgression;
+  pinnedBadgeIds?: readonly string[];
+  eligibleBadgeIds?: readonly string[];
+  claimingBadgeId?: string | null;
+  claimingAllBadges?: boolean;
+  onClaimBadge?: (badgeId: string) => Promise<void>;
+  onClaimAllBadges?: () => Promise<void>;
+  onPinBadges?: (nextBadgeIds: string[]) => Promise<void>;
+  onShareBadge?: (badge: BadgeDefinition, award: UserBadgeAward) => void;
 }
 
 interface TrophyCaseEntry {
@@ -64,6 +72,14 @@ export default function RunnerBadgesPanel({
   userBadges,
   userBadgesLoaded,
   athleteProgression,
+  pinnedBadgeIds,
+  eligibleBadgeIds,
+  claimingBadgeId = null,
+  claimingAllBadges = false,
+  onClaimBadge,
+  onClaimAllBadges,
+  onPinBadges,
+  onShareBadge,
 }: RunnerBadgesPanelProps) {
   const baseId = useId();
   const modalTitleId = `${baseId}-modal-title`;
@@ -72,10 +88,25 @@ export default function RunnerBadgesPanel({
   const [statusFilter, setStatusFilter] = useState<BadgeStatusFilter>('all');
   const [tierFilter, setTierFilter] = useState<string>('all');
   const [selectedBadgeId, setSelectedBadgeId] = useState<string | null>(null);
+  const [pinBusy, setPinBusy] = useState(false);
+
+  const activePinnedIds = useMemo(
+    () =>
+      Array.from(
+        new Set(pinnedBadgeIds ?? athleteProgression.pinnedBadgeIds ?? []),
+      ).slice(0, 3),
+    [pinnedBadgeIds, athleteProgression.pinnedBadgeIds],
+  );
+  const activePinnedSet = useMemo(() => new Set(activePinnedIds), [activePinnedIds]);
 
   const xpWindow = useMemo(
     () => computeLevelXpWindow(athleteProgression),
     [athleteProgression],
+  );
+
+  const eligibleSet = useMemo(
+    () => new Set((eligibleBadgeIds ?? []).filter((id): id is string => typeof id === 'string' && id.length > 0)),
+    [eligibleBadgeIds],
   );
 
   const trophyEntries = useMemo<TrophyCaseEntry[]>(() => {
@@ -93,10 +124,11 @@ export default function RunnerBadgesPanel({
       if (!badge?.badgeId || seenIds.has(badge.badgeId)) continue;
       seenIds.add(badge.badgeId);
       const award = awardsByBadgeId.get(badge.badgeId) ?? null;
+      const isClaimable = !award && eligibleSet.has(badge.badgeId);
       entries.push({
         badge,
         award,
-        isMystery: Boolean(!award && badge.hiddenUntilEarned),
+        isMystery: Boolean(!award && !isClaimable && badge.hiddenUntilEarned),
       });
     }
 
@@ -111,16 +143,21 @@ export default function RunnerBadgesPanel({
     }
 
     entries.sort((a, b) => {
-      const aEarned = a.award ? 0 : 1;
-      const bEarned = b.award ? 0 : 1;
-      if (aEarned !== bEarned) return aEarned - bEarned;
+      const aBucket = !a.award && eligibleSet.has(a.badge.badgeId) ? 0 : a.award ? 1 : 2;
+      const bBucket = !b.award && eligibleSet.has(b.badge.badgeId) ? 0 : b.award ? 1 : 2;
+      if (aBucket !== bBucket) return aBucket - bBucket;
       const sortDiff = (a.badge.sortOrder ?? 0) - (b.badge.sortOrder ?? 0);
       if (sortDiff !== 0) return sortDiff;
       return a.badge.badgeId.localeCompare(b.badge.badgeId);
     });
 
     return entries;
-  }, [badges, userBadges]);
+  }, [badges, userBadges, eligibleSet]);
+
+  const claimableCount = useMemo(
+    () => trophyEntries.filter((entry) => !entry.award && eligibleSet.has(entry.badge.badgeId)).length,
+    [trophyEntries, eligibleSet],
+  );
 
   const earnedCount = useMemo(
     () => trophyEntries.filter((entry) => Boolean(entry.award)).length,
@@ -141,12 +178,14 @@ export default function RunnerBadgesPanel({
 
   const filteredEntries = useMemo(() => {
     return trophyEntries.filter((entry) => {
+      const isClaimable = !entry.award && eligibleSet.has(entry.badge.badgeId);
+      if (statusFilter === 'claimable' && !isClaimable) return false;
       if (statusFilter === 'earned' && !entry.award) return false;
-      if (statusFilter === 'locked' && entry.award) return false;
+      if (statusFilter === 'locked' && (entry.award || isClaimable)) return false;
       if (tierFilter !== 'all' && entry.badge.tier !== tierFilter) return false;
       return true;
     });
-  }, [trophyEntries, statusFilter, tierFilter]);
+  }, [trophyEntries, eligibleSet, statusFilter, tierFilter]);
 
   const selectedEntry = useMemo(
     () =>
@@ -217,17 +256,45 @@ export default function RunnerBadgesPanel({
         </div>
       </section>
 
+      {claimableCount > 0 && (
+        <section
+          aria-label="Claimable milestone badges"
+          className="rounded-2xl border border-amber-400/70 bg-amber-50/75 dark:border-amber-400/50 dark:bg-amber-950/35 p-3.5 sm:p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+        >
+          <div className="min-w-0 space-y-0.5">
+            <p className="font-display font-semibold text-sm text-[var(--text-primary)]">
+              Ready to Claim ({claimableCount})
+            </p>
+            <p className="text-xs text-[var(--text-secondary)]">
+              You have already hit the milestone requirements for {claimableCount} unlocked badge{claimableCount === 1 ? '' : 's'}. Claim to add XP to your profile.
+            </p>
+          </div>
+          {onClaimAllBadges && (
+            <button
+              type="button"
+              disabled={claimingAllBadges || claimingBadgeId !== null}
+              onClick={() => void onClaimAllBadges()}
+              className="min-h-11 px-4 rounded-xl bg-red-700 hover:bg-red-600 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              <Sparkles className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              <span>{claimingAllBadges ? 'Claiming All...' : `Claim All (${claimableCount})`}</span>
+            </button>
+          )}
+        </section>
+      )}
+
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5">
         <div
           role="group"
           aria-label="Filter badges by unlock status"
-          className="inline-grid grid-cols-3 gap-1 p-1 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)]"
+          className="grid grid-cols-2 sm:inline-grid sm:grid-cols-4 gap-1 p-1 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)]"
         >
           {(
             [
               { key: 'all', label: `All (${trophyEntries.length})` },
+              { key: 'claimable', label: `Claimable (${claimableCount})` },
               { key: 'earned', label: `Earned (${earnedCount})` },
-              { key: 'locked', label: `Locked (${Math.max(0, trophyEntries.length - earnedCount)})` },
+              { key: 'locked', label: `Locked (${Math.max(0, trophyEntries.length - earnedCount - claimableCount)})` },
             ] as const
           ).map((item) => {
             const active = statusFilter === item.key;
@@ -314,68 +381,104 @@ export default function RunnerBadgesPanel({
             const summaryText = isMystery
               ? 'Complete hidden requirements to reveal this milestone.'
               : badge.description;
+            const isClaimable = !isEarned && eligibleSet.has(badge.badgeId);
+            const isClaimingThis = claimingBadgeId === badge.badgeId;
 
             return (
-              <button
+              <div
                 key={badge.badgeId}
-                type="button"
-                onClick={() => setSelectedBadgeId(badge.badgeId)}
                 className={cn(
-                  'min-h-11 text-left rounded-2xl border p-3.5 flex items-start gap-3 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400',
+                  'rounded-2xl border p-3.5 flex flex-col justify-between gap-3 transition-colors',
                   badgeIdx >= 4 && 'rp-deferred-card',
-                  isEarned
-                    ? 'border-[var(--border-default)] bg-[var(--surface-card)] hover:bg-[var(--surface-hover)]'
-                    : 'border-[var(--border-default)] bg-[var(--surface-inset)] hover:bg-[var(--surface-hover)]',
+                  isClaimable
+                    ? 'border-amber-400/70 bg-amber-50/70 dark:border-amber-400/50 dark:bg-amber-950/30'
+                    : isEarned
+                      ? 'border-[var(--border-default)] bg-[var(--surface-card)] hover:bg-[var(--surface-hover)]'
+                      : 'border-[var(--border-default)] bg-[var(--surface-inset)] hover:bg-[var(--surface-hover)]',
                 )}
               >
-                <div className="shrink-0">
-                  <BadgeArtwork badge={badge} size="md" locked={!isEarned} mystery={isMystery} />
-                </div>
-
-                <div className="min-w-0 flex-1 space-y-1.5">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {isEarned ? (
-                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-emerald-300 bg-emerald-50 text-emerald-900 dark:border-emerald-400/40 dark:bg-emerald-950/70 dark:text-emerald-200 text-xs font-semibold">
-                        <Sparkles className="w-3 h-3 shrink-0" aria-hidden="true" />
-                        <span>Earned</span>
-                      </span>
-                    ) : isMystery ? (
-                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-zinc-300 bg-zinc-200 text-zinc-900 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200 text-xs font-semibold">
-                        <ShieldQuestion className="w-3 h-3 shrink-0" aria-hidden="true" />
-                        <span>Secret</span>
-                      </span>
-                    ) : (
-                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-zinc-300 bg-zinc-100 text-zinc-800 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300 text-xs font-semibold">
-                        <Lock className="w-3 h-3 shrink-0" aria-hidden="true" />
-                        <span>Locked</span>
-                      </span>
-                    )}
-
-                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-[var(--border-default)] bg-[var(--surface-card)] text-xs font-semibold text-[var(--text-primary)]">
-                      <span
-                        className="w-2 h-2 rounded-full shrink-0"
-                        style={{
-                          backgroundColor: isMystery ? '#71717A' : badge.primaryColor,
-                        }}
-                        aria-hidden="true"
-                      />
-                      <span>{tierLabel}</span>
-                    </span>
+                <button
+                  type="button"
+                  onClick={() => setSelectedBadgeId(badge.badgeId)}
+                  className="min-h-11 w-full text-left flex items-start gap-3 cursor-pointer rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
+                >
+                  <div className="shrink-0">
+                    <BadgeArtwork badge={badge} size="md" locked={!isEarned && !isClaimable} mystery={isMystery} />
                   </div>
 
-                  <p className="font-display font-semibold text-sm text-[var(--text-primary)] leading-snug truncate">
-                    {titleText}
-                  </p>
+                  <div className="min-w-0 flex-1 space-y-1.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {isEarned ? (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-emerald-300 bg-emerald-50 text-emerald-900 dark:border-emerald-400/40 dark:bg-emerald-950/70 dark:text-emerald-200 text-xs font-semibold">
+                          <Sparkles className="w-3 h-3 shrink-0" aria-hidden="true" />
+                          <span>Earned</span>
+                        </span>
+                      ) : isClaimable ? (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-amber-400 bg-amber-100 text-amber-950 dark:border-amber-400/50 dark:bg-amber-900/60 dark:text-amber-100 text-xs font-semibold">
+                          <Sparkles className="w-3 h-3 shrink-0" aria-hidden="true" />
+                          <span>Ready to Claim</span>
+                        </span>
+                      ) : isMystery ? (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-zinc-300 bg-zinc-200 text-zinc-900 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200 text-xs font-semibold">
+                          <ShieldQuestion className="w-3 h-3 shrink-0" aria-hidden="true" />
+                          <span>Secret</span>
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-zinc-300 bg-zinc-100 text-zinc-800 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300 text-xs font-semibold">
+                          <Lock className="w-3 h-3 shrink-0" aria-hidden="true" />
+                          <span>Locked</span>
+                        </span>
+                      )}
 
-                  <p className="text-xs font-normal text-[var(--text-secondary)] line-clamp-2 leading-relaxed">
-                    {summaryText}
-                  </p>
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-[var(--border-default)] bg-[var(--surface-card)] text-xs font-semibold text-[var(--text-primary)]">
+                        <span
+                          className="w-2 h-2 rounded-full shrink-0"
+                          style={{
+                            backgroundColor: isMystery ? '#71717A' : badge.primaryColor,
+                          }}
+                          aria-hidden="true"
+                        />
+                        <span>{tierLabel}</span>
+                      </span>
 
-                  <p className="text-xs font-mono font-semibold tabular-nums text-emerald-800 dark:text-emerald-300">
-                    +{award ? award.xpAwarded : badge.xpReward} XP
-                  </p>
-                </div>
-              </button>
+                      {isEarned && activePinnedSet.has(badge.badgeId) && (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-red-600/35 bg-red-500/10 text-xs font-semibold text-red-700 dark:text-red-300">
+                          <Pin className="w-3 h-3 shrink-0" aria-hidden="true" />
+                          <span>Pinned</span>
+                        </span>
+                      )}
+                    </div>
+
+                    <p className="font-display font-semibold text-sm text-[var(--text-primary)] leading-snug truncate">
+                      {titleText}
+                    </p>
+
+                    <p className="text-xs font-normal text-[var(--text-secondary)] line-clamp-2 leading-relaxed">
+                      {summaryText}
+                    </p>
+
+                    <p className="text-xs font-mono font-semibold tabular-nums text-emerald-800 dark:text-emerald-300">
+                      +{award ? award.xpAwarded : badge.xpReward} XP
+                    </p>
+                  </div>
+                </button>
+
+                {isClaimable && onClaimBadge && (
+                  <button
+                    type="button"
+                    disabled={isClaimingThis || claimingAllBadges}
+                    onClick={() => void onClaimBadge(badge.badgeId)}
+                    className="min-h-11 w-full px-4 rounded-xl bg-red-700 hover:bg-red-600 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                  >
+                    <Sparkles className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                    <span>
+                      {isClaimingThis
+                        ? 'Claiming...'
+                        : `Claim Badge (+${badge.xpReward} XP)`}
+                    </span>
+                  </button>
+                )}
+              </div>
             );
           })}
         </div>
@@ -479,7 +582,80 @@ export default function RunnerBadgesPanel({
               </div>
             )}
 
-            <div className="flex justify-end">
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              {!selectedEntry.award && eligibleSet.has(selectedEntry.badge.badgeId) && onClaimBadge && (
+                <button
+                  type="button"
+                  disabled={claimingBadgeId === selectedEntry.badge.badgeId || claimingAllBadges}
+                  onClick={() => {
+                    const badgeId = selectedEntry.badge.badgeId;
+                    void onClaimBadge(badgeId).then(() => {
+                      setSelectedBadgeId(null);
+                    });
+                  }}
+                  className="min-h-11 px-4 rounded-xl bg-emerald-700 hover:bg-emerald-600 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  <Sparkles className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  <span>
+                    {claimingBadgeId === selectedEntry.badge.badgeId
+                      ? 'Claiming...'
+                      : `Claim Badge (+${selectedEntry.badge.xpReward} XP)`}
+                  </span>
+                </button>
+              )}
+
+              {selectedEntry.award && onPinBadges && (
+                (() => {
+                  const badgeId = selectedEntry.badge.badgeId;
+                  const isPinned = activePinnedSet.has(badgeId);
+                  const isFull = !isPinned && activePinnedIds.length >= 3;
+                  return (
+                    <button
+                      type="button"
+                      disabled={pinBusy || isFull}
+                      onClick={() => {
+                        const next = isPinned
+                          ? activePinnedIds.filter((id) => id !== badgeId)
+                          : [...activePinnedIds, badgeId];
+                        setPinBusy(true);
+                        void onPinBadges(next).finally(() => setPinBusy(false));
+                      }}
+                      className={`min-h-11 px-4 rounded-xl border text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+                        isPinned
+                          ? 'border-red-600 bg-red-600/10 text-red-700 dark:text-red-300'
+                          : 'border-[var(--border-button)] bg-[var(--surface-inset)] text-[var(--text-primary)] hover:bg-[var(--surface-hover)]'
+                      }`}
+                    >
+                      <Pin className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                      <span>
+                        {pinBusy
+                          ? 'Saving...'
+                          : isPinned
+                            ? `Pinned (${activePinnedIds.length}/3)`
+                            : isFull
+                              ? 'Max 3 Pinned'
+                              : `Pin to Profile (${activePinnedIds.length}/3)`}
+                      </span>
+                    </button>
+                  );
+                })()
+              )}
+
+              {selectedEntry.award && onShareBadge && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!selectedEntry.award) return;
+                    onShareBadge(selectedEntry.badge, selectedEntry.award);
+                    setSelectedBadgeId(null);
+                  }}
+                  className="min-h-11 px-4 rounded-xl border border-[var(--border-button)] bg-[var(--surface-inset)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-primary)] inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Share2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  <span>Share Trophy</span>
+                </button>
+              )}
+
               <button
                 type="button"
                 onClick={() => setSelectedBadgeId(null)}

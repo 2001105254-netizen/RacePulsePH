@@ -581,3 +581,112 @@ test('timing engine handles monotonic sequence ties, case-insensitive bibs, pre-
   assert.equal(r104.categoryRank, undefined);
   assert.equal(r105.categoryRank, 1);
 });
+
+test('start-window filtering ignores pre-gun staging reads, accepts 2s horn grace, supports backup start mat, and classifies corral/course fallbacks', () => {
+  const { computeResults, selectValidStartRead, getCheckpointsByType } = loadTs(path.join(root, 'src/lib/timing.ts'));
+  assert.equal(typeof selectValidStartRead, 'function');
+  assert.equal(typeof getCheckpointsByType, 'function');
+
+  const checkpoints = [
+    { id: 'checkin', label: 'Corral Check-In', order: 0, type: 'checkin' },
+    { id: 'start', label: 'Start Gate', order: 1, type: 'start' },
+    { id: 'start-mat', label: 'Start Breakout Mat', order: 2, type: 'start' },
+    { id: 'cp5k', label: '5K Turnaround', order: 3, type: 'intermediate' },
+    { id: 'finish', label: 'Finish', order: 4, type: 'finish' },
+  ];
+  assert.deepEqual(getCheckpointsByType(checkpoints, 'start').map((c) => c.id), ['start', 'start-mat']);
+
+  const gunIso = '2026-10-26T00:10:00.000Z';
+  const offsetIso = (sec) => new Date(Date.parse(gunIso) + sec * 1000).toISOString();
+  const waveRace = {
+    id: 'race_start_anti_miss',
+    checkpoints,
+    waveStartTimes: { '5K Solo': gunIso },
+    distances: ['5K'],
+  };
+
+  const runners = [
+    runner('S-101', 'solo'), // pre-gun read (-30s) + post-gun crossing (+4s)
+    runner('S-102', 'solo'), // horn-reaction grace crossing (-1.5s)
+    runner('S-103', 'solo'), // only pre-gun read (-30s), missed mat, finished at +25m
+    runner('S-104', 'solo'), // missed primary start, captured on backup start-mat (+6s)
+    runner('S-105', 'solo'), // scanned on both primary start (+3s) and backup start-mat (+6s) -> primary wins
+    runner('S-106', 'solo'), // checked in at corral, wave started, not yet on course -> corral-fallback
+    runner('S-107', 'solo'), // checked in + intermediate split, missed start -> course-fallback
+    runner('S-108', 'solo'), // no check-in, no scans -> pending
+  ];
+
+  const reads = [
+    { id: 'r1_pre', raceId: waveRace.id, bibNumber: 'S-101', checkpointId: 'start', timestamp: offsetIso(-30), source: 'rfid-bridge', recordedBy: 'op', createdAt: offsetIso(-30) },
+    { id: 'r1_go', raceId: waveRace.id, bibNumber: 'S-101', checkpointId: 'start', timestamp: offsetIso(4), source: 'rfid-bridge', recordedBy: 'op', createdAt: offsetIso(4) },
+    { id: 'r1_fin', raceId: waveRace.id, bibNumber: 'S-101', checkpointId: 'finish', timestamp: offsetIso(1504), source: 'rfid-bridge', recordedBy: 'op', createdAt: offsetIso(1504) },
+
+    { id: 'r2_grace', raceId: waveRace.id, bibNumber: 'S-102', checkpointId: 'start', timestamp: offsetIso(-1.5), source: 'rfid-bridge', recordedBy: 'op', createdAt: offsetIso(-1.5) },
+    { id: 'r2_fin', raceId: waveRace.id, bibNumber: 'S-102', checkpointId: 'finish', timestamp: offsetIso(1500), source: 'rfid-bridge', recordedBy: 'op', createdAt: offsetIso(1500) },
+
+    { id: 'r3_pre', raceId: waveRace.id, bibNumber: 'S-103', checkpointId: 'start', timestamp: offsetIso(-30), source: 'rfid-bridge', recordedBy: 'op', createdAt: offsetIso(-30) },
+    { id: 'r3_fin', raceId: waveRace.id, bibNumber: 'S-103', checkpointId: 'finish', timestamp: offsetIso(1500), source: 'rfid-bridge', recordedBy: 'op', createdAt: offsetIso(1500) },
+
+    { id: 'r4_mat', raceId: waveRace.id, bibNumber: 'S-104', checkpointId: 'start-mat', timestamp: offsetIso(6), source: 'rfid-bridge', recordedBy: 'op', createdAt: offsetIso(6) },
+    { id: 'r4_fin', raceId: waveRace.id, bibNumber: 'S-104', checkpointId: 'finish', timestamp: offsetIso(1506), source: 'rfid-bridge', recordedBy: 'op', createdAt: offsetIso(1506) },
+
+    { id: 'r5_pri', raceId: waveRace.id, bibNumber: 'S-105', checkpointId: 'start', timestamp: offsetIso(3), source: 'rfid-bridge', recordedBy: 'op', createdAt: offsetIso(3) },
+    { id: 'r5_mat', raceId: waveRace.id, bibNumber: 'S-105', checkpointId: 'start-mat', timestamp: offsetIso(6), source: 'rfid-bridge', recordedBy: 'op', createdAt: offsetIso(6) },
+    { id: 'r5_fin', raceId: waveRace.id, bibNumber: 'S-105', checkpointId: 'finish', timestamp: offsetIso(1503), source: 'rfid-bridge', recordedBy: 'op', createdAt: offsetIso(1503) },
+
+    { id: 'r6_chk', raceId: waveRace.id, bibNumber: 'S-106', checkpointId: 'checkin', timestamp: offsetIso(-900), source: 'manual', recordedBy: 'op', createdAt: offsetIso(-900) },
+
+    { id: 'r7_chk', raceId: waveRace.id, bibNumber: 'S-107', checkpointId: 'checkin', timestamp: offsetIso(-900), source: 'manual', recordedBy: 'op', createdAt: offsetIso(-900) },
+    { id: 'r7_5k', raceId: waveRace.id, bibNumber: 'S-107', checkpointId: 'cp5k', timestamp: offsetIso(800), source: 'rfid-bridge', recordedBy: 'op', createdAt: offsetIso(800) },
+  ];
+
+  const results = computeResults(checkpoints, reads, runners, [], waveRace);
+  const s101 = byBib(results, 'S-101');
+  assert.equal(s101.chipTime, '00:25:0000000');
+  assert.equal(s101.gunTime, '00:25:0400000');
+  assert.equal(s101.ignoredPreGunStartReads, 1);
+  assert.equal(s101.startStatus, 'scanned');
+  assert.equal(s101.missingStartScan, undefined);
+
+  const s102 = byBib(results, 'S-102');
+  assert.equal(s102.chipTime, '00:25:0150000');
+  assert.equal(s102.ignoredPreGunStartReads, undefined);
+  assert.equal(s102.startStatus, 'scanned');
+
+  const s103 = byBib(results, 'S-103');
+  assert.equal(s103.chipTime, undefined);
+  assert.equal(s103.finishTime, '00:25:0000000');
+  assert.equal(s103.ignoredPreGunStartReads, 1);
+  assert.equal(s103.missingStartScan, true);
+  assert.equal(s103.startStatus, 'course-fallback');
+
+  const s104 = byBib(results, 'S-104');
+  assert.equal(s104.chipTime, '00:25:0000000');
+  assert.equal(s104.missingStartScan, undefined);
+  assert.equal(s104.startStatus, 'scanned');
+
+  const s105 = byBib(results, 'S-105');
+  assert.equal(s105.chipTime, '00:25:0000000');
+  assert.equal(s105.splits.find((s) => s.checkpointId === 'start')?.timestamp, offsetIso(3));
+
+  const s106 = byBib(results, 'S-106');
+  assert.equal(s106.corralVerified, true);
+  assert.equal(s106.startStatus, 'corral-fallback');
+
+  const s107 = byBib(results, 'S-107');
+  assert.equal(s107.corralVerified, true);
+  assert.equal(s107.startStatus, 'course-fallback');
+
+  const s108 = byBib(results, 'S-108');
+  assert.equal(s108.corralVerified, undefined);
+  assert.equal(s108.startStatus, 'pending');
+
+  // Legacy race without gun/wave start times keeps earliest read behavior
+  const legacy = computeResults(checkpoints, [
+    { id: 'leg_1', raceId: 'legacy', bibNumber: 'S-101', checkpointId: 'start', timestamp: offsetIso(-30), source: 'rfid-bridge', recordedBy: 'op', createdAt: offsetIso(-30) },
+    { id: 'leg_2', raceId: 'legacy', bibNumber: 'S-101', checkpointId: 'start', timestamp: offsetIso(4), source: 'rfid-bridge', recordedBy: 'op', createdAt: offsetIso(4) },
+    { id: 'leg_3', raceId: 'legacy', bibNumber: 'S-101', checkpointId: 'finish', timestamp: offsetIso(1500), source: 'rfid-bridge', recordedBy: 'op', createdAt: offsetIso(1500) },
+  ], [runner('S-101', 'solo')], []);
+  assert.equal(byBib(legacy, 'S-101').chipTime, '00:25:3000000');
+  assert.equal(byBib(legacy, 'S-101').startStatus, 'scanned');
+});

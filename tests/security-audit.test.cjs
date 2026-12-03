@@ -78,6 +78,24 @@ test('scanClientBoundary enforces client isolation, XSS sink bans, TLS checks, a
   assert.ok(audit.scanClientBoundary('functions/bad.js', "res.set('Access-Control-Allow-Origin', '*');").some((f) => f.rule === 'wildcard-functions-cors'));
 });
 
+test('scanZeroTrustPolicies rejects single-key .keys().hasAny([field]) regressions in Firestore rules', () => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rp-rules-audit-'));
+  try {
+    fs.writeFileSync(
+      path.join(tmpDir, 'firestore.rules'),
+      "rules_version = '2';\nservice cloud.firestore {\n  function bad(d) { return !d.keys().hasAny(['gunTime']); }\n}\n",
+      'utf8',
+    );
+    const findings = audit.scanZeroTrustPolicies(tmpDir);
+    assert.ok(findings.some((f) => f.rule === 'firestore-single-key-hasany'));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 test('scanWorkflowSecurity rejects missing permissions, pull_request_target, unpinned checkout creds, and run interpolations', () => {
   const insecureYaml = [
     'name: Bad',

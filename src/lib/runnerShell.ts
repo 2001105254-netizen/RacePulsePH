@@ -3,7 +3,7 @@ import { isRaceRegistrationOpen } from './raceRegistration';
 import type { FriendActivity, FriendProfile, Race, RunnerProfile } from '../types';
 
 export type RunnerTab = 'home' | 'explore' | 'record' | 'inbox' | 'you';
-export type ExploreSection = 'races' | 'routes' | 'clubs';
+export type ExploreSection = 'races' | 'routes' | 'clubs' | 'rankings';
 export type ExploreRacesFilter = 'open' | 'upcoming' | 'completed' | 'all' | 'joined';
 export type ExploreIslandGroupFilter = 'all' | PhilippineIslandGroup;
 export type YouSection = 'overview' | 'runs' | 'badges' | 'passes' | 'friends' | 'engraving';
@@ -464,29 +464,56 @@ export function classifyRecordGnssStatus(
   status: RecordGnssStatusInput,
   position: RecordGnssPositionInput | null,
 ): RecordGnssBadge {
-  if (status === 'idle') return { label: 'Idle', tone: 'neutral' };
-  if (status === 'locating') return { label: 'Locating...', tone: 'amber' };
-  if (status === 'denied') return { label: 'Denied', tone: 'red' };
-  if (status === 'unavailable') return { label: 'Unavailable', tone: 'red' };
-  if (status === 'error') return { label: 'Error', tone: 'red' };
+  if (status === 'idle') return { label: 'Ready', tone: 'neutral' };
+  if (status === 'locating') return { label: 'Finding location...', tone: 'amber' };
+  if (status === 'denied') return { label: 'Location off', tone: 'red' };
+  if (status === 'unavailable') return { label: 'Location unavailable', tone: 'red' };
+  if (status === 'error') return { label: 'Signal issue', tone: 'red' };
 
-  if (!position) return { label: 'Locating...', tone: 'amber' };
+  if (!position) return { label: 'Finding location...', tone: 'amber' };
   if (position.isStale || position.quality === 'stale' || position.quality === 'coarse') {
-    return { label: 'Canopy', tone: 'amber' };
+    return { label: 'Weak signal', tone: 'amber' };
   }
   if (position.quality === 'high') {
-    return { label: 'High (<=15m)', tone: 'emerald' };
+    return { label: 'Strong signal', tone: 'emerald' };
   }
   if (position.quality === 'good') {
-    return { label: 'Good (<=35m)', tone: 'emerald' };
+    return { label: 'Good signal', tone: 'emerald' };
   }
 
   const acc = position.accuracyM;
   if (typeof acc === 'number' && Number.isFinite(acc)) {
-    if (acc <= 15) return { label: 'High (<=15m)', tone: 'emerald' };
-    if (acc <= 35) return { label: 'Good (<=35m)', tone: 'emerald' };
+    if (acc <= 15) return { label: 'Strong signal', tone: 'emerald' };
+    if (acc <= 35) return { label: 'Good signal', tone: 'emerald' };
   }
-  return { label: 'Canopy', tone: 'amber' };
+  return { label: 'Weak signal', tone: 'amber' };
+}
+
+/**
+ * Sorts published race routes with the runner's joined races first, then by date,
+ * race name, and distance without mutating the source array.
+ */
+export function sortRunnerMapCourses(
+  routes: readonly RaceRouteCatalogEntry[],
+  registeredRaceIds?: ReadonlySet<string>,
+): RaceRouteCatalogEntry[] {
+  return [...routes].sort((a, b) => {
+    const aJoined = registeredRaceIds?.has(a.raceId) ? 0 : 1;
+    const bJoined = registeredRaceIds?.has(b.raceId) ? 0 : 1;
+    if (aJoined !== bJoined) return aJoined - bJoined;
+    const dateDiff = (a.raceDate || '9999').localeCompare(b.raceDate || '9999');
+    if (dateDiff !== 0) return dateDiff;
+    const nameDiff = (a.raceName || '').localeCompare(b.raceName || '');
+    if (nameDiff !== 0) return nameDiff;
+    return (a.advertisedKm || 0) - (b.advertisedKm || 0);
+  });
+}
+
+/** Builds a clean shareable event invite link for a race. */
+export function buildRaceInviteUrl(raceId: string, origin?: string): string {
+  const trimmedOrigin = (origin || '').trim().replace(/\/+$/, '');
+  const cleanOrigin = trimmedOrigin || 'https://racepulseph.web.app';
+  return `${cleanOrigin}/?race=${encodeURIComponent(raceId)}`;
 }
 
 export function computeRunnerPortfolioCounts(

@@ -1,4 +1,4 @@
-import { Suspense, lazy, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { Suspense, lazy, useEffect, useId, useMemo, useRef, useState } from 'react';
 import '../access-ui.css';
 import { collection, doc, onSnapshot } from 'firebase/firestore';
 import { Activity, ArrowRight, Search, ShieldCheck, X } from 'lucide-react';
@@ -11,6 +11,7 @@ import { roleLabel, roles } from '../lib/accessPolicy';
 import { AccessDraft, draftKey, draftSummary, normalizeDraft, scopeLabel } from '../lib/accessDraft';
 import { E2E_USERS_KEY, readDevSessionJson } from '../lib/badges/e2eFixtures';
 import AccessWorkspace, { AccessHistoryEntry } from './AccessWorkspace';
+import { AdminPageHeader, AdminPageShell } from './admin/AdminPageChrome';
 import { ViewLoadingSkeleton } from './ui/MotionPrimitives';
 import { useFeedback } from './ui/FeedbackProvider';
 import { Select } from './ui/Select';
@@ -49,7 +50,6 @@ export default function AccessPanel({
   const baseId = useId();
   const isE2e = import.meta.env.DEV && Boolean(currentUserId?.startsWith('e2e-'));
   const [sectionTab, setSectionTab] = useState<'roles' | 'telemetry'>('roles');
-  const sectionTabRefs = useRef<Partial<Record<'roles' | 'telemetry', HTMLButtonElement | null>>>({});
 
   const [users, setUsers] = useState<UserProfile[]>([]);
   const [states, setStates] = useState<Record<string, AccessRecord>>({});
@@ -125,20 +125,6 @@ export default function AccessPanel({
     );
   }, [isE2e]);
 
-  const handleTabKeyDown = (event: KeyboardEvent<HTMLButtonElement>, currentIndex: number) => {
-    const order: readonly ('roles' | 'telemetry')[] = ['roles', 'telemetry'];
-    let nextIndex = -1;
-    if (event.key === 'ArrowRight') nextIndex = (currentIndex + 1) % order.length;
-    else if (event.key === 'ArrowLeft') nextIndex = (currentIndex - 1 + order.length) % order.length;
-    else if (event.key === 'Home') nextIndex = 0;
-    else if (event.key === 'End') nextIndex = order.length - 1;
-    if (nextIndex === -1) return;
-    event.preventDefault();
-    const nextTab = order[nextIndex];
-    setSectionTab(nextTab);
-    sectionTabRefs.current[nextTab]?.focus();
-  };
-
   const enriched = useMemo(
     () =>
       users.map((user) => {
@@ -205,48 +191,24 @@ export default function AccessPanel({
   ] as const;
 
   return (
-    <div className="space-y-4">
-      {isSuperAdmin && (
-        <div
-          role="tablist"
-          aria-label="Super Admin access and telemetry sections"
-          className="flex flex-wrap gap-2 border-b border-[var(--border-default)] pb-3"
-        >
-          {(
-            [
-              { id: 'roles', label: 'Access & Roles', icon: ShieldCheck },
-              { id: 'telemetry', label: 'System Telemetry', icon: Activity },
-            ] as const
-          ).map((item, idx) => {
-            const Icon = item.icon;
-            const active = sectionTab === item.id;
-            return (
-              <button
-                key={item.id}
-                ref={(el) => {
-                  sectionTabRefs.current[item.id] = el;
-                }}
-                id={`${baseId}-tab-${item.id}`}
-                type="button"
-                role="tab"
-                aria-selected={active}
-                aria-controls={`${baseId}-panel-${item.id}`}
-                tabIndex={active ? 0 : -1}
-                onClick={() => setSectionTab(item.id)}
-                onKeyDown={(ev) => handleTabKeyDown(ev, idx)}
-                className={`min-h-11 px-4 py-2 rounded-xl border text-xs font-semibold inline-flex items-center gap-2 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400 ${
-                  active
-                    ? 'border-red-600 bg-red-700 text-white'
-                    : 'border-[var(--border-default)] bg-[var(--surface-card)] text-[var(--text-primary)] hover:bg-[var(--surface-hover)]'
-                }`}
-              >
-                <Icon className="w-4 h-4 shrink-0" aria-hidden="true" />
-                <span>{item.label}</span>
-              </button>
-            );
-          })}
-        </div>
-      )}
+    <AdminPageShell>
+      <AdminPageHeader
+        icon={<ShieldCheck className="w-5 h-5" aria-hidden="true" />}
+        title="Access & Roles"
+        subtitle="Assign role presets, customize individual permissions, set race scope, and inspect system telemetry."
+        headerIdPrefix={baseId}
+        tabListLabel="Super Admin access and telemetry sections"
+        activeTab={isSuperAdmin ? sectionTab : undefined}
+        onSelectTab={isSuperAdmin ? (id) => setSectionTab(id as 'roles' | 'telemetry') : undefined}
+        tabs={
+          isSuperAdmin
+            ? [
+                { id: 'roles', label: 'Access & Roles', icon: <ShieldCheck className="w-4 h-4" aria-hidden="true" /> },
+                { id: 'telemetry', label: 'System Telemetry', icon: <Activity className="w-4 h-4" aria-hidden="true" /> },
+              ]
+            : undefined
+        }
+      />
 
       {isSuperAdmin && sectionTab === 'telemetry' ? (
         <div
@@ -436,7 +398,7 @@ export default function AccessPanel({
       )}
         </section>
       )}
-    </div>
+    </AdminPageShell>
   );
 }
 

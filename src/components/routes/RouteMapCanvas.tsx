@@ -13,10 +13,12 @@ import {
   Maximize2,
   Minimize2,
   Minus,
+  Moon,
   Pause,
   Play,
   Plus,
   RefreshCw,
+  Sun,
   Trash2,
   X,
 } from 'lucide-react';
@@ -45,7 +47,6 @@ import {
   PHILIPPINES_MAX_BOUNDS,
   PHILIPPINES_NATIONAL_BOUNDS,
   PHILIPPINES_SOURCE_BOUNDS,
-  RACEPULSE_TERRAIN_LABEL,
   recordCourseFirstLoadMs,
   registerCourseCorridorForTiles,
   setSimulateTileFailure,
@@ -90,6 +91,7 @@ interface RouteMapCanvasProps {
   selectedMarkerId?: string;
   activePass?: number;
   theme: MapThemeMode;
+  onToggleMapTheme?: (next: MapThemeMode) => void;
   colorMode?: MapColorMode;
   heightClassName?: string;
   editable?: boolean;
@@ -481,6 +483,7 @@ export default function RouteMapCanvas({
   selectedMarkerId,
   activePass = 1,
   theme,
+  onToggleMapTheme,
   colorMode = 'default',
   heightClassName = 'h-[360px] lg:h-[460px]',
   editable = false,
@@ -1396,14 +1399,15 @@ export default function RouteMapCanvas({
       }
       map.setTerrain({ source: 'rp-relief-dem', exaggeration: 1.0 });
       map.easeTo({ pitch: 45, duration: reducedMotion ? 0 : 220 });
-      setTerrainNotice(hideHud ? '' : `3D terrain active (${RACEPULSE_TERRAIN_LABEL}). Official profile uses GPX elevation.`);
+      setTerrainNotice(hideHud || !editable ? '' : '3D terrain active.');
     } catch {
       map.easeTo({ pitch: 45, duration: reducedMotion ? 0 : 200 });
-      setTerrainNotice('3D terrain could not initialize on this device; showing tilted 2D view.');
+      setTerrainNotice(hideHud ? '' : '3D view unavailable on this device. Showing 2D map.');
     }
   }, [
     active3D,
     activeImagery,
+    editable,
     hideHud,
     theme,
     providerConfig.terrainDemTiles,
@@ -2388,7 +2392,7 @@ export default function RouteMapCanvas({
                 role="status"
                 className="pointer-events-auto flex flex-wrap items-center gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)]/95 px-3 py-2 text-xs text-[var(--text-primary)] shadow-sm"
               >
-                <span>{tileErrorNotice || terrainNotice || (compactControls ? 'Map tiles unavailable. Showing an offline map.' : basemapNotice)}</span>
+                <span>{tileErrorNotice || terrainNotice || (compactControls ? 'Offline map view.' : basemapNotice)}</span>
                 {providerId === 'local-fallback' && !tileErrorNotice && (
                   <button
                     type="button"
@@ -2404,19 +2408,27 @@ export default function RouteMapCanvas({
           </div>
         )}
 
-        {/* Top-right compact 2-column map zoom, fit, locate, fullscreen, satellite, 3D & preview controls */}
-        <div className={`pointer-events-auto absolute right-3 top-3 z-10 grid grid-cols-2 gap-1 ${
-          compactControls && !toolsExpanded && !fullscreenActive ? '[&>button:not([data-quick-control])]:hidden' : ''
-        }`}>
+        {/* Top-right compact map controls (slim vertical rail in runner views, 2-col grid in studio) */}
+        <div
+          className={`pointer-events-auto absolute right-3 top-3 z-10 ${
+            compactControls ? 'flex flex-col items-end gap-1.5' : 'grid grid-cols-2 gap-1'
+          } ${
+            compactControls && !toolsExpanded && !fullscreenActive ? '[&>button:not([data-quick-control])]:hidden' : ''
+          }`}
+        >
           {compactControls && !fullscreenActive && (
             <button
               type="button"
               data-quick-control
               aria-expanded={toolsExpanded}
-              aria-label="Map tools"
-              title="Map tools"
+              aria-label={toolsExpanded ? 'Hide map tools' : 'More map tools'}
+              title={toolsExpanded ? 'Hide map tools' : 'Map tools'}
               onClick={() => setToolsExpanded((open) => !open)}
-              className="grid size-11 place-items-center rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] text-[var(--text-primary)] shadow-sm"
+              className={`grid size-11 place-items-center rounded-xl border shadow-sm transition-colors ${
+                toolsExpanded
+                  ? 'border-red-600 bg-red-700 text-white'
+                  : 'border-[var(--border-default)] bg-[var(--surface-card)]/95 text-[var(--text-primary)] hover:border-red-600/60'
+              }`}
             >
               <Layers className="size-4" aria-hidden="true" />
             </button>
@@ -2469,10 +2481,10 @@ export default function RouteMapCanvas({
               }
               title={
                 locateStatus === 'locating'
-                  ? 'Locating your spot...'
+                  ? 'Finding your location...'
                   : gpsLivePosition
-                    ? 'Center on my spot'
-                    : 'Show my location'
+                    ? 'Center on me'
+                    : 'My location'
               }
               className={`flex min-h-11 min-w-11 lg:min-h-9 lg:min-w-9 items-center justify-center rounded-xl border text-xs font-semibold shadow-sm ${
                 locateStatus === 'active'
@@ -2508,7 +2520,7 @@ export default function RouteMapCanvas({
                 onClick={toggleImagery}
                 aria-pressed={activeImagery}
                 aria-label={activeImagery ? 'Hide satellite imagery' : 'Show satellite imagery'}
-                title={activeImagery ? 'Hide Satellite' : 'Satellite imagery'}
+                title={activeImagery ? 'Hide Satellite' : 'Satellite view'}
                 className={`flex min-h-11 min-w-11 lg:min-h-9 lg:min-w-9 items-center justify-center rounded-xl border text-xs font-semibold shadow-sm ${
                   activeImagery
                     ? 'border-red-600 bg-red-700 text-white'
@@ -2522,7 +2534,7 @@ export default function RouteMapCanvas({
                 data-quick-control
                 onClick={toggle3D}
                 aria-pressed={active3D}
-                aria-label={active3D ? 'Switch to 2D map view' : 'Switch to 3D terrain relief view'}
+                aria-label={active3D ? 'Switch to 2D map view' : 'Switch to 3D map view'}
                 title={active3D ? 'Switch to 2D' : 'Switch to 3D'}
                 className={`flex min-h-11 min-w-11 lg:min-h-9 lg:min-w-9 items-center justify-center rounded-xl border text-xs font-semibold shadow-sm ${
                   active3D
@@ -2535,6 +2547,26 @@ export default function RouteMapCanvas({
                 </span>
               </button>
             </>
+          )}
+          {onToggleMapTheme && (
+            <button
+              type="button"
+              onClick={() => onToggleMapTheme(theme === 'light' ? 'dark' : 'light')}
+              aria-pressed={theme === 'dark'}
+              aria-label={theme === 'light' ? 'Switch map colors to dark' : 'Switch map colors to light'}
+              title={theme === 'light' ? 'Dark map' : 'Light map'}
+              className={`flex min-h-11 min-w-11 lg:min-h-9 lg:min-w-9 items-center justify-center rounded-xl border text-xs font-semibold shadow-sm ${
+                theme === 'dark'
+                  ? 'border-red-600 bg-red-700 text-white'
+                  : 'border-[var(--border-default)] bg-[var(--surface-card)]/95 text-[var(--text-primary)] hover:border-red-600/60'
+              }`}
+            >
+              {theme === 'light' ? (
+                <Moon className="h-4 w-4" aria-hidden="true" />
+              ) : (
+                <Sun className="h-4 w-4" aria-hidden="true" />
+              )}
+            </button>
           )}
           {onSelectChainage && !editable && !reducedMotion && (
             <button
@@ -2559,7 +2591,7 @@ export default function RouteMapCanvas({
         </div>
 
         {/* Bottom-left Course Telemetry HUD + Preview Position + Pan Lock status */}
-        {(!hideHud || fullscreenActive) && (
+        {!hideHud && (
           <div className="pointer-events-none absolute bottom-2.5 left-2.5 z-10 flex max-w-[calc(100%-6.75rem)] flex-wrap items-center gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)]/95 px-2.5 py-1.5 text-xs text-[var(--text-primary)] shadow-sm">
             <Compass className="h-3.5 w-3.5 shrink-0 text-red-700 dark:text-red-400" aria-hidden="true" />
             <span className="font-mono font-semibold">

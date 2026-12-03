@@ -123,7 +123,7 @@ function gpsQualityLabel(quality: 'high' | 'good' | 'coarse' | 'stale', isStale:
 
 export default function RouteExplorerPage({
   match,
-  theme,
+  theme: _appTheme,
   canEditRoutes = false,
   onNavigateUrl,
   onBackHome,
@@ -148,6 +148,7 @@ export default function RouteExplorerPage({
   const [withdrawalReason, setWithdrawalReason] = useState('');
   const [currentPublicationId, setCurrentPublicationId] = useState<string | undefined>(undefined);
   const [isHistorical, setIsHistorical] = useState(false);
+  const [mapStyleTheme, setMapStyleTheme] = useState<MapThemeMode>('light');
   const [colorMode, setColorMode] = useState<MapColorMode>('default');
   const [satelliteEnabled, setSatelliteEnabled] = useState(false);
   const [terrain3DEnabled, setTerrain3DEnabled] = useState(false);
@@ -1091,7 +1092,7 @@ export default function RouteExplorerPage({
           <div className="relative flex-1 min-h-0 h-full">
             <PhilippinesNationalMap
               catalog={filteredCatalog}
-              theme={theme}
+              theme={mapStyleTheme}
               onNavigateUrl={onNavigateUrl}
               activeRegion={activeIslandGroup}
               onRegionChange={setActiveIslandGroup}
@@ -2192,7 +2193,8 @@ export default function RouteExplorerPage({
                 selection={selection}
                 selectedMarkerId={selectedMarkerId}
                 activePass={activePass}
-                theme={theme}
+                theme={mapStyleTheme}
+                onToggleMapTheme={setMapStyleTheme}
                 colorMode={colorMode}
                 gpsLivePosition={
                   geo.position

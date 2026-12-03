@@ -327,6 +327,108 @@ test('admin saves club, delegates captain, provisions club chat, enforces RBAC a
   );
 });
 
+test('admin can force-join any runner into an active club, syncs primaryClub and leaderboardProfiles, and enforces RBAC', async () => {
+  const initialDocs = baseUsers();
+  initialDocs['leaderboardProfiles/u_runner'] = {
+    uid: 'u_runner',
+    displayName: 'Ana Santos',
+    primaryClubId: null,
+    primaryClubName: '',
+    primaryClubVerified: false,
+    totalXp: 150,
+    level: 2,
+    leaderboardOptIn: true,
+  };
+  const store = createMockDb(initialDocs);
+  const service = createCommunityService(store.db, createMockStorage(), {
+    now: () => '2026-12-03T10:00:00.000Z',
+  });
+
+  await service.execute('u_admin', '/clubs/save', {
+    requestId: 'req-save-force-club-01',
+    clubId: 'loud_clear',
+    name: 'Loud & Clear',
+    description: 'Malaybalay road and trail crew.',
+    city: 'Malaybalay City',
+    joinPolicy: 'invite_only',
+    verified: true,
+    captainUids: ['u_captain'],
+  });
+  await service.execute('u_admin', '/clubs/save', {
+    requestId: 'req-save-archived-club-01',
+    clubId: 'paused_club',
+    name: 'Paused Club',
+    description: 'Archived test club.',
+    city: 'Davao',
+    joinPolicy: 'open',
+    status: 'archived',
+    captainUids: ['u_captain'],
+  });
+
+  // Club captain (non-admin) must NOT be able to force_join
+  await assert.rejects(
+    service.execute('u_captain', '/clubs/member/manage', {
+      requestId: 'req-fj-cap-forbidden-01',
+      clubId: 'loud_clear',
+      targetUid: 'u_runner',
+      action: 'force_join',
+    }),
+    (err) => err.status === 403,
+  );
+
+  // Archived club rejects force_join
+  await assert.rejects(
+    service.execute('u_admin', '/clubs/member/manage', {
+      requestId: 'req-fj-archived-0001',
+      clubId: 'paused_club',
+      targetUid: 'u_runner',
+      action: 'force_join',
+    }),
+    (err) => err.status === 409,
+  );
+
+  // Admin force-joins runner into invite-only club as primary club
+  const joined = await service.execute('u_admin', '/clubs/member/manage', {
+    requestId: 'req-fj-admin-allow-01',
+    clubId: 'loud_clear',
+    targetUid: 'u_runner',
+    action: 'force_join',
+    setAsPrimary: true,
+  });
+  assert.equal(joined.action, 'force_join');
+  assert.equal(joined.member.status, 'active');
+  assert.equal(joined.memberCount, 2);
+  assert.equal(store.docs.get('users/u_runner')?.primaryClubId, 'loud_clear');
+  assert.equal(store.docs.get('users/u_runner')?.runClub, 'Loud & Clear');
+  assert.equal(store.docs.get('publicProfiles/u_runner')?.primaryClubId, 'loud_clear');
+  assert.equal(store.docs.get('publicProfiles/u_runner')?.primaryClubVerified, true);
+  assert.equal(store.docs.get('leaderboardProfiles/u_runner')?.primaryClubId, 'loud_clear');
+  assert.equal(store.docs.get('leaderboardProfiles/u_runner')?.primaryClubName, 'Loud & Clear');
+  assert.equal(store.docs.get('leaderboardProfiles/u_runner')?.primaryClubVerified, true);
+
+  // Idempotent replay succeeds
+  const replay = await service.execute('u_admin', '/clubs/member/manage', {
+    requestId: 'req-fj-admin-allow-01',
+    clubId: 'loud_clear',
+    targetUid: 'u_runner',
+    action: 'force_join',
+    setAsPrimary: true,
+  });
+  assert.deepEqual(replay, joined);
+
+  // Duplicate force_join with different requestId rejects 409
+  await assert.rejects(
+    service.execute('u_admin', '/clubs/member/manage', {
+      requestId: 'req-fj-dup-reject-0001',
+      clubId: 'loud_clear',
+      targetUid: 'u_runner',
+      action: 'force_join',
+      setAsPrimary: true,
+    }),
+    (err) => err.status === 409,
+  );
+});
+
 test('club request submission caps 3 open requests and admin approval creates club + notifies requester', async () => {
   const store = createMockDb(baseUsers());
   const service = createCommunityService(store.db, createMockStorage(), { now: () => '2026-11-25T10:05:00.000Z' });

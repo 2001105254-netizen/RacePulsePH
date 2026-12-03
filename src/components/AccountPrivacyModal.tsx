@@ -51,6 +51,8 @@ import {
   validatePersonNameParts,
 } from '../lib/personName';
 import { subscribeSharedRaces } from '../lib/racesStore';
+import { subscribeClubCatalog } from '../lib/clubs/client';
+import type { ClubDefinition } from '../lib/clubs/types';
 import { validateOptionalBodyMetric } from '../lib/runnerShell';
 import { computeResults } from '../lib/timing';
 import { sanitizeHttpUrl } from '../lib/security';
@@ -545,17 +547,28 @@ export default function AccountPrivacyModal({ profile, runnerProfiles: providedR
 
   // Authentic activity data from RacePulsePH
   const [races, setRaces] = useState<Race[]>([]);
+  const [activeClubs, setActiveClubs] = useState<ClubDefinition[]>([]);
   const [fetchedRunnerProfiles, setFetchedRunnerProfiles] = useState<RunnerProfile[]>([]);
   const [recentResult, setRecentResult] = useState<ReturnType<typeof computeResults>[number] | null>(null);
 
   useAndroidBackHandler(resettingPassword, () => setResettingPassword(false));
 
   useEffect(() => {
-    return subscribeSharedRaces((rawList, loaded) => {
+    const unsubRaces = subscribeSharedRaces((rawList, loaded) => {
       if (!loaded) return;
       const sorted = [...rawList].sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
       setRaces(sorted);
     });
+    const unsubClubs = subscribeClubCatalog(
+      (snap) => {
+        setActiveClubs(snap.clubs.filter((c) => c.status === 'active'));
+      },
+      { includeArchived: false },
+    );
+    return () => {
+      unsubRaces();
+      unsubClubs();
+    };
   }, []);
 
   useEffect(() => {
@@ -818,18 +831,21 @@ export default function AccountPrivacyModal({ profile, runnerProfiles: providedR
       setFirstName(nameCheck.firstName);
       setMiddleInitial(nameCheck.middleInitial);
       setLastName(nameCheck.lastName);
-      const profileUpdate = {
-        displayName: trimmedName,
-        firstName: nameCheck.firstName,
-        middleInitial: nameCheck.middleInitial,
-        lastName: nameCheck.lastName,
-        nickname: trimmedNickname,
-        photoURL: photoPreview,
-        coverURL: coverPreview,
-        coverPreset,
-        bio: trimmedBio,
-        location: trimmedLocation,
-        runClub: trimmedRunClub,
+    const resolvedRunClub = activeClubs.some((club) => club.name === trimmedRunClub)
+      ? trimmedRunClub
+      : '';
+    const profileUpdate = {
+      displayName: trimmedName,
+      firstName: nameCheck.firstName,
+      middleInitial: nameCheck.middleInitial,
+      lastName: nameCheck.lastName,
+      nickname: trimmedNickname,
+      photoURL: photoPreview,
+      coverURL: coverPreview,
+      coverPreset,
+      bio: trimmedBio,
+      location: trimmedLocation,
+      runClub: resolvedRunClub,
         favoriteDistance: trimmedDistance,
         socialLink: safeSocial,
         shirtSize: trimmedShirt,
@@ -1746,16 +1762,31 @@ export default function AccountPrivacyModal({ profile, runnerProfiles: providedR
                   <label htmlFor={`${dialogId}-runclub`} className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] mb-1">
                     Run Club / Team
                   </label>
-                  <input
+                  <Select
                     id={`${dialogId}-runclub`}
-                    type="text"
-                    maxLength={80}
-                    value={runClub}
-                    onChange={(event) => setRunClub(event.target.value)}
+                    value={activeClubs.some((club) => club.name === runClub) ? runClub : ''}
+                    onChange={setRunClub}
                     disabled={saving}
-                    placeholder="e.g. Manila Pacers"
-                    className="w-full min-h-11 rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] px-3 py-2 text-sm text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-red-700/50 dark:focus:ring-red-400/50"
+                    searchable={activeClubs.length > 5}
+                    searchPlaceholder="Filter clubs..."
+                    surface="card"
+                    size="md"
+                    options={[
+                      { value: '', label: activeClubs.length > 0 ? 'None' : 'No active clubs created' },
+                      ...activeClubs.map((club) => ({
+                        value: club.name.slice(0, 80),
+                        label: club.name,
+                        sublabel: club.city,
+                        badge: club.verified ? 'Verified' : undefined,
+                        accentDot: club.primaryColor,
+                      })),
+                    ]}
                   />
+                  {activeClubs.length === 0 && (
+                    <p className="text-xs text-[var(--text-secondary)] mt-1">
+                      Clubs created in Club Studio appear here once active.
+                    </p>
+                  )}
                 </div>
 
                 <div>

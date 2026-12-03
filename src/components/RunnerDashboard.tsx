@@ -21,16 +21,19 @@ import { db } from '../firebase';
 import { useAccess } from '../lib/access';
 import {
   acknowledgeSeenBadges,
+  claimBadges,
   createDefaultAthleteProgression,
+  fetchEligibleBadges,
   normalizeAthleteProgression,
   subscribeAthleteProgression,
   subscribeBadgeCatalog,
   subscribeUserBadges,
-  syncMyBadges,
 } from '../lib/badges/client';
 import {
   acknowledgeDevSeenBadgesFixture,
+  claimDevBadgesFixture,
   E2E_BADGES_KEY,
+  readDevEligibleBadgeIdsFixture,
   readDevProgressionFixture,
   readDevSessionJson,
   readDevUserBadgesFixture,
@@ -41,6 +44,7 @@ import {
   hasCompletedAndroidGuide,
   isAndroidGuideEnabled,
   markAndroidGuideCompleted,
+  resolveInitialGuideStep,
   shouldAutoLaunchAndroidGuide,
   type AndroidGuideStepId,
 } from '../lib/androidGuide';
@@ -74,6 +78,8 @@ import {
 } from '../lib/runs/communityRunsClient';
 import { slugifyFilename } from '../lib/runs/runLiveHelpers';
 import { buildRunGpxXml } from '../lib/runs/runRecorderEngine';
+import { pinAthleteBadges } from '../lib/community/leaderboardClient';
+import { buildStoryCardModel, type StoryCardModel } from '../lib/shareStoryCard';
 import type { RecordedRunPrivacy, RecordedRunSummary } from '../lib/runs/types';
 import { useWorkspaceHeader } from '../lib/workspaceHeader';
 import type { PersonalNavigationIntent } from '../lib/workspaceModes';
@@ -118,6 +124,8 @@ const RunnerExplorePanel = lazy(() => import('./runner/RunnerExplorePanel'));
 const RunnerInboxPanel = lazy(() => import('./runner/RunnerInboxPanel'));
 const RunnerRecordPanel = lazy(() => import('./runner/RunnerRecordPanel'));
 const RunnerYouHubPanel = lazy(() => import('./runner/RunnerYouHubPanel'));
+const RunnerRewindModal = lazy(() => import('./runner/RunnerRewindModal'));
+const ShareStoryCardDialog = lazy(() => import('./runner/ShareStoryCardDialog'));
 
 interface RunnerDashboardProps {
   profile: UserProfile;
@@ -209,7 +217,9 @@ export default function RunnerDashboard({
   const [athleteProgression, setAthleteProgression] = useState<AthleteProgression>(() =>
     createDefaultAthleteProgression(profile.uid),
   );
-  const syncedBadgesUidRef = useRef<string | null>(null);
+  const [eligibleBadgeIds, setEligibleBadgeIds] = useState<string[]>([]);
+  const [claimingBadgeId, setClaimingBadgeId] = useState<string | null>(null);
+  const [claimingAllBadges, setClaimingAllBadges] = useState(false);
 
   const canFriends = can('personal.friends');
   const canInvites = can('personal.invites');
@@ -292,7 +302,9 @@ export default function RunnerDashboard({
     [],
   );
   const [androidGuideOpen, setAndroidGuideOpen] = useState(false);
-  const [androidGuideInitialStep, setAndroidGuideInitialStep] = useState<AndroidGuideStepId>('explore');
+  const [androidGuideInitialStep, setAndroidGuideInitialStep] = useState<AndroidGuideStepId>('home');
+  const [shareCardModel, setShareCardModel] = useState<StoryCardModel | null>(null);
+  const [rewindOpen, setRewindOpen] = useState(false);
   const autoLaunchedGuideUidRef = useRef<string | null>(null);
 
   useEffect(() => {
@@ -556,28 +568,135 @@ export default function RunnerDashboard({
   }, [profile.uid]);
 
   useEffect(() => {
-    if (!profile.uid) return;
-    if (import.meta.env.DEV && profile.uid.startsWith('e2e-')) return;
-    if (syncedBadgesUidRef.current === profile.uid) return;
-    syncedBadgesUidRef.current = profile.uid;
+    if (!profile.uid) {
+      setEligibleBadgeIds([]);
+      return;
+    }
+    if (import.meta.env.DEV && profile.uid.startsWith('e2e-')) {
+      const earnedSet = new Set(userBadges.map((item) => item.badgeId));
+      const catalogSet = new Set(badgeCatalog.map((item) => item.badgeId));
+      const eligible = readDevEligibleBadgeIdsFixture().filter(
+        (id) => !earnedSet.has(id) && (catalogSet.size === 0 || catalogSet.has(id)),
+      );
+      setEligibleBadgeIds(eligible);
+      return;
+    }
+    if (!badgesLoaded || !userBadgesLoaded) return;
+
     let cancelled = false;
-    void syncMyBadges()
+    void fetchEligibleBadges()
       .then((res) => {
         if (cancelled) return;
-        if (res.newlyAwarded.length > 0) {
-          setUserBadges((prev) => mergeAwardedBadges(prev, res.newlyAwarded));
-        }
-        if (res.progression) {
-          setAthleteProgression(normalizeAthleteProgression(profile.uid, res.progression));
-        }
+        const earnedSet = new Set(userBadges.map((item) => item.badgeId));
+        setEligibleBadgeIds(res.eligibleBadgeIds.filter((id) => !earnedSet.has(id)));
       })
       .catch((err) => {
-        console.warn('[RunnerDashboard] syncMyBadges skipped or failed:', err);
+        console.warn('[RunnerDashboard] fetchEligibleBadges skipped or failed:', err);
       });
     return () => {
       cancelled = true;
     };
-  }, [profile.uid]);
+  }, [profile.uid, profile.primaryClubId, badgesLoaded, userBadgesLoaded, badgeCatalog, userBadges]);
+
+  const handleClaimBadge = useCallback(
+    async (badgeId: string) => {
+      if (!profile.uid || !badgeId || claimingBadgeId || claimingAllBadges) return;
+      setClaimingBadgeId(badgeId);
+      try {
+        if (import.meta.env.DEV && profile.uid.startsWith('e2e-')) {
+          const outcome = claimDevBadgesFixture(
+            badgeCatalog,
+            [badgeId],
+            profile.uid,
+            userBadges,
+          );
+          setUserBadges(outcome.nextAwards);
+          setEligibleBadgeIds(outcome.remainingEligibleIds);
+          setAthleteProgression(outcome.progression);
+          const claimed = outcome.claimedBadges[0];
+          notify({
+            tone: 'success',
+            title: 'Badge claimed',
+            message: claimed
+              ? `Claimed ${claimed.badgeName} (+${claimed.xpAwarded} XP).`
+              : 'Badge added to your Trophy Case.',
+          });
+          return;
+        }
+        const res = await claimBadges({ badgeId });
+        if (res.claimedBadges.length > 0) {
+          setUserBadges((prev) => mergeAwardedBadges(prev, res.claimedBadges));
+        }
+        setEligibleBadgeIds(res.eligibleBadgeIds.filter((id) => id !== badgeId));
+        if (res.progression) {
+          setAthleteProgression(normalizeAthleteProgression(profile.uid, res.progression));
+        }
+        const claimed = res.claimedBadges[0];
+        notify({
+          tone: 'success',
+          title: 'Badge claimed',
+          message: claimed
+            ? `Claimed ${claimed.badgeName} (+${claimed.xpAwarded} XP).`
+            : 'Badge added to your Trophy Case.',
+        });
+      } catch (err) {
+        notify({
+          tone: 'error',
+          title: 'Unable to claim badge',
+          message: err instanceof Error && err.message ? err.message : 'Please try again.',
+        });
+      } finally {
+        setClaimingBadgeId(null);
+      }
+    },
+    [profile.uid, claimingBadgeId, claimingAllBadges, badgeCatalog, userBadges, notify],
+  );
+
+  const handleClaimAllBadges = useCallback(async () => {
+    if (!profile.uid || eligibleBadgeIds.length === 0 || claimingBadgeId || claimingAllBadges) return;
+    setClaimingAllBadges(true);
+    try {
+      if (import.meta.env.DEV && profile.uid.startsWith('e2e-')) {
+        const outcome = claimDevBadgesFixture(
+          badgeCatalog,
+          eligibleBadgeIds,
+          profile.uid,
+          userBadges,
+        );
+        setUserBadges(outcome.nextAwards);
+        setEligibleBadgeIds(outcome.remainingEligibleIds);
+        setAthleteProgression(outcome.progression);
+        notify({
+          tone: 'success',
+          title: 'Milestones claimed',
+          message: `Claimed ${outcome.claimedBadges.length} badge${outcome.claimedBadges.length === 1 ? '' : 's'} into your Trophy Case.`,
+        });
+        return;
+      }
+      const res = await claimBadges({ claimAll: true });
+      if (res.claimedBadges.length > 0) {
+        setUserBadges((prev) => mergeAwardedBadges(prev, res.claimedBadges));
+      }
+      const claimedSet = new Set(res.claimedBadges.map((item) => item.badgeId));
+      setEligibleBadgeIds(res.eligibleBadgeIds.filter((id) => !claimedSet.has(id)));
+      if (res.progression) {
+        setAthleteProgression(normalizeAthleteProgression(profile.uid, res.progression));
+      }
+      notify({
+        tone: 'success',
+        title: 'Milestones claimed',
+        message: `Claimed ${res.claimedBadges.length} badge${res.claimedBadges.length === 1 ? '' : 's'} into your Trophy Case.`,
+      });
+    } catch (err) {
+      notify({
+        tone: 'error',
+        title: 'Unable to claim badges',
+        message: err instanceof Error && err.message ? err.message : 'Please try again.',
+      });
+    } finally {
+      setClaimingAllBadges(false);
+    }
+  }, [profile.uid, eligibleBadgeIds, claimingBadgeId, claimingAllBadges, badgeCatalog, userBadges, notify]);
 
   useEffect(() => {
     return subscribeSharedRaces((rawList, loaded, err) => {
@@ -1297,6 +1416,56 @@ export default function RunnerDashboard({
     [confirm, notify],
   );
 
+  const handlePinBadges = useCallback(
+    async (nextBadgeIds: string[]) => {
+      try {
+        const res = await pinAthleteBadges(nextBadgeIds, profile.uid, athleteProgression);
+        setAthleteProgression(normalizeAthleteProgression(profile.uid, res.progression));
+        notify({
+          tone: 'success',
+          title: 'Trophy case updated',
+          message: `${res.pinnedBadgeIds.length}/3 trophies pinned to your profile.`,
+        });
+      } catch (err) {
+        notify({
+          tone: 'error',
+          title: 'Could not pin trophies',
+          message: err instanceof Error && err.message ? err.message : 'Try again in a moment.',
+        });
+      }
+    },
+    [profile.uid, athleteProgression, notify],
+  );
+
+  const handleOpenShareRun = useCallback(
+    (run: RecordedRunSummary) => {
+      setShareCardModel(
+        buildStoryCardModel({
+          kind: 'run',
+          run,
+          progression: athleteProgression,
+          runnerName: profile.displayName || 'Runner',
+        }),
+      );
+    },
+    [athleteProgression, profile.displayName],
+  );
+
+  const handleOpenShareBadge = useCallback(
+    (badge: BadgeDefinition, award: UserBadgeAward) => {
+      setShareCardModel(
+        buildStoryCardModel({
+          kind: 'badge',
+          badge,
+          award,
+          progression: athleteProgression,
+          runnerName: profile.displayName || 'Runner',
+        }),
+      );
+    },
+    [athleteProgression, profile.displayName],
+  );
+
   const handleExportRunGpx = useCallback(
     async (run: RecordedRunSummary) => {
       try {
@@ -1799,6 +1968,7 @@ export default function RunnerDashboard({
 
       <button
         type="button"
+        data-tour-target="runner-scan-qr-btn"
         onClick={openQrScanner}
         className="min-h-11 px-3 rounded-lg bg-red-700 hover:bg-red-600 text-white border border-red-500/30 text-xs font-semibold inline-flex items-center gap-2 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-400 whitespace-nowrap"
       >
@@ -1819,15 +1989,17 @@ export default function RunnerDashboard({
             ? profile.runClub?.trim()
               ? '1'
               : '0'
-            : exploreRacesMode.mode === 'events'
-              ? `${exploreMetrics.showing}/${exploreMetrics.total}`
-              : `${exploreMetrics.showing}/${exploreMetrics.catalogAll}`
+            : exploreSection === 'rankings'
+              ? `Lv ${athleteProgression.level}`
+              : exploreRacesMode.mode === 'events'
+                ? `${exploreMetrics.showing}/${exploreMetrics.total}`
+                : `${exploreMetrics.showing}/${exploreMetrics.catalogAll}`
         : tab === 'record'
           ? recordedRunsLoaded
             ? `${recordedRuns.length} ${recordedRuns.length === 1 ? 'run' : 'runs'}`
             : profile.weightKg
               ? `${profile.weightKg}kg`
-              : 'GNSS'
+              : 'Map'
           : tab === 'inbox'
             ? `${inboxUnreadCount}`
             : youSection === 'runs'
@@ -1960,31 +2132,78 @@ export default function RunnerDashboard({
       if (eventsInFormFlow) {
         return;
       }
-      if (stepId === 'explore') {
-        if (!isDesktop && allowedTabs.includes('home') && tabRef.current !== 'home') {
+      if (stepId === 'home') {
+        if (allowedTabs.includes('home') && tabRef.current !== 'home') {
           void selectTab('home', 'back', { force: true });
         }
         return;
       }
-      if ((stepId === 'register' || stepId === 'details' || stepId === 'payment') && allowedTabs.includes('explore')) {
-        setExploreSection('races');
-        setExploreRacesFilter('open');
-        if (tabRef.current !== 'explore') {
-          void selectTab('explore', undefined, { force: true });
+      if (stepId === 'explore' || stepId === 'register' || stepId === 'details' || stepId === 'payment') {
+        if (allowedTabs.includes('explore')) {
+          setExploreSection('races');
+          setExploreRacesFilter('open');
+          if (tabRef.current !== 'explore') {
+            void selectTab('explore', undefined, { force: true });
+          }
+        }
+        return;
+      }
+      if (stepId === 'discover') {
+        if (allowedTabs.includes('explore')) {
+          setExploreSection('rankings');
+          if (tabRef.current !== 'explore') {
+            void selectTab('explore', undefined, { force: true });
+          }
+        }
+        return;
+      }
+      if (stepId === 'map') {
+        if (allowedTabs.includes('record') && tabRef.current !== 'record') {
+          void selectTab('record', undefined, { force: true });
+        }
+        return;
+      }
+      if (stepId === 'socials') {
+        if ((!isDesktop && (tabRef.current === 'record' || mobileCanvasActive)) && allowedTabs.includes('home')) {
+          void selectTab('home', 'back', { force: true });
+        }
+        return;
+      }
+      if (stepId === 'inbox') {
+        if (allowedTabs.includes('inbox') && tabRef.current !== 'inbox') {
+          void selectTab('inbox', undefined, { force: true });
+        }
+        return;
+      }
+      if (stepId === 'passes') {
+        if (allowedTabs.includes('you')) {
+          setYouSection('passes');
+          if (tabRef.current !== 'you') {
+            void selectTab('you', undefined, { force: true });
+          }
+        }
+        return;
+      }
+      if (stepId === 'profile') {
+        if (allowedTabs.includes('you')) {
+          setYouSection('overview');
+          if (tabRef.current !== 'you') {
+            void selectTab('you', undefined, { force: true });
+          }
         }
       }
     },
-    [allowedTabs, eventsInFormFlow, isDesktop, selectTab],
+    [allowedTabs, eventsInFormFlow, isDesktop, mobileCanvasActive, selectTab],
   );
 
   const handleAndroidGuideComplete = useCallback(
     (action: 'finish' | 'skip', options?: { navigateToExplore?: boolean }) => {
       markAndroidGuideCompleted(profile.uid, action === 'finish' ? 'completed' : 'skipped');
       setAndroidGuideOpen(false);
-      setAndroidGuideInitialStep('explore');
+      setAndroidGuideInitialStep('home');
       if (
         action === 'finish' &&
-        options?.navigateToExplore !== false &&
+        options?.navigateToExplore === true &&
         !eventsInFormFlow &&
         allowedTabs.includes('explore')
       ) {
@@ -1999,17 +2218,15 @@ export default function RunnerDashboard({
   );
 
   const handleReplayAndroidGuide = useCallback(() => {
-    if (eventsInFormFlow) {
-      setAndroidGuideInitialStep('details');
-      setAndroidGuideOpen(true);
-      return;
-    }
-    setAndroidGuideInitialStep('explore');
-    if (!isDesktop && allowedTabs.includes('home') && tabRef.current !== 'home') {
-      void selectTab('home', 'back', { force: true });
-    }
+    const startStep = resolveInitialGuideStep({
+      eventsInFormFlow,
+      tab: tabRef.current,
+      exploreSection,
+      youSection,
+    });
+    setAndroidGuideInitialStep(startStep);
     setAndroidGuideOpen(true);
-  }, [allowedTabs, eventsInFormFlow, isDesktop, selectTab]);
+  }, [eventsInFormFlow, exploreSection, youSection]);
 
   return (
     <WorkspaceShell
@@ -2228,6 +2445,9 @@ export default function RunnerDashboard({
                   canRegister={canRegister && allowedTabs.includes('explore')}
                   canFriends={canFriends && allowedTabs.includes('you')}
                   canEngraving={canEngraving && allowedTabs.includes('you')}
+                  canInvite={canInvites}
+                  friendIdentity={{ username: profile.username, displayName: profile.nickname || profile.displayName }}
+                  sharedFriends={friendProfilesList}
                   onOpenSocials={onOpenSocials}
                   onOpenPass={
                     allowedTabs.includes('you')
@@ -2291,9 +2511,7 @@ export default function RunnerDashboard({
                         }
                       : undefined
                   }
-                  onOpenRegistrationGuide={
-                    canRegister && allowedTabs.includes('explore') ? handleReplayAndroidGuide : undefined
-                  }
+                  onOpenRegistrationGuide={handleReplayAndroidGuide}
                   onScanQr={openQrScanner}
                   onOpenRecord={allowedTabs.includes('record') ? () => void selectTab('record') : undefined}
                   onOpenRuns={
@@ -2339,7 +2557,7 @@ export default function RunnerDashboard({
                 requestedRaceAction={scannedRaceId ? 'inspect' : pendingDeepLinkAction}
                 onRequestedRaceHandled={handleEventsDeepLinkHandled}
                 onScanQr={openQrScanner}
-                onOpenGuide={canRegister ? handleReplayAndroidGuide : undefined}
+                onOpenGuide={handleReplayAndroidGuide}
                 onOpenEngraving={
                   canEngraving && allowedTabs.includes('you')
                     ? () => {
@@ -2363,6 +2581,9 @@ export default function RunnerDashboard({
                     : undefined
                 }
                 onOpenClubChat={allowedTabs.includes('inbox') ? handleOpenClubChat : undefined}
+                onOpenRecord={allowedTabs.includes('record') ? () => void selectTab('record') : undefined}
+                onStartDm={allowedTabs.includes('inbox') ? handleStartDm : undefined}
+                athleteProgression={athleteProgression}
                 races={sharedRaces}
                 racesLoaded={racesLoaded}
                 racesError={racesError}
@@ -2383,12 +2604,13 @@ export default function RunnerDashboard({
               <Suspense
                 fallback={
                   <div className="p-3 sm:p-4">
-                    <RunnerQueueSkeleton rows={5} label="Loading GPS recorder" />
+                    <RunnerQueueSkeleton rows={5} label="Loading run map" />
                   </div>
                 }
               >
                 <RunnerRecordPanel
                   profile={profile}
+                  registeredRaceIds={registeredRaceIds}
                   preselectedCourse={preselectedCourse}
                   onSelectCourse={setPreselectedCourse}
                   onOpenProfile={() => setShowProfile(true)}
@@ -2505,12 +2727,29 @@ export default function RunnerDashboard({
                 onUpdateRunPrivacy={handleUpdateRunPrivacy}
                 onDeleteRun={handleDeleteRun}
                 onExportRunGpx={handleExportRunGpx}
+                onShareRun={handleOpenShareRun}
+                onPinBadges={handlePinBadges}
+                onShareBadge={handleOpenShareBadge}
+                onOpenRewind={() => setRewindOpen(true)}
+                onOpenRankings={
+                  allowedTabs.includes('explore')
+                    ? () => {
+                        setExploreSection('rankings');
+                        void selectTab('explore');
+                      }
+                    : undefined
+                }
                 badgeCatalog={badgeCatalog}
                 badgesLoaded={badgesLoaded}
                 badgesError={badgesError}
                 userBadges={userBadges}
                 userBadgesLoaded={userBadgesLoaded}
                 athleteProgression={athleteProgression}
+                eligibleBadgeIds={eligibleBadgeIds}
+                claimingBadgeId={claimingBadgeId}
+                claimingAllBadges={claimingAllBadges}
+                onClaimBadge={handleClaimBadge}
+                onClaimAllBadges={handleClaimAllBadges}
                 requestedPassRaceId={requestedPassRaceId}
                 onRequestedPassHandled={handlePassDeepLinkHandled}
                 onBrowseEvents={() => {
@@ -2542,11 +2781,7 @@ export default function RunnerDashboard({
                 isCompact={isCompact}
                 onCanvasModeChange={setMobileCanvasActive}
                 desktopSearchRef={headerSearchRef}
-                onReplayAndroidGuide={
-                  canRegister && allowedTabs.includes('explore')
-                    ? handleReplayAndroidGuide
-                    : undefined
-                }
+                onReplayAndroidGuide={handleReplayAndroidGuide}
                 sharedFriends={friendProfilesList}
                 sharedFriendsLoaded={friendsLoaded}
                 sharedActivities={friendActivitiesByUid}
@@ -2572,8 +2807,8 @@ export default function RunnerDashboard({
         <RunnerOnboardingHint
           id="runner-explore-hint"
           storageKey="racepulse_hint_explore_v1"
-          title="Events, Routes & Clubs"
-          body="Switch between Races, Philippine Course Maps, and Clubs from the Explore bar."
+          title="Events, Routes, Clubs & Rankings"
+          body="Switch between Races, Course Maps, Clubs, and Rankings from the Explore bar."
           suppress={hintSuppressed || Boolean(nextToastItem)}
         />
       )}
@@ -2582,8 +2817,8 @@ export default function RunnerDashboard({
         <RunnerOnboardingHint
           id="runner-record-hint"
           storageKey="racepulse_hint_record_v1"
-          title="Live Run Recorder"
-          body="Test your satellite lock, pick an optional race course, and record splits with 200 m home privacy trim."
+          title="Run Map & Tracker"
+          body="Pick a race route or Free Run, track live pace and Speed XP, and trim 200 m around your home when saving."
           suppress={hintSuppressed || Boolean(nextToastItem)}
         />
       )}
@@ -2617,6 +2852,40 @@ export default function RunnerDashboard({
             initialStepId={androidGuideInitialStep}
             onStepChange={handleAndroidGuideStepChange}
             onComplete={handleAndroidGuideComplete}
+          />
+        </Suspense>
+      )}
+
+      {rewindOpen && (
+        <Suspense fallback={null}>
+          <RunnerRewindModal
+            open={rewindOpen}
+            onClose={() => setRewindOpen(false)}
+            runs={recordedRuns}
+            progression={athleteProgression}
+            awards={userBadges}
+            badges={badgeCatalog}
+            runnerName={profile.displayName || 'Runner'}
+            onShareSlide={(slide) => {
+              setRewindOpen(false);
+              setShareCardModel(
+                buildStoryCardModel({
+                  kind: 'rewind',
+                  slide,
+                  progression: athleteProgression,
+                  runnerName: profile.displayName || 'Runner',
+                }),
+              );
+            }}
+          />
+        </Suspense>
+      )}
+
+      {shareCardModel && (
+        <Suspense fallback={null}>
+          <ShareStoryCardDialog
+            model={shareCardModel}
+            onClose={() => setShareCardModel(null)}
           />
         </Suspense>
       )}

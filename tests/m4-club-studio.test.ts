@@ -98,6 +98,7 @@ test('studioDraft helpers build, convert, preview, normalize, and validate Club 
     accentColor: '#f59e0b',
     memberLimit: '250',
     billingTier: 'community' as const,
+    verified: true,
   };
   const validRes = clubDraft.validateAndBuildClubSavePayload(validDraft);
   assert.equal(validRes.ok, true);
@@ -107,15 +108,18 @@ test('studioDraft helpers build, convert, preview, normalize, and validate Club 
     assert.equal(validRes.payload.memberLimit, 250);
     assert.equal(validRes.payload.modules.memberSpotlight, true);
     assert.equal(validRes.payload.billingTier, 'community');
+    assert.equal(validRes.payload.verified, true);
   }
 
   const preview = clubDraft.draftToPreviewClub(validDraft, 'u_admin');
   assert.equal(preview.clubId, 'bgc_tempo_crew');
   assert.equal(preview.primaryColor, '#AABBCC');
+  assert.equal(preview.verified, true);
 
   const roundTrip = clubDraft.clubDefinitionToDraft(preview as ClubDefinition);
   assert.equal(roundTrip.clubId, 'bgc_tempo_crew');
   assert.equal(roundTrip.memberLimit, '250');
+  assert.equal(roundTrip.verified, true);
 
   const invalidRes = clubDraft.validateAndBuildClubSavePayload({
     ...blank,

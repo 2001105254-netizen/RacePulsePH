@@ -16,6 +16,7 @@ import type {
   BadgeCategory,
   BadgeDefinition,
   BadgeEmblemId,
+  BadgePresetTemplate,
   BadgeRuleConfig,
   BadgeRuleType,
   BadgeStatus,
@@ -120,6 +121,48 @@ function toDateInputValue(raw: string | null | undefined): string {
   return '';
 }
 
+export function presetToDraft(preset: BadgePresetTemplate): BadgeFormDraft {
+  return {
+    badgeId: preset.badgeId,
+    name: preset.name,
+    description: preset.description,
+    tier: preset.tier,
+    customTierLabel: '',
+    category: preset.category,
+    artworkType: preset.artworkType,
+    emblemId: preset.emblemId,
+    artworkUrl: '',
+    artworkStoragePath: '',
+    borderStyle: preset.borderStyle,
+    primaryColor: sanitizeHexColor(preset.primaryColor),
+    secondaryColor: sanitizeHexColor(preset.secondaryColor),
+    animationEffect: preset.animationEffect,
+    xpReward: String(preset.xpReward),
+    sortOrder: String(preset.sortOrder),
+    ruleType: preset.rule.type,
+    threshold:
+      preset.rule.threshold !== undefined && preset.rule.threshold !== null
+        ? String(preset.rule.threshold)
+        : '1',
+    raceId: preset.rule.raceId ?? '',
+    startHourPht:
+      preset.rule.startHourPht !== undefined && preset.rule.startHourPht !== null
+        ? String(preset.rule.startHourPht)
+        : '4',
+    endHourPht:
+      preset.rule.endHourPht !== undefined && preset.rule.endHourPht !== null
+        ? String(preset.rule.endHourPht)
+        : '6',
+    targetRegions: Array.isArray(preset.rule.targetRegions)
+      ? [...preset.rule.targetRegions]
+      : [],
+    activeFrom: '',
+    activeUntil: '',
+    hiddenUntilEarned: Boolean(preset.hiddenUntilEarned),
+    status: preset.status,
+  };
+}
+
 export function badgeDefinitionToDraft(badge: BadgeDefinition): BadgeFormDraft {
   const tierMeta = BADGE_TIER_META[badge.tier] ?? BADGE_TIER_META.common;
   const emblemId = BADGE_EMBLEM_IDS.includes(badge.emblemId as BadgeEmblemId)
@@ -199,7 +242,12 @@ export function buildBadgeRuleFromDraft(
     return { ok: true, rule: { type } };
   }
 
-  if (type === 'race_joined' || type === 'race_finished') {
+  if (
+    type === 'race_joined' ||
+    type === 'race_finished' ||
+    type === 'race_podium' ||
+    type === 'race_champion'
+  ) {
     const raceId = draft.raceId.trim();
     if (raceId && (!BADGE_ID_RE.test(raceId) || FORBIDDEN_IDS.has(raceId))) {
       return { ok: false, error: 'Selected event ID is invalid.' };

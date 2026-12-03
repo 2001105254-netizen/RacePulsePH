@@ -232,3 +232,48 @@ test('computeClubLeaderboard ranks active members from verified runs with intege
   assert.equal(board[1].uid, 'r1');
   assert.equal(board[1].totalDistanceM, 12000);
 });
+
+test('validateClubDefinitionInput manages server-stamped verified badge metadata safely', () => {
+  const unverified = validateClubDefinitionInput(
+    makeValidClubInput({ verifiedAt: '2020-01-01T00:00:00.000Z', verifiedBy: 'forged_uid' }),
+    'admin_1',
+    '2026-12-01T01:00:00.000Z',
+  );
+  assert.equal(unverified.verified, false);
+  assert.equal(unverified.verifiedAt, null);
+  assert.equal(unverified.verifiedBy, null);
+
+  const newlyVerified = validateClubDefinitionInput(
+    makeValidClubInput({
+      verified: true,
+      verifiedAt: '2020-01-01T00:00:00.000Z',
+      verifiedBy: 'forged_uid',
+    }),
+    'admin_2',
+    '2026-12-02T03:00:00.000Z',
+    unverified,
+  );
+  assert.equal(newlyVerified.verified, true);
+  assert.equal(newlyVerified.verifiedAt, '2026-12-02T03:00:00.000Z');
+  assert.equal(newlyVerified.verifiedBy, 'admin_2');
+
+  const preservedPartial = validateClubDefinitionInput(
+    makeValidClubInput(),
+    'admin_3',
+    '2026-12-03T04:00:00.000Z',
+    newlyVerified,
+  );
+  assert.equal(preservedPartial.verified, true);
+  assert.equal(preservedPartial.verifiedAt, '2026-12-02T03:00:00.000Z');
+  assert.equal(preservedPartial.verifiedBy, 'admin_2');
+
+  const revoked = validateClubDefinitionInput(
+    makeValidClubInput({ verified: false }),
+    'admin_3',
+    '2026-12-03T05:00:00.000Z',
+    newlyVerified,
+  );
+  assert.equal(revoked.verified, false);
+  assert.equal(revoked.verifiedAt, null);
+  assert.equal(revoked.verifiedBy, null);
+});

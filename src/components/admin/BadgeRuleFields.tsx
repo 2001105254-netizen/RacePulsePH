@@ -63,7 +63,11 @@ export function BadgeRuleFields({
 
   const ruleMeta = BADGE_RULE_META[draft.ruleType] ?? BADGE_RULE_META.manual_grant;
   const rulePreview = buildBadgeRuleFromDraft(draft);
-  const isRaceRule = draft.ruleType === 'race_joined' || draft.ruleType === 'race_finished';
+  const isRaceRule =
+    draft.ruleType === 'race_joined' ||
+    draft.ruleType === 'race_finished' ||
+    draft.ruleType === 'race_podium' ||
+    draft.ruleType === 'race_champion';
   const isDecimalRule =
     draft.ruleType === 'run_single_distance_km' ||
     draft.ruleType === 'run_total_distance_km';
@@ -135,7 +139,7 @@ export function BadgeRuleFields({
           options={ruleOptions}
           disabled={disabled}
           searchable
-          searchPlaceholder="Search all 17 rule types..."
+          searchPlaceholder="Search all 19 rule types..."
           onChange={(nextType) => {
             const type = nextType as BadgeRuleType;
             const patch: Partial<BadgeFormDraft> = { ruleType: type };

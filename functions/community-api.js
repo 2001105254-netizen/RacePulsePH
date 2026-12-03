@@ -40,6 +40,7 @@ const COMMUNITY_MUTATION_PATHS = new Set([
   '/social/report/create',
   '/moderation/reports/resolve',
   '/inbox/dm/start',
+  '/leaderboard/sync-official',
 ]);
 
 const COMMUNITY_SOCIAL_MUTATION_PATHS = new Set([
@@ -51,6 +52,9 @@ const COMMUNITY_SOCIAL_MUTATION_PATHS = new Set([
   '/clubs/meetup/delete',
   '/clubs/announcement/save',
   '/clubs/spotlight/save',
+  '/badges/pin',
+  '/badges/claim',
+  '/leaderboard/preferences',
   '/social/post/kudos',
   '/social/post/comment',
   '/social/close-friends/toggle',
@@ -63,7 +67,9 @@ const COMMUNITY_SOCIAL_MUTATION_PATHS = new Set([
 ]);
 
 const COMMUNITY_READ_PATHS = new Set([
+  '/badges/eligible',
   '/clubs/leaderboard',
+  '/leaderboard/query',
   '/social/feed',
   '/social/post/comments',
   '/social/snaps',

@@ -20,10 +20,14 @@ export interface ScopedRacesState {
   error: string | null;
 }
 
-export function useScopedRacesState(): ScopedRacesState {
+export function useScopedRacesState(enabled = true): ScopedRacesState {
   const { inScope, version } = useAccess();
-  const [state, setState] = useState<ScopedRacesState>({ races: [], loading: true, error: null });
+  const [state, setState] = useState<ScopedRacesState>({ races: [], loading: enabled, error: null });
   useEffect(() => {
+    if (!enabled) {
+      setState({ races: [], loading: false, error: null });
+      return;
+    }
     setState(prev => ({ races: prev.races, loading: prev.races.length === 0, error: null }));
     return subscribeSharedRaces((rawList, loaded, err) => {
       if (err) {
@@ -41,12 +45,12 @@ export function useScopedRacesState(): ScopedRacesState {
         error: null,
       });
     });
-  }, [inScope, version]);
+  }, [enabled, inScope, version]);
   return state;
 }
 
-export function useScopedRaces() {
-  return useScopedRacesState().races;
+export function useScopedRaces(enabled = true) {
+  return useScopedRacesState(enabled).races;
 }
 export function AccessProvider({ profile, children, onLoadState }: { profile: UserProfile; children: React.ReactNode; onLoadState?: (state: 'loading' | 'ready' | 'error') => void }) {
   const [state, setState] = useState<AccessState>({}), [ready, setReady] = useState(false), [error, setError] = useState('');

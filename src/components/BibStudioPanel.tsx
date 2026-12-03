@@ -6,6 +6,9 @@ import { resizeImageToDataUrl } from '../lib/image';
 import { ensureRaceBibCustomFont, raceBibFontFamily } from '../lib/raceBibFont';
 import { MAX_ROSTER_ROWS, MAX_XLSX_BYTES, assertSafeImportFile } from '../lib/security';
 import { readSpreadsheetSheets, sheetRowsToObjects } from '../lib/spreadsheet';
+import { useFormDraft } from '../hooks/useFormDraft';
+import { AdminPageHeader, AdminPageShell } from './admin/AdminPageChrome';
+import DraftStatusBanner from './ui/DraftStatusBanner';
 import { useFeedback } from './ui/FeedbackProvider';
 
 type StudioRow = { id: string; fullName: string; bibNumber: string; distance: string };
@@ -63,7 +66,20 @@ function parseRoster(rows: Record<string, unknown>[], namesAreOptional: boolean)
   return { entries, rejected };
 }
 
-export default function BibStudioPanel() {
+interface BibStudioDraftPayload {
+  jobName: string;
+  layout: RaceBibLayout;
+  hideRunnerNames: boolean;
+  showRaffleNumber: boolean;
+  quickPrefix: string;
+  quickStart: string;
+  quickCount: string;
+  quickDigits: string;
+  quickDistance: string;
+  rows: StudioRow[];
+}
+
+export default function BibStudioPanel({ draftUid = 'bib-studio' }: { draftUid?: string }) {
   const { confirm } = useFeedback();
   const [jobName, setJobName] = useState('');
   const [rows, setRows] = useState<StudioRow[]>([]);
@@ -85,6 +101,65 @@ export default function BibStudioPanel() {
   const templateInputRef = useRef<HTMLInputElement>(null);
   const customFontInputRef = useRef<HTMLInputElement>(null);
   const distanceInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
+
+  const bibDraftState = useMemo<BibStudioDraftPayload>(
+    () => ({
+      jobName,
+      layout,
+      hideRunnerNames,
+      showRaffleNumber,
+      quickPrefix,
+      quickStart,
+      quickCount,
+      quickDigits,
+      quickDistance,
+      rows: rows.slice(0, 500),
+    }),
+    [
+      jobName,
+      layout,
+      hideRunnerNames,
+      showRaffleNumber,
+      quickPrefix,
+      quickStart,
+      quickCount,
+      quickDigits,
+      quickDistance,
+      rows,
+    ],
+  );
+  const isBibDraftDirty = Boolean(
+    jobName.trim() ||
+      rows.length > 0 ||
+      hideRunnerNames ||
+      showRaffleNumber ||
+      quickPrefix.trim() ||
+      quickStart !== '1' ||
+      quickCount !== '10' ||
+      quickDigits !== '3' ||
+      quickDistance !== 'General' ||
+      JSON.stringify(layout) !== JSON.stringify(defaultLayout),
+  );
+  const bibFormDraft = useFormDraft<BibStudioDraftPayload>({
+    uid: draftUid,
+    scope: 'bib-studio',
+    entityKey: 'current',
+    data: bibDraftState,
+    isDirty: isBibDraftDirty,
+    label: jobName.trim() || 'Bib print job',
+    onRestore: (restored) => {
+      setJobName(restored.jobName || '');
+      if (restored.layout) setLayout({ ...defaultLayout, ...restored.layout });
+      setHideRunnerNames(Boolean(restored.hideRunnerNames));
+      setShowRaffleNumber(Boolean(restored.showRaffleNumber));
+      setQuickPrefix(restored.quickPrefix || '');
+      setQuickStart(restored.quickStart || '1');
+      setQuickCount(restored.quickCount || '10');
+      setQuickDigits(restored.quickDigits || '3');
+      setQuickDistance(restored.quickDistance || 'General');
+      if (Array.isArray(restored.rows)) setRows(restored.rows);
+    },
+  });
 
   const distances = useMemo(() => [...new Set(rows.map((row) => row.distance).filter(Boolean))].sort((a, b) => a.localeCompare(b, undefined, { numeric: true })), [rows]);
   const preview = rows[0] || { fullName: 'RUNNER NAME', bibNumber: 'BIB-001', distance: 'General' };
@@ -274,6 +349,7 @@ export default function BibStudioPanel() {
   };
 
   const reset = () => {
+    bibFormDraft.clearCurrentDraft();
     setJobName('');
     setRows([]);
     setTemplateImage('');
@@ -292,14 +368,32 @@ export default function BibStudioPanel() {
   };
 
   return (
-    <div className="max-w-7xl mx-auto space-y-6 animate-fadeIn">
-      <header className="glass-panel hero-glow p-5 sm:p-7 flex flex-col md:flex-row md:items-center justify-between gap-4">
-        <div>
-          <h2 className="heading-float text-2xl font-semibold font-display uppercase text-[var(--text-primary)]">Race Bib Studio</h2>
-          <p className="mt-1 text-xs text-[var(--text-secondary)] flex flex-wrap items-center gap-2"><span className="inline-flex items-center gap-1 font-semibold uppercase tracking-widest text-violet-700 dark:text-violet-400"><Printer className="w-3.5 h-3.5" aria-hidden="true" /> Print service</span><span>Standalone client job: import names and bib numbers, overlay them on artwork, then download two borderless bibs per A4 PDF page.</span></p>
-        </div>
-        <button type="button" onClick={reset} className="min-h-11 shrink-0 rounded-xl border border-[var(--border-default)] px-4 py-2 text-xs font-semibold uppercase tracking-widest text-[var(--text-secondary)] hover:border-red-700 dark:hover:border-red-400 hover:text-red-700 dark:hover:text-red-400 transition">New Job</button>
-      </header>
+    <AdminPageShell>
+      <AdminPageHeader
+        icon={<Printer className="w-5 h-5" aria-hidden="true" />}
+        title="Race Bib Studio"
+        subtitle="Standalone print service: import names and bib numbers, overlay them on artwork, and download two borderless bibs per A4 PDF page."
+        actions={
+          <button
+            type="button"
+            onClick={reset}
+            className="min-h-11 shrink-0 rounded-xl border border-[var(--border-control)] bg-[var(--surface-inset)] hover:bg-[var(--surface-hover)] px-4 py-2 text-xs font-semibold text-[var(--text-primary)] cursor-pointer transition"
+          >
+            New Job
+          </button>
+        }
+      />
+
+      <DraftStatusBanner
+        isOnline={bibFormDraft.isOnline}
+        isDirty={isBibDraftDirty}
+        lastSavedAt={bibFormDraft.lastSavedAt}
+        hadOmittedLocalBinary={bibFormDraft.hadOmittedLocalBinary}
+        pendingRecovery={bibFormDraft.pendingRecovery}
+        entityNoun="bib print job"
+        onRestore={() => bibFormDraft.restoreDraft()}
+        onDiscard={() => reset()}
+      />
 
       <div className="grid grid-cols-1 xl:grid-cols-[1fr_1.05fr] gap-6">
         <section className="glass-panel p-5 space-y-5">
@@ -378,7 +472,7 @@ export default function BibStudioPanel() {
           {message && <p role="status" className={`rounded-xl px-3 py-2 text-xs font-semibold ${message.includes('Could not') || message.includes('Enter ') || message.includes('Import ') || message.includes('No design') ? 'bg-red-500/10 text-red-700 dark:text-red-400' : 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'}`}>{message}</p>}
         </section>
       </div>
-    </div>
+    </AdminPageShell>
   );
 }
 

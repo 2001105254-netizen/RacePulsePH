@@ -1,41 +1,100 @@
 import { useMemo, useState } from 'react';
 import { doc, updateDoc } from 'firebase/firestore';
-import { RefreshCw, ListChecks, CheckCircle2, Circle, PlayCircle, RotateCcw, Search } from 'lucide-react';
+import { RefreshCw, ListChecks, CheckCircle2, Circle, PlayCircle, RotateCcw, Search, AlertTriangle, ShieldCheck, History } from 'lucide-react';
 import { db } from '../../firebase';
 import { authenticatedFetch, useAccess } from '../../lib/access';
 import { formatClockTime, formatDateTime } from '../../lib/preciseTime';
 import { runnerWaveLabel } from '../../lib/raceEntry';
 import { getWaveStartTime } from '../../lib/timing';
-import { ChipRead, Race, RunnerProfile } from '../../types';
+import { ChipRead, Race, RunnerProfile, RunnerResult } from '../../types';
 import { useFeedback } from '../ui/FeedbackProvider';
 import { Select } from '../ui/Select';
-import { LiveClock, runnerTimingName, toLocalDateTimeInputValue } from './timingConsoleHelpers';
+import { LiveClock, normalizeScanValue, runnerTimingName, toLocalDateTimeInputValue } from './timingConsoleHelpers';
 
 interface StartRollCallPanelProps {
   race: Race;
   runnerProfiles: RunnerProfile[];
   chipReads: ChipRead[];
+  results?: RunnerResult[];
   startCheckpointId?: string;
-  onOpenStartScanner: (distance: string) => void;
+  startCheckpointIds?: string[];
+  checkInCheckpointId?: string;
+  onOpenStartScanner: (distance: string, startedAt?: string) => void;
   onWaveUpdate?: (distance: string, action: 'start' | 'reset', startedAt?: string) => void;
+  onRecoverStartWindow?: (distance: string, waveStartIso: string) => Promise<void>;
 }
 
-// Roster checklist for the gun start: every registered runner ticks green the
-// instant their chip crosses the start mat, so the race-in-charge can spot at
-// a glance who the reader missed and needs a manual re-scan.
-export function StartRollCallPanel({ race, runnerProfiles, chipReads, startCheckpointId, onOpenStartScanner, onWaveUpdate }: StartRollCallPanelProps) {
+// Roster checklist for the gun start: tracks start mat scans, pre-start corral
+// check-ins, and downstream course splits so missed starts can be spotted and
+// replayed from the local RFID WAL at a glance.
+export function StartRollCallPanel({
+  race,
+  runnerProfiles,
+  chipReads,
+  results,
+  startCheckpointId,
+  startCheckpointIds,
+  checkInCheckpointId,
+  onOpenStartScanner,
+  onWaveUpdate,
+  onRecoverStartWindow,
+}: StartRollCallPanelProps) {
   const { can } = useAccess();
   const { confirm, notify } = useFeedback();
   const [settingDistance, setSettingDistance] = useState<string | null>(null);
+  const [recoveringDistance, setRecoveringDistance] = useState<string | null>(null);
   const [editingGunTimeDistance, setEditingGunTimeDistance] = useState<string | null>(null);
   const [gunTimeInput, setGunTimeInput] = useState('');
   const [rollCallSearch, setRollCallSearch] = useState('');
   const [rollCallDistanceFilter, setRollCallDistanceFilter] = useState('all');
 
-  const startedBibs = useMemo(() => {
-    if (!startCheckpointId) return new Set<string>();
-    return new Set(chipReads.filter((r) => r.checkpointId === startCheckpointId).map((r) => r.bibNumber));
-  }, [chipReads, startCheckpointId]);
+  const resolvedStartIds = useMemo(() => {
+    const ids = startCheckpointIds && startCheckpointIds.length > 0
+      ? startCheckpointIds
+      : startCheckpointId
+        ? [startCheckpointId]
+        : [];
+    return new Set(ids);
+  }, [startCheckpointId, startCheckpointIds]);
+
+  const resultByBib = useMemo(() => {
+    const map = new Map<string, RunnerResult>();
+    for (const r of results || []) {
+      map.set(normalizeScanValue(r.bibNumber), r);
+    }
+    return map;
+  }, [results]);
+
+  const fallbackStartedBibs = useMemo(() => {
+    if (resolvedStartIds.size === 0) return new Set<string>();
+    const set = new Set<string>();
+    for (const read of chipReads) {
+      if (resolvedStartIds.has(read.checkpointId)) {
+        set.add(normalizeScanValue(read.bibNumber));
+      }
+    }
+    return set;
+  }, [chipReads, resolvedStartIds]);
+
+  const fallbackCheckedInBibs = useMemo(() => {
+    if (!checkInCheckpointId) return new Set<string>();
+    const set = new Set<string>();
+    for (const read of chipReads) {
+      if (read.checkpointId === checkInCheckpointId) {
+        set.add(normalizeScanValue(read.bibNumber));
+      }
+    }
+    return set;
+  }, [chipReads, checkInCheckpointId]);
+
+  const getRunnerStartStatus = (runner: RunnerProfile): NonNullable<RunnerResult['startStatus']> => {
+    const bibKey = normalizeScanValue(runner.bibNumber);
+    const computed = resultByBib.get(bibKey);
+    if (computed?.startStatus) return computed.startStatus;
+    if (fallbackStartedBibs.has(bibKey)) return 'scanned';
+    if (fallbackCheckedInBibs.has(bibKey)) return 'corral-fallback';
+    return 'pending';
+  };
 
   // Free Slots must leave with their matching entry-category wave.  Grouping
   // by the timing wave (rather than display division) prevents a separate
@@ -55,7 +114,18 @@ export function StartRollCallPanel({ race, runnerProfiles, chipReads, startCheck
       }))
       .sort((a, b) => a.distance.localeCompare(b.distance));
   }, [runnerProfiles]);
-  const startedCount = runnerProfiles.filter((r) => startedBibs.has(r.bibNumber)).length;
+  const summaryCounts = useMemo(() => {
+    let scanned = 0;
+    let corral = 0;
+    let courseFallback = 0;
+    for (const runner of runnerProfiles) {
+      const status = getRunnerStartStatus(runner);
+      if (status === 'scanned') scanned += 1;
+      else if (status === 'corral-fallback') corral += 1;
+      else if (status === 'course-fallback') courseFallback += 1;
+    }
+    return { scanned, corral, courseFallback };
+  }, [runnerProfiles, resultByBib, fallbackStartedBibs, fallbackCheckedInBibs]);
 
   const visibleChecklistGroups = useMemo(() => {
     const term = rollCallSearch.trim().toUpperCase().replace(/^#/, '');
@@ -112,17 +182,27 @@ export function StartRollCallPanel({ race, runnerProfiles, chipReads, startCheck
       return;
     }
     setSettingDistance(distance);
-    // Open the scan station immediately. Local/LAN state updates immediately
-    // while Firestore sync queues safely even when offline.
-    onOpenStartScanner(distance);
+    const startedAt = new Date().toISOString();
+    // Open the scan station immediately with the exact gun anchor so trailing
+    // crossings are replayed from the WAL while Firestore sync queues safely.
+    onOpenStartScanner(distance, startedAt);
     try {
-      const startedAt = new Date().toISOString();
       await persistWaveAction(distance, 'start', startedAt);
     } catch (err: any) {
       if (typeof navigator !== 'undefined' && !navigator.onLine) return;
       notify({ tone: 'error', title: 'Start wave failed', message: err.message || `Failed to start the ${distance} clock.` });
     } finally {
       setSettingDistance(null);
+    }
+  };
+
+  const handleRecoverWindow = async (distance: string, waveStartIso: string) => {
+    if (!onRecoverStartWindow || recoveringDistance) return;
+    setRecoveringDistance(distance);
+    try {
+      await onRecoverStartWindow(distance, waveStartIso);
+    } finally {
+      setRecoveringDistance(null);
     }
   };
 
@@ -188,9 +268,21 @@ export function StartRollCallPanel({ race, runnerProfiles, chipReads, startCheck
             <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-primary)] flex items-center gap-2">
               <ListChecks className="w-4 h-4 text-red-700 dark:text-red-400" aria-hidden="true" /> Who's In The Race
             </h3>
-            <p className="text-xs text-[var(--text-secondary)] mt-1">Runners mark started automatically when crossing the Start mat.</p>
+            <p className="text-xs text-[var(--text-secondary)] mt-1">Post-gun Start mat scans, corral check-ins, and gun-fallback status update live.</p>
           </div>
-          <span className="text-xs font-mono font-semibold text-[var(--text-primary)] tabular-nums shrink-0">{startedCount} / {runnerProfiles.length} started</span>
+          <div className="flex flex-wrap items-center gap-2 shrink-0 tabular-nums">
+            <span className="text-xs font-mono font-semibold text-[var(--text-primary)]">{summaryCounts.scanned} / {runnerProfiles.length} started</span>
+            {summaryCounts.corral > 0 && (
+              <span className="text-xs font-mono font-semibold px-2 py-0.5 rounded-full bg-sky-500/10 border border-sky-700/30 text-sky-700 dark:text-sky-300">
+                {summaryCounts.corral} in corral
+              </span>
+            )}
+            {summaryCounts.courseFallback > 0 && (
+              <span className="text-xs font-mono font-semibold px-2 py-0.5 rounded-full bg-amber-500/10 border border-amber-700/30 text-amber-800 dark:text-amber-300">
+                {summaryCounts.courseFallback} on course (gun)
+              </span>
+            )}
+          </div>
         </div>
 
         <div className="flex flex-col sm:flex-row gap-2 shrink-0">
@@ -222,7 +314,7 @@ export function StartRollCallPanel({ race, runnerProfiles, chipReads, startCheck
         </div>
 
         <div className="space-y-4 max-h-[28rem] overflow-y-auto pr-1 lg:flex-1 lg:min-h-0 lg:max-h-none">
-          {!startCheckpointId ? (
+          {resolvedStartIds.size === 0 ? (
             <p className="text-xs font-semibold text-red-700 dark:text-red-400 py-2">This race has no Start checkpoint configured yet. Add one in Race Setup first.</p>
           ) : distanceGroups.length === 0 ? (
             <p className="text-xs text-[var(--text-secondary)] py-2">No runners registered yet.</p>
@@ -230,7 +322,7 @@ export function StartRollCallPanel({ race, runnerProfiles, chipReads, startCheck
             <p className="text-xs text-[var(--text-secondary)] py-2">No runners match your filter.</p>
           ) : (
             visibleChecklistGroups.map((group) => {
-              const groupStarted = group.runners.filter((r) => startedBibs.has(r.bibNumber)).length;
+              const groupStarted = group.runners.filter((r) => getRunnerStartStatus(r) === 'scanned').length;
               return (
                 <div key={group.distance} className="space-y-2">
                   <div className="flex items-center justify-between gap-2 sticky top-0 bg-[var(--surface-card)] py-1 z-10 border-b border-[var(--border-default)]">
@@ -239,14 +331,43 @@ export function StartRollCallPanel({ race, runnerProfiles, chipReads, startCheck
                   </div>
                   <div className="space-y-2">
                     {group.runners.map((r) => {
-                      const started = startedBibs.has(r.bibNumber);
+                      const status = getRunnerStartStatus(r);
+                      const rowClass = status === 'scanned'
+                        ? 'bg-emerald-500/10 border-emerald-700/25'
+                        : status === 'course-fallback'
+                          ? 'bg-amber-500/10 border-amber-700/30'
+                          : status === 'corral-fallback'
+                            ? 'bg-sky-500/10 border-sky-700/30'
+                            : 'glass-inset border-transparent';
+                      const statusLabel = status === 'scanned'
+                        ? 'Started'
+                        : status === 'course-fallback'
+                          ? 'On course (gun)'
+                          : status === 'corral-fallback'
+                            ? 'In corral'
+                            : 'Pending';
+                      const statusTextClass = status === 'scanned'
+                        ? 'text-emerald-700 dark:text-emerald-400'
+                        : status === 'course-fallback'
+                          ? 'text-amber-800 dark:text-amber-300'
+                          : status === 'corral-fallback'
+                            ? 'text-sky-700 dark:text-sky-300'
+                            : 'text-[var(--text-secondary)]';
                       return (
-                        <div key={r.uid} className={`flex items-center justify-between px-3 py-3 text-xs gap-2 rounded-xl border ${started ? 'bg-emerald-500/10 border-emerald-700/25' : 'glass-inset border-transparent'}`}>
-                          {started ? <CheckCircle2 className="w-4 h-4 text-emerald-700 dark:text-emerald-400 shrink-0" aria-hidden="true" /> : <Circle className="w-4 h-4 text-[var(--text-secondary)] shrink-0" aria-hidden="true" />}
+                        <div key={r.uid} className={`flex items-center justify-between px-3 py-3 text-xs gap-2 rounded-xl border ${rowClass}`}>
+                          {status === 'scanned' ? (
+                            <CheckCircle2 className="w-4 h-4 text-emerald-700 dark:text-emerald-400 shrink-0" aria-hidden="true" />
+                          ) : status === 'course-fallback' ? (
+                            <AlertTriangle className="w-4 h-4 text-amber-700 dark:text-amber-300 shrink-0" aria-hidden="true" />
+                          ) : status === 'corral-fallback' ? (
+                            <ShieldCheck className="w-4 h-4 text-sky-700 dark:text-sky-300 shrink-0" aria-hidden="true" />
+                          ) : (
+                            <Circle className="w-4 h-4 text-[var(--text-secondary)] shrink-0" aria-hidden="true" />
+                          )}
                           <span className="font-mono font-semibold text-[var(--text-primary)] w-16 shrink-0">#{r.bibNumber}</span>
                           <span className="min-w-0 flex-1 truncate text-[var(--text-primary)] font-semibold">{runnerTimingName(r)}</span>
-                          <span className={`text-xs font-semibold uppercase tracking-wider shrink-0 ${started ? 'text-emerald-700 dark:text-emerald-400' : 'text-[var(--text-secondary)]'}`}>
-                            {started ? 'Started' : 'Pending'}
+                          <span className={`text-xs font-semibold uppercase tracking-wider shrink-0 ${statusTextClass}`}>
+                            {statusLabel}
                           </span>
                         </div>
                       );
@@ -307,12 +428,23 @@ export function StartRollCallPanel({ race, runnerProfiles, chipReads, startCheck
                     <div className="flex flex-wrap gap-2">
                       <button
                         type="button"
-                        onClick={() => onOpenStartScanner(group.distance)}
+                        onClick={() => onOpenStartScanner(group.distance, waveStartTime)}
                         disabled={!!settingDistance}
                         className="min-h-11 px-3 rounded-xl border border-emerald-700/35 bg-emerald-500/10 text-xs font-semibold uppercase tracking-wider text-emerald-700 dark:text-emerald-400 hover:bg-emerald-700 hover:text-white disabled:opacity-50 transition-colors"
                       >
                         Arm Start RFID
                       </button>
+                      {onRecoverStartWindow && !race.completedAt && (
+                        <button
+                          type="button"
+                          onClick={() => void handleRecoverWindow(group.distance, waveStartTime)}
+                          disabled={!!settingDistance || recoveringDistance === group.distance}
+                          className="min-h-11 px-3 rounded-xl border border-sky-700/35 bg-sky-500/10 text-xs font-semibold uppercase tracking-wider text-sky-700 dark:text-sky-300 hover:bg-sky-700 hover:text-white disabled:opacity-50 flex items-center gap-2 transition-colors"
+                        >
+                          {recoveringDistance === group.distance ? <RefreshCw className="w-3.5 h-3.5 animate-spin" aria-hidden="true" /> : <History className="w-3.5 h-3.5" aria-hidden="true" />}
+                          {recoveringDistance === group.distance ? 'Recovering...' : 'Recover Start Window'}
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => openGunTimeEditor(group.distance)}

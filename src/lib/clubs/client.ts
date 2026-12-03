@@ -318,6 +318,7 @@ export interface SaveClubDefinitionInput {
   paymongoCustomerId?: string;
   paymongoSubscriptionId?: string;
   status: ClubStatus;
+  verified?: boolean;
 }
 
 export async function saveClubDefinition(
@@ -440,12 +441,16 @@ export async function leaveClub(
 export async function setPrimaryClub(
   clubId: string | null,
   requestId?: string,
-): Promise<{ primaryClubId: string | null; primaryClubName: string }> {
+): Promise<{ primaryClubId: string | null; primaryClubName: string; primaryClubVerified?: boolean }> {
   const safeClubId =
     clubId === null || clubId === ''
       ? null
       : assertValidClientId(clubId, VALID_CLUB_ID_RE, 'clubId');
-  return postClubApi<{ primaryClubId: string | null; primaryClubName: string }>(
+  return postClubApi<{
+    primaryClubId: string | null;
+    primaryClubName: string;
+    primaryClubVerified?: boolean;
+  }>(
     '/clubs/primary',
     {
       requestId: resolveRequestId(requestId),
@@ -459,7 +464,8 @@ export async function manageClubMember(input: {
   requestId?: string;
   clubId: string;
   targetUid: string;
-  action: 'approve' | 'reject' | 'remove' | 'invite' | 'promote_captain' | 'demote_captain';
+  action: 'approve' | 'reject' | 'remove' | 'invite' | 'force_join' | 'promote_captain' | 'demote_captain';
+  setAsPrimary?: boolean;
 }): Promise<{
   clubId: string;
   action: string;

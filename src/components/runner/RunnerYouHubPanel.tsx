@@ -12,7 +12,9 @@ import {
   RefreshCw,
   Scale,
   Settings,
+  Share2,
   ShieldCheck,
+  Sparkles,
   Trash2,
   Trophy,
   User,
@@ -76,12 +78,22 @@ export interface RunnerYouHubPanelProps {
   onUpdateRunPrivacy?: (run: RecordedRunSummary, nextPrivacy: RecordedRunPrivacy) => Promise<void>;
   onDeleteRun?: (run: RecordedRunSummary) => Promise<void>;
   onExportRunGpx?: (run: RecordedRunSummary) => Promise<void> | void;
+  onShareRun?: (run: RecordedRunSummary) => void;
+  onPinBadges?: (nextBadgeIds: string[]) => Promise<void>;
+  onShareBadge?: (badge: BadgeDefinition, award: UserBadgeAward) => void;
+  onOpenRewind?: () => void;
+  onOpenRankings?: () => void;
   badgeCatalog: BadgeDefinition[];
   badgesLoaded: boolean;
   badgesError: string | null;
   userBadges: UserBadgeAward[];
   userBadgesLoaded: boolean;
   athleteProgression: AthleteProgression;
+  eligibleBadgeIds?: readonly string[];
+  claimingBadgeId?: string | null;
+  claimingAllBadges?: boolean;
+  onClaimBadge?: (badgeId: string) => Promise<void>;
+  onClaimAllBadges?: () => Promise<void>;
   requestedPassRaceId?: string | null;
   onRequestedPassHandled?: () => void;
   onBrowseEvents: () => void;
@@ -128,12 +140,22 @@ export default function RunnerYouHubPanel({
   onUpdateRunPrivacy,
   onDeleteRun,
   onExportRunGpx,
+  onShareRun,
+  onPinBadges,
+  onShareBadge,
+  onOpenRewind,
+  onOpenRankings,
   badgeCatalog,
   badgesLoaded,
   badgesError,
   userBadges,
   userBadgesLoaded,
   athleteProgression,
+  eligibleBadgeIds,
+  claimingBadgeId,
+  claimingAllBadges,
+  onClaimBadge,
+  onClaimAllBadges,
   requestedPassRaceId,
   onRequestedPassHandled,
   onBrowseEvents,
@@ -577,6 +599,46 @@ export default function RunnerYouHubPanel({
               <PulseDivider surface="section" className="relative z-10" />
             </section>
 
+            {/* Running Rewind & Rankings Spotlight */}
+            {(onOpenRewind || onOpenRankings) && (
+              <section
+                aria-label="Running Rewind and Rankings"
+                className="rounded-2xl border border-red-600/30 bg-[var(--surface-card)] p-3.5 sm:p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3"
+              >
+                <div className="min-w-0 space-y-0.5">
+                  <p className="text-xs font-semibold text-red-700 dark:text-red-400 inline-flex items-center gap-1.5">
+                    <Sparkles className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                    <span>Highlights &amp; Prestige</span>
+                  </p>
+                  <p className="text-xs text-[var(--text-secondary)]">
+                    Replay your verified running story or check your standing across the Philippines.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  {onOpenRewind && (
+                    <button
+                      type="button"
+                      onClick={onOpenRewind}
+                      className="min-h-11 px-4 rounded-xl bg-red-700 hover:bg-red-600 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Sparkles className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                      <span>Running Rewind</span>
+                    </button>
+                  )}
+                  {onOpenRankings && (
+                    <button
+                      type="button"
+                      onClick={onOpenRankings}
+                      className="min-h-11 px-3.5 rounded-xl border border-[var(--border-button)] bg-[var(--surface-inset)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-primary)] inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Trophy className="w-3.5 h-3.5 text-red-700 dark:text-red-400 shrink-0" aria-hidden="true" />
+                      <span>Rankings</span>
+                    </button>
+                  )}
+                </div>
+              </section>
+            )}
+
             {/* Live Pass Highlight (when registered passes exist) */}
             {nextUpcomingPass && (
               <section
@@ -820,6 +882,14 @@ export default function RunnerYouHubPanel({
                 userBadges={userBadges}
                 userBadgesLoaded={userBadgesLoaded}
                 athleteProgression={athleteProgression}
+                pinnedBadgeIds={athleteProgression.pinnedBadgeIds}
+                eligibleBadgeIds={eligibleBadgeIds}
+                claimingBadgeId={claimingBadgeId}
+                claimingAllBadges={claimingAllBadges}
+                onClaimBadge={onClaimBadge}
+                onClaimAllBadges={onClaimAllBadges}
+                onPinBadges={onPinBadges}
+                onShareBadge={onShareBadge}
               />
             </Suspense>
           </section>
@@ -1010,6 +1080,17 @@ export default function RunnerYouHubPanel({
                         </div>
 
                         <div className="flex flex-wrap items-center gap-2">
+                          {onShareRun && (
+                            <button
+                              type="button"
+                              onClick={() => onShareRun(run)}
+                              disabled={isBusy}
+                              className="min-h-11 flex-1 sm:flex-initial px-3.5 rounded-xl border border-[var(--border-button)] bg-[var(--surface-inset)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-primary)] inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-60 transition-colors"
+                            >
+                              <Share2 className="w-3.5 h-3.5 text-red-700 dark:text-red-400 shrink-0" aria-hidden="true" />
+                              <span>Share Card</span>
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => void handleExportGpx(run)}

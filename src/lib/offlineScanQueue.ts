@@ -87,6 +87,50 @@ function makeStorageKey(uid: string, raceId: string, id: string): string {
   return `${uid}:${raceId}:${id}`;
 }
 
+export function mergeQueuedBatchEntries(
+  existing: QueuedScanEntry[],
+  incoming: ChipRead[],
+  uid: string,
+  raceId: string,
+): { next: QueuedScanEntry[]; added: QueuedScanEntry[] } {
+  if (!uid || !raceId || incoming.length === 0) {
+    return { next: existing, added: [] };
+  }
+  const seenKeys = new Set<string>();
+  const seenIds = new Set<string>();
+  for (const entry of existing) {
+    seenKeys.add(entry.storageKey);
+    seenIds.add(entry.record.id);
+  }
+
+  const added: QueuedScanEntry[] = [];
+  for (const record of incoming) {
+    if (!record?.id || record.recordedBy !== uid || record.raceId !== raceId) continue;
+    const storageKey = makeStorageKey(uid, raceId, record.id);
+    if (seenKeys.has(storageKey) || seenIds.has(record.id)) continue;
+    seenKeys.add(storageKey);
+    seenIds.add(record.id);
+    added.push({
+      storageKey,
+      uid,
+      raceId,
+      record,
+      lanSynced: false,
+      cloudSynced: false,
+      attempts: 0,
+      nextRetryAt: 0,
+    });
+  }
+
+  if (added.length === 0) {
+    return { next: existing, added };
+  }
+  return {
+    next: [...existing, ...added],
+    added,
+  };
+}
+
 function readLegacyArray(storageKey: string): ChipRead[] {
   try {
     const value = JSON.parse(localStorage.getItem(storageKey) || '[]');
@@ -215,6 +259,7 @@ export function useOfflineScanQueue(raceId: string) {
   const entriesRef = useRef<QueuedScanEntry[]>([]);
   const flushing = useRef(false);
   const batchCooldownUntilRef = useRef(0);
+  const flushDebounceRef = useRef<number | null>(null);
 
   const commitState = useCallback((nextEntries: QueuedScanEntry[]) => {
     entriesRef.current = nextEntries;
@@ -549,48 +594,63 @@ export function useOfflineScanQueue(raceId: string) {
     [uid, raceId, version, can, persistUpsert, persistRemoveByIds, syncLanSubset],
   );
 
-  const enqueue = useCallback(
-    (record: ChipRead) => {
-      if (!can('timing.scan') || record.recordedBy !== uid || auth.currentUser?.uid !== uid) {
+  const scheduleDebouncedFlush = useCallback(() => {
+    if (typeof window === 'undefined') {
+      void flush(false);
+      return;
+    }
+    if (flushDebounceRef.current !== null) {
+      window.clearTimeout(flushDebounceRef.current);
+    }
+    flushDebounceRef.current = window.setTimeout(() => {
+      flushDebounceRef.current = null;
+      void flush(false);
+    }, 150);
+  }, [flush]);
+
+  const enqueueBatch = useCallback(
+    (records: ChipRead[]): number => {
+      if (!can('timing.scan') || auth.currentUser?.uid !== uid) {
         throw new Error('Timing access is unavailable.');
       }
-      const storageKey = makeStorageKey(uid, raceId, record.id);
-      if (entriesRef.current.some((e) => e.storageKey === storageKey || e.record.id === record.id)) {
-        return;
+      for (const record of records) {
+        if (record.recordedBy !== uid) {
+          throw new Error('Timing access is unavailable.');
+        }
       }
-      const entry: QueuedScanEntry = {
-        storageKey,
-        uid,
-        raceId,
-        record,
-        lanSynced: false,
-        cloudSynced: false,
-        attempts: 0,
-        nextRetryAt: 0,
-      };
+      const { next, added } = mergeQueuedBatchEntries(entriesRef.current, records, uid, raceId);
+      if (added.length === 0) return 0;
+
       // Synchronously reflect in state & ref before async IndexedDB flush so concurrent scans dedupe immediately.
-      commitState([...entriesRef.current, entry]);
-      void persistUpsert([entry]).catch(() => undefined);
+      commitState(next);
+      void persistUpsert(added).catch(() => undefined);
 
-      // Deliver immediately to local LAN timing server even when WAN internet is down.
-      void authenticatedFetch('/api/chip-reads', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(record),
-      })
-        .then((res) => {
-          if (res.ok && entriesRef.current.some((e) => e.storageKey === storageKey)) {
-            const current = entriesRef.current.find((e) => e.storageKey === storageKey);
-            if (current && !current.lanSynced) {
-              void persistUpsert([{ ...current, lanSynced: true }]).catch(() => undefined);
-            }
-          }
-        })
-        .catch(() => undefined);
+      // Deliver immediately in batched LAN chunks even when WAN internet is down.
+      void syncLanSubset(added).then((lanSyncedIds) => {
+        if (lanSyncedIds.size === 0) return;
+        const updated = entriesRef.current
+          .filter((e) => lanSyncedIds.has(e.record.id) && !e.lanSynced)
+          .map((e) => ({ ...e, lanSynced: true }));
+        if (updated.length > 0) {
+          void persistUpsert(updated).catch(() => undefined);
+        }
+      });
 
-      void flush(false);
+      if (added.length > 1) {
+        scheduleDebouncedFlush();
+      } else {
+        void flush(false);
+      }
+      return added.length;
     },
-    [uid, raceId, can, commitState, persistUpsert, flush],
+    [uid, raceId, can, commitState, persistUpsert, syncLanSubset, scheduleDebouncedFlush, flush],
+  );
+
+  const enqueue = useCallback(
+    (record: ChipRead) => {
+      enqueueBatch([record]);
+    },
+    [enqueueBatch],
   );
 
   useEffect(() => {
@@ -617,6 +677,10 @@ export function useOfflineScanQueue(raceId: string) {
       window.removeEventListener('online', onOnline);
       window.removeEventListener('focus', onFocus);
       window.clearInterval(timer);
+      if (flushDebounceRef.current !== null) {
+        window.clearTimeout(flushDebounceRef.current);
+        flushDebounceRef.current = null;
+      }
     };
   }, [uid, raceId, reloadFromStorage, flush]);
 
@@ -627,6 +691,7 @@ export function useOfflineScanQueue(raceId: string) {
     pendingCount: entries.length,
     pendingReads,
     enqueue,
+    enqueueBatch,
     flush: manualFlush,
     discard,
     queueError,

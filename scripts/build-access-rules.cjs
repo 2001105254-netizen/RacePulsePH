@@ -17,8 +17,9 @@ const helpers = `${markerStart}
     match /accessHistory/{id} { allow read, write: if false; }
     match /accessSystem/{id} { allow read: if isSuperAdmin(); allow write: if false; }
     function accessForCaller(caller) {
-      return exists(/databases/$(database)/documents/userAccess/$(request.auth.uid))
-        ? get(/databases/$(database)/documents/userAccess/$(request.auth.uid)).data
+      let accSnap = get(/databases/$(database)/documents/userAccess/$(request.auth.uid));
+      return accSnap != null
+        ? accSnap.data
         : {'status': 'active', 'scope': caller.role in ['admin','superadmin'] ? 'all' : 'owned-assigned', 'raceIds': [], 'overrides': {}};
     }
     function access() {
@@ -40,22 +41,24 @@ const helpers = `${markerStart}
         && (role == 'superadmin' || directAction(p, o, role, action));
     }
     function actionDepsOk(p, o, role, action) {
-      return (action in ['highlights.manage','highlights.settings'] ? directAction(p, o, role, 'highlights.view') : true)
-        && (action != 'highlights.playlist' || (directAction(p, o, role, 'highlights.view') && directAction(p, o, role, 'highlights.settings')))
-        && (action in ['routes.create','routes.edit','routes.media','routes.archive'] ? directAction(p, o, role, 'routes.view') : true)
-        && (action != 'routes.publish' || (directAction(p, o, role, 'routes.view') && directAction(p, o, role, 'routes.edit')))
-        && (action != 'routes.assign' || (directAction(p, o, role, 'routes.view') && directAction(p, o, role, 'race.view')))
-        && (action in ['badges.manage','badges.grant'] ? directAction(p, o, role, 'badges.view') : true)
-        && (action != 'clubs.manage' || directAction(p, o, role, 'clubs.view'))
-        && (action != 'personal.checkout' || directAction(p, o, role, 'personal.register'))
-        && (action != 'personal.certificates' || directAction(p, o, role, 'personal.results'))
-        && (action != 'personal.invites' || directAction(p, o, role, 'personal.friends'));
+      return (action == 'highlights.manage' || action == 'highlights.settings') ? directAction(p, o, role, 'highlights.view')
+        : action == 'highlights.playlist' ? (directAction(p, o, role, 'highlights.view') && directAction(p, o, role, 'highlights.settings'))
+        : (action == 'routes.create' || action == 'routes.edit' || action == 'routes.media' || action == 'routes.archive') ? directAction(p, o, role, 'routes.view')
+        : action == 'routes.publish' ? (directAction(p, o, role, 'routes.view') && directAction(p, o, role, 'routes.edit'))
+        : action == 'routes.assign' ? (directAction(p, o, role, 'routes.view') && directAction(p, o, role, 'race.view'))
+        : (action == 'badges.manage' || action == 'badges.grant') ? directAction(p, o, role, 'badges.view')
+        : action == 'clubs.manage' ? directAction(p, o, role, 'clubs.view')
+        : action == 'personal.checkout' ? directAction(p, o, role, 'personal.register')
+        : action == 'personal.certificates' ? directAction(p, o, role, 'personal.results')
+        : action == 'personal.invites' ? directAction(p, o, role, 'personal.friends')
+        : true;
     }
     function callerHasAction(acc, role, action) {
       return directAction(acc.get('permissions', {}), acc.get('overrides', {}), role, action);
     }
     function fallbackPermission(action) {
-      return callerHasAction(access(), callerDoc().data.role, action);
+      let caller = callerDoc().data;
+      return callerHasAction(accessForCaller(caller), caller.role, action);
     }
     function permissionForCaller(action, caller, acc) {
       let role = caller.role;
@@ -69,22 +72,46 @@ const helpers = `${markerStart}
             && (!(action in ['highlights.manage','highlights.settings','highlights.playlist','routes.create','routes.edit','routes.media','routes.publish','routes.assign','routes.archive','badges.manage','badges.grant','clubs.manage','personal.checkout','personal.certificates','personal.invites'])
               || actionDepsOk(p, o, role, action))));
     }
+    function permissionWithCaller(action, caller) {
+      return permissionForCaller(action, caller, accessForCaller(caller));
+    }
     function permission(action) {
-      return request.auth != null && exists(/databases/$(database)/documents/users/$(request.auth.uid))
-        && permissionForCaller(action, callerDoc().data, access());
+      let callerSnap = request.auth != null ? get(/databases/$(database)/documents/users/$(request.auth.uid)) : null;
+      let accSnap = request.auth != null ? get(/databases/$(database)/documents/userAccess/$(request.auth.uid)) : null;
+      return callerSnap != null && permissionForCaller(action, callerSnap.data,
+        accSnap != null ? accSnap.data : {'status': 'active', 'scope': callerSnap.data.role in ['admin','superadmin'] ? 'all' : 'owned-assigned', 'raceIds': [], 'overrides': {}});
+    }
+    function isSuperAdminWithCaller(caller) {
+      return caller.role == 'superadmin'
+        && caller.get('accessRemoved', false) != true
+        && accessForCaller(caller).status == 'active';
+    }
+    function raceOwnedOrAssigned(raceId) {
+      let race = get(/databases/$(database)/documents/races/$(raceId)).data;
+      return race.createdBy == request.auth.uid || request.auth.uid in race.get('organizerIds', []);
     }
     function raceScopeForCaller(raceId, caller, acc) {
-      let race = get(/databases/$(database)/documents/races/$(raceId)).data;
       // Super Admin remains global even if an older userAccess document has
       // an obsolete selected/owned scope.
       return caller.role == 'superadmin' || acc.scope == 'all'
         || (acc.scope == 'selected' && raceId in acc.raceIds)
-        || (acc.scope == 'owned-assigned' && (race.createdBy == request.auth.uid || request.auth.uid in race.get('organizerIds', [])));
+        || (acc.scope == 'owned-assigned' && raceOwnedOrAssigned(raceId));
+    }
+    function raceScopeWithCaller(raceId, caller) {
+      return raceScopeForCaller(raceId, caller, accessForCaller(caller));
     }
     function raceScope(raceId) {
-      return raceScopeForCaller(raceId, callerDoc().data, access());
+      let callerSnap = request.auth != null ? get(/databases/$(database)/documents/users/$(request.auth.uid)) : null;
+      return callerSnap != null && raceScopeWithCaller(raceId, callerSnap.data);
     }
-    function racePermission(action, raceId) { return permission(action) && raceScope(raceId); }
+    function racePermissionWithCaller(action, raceId, caller) {
+      let acc = accessForCaller(caller);
+      return permissionForCaller(action, caller, acc) && raceScopeForCaller(raceId, caller, acc);
+    }
+    function racePermission(action, raceId) {
+      let callerSnap = request.auth != null ? get(/databases/$(database)/documents/users/$(request.auth.uid)) : null;
+      return callerSnap != null && racePermissionWithCaller(action, raceId, callerSnap.data);
+    }
     function changed(fields) { return request.resource.data.diff(resource.data).affectedKeys().hasAny(fields); }
     function raceTimingLocked(raceId) {
       let raceData = get(/databases/$(database)/documents/races/$(raceId)).data;
@@ -94,7 +121,10 @@ const helpers = `${markerStart}
     }
 ${markerEnd}`;
 source=source.replace('    function isValidId(id)',helpers+'\n\n    function isValidId(id)');
-block('function isSuperAdmin()',`function isSuperAdmin() { return request.auth != null && exists(/databases/$(database)/documents/users/$(request.auth.uid)) && callerDoc().data.role == 'superadmin' && callerDoc().data.get('accessRemoved', false) != true && access().status == 'active'; }`);
+block('function isSuperAdmin()',`function isSuperAdmin() {
+      let callerSnap = request.auth != null ? get(/databases/$(database)/documents/users/$(request.auth.uid)) : null;
+      return callerSnap != null && isSuperAdminWithCaller(callerSnap.data);
+    }`);
 block('function managesRace(raceId)',`function managesRace(raceId) { return racePermission('race.view', raceId); }`);
 block('function ownsRecordedSplit(raceId, bibNumber)',`function ownsRecordedSplit(raceId, bibNumber) {
       let directRegistration = exists(/databases/$(database)/documents/runners/$(request.auth.uid + '_' + raceId))
@@ -126,12 +156,12 @@ block('match /races/{raceId}',`match /races/{raceId} {
       allow read: if true;
       allow create: if permission('race.create') && request.resource.data.createdBy == request.auth.uid && request.resource.data.id == raceId
         && request.resource.data.get('createdAt', '') is string
-        && (!request.resource.data.keys().hasAny(['livestreamUrl']) || request.resource.data.livestreamUrl == '' || isSafeHttpUrl(request.resource.data.livestreamUrl))
-        && (!request.resource.data.keys().hasAny(['routeMapUrl']) || request.resource.data.routeMapUrl == '' || isSafeHttpUrl(request.resource.data.routeMapUrl))
-        && (!request.resource.data.keys().hasAny(['routeGpxUrl']) || request.resource.data.routeGpxUrl == '' || isSafeStorageOrHttpsUrl(request.resource.data.routeGpxUrl))
-        && !request.resource.data.keys().hasAny(['gunStartTime','waveStartTimes','completedAt'])
-        && (!request.resource.data.keys().hasAny(['posterImage','inclusionImage']) || permission('race.artwork'))
-        && (!request.resource.data.keys().hasAny(['routeGpxUrl','routeGpxFileName','routeGpxUploadedAt']) || permission('race.artwork'))
+        && (!('livestreamUrl' in request.resource.data) || request.resource.data.livestreamUrl == '' || isSafeHttpUrl(request.resource.data.livestreamUrl))
+        && (!('routeMapUrl' in request.resource.data) || request.resource.data.routeMapUrl == '' || isSafeHttpUrl(request.resource.data.routeMapUrl))
+        && (!('routeGpxUrl' in request.resource.data) || request.resource.data.routeGpxUrl == '' || isSafeStorageOrHttpsUrl(request.resource.data.routeGpxUrl))
+        && !('gunStartTime' in request.resource.data) && !('waveStartTimes' in request.resource.data) && !('completedAt' in request.resource.data)
+        && ((!('posterImage' in request.resource.data) && !('inclusionImage' in request.resource.data)) || permission('race.artwork'))
+        && ((!('routeGpxUrl' in request.resource.data) && !('routeGpxFileName' in request.resource.data) && !('routeGpxUploadedAt' in request.resource.data)) || permission('race.artwork'))
         && (!request.resource.data.keys().hasAny(['raceBibTemplateImage','raceBibCustomFont','raceBibLayout','raceBibTemplatesByDistance','raceBibTemplatesByEntryCategory','raceBibShowRaffleNumber','raceBibShowQrCode']) || permission('race.bibs'))
         && (request.resource.data.get('organizerIds', []).size() == 0 || permission('race.team'))
         && (!(request.resource.data.get('onlinePaymentEnabled', false) || request.resource.data.get('manualPaymentEnabled', false)) || permission('payment.configure'));
@@ -176,8 +206,8 @@ block('match /runners/{regId}',`match /runners/{regId} {
             || (permission('personal.register') && resource.data.uid == request.auth.uid
               && (!changed(['distance','entryCategory']) || resource.data.get('paymentStatus', '') == '')
               && (!changed(['fullName','firstName','middleInitial','lastName','gender','age','ageNotProvided','distance','entryCategory','teamName','teamMembers'])
-                || (!resource.data.keys().hasAny(['kitClaimedAt', 'chipId']) && !raceTimingLocked(resource.data.raceId)))))));
-      allow delete: if (isSuperAdmin() && raceScope(resource.data.raceId)) || racePermission('roster.remove', resource.data.raceId) || (permission('personal.register') && resource.data.uid == request.auth.uid && resource.data.get('paymentStatus', '') != 'paid' && !resource.data.keys().hasAny(['chipId','kitClaimedAt']));
+                || (!('kitClaimedAt' in resource.data) && !('chipId' in resource.data) && !raceTimingLocked(resource.data.raceId)))))));
+      allow delete: if (isSuperAdmin() && raceScope(resource.data.raceId)) || racePermission('roster.remove', resource.data.raceId) || (permission('personal.register') && resource.data.uid == request.auth.uid && resource.data.get('paymentStatus', '') != 'paid' && !('chipId' in resource.data) && !('kitClaimedAt' in resource.data));
     }`);
 source=source.replace('    match /bibCounters/{counterId} {',`    // A server-side QR claim lets a Google Form/imported runner attach their
     // own physical bib to their personal account without exposing the roster.
@@ -232,15 +262,15 @@ block('match /bibCounters/{counterId}',`match /bibCounters/{counterId} {
     }`);
 block('match /chipReads/{readId}',`match /chipReads/{readId} {
       allow read: if racePermission('timing.view', resource.data.raceId) || (permission('personal.results') && ownsRecordedSplit(resource.data.raceId, resource.data.bibNumber));
-      allow create: if isValidChipRead(request.resource.data) && request.resource.data.recordedBy == request.auth.uid && racePermission('timing.scan', request.resource.data.raceId) && !get(/databases/$(database)/documents/races/$(request.resource.data.raceId)).data.keys().hasAny(['completedAt']);
+      allow create: if isValidChipRead(request.resource.data) && request.resource.data.recordedBy == request.auth.uid && racePermission('timing.scan', request.resource.data.raceId) && !('completedAt' in get(/databases/$(database)/documents/races/$(request.resource.data.raceId)).data);
       allow update: if request.resource.data == resource.data && racePermission('timing.scan', resource.data.raceId);
       allow delete: if (isSuperAdmin() && raceScope(resource.data.raceId)) || racePermission('timing.correct', resource.data.raceId);
     }`);
 block('match /liveResults/{raceId}',`match /liveResults/{raceId} {
       allow read: if true;
       allow create, update: if request.resource.data.raceId == raceId && racePermission('results.publish', raceId)
-        && (!getAfter(/databases/$(database)/documents/races/$(raceId)).data.keys().hasAny(['completedAt'])
-          || (permission('timing.finish') && !get(/databases/$(database)/documents/races/$(raceId)).data.keys().hasAny(['completedAt']) && request.resource.data.updatedAt == getAfter(/databases/$(database)/documents/races/$(raceId)).data.completedAt));
+        && (!('completedAt' in getAfter(/databases/$(database)/documents/races/$(raceId)).data)
+          || (permission('timing.finish') && !('completedAt' in get(/databases/$(database)/documents/races/$(raceId)).data) && request.resource.data.updatedAt == getAfter(/databases/$(database)/documents/races/$(raceId)).data.completedAt));
       allow delete: if isSuperAdmin() && raceScope(raceId);
     }`);
 block('match /orders/{orderId}',`match /orders/{orderId} {
@@ -251,13 +281,13 @@ block('match /orders/{orderId}',`match /orders/{orderId} {
     }`);
 block('match /runnerHighlights/{highlightId}',`match /runnerHighlights/{highlightId} {
       allow read: if true;
-      allow create, update: if isValidId(highlightId) && permission('highlights.manage') && isValidHighlight(request.resource.data);
+      allow create, update: if isValidId(highlightId) && isValidHighlight(request.resource.data) && permission('highlights.manage');
       allow delete: if isSuperAdmin() || permission('highlights.manage');
     }`);
 block('match /system/highlightsConfig',`match /system/highlightsConfig {
       allow read: if true;
       allow create: if permission('highlights.settings')
-        && (!request.resource.data.keys().hasAny(['pinPodiumFirst','filterRaceId','hideExpired']) || permission('highlights.playlist'));
+        && ((!('pinPodiumFirst' in request.resource.data) && !('filterRaceId' in request.resource.data) && !('hideExpired' in request.resource.data)) || permission('highlights.playlist'));
       allow update: if permission('highlights.settings')
         && (!changed(['pinPodiumFirst','filterRaceId','hideExpired']) || permission('highlights.playlist'));
       allow delete: if isSuperAdmin();
@@ -270,11 +300,14 @@ block('match /system/highlightsConfig',`match /system/highlightsConfig {
         || request.auth.uid in presetData.get('editorIds', []);
     }
 
+    function canAccessPresetDataWithAuth(presetData, caller) {
+      return canAccessPresetDataWithCaller(presetData, caller, accessForCaller(caller));
+    }
+
     function canAccessPresetData(presetData) {
-      return isSuperAdmin()
-        || (access().scope == 'all' && permission('routes.view'))
-        || presetData.ownerUid == request.auth.uid
-        || request.auth.uid in presetData.get('editorIds', []);
+      return request.auth != null
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && canAccessPresetDataWithAuth(presetData, callerDoc().data);
     }
 
     function canAccessPreset(presetId) {

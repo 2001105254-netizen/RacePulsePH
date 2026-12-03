@@ -13,12 +13,13 @@ import {
   X,
 } from 'lucide-react';
 import { isRaceRegistrationOpen } from '../../lib/raceRegistration';
-import { Race } from '../../types';
+import type { FriendProfile, Race } from '../../types';
 import { useAndroidBackHandler } from '../../lib/capacitorAndroid';
 import PublicRaceResults from '../PublicRaceResults';
 import EventCourseRunnerPanel from '../routes/EventCourseRunnerPanel';
 import DialogSurface from '../ui/DialogSurface';
 import { Select } from '../ui/Select';
+import InviteFriendSheet from './InviteFriendSheet';
 import {
   RunnerBottomSheetDetent,
   RunnerFilterRail,
@@ -39,6 +40,10 @@ export interface RunnerAllRacesPanelProps {
   racesLoaded: boolean;
   racesError: string | null;
   registeredRaceIds: Set<string>;
+  uid?: string;
+  friendIdentity?: { username?: string; displayName: string };
+  sharedFriends?: FriendProfile[];
+  canInvite?: boolean;
   requestedRaceId?: string | null;
   onRequestedRaceHandled?: () => void;
   onRegister: (raceId: string) => void;
@@ -205,6 +210,10 @@ export default function RunnerAllRacesPanel({
   racesLoaded,
   racesError,
   registeredRaceIds,
+  uid,
+  friendIdentity,
+  sharedFriends,
+  canInvite = false,
   requestedRaceId,
   onRequestedRaceHandled,
   onRegister,
@@ -225,10 +234,11 @@ export default function RunnerAllRacesPanel({
   const [mobileInspecting, setMobileInspecting] = useState(false);
   const [distanceFilter, setDistanceFilter] = useState('all');
   const [posterLightbox, setPosterLightbox] = useState<Race | null>(null);
+  const [inviteModalRace, setInviteModalRace] = useState<Race | null>(null);
   const mobileSearchRef = useRef<HTMLInputElement>(null);
 
   useAndroidBackHandler(Boolean(posterLightbox), () => setPosterLightbox(null));
-  useAndroidBackHandler(isCompact && mobileInspecting && !posterLightbox, () => setMobileInspecting(false));
+  useAndroidBackHandler(isCompact && mobileInspecting && !posterLightbox && !inviteModalRace, () => setMobileInspecting(false));
 
   const today = philippineTodayStr();
 
@@ -591,6 +601,16 @@ export default function RunnerAllRacesPanel({
                                 </p>
                               )}
                             </button>
+                            <div className="px-3.5 pb-3.5 pt-0">
+                              <button
+                                type="button"
+                                onClick={() => setInviteModalRace(race)}
+                                className="min-h-10 w-full px-3 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] hover:border-red-600/45 hover:text-red-700 dark:hover:text-red-400 text-xs font-semibold text-[var(--text-primary)] inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                              >
+                                <UserPlus className="w-3.5 h-3.5 text-red-700 dark:text-red-400 shrink-0" aria-hidden="true" />
+                                <span>Invite a friend</span>
+                              </button>
+                            </div>
                           </article>
                         );
                       })}
@@ -770,6 +790,16 @@ export default function RunnerAllRacesPanel({
           </div>
         </DialogSurface>
       )}
+      <InviteFriendSheet
+        open={Boolean(inviteModalRace)}
+        race={inviteModalRace}
+        uid={uid}
+        senderName={friendIdentity?.displayName || 'A runner friend'}
+        hasUsername={Boolean(friendIdentity?.username)}
+        canInvite={canInvite}
+        sharedFriends={sharedFriends}
+        onClose={() => setInviteModalRace(null)}
+      />
     </>
   );
 }

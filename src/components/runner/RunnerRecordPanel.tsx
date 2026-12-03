@@ -3,13 +3,16 @@ import type { PluginListenerHandle } from '@capacitor/core';
 import {
   AlertTriangle,
   Check,
+  ChevronDown,
   ChevronRight,
+  ChevronUp,
   Compass,
   Download,
   Flag,
   Info,
   LocateFixed,
   Lock,
+  Navigation,
   Play,
   Radio,
   RefreshCw,
@@ -22,6 +25,7 @@ import {
 } from 'lucide-react';
 import { isClientNavigationClick } from '../../lib/appRouting';
 import { useAndroidBackHandler } from '../../lib/capacitorAndroid';
+import type { MapThemeMode } from '../../lib/routes/mapProviders';
 import {
   findMatchingOfflinePack,
   predownloadOfflineMapArea,
@@ -44,6 +48,7 @@ import {
 import {
   classifyRecordGnssStatus,
   filterPublishedExploreRoutes,
+  sortRunnerMapCourses,
 } from '../../lib/runnerShell';
 import { resolveCalorieWeightKg } from '../../lib/runs/calorieEngine';
 import {
@@ -118,6 +123,7 @@ const RouteMapCanvas = React.lazy(() => import('../routes/RouteMapCanvas'));
 
 export interface RunnerRecordPanelProps {
   profile: UserProfile;
+  registeredRaceIds?: ReadonlySet<string>;
   preselectedCourse?: ExploreCourseRunTarget | null;
   onSelectCourse?: (course: ExploreCourseRunTarget | null) => void;
   onOpenProfile: () => void;
@@ -136,13 +142,14 @@ function dispatchAppNavigate(url: string) {
 
 export default function RunnerRecordPanel({
   profile,
+  registeredRaceIds,
   preselectedCourse,
   onSelectCourse,
   onOpenProfile,
   onBrowseRoutes,
   onRecordingStateChange,
   onRunSaved,
-  theme,
+  theme: _appTheme,
 }: RunnerRecordPanelProps) {
   const baseId = useId();
   const courseLabelId = `${baseId}-course-label`;
@@ -152,11 +159,16 @@ export default function RunnerRecordPanel({
   const calorieDialogTitleId = `${baseId}-calorie-dialog-title`;
   const calorieDialogDescId = `${baseId}-calorie-dialog-desc`;
   const settingsSheetTitleId = `${baseId}-settings-sheet-title`;
+  const runPickerTitleId = `${baseId}-run-picker-title`;
 
   const { confirm, notify } = useFeedback();
   const geo = useRunnerGeolocation();
 
   const [phase, setPhase] = useState<RecordPhase>('setup');
+  const [mapStyleTheme, setMapStyleTheme] = useState<MapThemeMode>('light');
+  const [sheetExpanded, setSheetExpanded] = useState(true);
+  const [runPickerOpen, setRunPickerOpen] = useState(false);
+  const sheetDragStartYRef = useRef<number | null>(null);
   const [settingsSheetOpen, setSettingsSheetOpen] = useState(false);
   const [publishedRoutes, setPublishedRoutes] = useState<RaceRouteCatalogEntry[]>([]);
   const [routesLoaded, setRoutesLoaded] = useState(false);
@@ -1637,10 +1649,16 @@ export default function RunnerRecordPanel({
         const outcome = await completeRecordedRunWithOutcome(preparedInput);
         const savedRun = outcome.run;
         await clearActiveSnapshotSafely(profile.uid);
+        const xpSummary =
+          typeof outcome.xpEarned === 'number' && outcome.xpEarned > 0
+            ? outcome.xpBreakdown && outcome.xpBreakdown.speedBonusXp > 0
+              ? ` · +${outcome.xpEarned} XP (+${outcome.xpBreakdown.baseDistanceXp} dist, +${outcome.xpBreakdown.speedBonusXp} pace)`
+              : ` · +${outcome.xpEarned} XP`
+            : '';
         notify({
           tone: 'success',
           title: 'Run saved',
-          message: `${(savedRun.distanceM / 1000).toFixed(2)} km logged to your activity feed.`,
+          message: `${(savedRun.distanceM / 1000).toFixed(2)} km logged to your activity feed${xpSummary}.`,
         });
         onRunSaved?.(savedRun, outcome);
         await resetToSetup();
@@ -1909,17 +1927,22 @@ export default function RunnerRecordPanel({
           ? 'border-red-600/35 bg-red-500/10 text-red-800 dark:text-red-300'
           : 'border-[var(--border-default)] bg-[var(--surface-inset)] text-[var(--text-secondary)]';
 
+  const sortedMapRoutes = useMemo(
+    () => sortRunnerMapCourses(publishedRoutes, registeredRaceIds),
+    [publishedRoutes, registeredRaceIds],
+  );
+
   const courseOptions = useMemo<SelectOption[]>(() => {
     const opts: SelectOption[] = [
       {
         value: '',
-        label: 'Free Run (from current location)',
-        sublabel: 'Open GPS tracking without a fixed race course',
+        label: 'Free Run (anywhere)',
+        sublabel: 'Open map tracking without a fixed race route',
       },
     ];
 
     const seenKeys = new Set<string>(['']);
-    for (const entry of publishedRoutes) {
+    for (const entry of sortedMapRoutes) {
       const key = buildCourseKey(entry.raceId, entry.distanceId);
       if (seenKeys.has(key)) continue;
       seenKeys.add(key);
@@ -1943,13 +1966,13 @@ export default function RunnerRecordPanel({
         opts.push({
           value: preKey,
           label: preselectedCourse.label,
-          sublabel: 'Selected from Explore routes',
+          sublabel: 'Selected route',
         });
       }
     }
 
     return opts;
-  }, [publishedRoutes, preselectedCourse]);
+  }, [sortedMapRoutes, preselectedCourse]);
 
   const { weightKgUsed, usedReferenceWeight } = resolveCalorieWeightKg(profile.weightKg);
   const hasWeight = !usedReferenceWeight;
@@ -1986,13 +2009,13 @@ export default function RunnerRecordPanel({
       notify({
         tone: 'info',
         title: 'Run is paused',
-        message: 'Tap Resume to acquire your live GPS position.',
+        message: 'Tap Resume to keep updating your location on the map.',
       });
     } else {
       notify({
         tone: 'info',
-        title: 'Acquiring GPS fix',
-        message: 'Waiting for your first accepted GPS location fix to center the map.',
+        title: 'Finding your location',
+        message: 'Waiting for your device location to center the map.',
       });
     }
   }, [centerMapOn, liveGpsPosition, notify]);
@@ -2028,7 +2051,8 @@ export default function RunnerRecordPanel({
     return (
       <RecordLiveView
         session={session}
-        theme={theme}
+        theme={mapStyleTheme}
+        onToggleMapTheme={setMapStyleTheme}
         mapRoute={session.mode === 'course' && courseRoute ? courseRoute : emptyFreeRunRoute}
         routeIdentityKey={
           session.mode === 'course' && loadedCourse
@@ -2106,63 +2130,98 @@ export default function RunnerRecordPanel({
           ? 'bg-amber-500 dark:bg-amber-400'
           : 'bg-zinc-400 dark:bg-zinc-500';
 
-  const setupGpsSummaryText =
-    readiness && !readiness.locationEnabled
-      ? 'GPS is off'
-      : readiness?.locationPermission === 'denied'
-        ? 'Permission needed'
-        : geo.position
-          ? `GPS Ready · ±${geo.position.accuracyM} m`
-          : geo.status === 'locating'
-            ? 'Acquiring GPS...'
-            : 'GPS standby';
-
   const setupNeedsLocationEnable = Boolean(
     (readiness && (!readiness.locationEnabled || readiness.locationPermission !== 'granted')) ||
       (!readiness && !geo.position && geo.status !== 'locating'),
   );
 
+  const activeRunTitle = selectedCatalogEntry
+    ? selectedCatalogEntry.raceName
+    : selectedCourseKey
+      ? 'Selected Race Run'
+      : 'Free Run';
+
+  const activeRunDistanceKm = selectedCatalogEntry
+    ? (
+        (selectedCatalogEntry.measuredDistanceM > 0
+          ? selectedCatalogEntry.measuredDistanceM
+          : selectedCatalogEntry.advertisedKm * 1000) / 1000
+      ).toFixed(2)
+    : null;
+
+  const activeRunSubtitle = selectedCatalogEntry
+    ? `${selectedCatalogEntry.distanceLabel} · ${activeRunDistanceKm} km`
+    : 'Run anywhere from here';
+
+  const setupOverlayText =
+    readiness && !readiness.locationEnabled
+      ? 'Location off'
+      : readiness?.locationPermission === 'denied'
+        ? 'Allow location'
+        : geo.status === 'locating' && !geo.position
+          ? 'Finding you...'
+          : selectedCatalogEntry
+            ? `${selectedCatalogEntry.raceName} · ${selectedCatalogEntry.distanceLabel}`
+            : 'Free Run';
+
   const setupMapTopOverlay = (
-    <div className="rounded-2xl border border-[var(--border-default)] bg-[var(--surface-card)]/95 px-3 py-2 shadow-sm flex items-center gap-2.5 max-w-full">
+    <div className="rounded-full border border-[var(--border-default)] bg-[var(--surface-card)]/95 pl-3 pr-2 py-1.5 shadow-sm flex items-center gap-2 max-w-[calc(100vw-5.5rem)]">
       <span className={`size-2.5 rounded-full shrink-0 ${setupGpsDotClass}`} aria-hidden="true" />
-      <div className="min-w-0">
-        <p className="text-xs font-semibold text-[var(--text-primary)] truncate tabular-nums">
-          {setupGpsSummaryText}
-        </p>
-        {geo.position && (
-          <p className="font-mono text-[11px] text-[var(--text-secondary)] truncate tabular-nums">
-            {geo.position.lat.toFixed(4)}, {geo.position.lon.toFixed(4)}
-          </p>
-        )}
-      </div>
+      <button
+        type="button"
+        onClick={() => setSheetExpanded(true)}
+        className="min-h-8 min-w-0 text-left text-xs font-semibold text-[var(--text-primary)] truncate cursor-pointer"
+      >
+        {setupOverlayText}
+      </button>
       {setupNeedsLocationEnable && (
         <button
           type="button"
           onClick={() => void handleEnableLocation('setup')}
           disabled={readinessLoading}
-          className="min-h-9 shrink-0 rounded-xl bg-red-700 hover:bg-red-600 px-2.5 text-xs font-semibold text-white cursor-pointer disabled:opacity-60 transition-colors"
+          className="min-h-8 shrink-0 rounded-full bg-red-700 hover:bg-red-600 px-3 text-xs font-semibold text-white cursor-pointer disabled:opacity-60 transition-colors"
         >
           {readinessLoading
             ? 'Checking...'
             : readiness && !readiness.locationEnabled
-              ? 'Enable'
+              ? 'Turn on'
               : 'Allow'}
         </button>
       )}
     </div>
   );
 
+  const inlineMapRoutes = sortedMapRoutes.slice(0, 12);
+
+  const handleSheetHandlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    sheetDragStartYRef.current = e.clientY;
+  };
+
+  const handleSheetHandlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    const startY = sheetDragStartYRef.current;
+    sheetDragStartYRef.current = null;
+    if (startY === null) return;
+    const dy = e.clientY - startY;
+    if (dy > 28) {
+      setSheetExpanded(false);
+    } else if (dy < -28) {
+      setSheetExpanded(true);
+    } else {
+      setSheetExpanded((prev) => !prev);
+    }
+  };
+
   return (
-    <div className="flex-1 min-h-0 h-full w-full overflow-y-auto md:overflow-hidden overscroll-y-contain rp-runner-scroll md:grid md:grid-cols-[minmax(0,1fr)_370px] xl:grid-cols-[minmax(0,1fr)_420px] bg-[var(--surface-page)]">
-      {/* Full-bleed Map Canvas */}
-      <div className="relative w-full h-[clamp(9rem,21dvh,17rem)] md:h-full md:min-h-0 shrink-0">
+    <div className="relative flex-1 min-h-0 h-full w-full overflow-hidden bg-[var(--surface-page)]">
+      {/* Unobstructed Full-Bleed Map Canvas (Light map by default in light & dark UI modes) */}
+      <div className="absolute inset-0">
         <React.Suspense
           fallback={
             <div
               role="status"
               className="grid h-full w-full place-items-center bg-[var(--surface-inset)] text-sm text-[var(--text-secondary)]"
             >
-              Loading course map...
+              Loading map...
             </div>
           }
         >
@@ -2171,7 +2230,8 @@ export default function RunnerRecordPanel({
             routeIdentityKey={loadedCourse?.id ?? 'free-run-preview'}
             markers={courseMarkers}
             selection={mapSelection}
-            theme={theme}
+            theme={mapStyleTheme}
+            onToggleMapTheme={setMapStyleTheme}
             heightClassName="h-full rounded-none! border-0!"
             cursorVisible={false}
             hideHud
@@ -2203,455 +2263,476 @@ export default function RunnerRecordPanel({
         </React.Suspense>
       </div>
 
-      {/* Floating Setup Card + Bottom Action Bar */}
-      <div className="relative z-10 -mt-6 md:mt-0 px-3 pb-[max(0.75rem,var(--rp-safe-bottom))] md:p-4 md:border-l md:border-[var(--border-default)] md:bg-[var(--surface-page)] md:overflow-y-auto md:overscroll-y-contain rp-runner-scroll flex flex-col gap-2.5">
-        {recoveryLoaded && recoveredDraft && (
-          <section
-            aria-labelledby={`${baseId}-recovery-heading`}
-            className="rounded-[22px] border border-amber-600/45 bg-amber-500/12 p-3.5 space-y-2.5"
-          >
-            <div className="space-y-1">
-              <h2
-                id={`${baseId}-recovery-heading`}
-                className="font-display font-semibold text-sm text-amber-950 dark:text-amber-200"
-              >
-                Interrupted Run Found
-              </h2>
-              <p className="text-xs font-normal text-amber-900 dark:text-amber-200/90 font-mono tabular-nums">
-                {recoveredDraft.mode === 'course' && recoveredDraft.courseRef
-                  ? `${recoveredDraft.courseRef.raceName} (${recoveredDraft.courseRef.distanceLabel})`
-                  : 'Free Run'}{' '}
-                · {(recoveredDraft.distanceM / 1000).toFixed(2)} km ·{' '}
-                {formatDuration(recoveredDraft.movingTimeMs)} · {recoveredDraft.points.length} GPS
-                points
-              </p>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={() => void handleDiscardRecoveredDraft()}
-                className="min-h-11 px-3 rounded-full border border-amber-700/35 bg-[var(--surface-card)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-primary)] inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
-              >
-                <Trash2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                <span>Discard</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => void handleResumeRecoveredDraft()}
-                className="min-h-11 flex-1 px-4 rounded-full bg-red-700 hover:bg-red-600 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
-              >
-                <Play className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                <span>Resume Saved Run</span>
-              </button>
-            </div>
-          </section>
-        )}
-
-        {recoveryLoaded && pendingUploads.length > 0 && (
-          <section
-            aria-labelledby={`${baseId}-pending-heading`}
-            className="rounded-[22px] border border-[var(--border-default)] bg-[var(--surface-card)] p-3.5 space-y-2.5 shadow-sm"
-          >
-            <div className="flex items-start justify-between gap-2">
-              <div className="min-w-0 space-y-0.5">
-                <h2
-                  id={`${baseId}-pending-heading`}
-                  className="font-display font-semibold text-sm text-[var(--text-primary)] flex items-center gap-2"
-                >
-                  <UploadCloud
-                    className="w-4 h-4 text-red-700 dark:text-red-400 shrink-0"
-                    aria-hidden="true"
-                  />
-                  <span className="truncate">
-                    {pendingUploads.length === 1
-                      ? '1 Offline Run Queued'
-                      : `${pendingUploads.length} Offline Runs Queued`}
-                  </span>
-                </h2>
-                <p className="text-xs text-[var(--text-secondary)]">
-                  {pendingError || 'Runs recorded offline sync automatically when online.'}
-                </p>
-              </div>
-
-              <button
-                type="button"
-                onClick={() => void handleRetryPendingSync()}
-                disabled={syncingPending}
-                className="min-h-11 px-3.5 rounded-full bg-red-700 hover:bg-red-600 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed transition-colors"
-              >
-                <RefreshCw
-                  className={`w-3.5 h-3.5 shrink-0 ${syncingPending ? 'motion-safe:animate-spin' : ''}`}
-                  aria-hidden="true"
-                />
-                <span>{syncingPending ? 'Syncing...' : 'Sync'}</span>
-              </button>
-            </div>
-
-            <ul className="divide-y divide-[var(--border-subtle)] rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-inset)]">
-              {pendingUploads.map((item) => {
-                const itemTitle =
-                  typeof item.payload.title === 'string' && item.payload.title.trim()
-                    ? item.payload.title.trim()
-                    : 'Recorded Run';
-                const distKm = (Number(item.payload.clientDistanceM ?? 0) / 1000).toFixed(2);
-                return (
-                  <li
-                    key={item.requestId}
-                    className="px-3 py-2 flex items-center justify-between gap-2 text-xs"
-                  >
-                    <div className="min-w-0">
-                      <p className="font-semibold text-[var(--text-primary)] truncate">{itemTitle}</p>
-                      <p className="font-mono tabular-nums text-[var(--text-secondary)]">
-                        {distKm} km · Attempts: {item.attempts}
-                        {item.lastError ? ` · ${item.lastError}` : ''}
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => void handleDeletePendingUpload(item)}
-                      disabled={syncingPending}
-                      aria-label={`Remove ${itemTitle} from upload queue`}
-                      className="min-h-11 min-w-11 px-2.5 rounded-lg text-[var(--text-secondary)] hover:text-red-700 dark:hover:text-red-400 hover:bg-[var(--surface-hover)] inline-flex items-center justify-center cursor-pointer disabled:opacity-50"
-                    >
-                      <Trash2 className="w-4 h-4" aria-hidden="true" />
-                    </button>
-                  </li>
-                );
-              })}
-            </ul>
-          </section>
-        )}
-
-        {/* Primary Floating Setup Card (Reference Screen 3 Layout) */}
-        <section
-          aria-label="Run setup"
-          className="rounded-[24px] border border-[var(--border-default)] bg-[var(--surface-card)] p-3.5 sm:p-4 shadow-sm space-y-2"
+      {/* Collapsible Run Sheet Anchored Below the Map */}
+      <section
+        aria-label="Choose and start a run"
+        className="absolute inset-x-0 bottom-0 z-20 md:left-4 md:bottom-4 md:right-auto md:w-[400px] rounded-t-[24px] md:rounded-[24px] border-t md:border border-[var(--border-default)] bg-[var(--surface-card)] shadow-xl pb-[max(0.75rem,var(--rp-safe-bottom))]"
+      >
+        {/* Drag Handle + Always-Visible Compact Sheet Header */}
+        <div
+          onPointerDown={handleSheetHandlePointerDown}
+          onPointerUp={handleSheetHandlePointerUp}
+          className="pt-2 pb-1 px-4 flex justify-center cursor-pointer touch-none select-none"
         >
-          {/* Header Row */}
-          <div className="flex items-start justify-between gap-3">
-            <div className="min-w-0 flex-1">
-              <h2 className="font-display font-semibold text-lg leading-tight text-[var(--text-primary)] truncate">
-                {selectedCatalogEntry?.raceName ?? (selectedCourseKey ? 'Course Run' : 'Free Run')}
-              </h2>
-              <p className="mt-0.5 text-xs text-[var(--text-secondary)] truncate">
-                {selectedCatalogEntry
-                  ? `${selectedCatalogEntry.distanceLabel} · ${
-                      selectedCatalogEntry.mapLayerProvenance?.province ||
-                      selectedCatalogEntry.region
-                    }`
-                  : 'GPS tracking from your current location'}
-              </p>
+          <span className="w-10 h-1 rounded-full bg-[var(--border-control)]" aria-hidden="true" />
+        </div>
 
-              <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-                <span
-                  role="status"
-                  aria-live="polite"
-                  className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-semibold tabular-nums ${
-                    readiness &&
-                    (!readiness.locationEnabled || readiness.locationPermission === 'denied')
-                      ? 'border-red-600/35 bg-red-500/10 text-red-800 dark:text-red-300'
-                      : pillClasses
-                  }`}
-                >
-                  <Radio className="w-3 h-3 shrink-0" aria-hidden="true" />
-                  <span>{gnssBadge.label}</span>
-                </span>
-
-                {offlinePack && (
-                  <span className="inline-flex items-center gap-1 rounded-full border border-emerald-600/35 bg-emerald-500/10 px-2.5 py-0.5 text-xs font-semibold text-emerald-800 dark:text-emerald-300">
-                    <Check className="w-3 h-3 shrink-0" aria-hidden="true" />
-                    <span>Offline 3D Ready</span>
-                  </span>
-                )}
-              </div>
-            </div>
-
-            <div
+        <div className="px-4 pb-2.5 flex items-center justify-between gap-2.5">
+          <div className="min-w-0 flex items-center gap-2.5 flex-1">
+            <span
               aria-hidden="true"
-              className="size-11 shrink-0 rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-inset)] flex items-center justify-center text-red-700 dark:text-red-400"
+              className="size-10 shrink-0 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-inset)] flex items-center justify-center text-red-700 dark:text-red-400"
             >
               {selectedCourseKey ? (
-                <Flag className="w-5 h-5" />
+                <Flag className="w-4 h-4" />
               ) : (
-                <LocateFixed className="w-5 h-5" />
+                <Navigation className="w-4 h-4" />
               )}
+            </span>
+            <div className="min-w-0">
+              <h2 className="font-display font-semibold text-base leading-tight text-[var(--text-primary)] truncate">
+                {activeRunTitle}
+              </h2>
+              <p className="text-xs text-[var(--text-secondary)] truncate tabular-nums">
+                {activeRunSubtitle}
+              </p>
             </div>
           </div>
 
-          {/* Recessed Context / Course Summary Box */}
-          <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-inset)] px-3 py-2 text-xs space-y-1.5">
-            {readinessError || setupNeedsLocationEnable ? (
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <p className="text-red-800 dark:text-red-300 font-semibold min-w-0 flex-1">
-                  {readinessError || 'Turn on device Location (GPS) to lock your signal.'}
-                </p>
-                <button
-                  type="button"
-                  onClick={() => void handleEnableLocation('setup')}
-                  disabled={readinessLoading}
-                  className="min-h-11 shrink-0 rounded-xl bg-red-700 hover:bg-red-600 px-3 text-xs font-semibold text-white inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60 transition-colors"
-                >
-                  <LocateFixed className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                  <span>
-                    {readinessLoading
-                      ? 'Checking...'
-                      : readiness && !readiness.locationEnabled
-                        ? 'Enable Location'
-                        : 'Allow GPS'}
-                  </span>
-                </button>
-              </div>
-            ) : selectedCatalogEntry ? (
-              <div className="space-y-2">
-                <dl className="grid grid-cols-3 divide-x divide-[var(--border-subtle)] text-center font-mono tabular-nums">
-                  <div className="px-1">
-                    <dt className="font-sans text-[11px] text-[var(--text-secondary)]">Distance</dt>
-                    <dd className="text-xs font-semibold text-[var(--text-primary)]">
-                      {(
-                        (selectedCatalogEntry.measuredDistanceM > 0
-                          ? selectedCatalogEntry.measuredDistanceM
-                          : selectedCatalogEntry.advertisedKm * 1000) / 1000
-                      ).toFixed(2)}{' '}
-                      km
-                    </dd>
-                  </div>
-                  <div className="px-1">
-                    <dt className="font-sans text-[11px] text-[var(--text-secondary)]">Gain</dt>
-                    <dd className="text-xs font-semibold text-[var(--text-primary)]">
-                      {selectedCatalogEntry.elevationStatus === 'unavailable'
-                        ? 'N/A'
-                        : `+${Math.round(selectedCatalogEntry.elevationGainM)} m`}
-                    </dd>
-                  </div>
-                  <div className="px-1">
-                    <dt className="font-sans text-[11px] text-[var(--text-secondary)]">
-                      Checkpoints
-                    </dt>
-                    <dd className="text-xs font-semibold text-[var(--text-primary)]">
-                      {selectedCatalogEntry.checkpointCount}
-                    </dd>
-                  </div>
-                </dl>
-                <div className="flex items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-2">
-                  <span className="text-[var(--text-secondary)] truncate">
-                    {selectedCatalogEntry.raceDate}
-                  </span>
-                  <a
-                    href={buildRaceCoursePath(
-                      selectedCatalogEntry.raceId,
-                      selectedCatalogEntry.distanceId,
-                      selectedCatalogEntry.currentPublicationId,
-                    )}
-                    onClick={(e) => {
-                      const targetUrl = buildRaceCoursePath(
-                        selectedCatalogEntry.raceId,
-                        selectedCatalogEntry.distanceId,
-                        selectedCatalogEntry.currentPublicationId,
-                      );
-                      if (isClientNavigationClick(e)) {
-                        e.preventDefault();
-                        dispatchAppNavigate(targetUrl);
-                      }
-                    }}
-                    className="inline-flex items-center gap-1 font-semibold text-red-700 hover:text-red-600 dark:text-red-400 shrink-0"
-                  >
-                    <span>Open Course Map</span>
-                    <ChevronRight className="w-3.5 h-3.5" aria-hidden="true" />
-                  </a>
-                </div>
-              </div>
-            ) : (
-              <p className="text-[var(--text-secondary)] leading-relaxed">
-                Records live GPS with an ongoing notification while your screen is locked. Stops
-                when you pause or finish.
-              </p>
-            )}
-
-            {courseLoadError && (
-              <p
-                role="alert"
-                className="font-semibold text-amber-900 dark:text-amber-300 flex items-start gap-1.5"
+          <div className="flex items-center gap-1.5 shrink-0">
+            {!sheetExpanded ? (
+              <button
+                type="button"
+                onClick={() => void handleStartRun()}
+                disabled={Boolean(selectedCourseKey && courseLoading)}
+                className="min-h-11 px-4 rounded-full bg-red-700 hover:bg-red-600 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60 transition-colors"
               >
-                <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" aria-hidden="true" />
-                <span>{courseLoadError}</span>
-              </p>
-            )}
-
-            {offlineError && (
-              <p role="alert" className="font-semibold text-red-700 dark:text-red-300">
-                {offlineError}
-              </p>
-            )}
-          </div>
-
-          {/* Key-Value Configuration Rows */}
-          <div className="divide-y divide-[var(--border-subtle)] text-xs">
-            <div className="flex items-center justify-between gap-3 py-0.5">
-              <span className="text-[var(--text-secondary)]">Route Mode</span>
+                <Play className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                <span>Start</span>
+              </button>
+            ) : (
               <button
                 type="button"
                 onClick={() => setSettingsSheetOpen(true)}
-                className="min-h-11 inline-flex items-center gap-1 font-semibold text-[var(--text-primary)] hover:text-red-700 dark:hover:text-red-400 cursor-pointer transition-colors"
+                aria-label="Run options and saved maps"
+                title="Run options"
+                className="min-h-11 min-w-11 rounded-full border border-[var(--border-default)] bg-[var(--surface-inset)] hover:bg-[var(--surface-hover)] text-[var(--text-primary)] inline-flex items-center justify-center cursor-pointer transition-colors"
               >
-                <span className="truncate max-w-[11rem]">
-                  {selectedCatalogEntry ? selectedCatalogEntry.distanceLabel : 'Free Run'}
-                </span>
-                <ChevronRight className="w-4 h-4 shrink-0" aria-hidden="true" />
+                <SlidersHorizontal className="w-4 h-4" aria-hidden="true" />
               </button>
-            </div>
+            )}
+            <button
+              type="button"
+              onClick={() => setSheetExpanded((prev) => !prev)}
+              aria-expanded={sheetExpanded}
+              aria-label={sheetExpanded ? 'Hide run panel to view map' : 'Show run panel'}
+              title={sheetExpanded ? 'Minimize sheet' : 'Expand sheet'}
+              className="min-h-11 min-w-11 rounded-full border border-[var(--border-default)] bg-[var(--surface-inset)] hover:bg-[var(--surface-hover)] text-[var(--text-primary)] inline-flex items-center justify-center cursor-pointer transition-colors"
+            >
+              {sheetExpanded ? (
+                <ChevronDown className="w-4 h-4" aria-hidden="true" />
+              ) : (
+                <ChevronUp className="w-4 h-4" aria-hidden="true" />
+              )}
+            </button>
+          </div>
+        </div>
 
-            <div className="flex items-center justify-between gap-3 py-0.5">
-              <span className="text-[var(--text-secondary)]">Offline Map &amp; 3D</span>
-              <div className="flex items-center gap-2 min-w-0">
-                {offlineDownloading && offlineProgress ? (
-                  <span className="font-mono tabular-nums text-[var(--text-primary)] font-semibold">
-                    {offlineProgress.completed}/{offlineProgress.total}
-                  </span>
-                ) : offlinePack ? (
-                  <span className="font-mono tabular-nums text-[var(--text-primary)] font-semibold">
-                    {Math.max(0.1, offlinePack.cachedBytes / (1024 * 1024)).toFixed(1)} MB
-                  </span>
-                ) : (
-                  <span className="text-[var(--text-secondary)] font-medium">None</span>
-                )}
-                <button
-                  type="button"
-                  onClick={() => void handleDownloadOfflineMap()}
-                  disabled={!offlineDownloading && !offlineTarget}
-                  className="min-h-11 px-2.5 rounded-xl border border-[var(--border-button)] bg-[var(--surface-inset)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-primary)] inline-flex items-center gap-1 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
-                >
-                  {offlineDownloading ? (
-                    <>
-                      <X className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                      <span>Cancel</span>
-                    </>
-                  ) : (
-                    <>
-                      <Download
-                        className="w-3.5 h-3.5 text-red-700 dark:text-red-400 shrink-0"
+        {/* Collapsible Sheet Body (leaves ~45-55% of map unobstructed even when open) */}
+        {sheetExpanded && (
+          <div className="max-h-[54dvh] md:max-h-[68dvh] overflow-y-auto overscroll-y-contain rp-runner-scroll px-4 pb-1 space-y-3 border-t border-[var(--border-subtle)] pt-3">
+            {recoveryLoaded && recoveredDraft && (
+              <section
+                aria-labelledby={`${baseId}-recovery-heading`}
+                className="rounded-2xl border border-amber-600/45 bg-amber-500/12 p-3 space-y-2"
+              >
+                <div className="space-y-0.5">
+                  <h3
+                    id={`${baseId}-recovery-heading`}
+                    className="font-display font-semibold text-sm text-amber-950 dark:text-amber-200"
+                  >
+                    Unfinished Run Found
+                  </h3>
+                  <p className="text-xs text-amber-900 dark:text-amber-200/90 font-mono tabular-nums">
+                    {recoveredDraft.mode === 'course' && recoveredDraft.courseRef
+                      ? `${recoveredDraft.courseRef.raceName} (${recoveredDraft.courseRef.distanceLabel})`
+                      : 'Free Run'}{' '}
+                    · {(recoveredDraft.distanceM / 1000).toFixed(2)} km ·{' '}
+                    {formatDuration(recoveredDraft.movingTimeMs)}
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void handleDiscardRecoveredDraft()}
+                    className="min-h-11 px-3 rounded-full border border-amber-700/35 bg-[var(--surface-card)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-primary)] inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                  >
+                    <Trash2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                    <span>Discard</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleResumeRecoveredDraft()}
+                    className="min-h-11 flex-1 px-4 rounded-full bg-red-700 hover:bg-red-600 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                  >
+                    <Play className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                    <span>Continue Run</span>
+                  </button>
+                </div>
+              </section>
+            )}
+
+            {recoveryLoaded && pendingUploads.length > 0 && (
+              <section
+                aria-labelledby={`${baseId}-pending-heading`}
+                className="rounded-2xl border border-[var(--border-default)] bg-[var(--surface-inset)] p-3 space-y-2"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0 space-y-0.5">
+                    <h3
+                      id={`${baseId}-pending-heading`}
+                      className="font-display font-semibold text-sm text-[var(--text-primary)] flex items-center gap-2"
+                    >
+                      <UploadCloud
+                        className="w-4 h-4 text-red-700 dark:text-red-400 shrink-0"
                         aria-hidden="true"
                       />
-                      <span>{offlinePack ? 'Refresh' : 'Download'}</span>
-                    </>
-                  )}
-                </button>
-              </div>
-            </div>
+                      <span className="truncate">
+                        {pendingUploads.length === 1
+                          ? '1 Saved Run Waiting to Upload'
+                          : `${pendingUploads.length} Saved Runs Waiting to Upload`}
+                      </span>
+                    </h3>
+                    <p className="text-xs text-[var(--text-secondary)]">
+                      {pendingError || 'Runs recorded offline upload once connected.'}
+                    </p>
+                  </div>
 
-            <div className="flex items-center justify-between gap-3 py-0.5">
-              <span
-                id={`${baseId}-privacy-trim-label`}
-                className="text-[var(--text-secondary)] inline-flex items-center gap-1.5"
-              >
-                <Lock className="w-3.5 h-3.5 text-red-700 dark:text-red-400 shrink-0" aria-hidden="true" />
-                <span>200 m Privacy Trim</span>
-              </span>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={homePrivacyTrimEnabled}
-                aria-labelledby={`${baseId}-privacy-trim-label`}
-                onClick={() => setHomePrivacyTrimEnabled((v) => !v)}
-                className={`min-h-11 min-w-14 px-1 rounded-full border inline-flex items-center shrink-0 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400 ${
-                  homePrivacyTrimEnabled
-                    ? 'border-red-700 bg-red-700 justify-end'
-                    : 'border-[var(--border-control)] bg-[var(--surface-inset)] justify-start'
-                }`}
-              >
-                <span
-                  className={`w-6 h-6 rounded-full shadow-sm transition-transform ${
-                    homePrivacyTrimEnabled ? 'bg-white' : 'bg-[var(--text-secondary)]'
+                  <button
+                    type="button"
+                    onClick={() => void handleRetryPendingSync()}
+                    disabled={syncingPending}
+                    className="min-h-11 px-3.5 rounded-full bg-red-700 hover:bg-red-600 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-60 transition-colors"
+                  >
+                    <RefreshCw
+                      className={`w-3.5 h-3.5 shrink-0 ${syncingPending ? 'motion-safe:animate-spin' : ''}`}
+                      aria-hidden="true"
+                    />
+                    <span>{syncingPending ? 'Uploading...' : 'Upload'}</span>
+                  </button>
+                </div>
+
+                <ul className="divide-y divide-[var(--border-subtle)] rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-card)]">
+                  {pendingUploads.map((item) => {
+                    const itemTitle =
+                      typeof item.payload.title === 'string' && item.payload.title.trim()
+                        ? item.payload.title.trim()
+                        : 'Saved Run';
+                    const distKm = (Number(item.payload.clientDistanceM ?? 0) / 1000).toFixed(2);
+                    return (
+                      <li
+                        key={item.requestId}
+                        className="px-3 py-2 flex items-center justify-between gap-2 text-xs"
+                      >
+                        <div className="min-w-0">
+                          <p className="font-semibold text-[var(--text-primary)] truncate">{itemTitle}</p>
+                          <p className="font-mono tabular-nums text-[var(--text-secondary)]">
+                            {distKm} km
+                            {item.lastError ? ` · ${item.lastError}` : ''}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => void handleDeletePendingUpload(item)}
+                          disabled={syncingPending}
+                          aria-label={`Remove ${itemTitle}`}
+                          className="min-h-11 min-w-11 px-2.5 rounded-lg text-[var(--text-secondary)] hover:text-red-700 dark:hover:text-red-400 hover:bg-[var(--surface-hover)] inline-flex items-center justify-center cursor-pointer disabled:opacity-50"
+                        >
+                          <Trash2 className="w-4 h-4" aria-hidden="true" />
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </section>
+            )}
+
+            {/* Visible Run Selector right on the Map Page */}
+            <div className="space-y-2" role="region" aria-label="Choose a run">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-[var(--text-primary)]">
+                  Choose a run
+                </span>
+                {routesLoaded && publishedRoutes.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setRunPickerOpen(true)}
+                    className="min-h-8 px-2.5 rounded-lg text-xs font-semibold text-red-700 dark:text-red-400 hover:bg-red-600/10 cursor-pointer transition-colors"
+                  >
+                    All runs ({publishedRoutes.length})
+                  </button>
+                )}
+              </div>
+
+              <div className="flex items-center gap-2 overflow-x-auto pb-1 racepulse-horizontal-scroll">
+                <button
+                  type="button"
+                  aria-pressed={!selectedCourseKey}
+                  onClick={() => handleCourseChange('')}
+                  className={`min-h-10 shrink-0 rounded-full border px-3.5 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+                    !selectedCourseKey
+                      ? 'border-red-700 bg-red-700 text-white'
+                      : 'border-[var(--border-default)] bg-[var(--surface-inset)] text-[var(--text-primary)] hover:border-red-600/50'
                   }`}
-                  aria-hidden="true"
-                />
-              </button>
-            </div>
+                >
+                  <Navigation className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  <span>Free Run</span>
+                </button>
 
-            <div className="flex items-center justify-between gap-3 py-0.5">
-              <span className="text-[var(--text-secondary)]">Calorie Weight</span>
-              <div className="flex items-center gap-1">
-                <button
-                  type="button"
-                  onClick={onOpenProfile}
-                  className="min-h-11 px-2 rounded-xl hover:bg-[var(--surface-hover)] font-mono font-semibold tabular-nums text-[var(--text-primary)] inline-flex items-center gap-1.5 cursor-pointer transition-colors"
-                >
-                  <span>{weightLabel}</span>
-                  <span className="font-sans text-red-700 dark:text-red-400">Edit</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setCalorieInfoOpen(true)}
-                  aria-label="How calories are calculated"
-                  title="How calories are calculated"
-                  className="min-h-11 min-w-11 rounded-xl text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)] inline-flex items-center justify-center cursor-pointer transition-colors"
-                >
-                  <Info className="w-4 h-4" aria-hidden="true" />
-                </button>
+                {inlineMapRoutes.map((entry) => {
+                  const key = buildCourseKey(entry.raceId, entry.distanceId);
+                  const active = selectedCourseKey === key;
+                  const isJoined = registeredRaceIds?.has(entry.raceId);
+                  return (
+                    <button
+                      key={key}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => handleCourseChange(key)}
+                      className={`min-h-10 shrink-0 rounded-full border px-3.5 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors max-w-[240px] ${
+                        active
+                          ? 'border-red-700 bg-red-700 text-white'
+                          : 'border-[var(--border-default)] bg-[var(--surface-inset)] text-[var(--text-primary)] hover:border-red-600/50'
+                      }`}
+                    >
+                      {isJoined && (
+                        <span
+                          className={`size-1.5 rounded-full shrink-0 ${
+                            active ? 'bg-white' : 'bg-emerald-600 dark:bg-emerald-400'
+                          }`}
+                          aria-hidden="true"
+                        />
+                      )}
+                      <span className="truncate">{entry.raceName}</span>
+                      <span
+                        className={`font-mono shrink-0 ${
+                          active ? 'text-white/90' : 'text-[var(--text-secondary)]'
+                        }`}
+                      >
+                        {entry.distanceLabel}
+                      </span>
+                    </button>
+                  );
+                })}
               </div>
             </div>
+
+            {/* Active Run Summary / Location Prompt */}
+            {(readinessError || setupNeedsLocationEnable || selectedCatalogEntry || courseLoadError || offlineError) && (
+              <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-inset)] px-3 py-2.5 text-xs space-y-2">
+                {readinessError || setupNeedsLocationEnable ? (
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-red-800 dark:text-red-300 font-semibold min-w-0 flex-1">
+                      {readinessError || 'Turn on device Location to see yourself on the map.'}
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => void handleEnableLocation('setup')}
+                      disabled={readinessLoading}
+                      className="min-h-10 shrink-0 rounded-xl bg-red-700 hover:bg-red-600 px-3 text-xs font-semibold text-white inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60 transition-colors"
+                    >
+                      <LocateFixed className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                      <span>
+                        {readinessLoading
+                          ? 'Checking...'
+                          : readiness && !readiness.locationEnabled
+                            ? 'Turn on'
+                            : 'Allow'}
+                      </span>
+                    </button>
+                  </div>
+                ) : selectedCatalogEntry ? (
+                  <div className="space-y-2">
+                    <dl className="grid grid-cols-3 divide-x divide-[var(--border-subtle)] text-center font-mono tabular-nums">
+                      <div className="px-1">
+                        <dt className="font-sans text-[11px] text-[var(--text-secondary)]">Distance</dt>
+                        <dd className="text-xs font-semibold text-[var(--text-primary)]">
+                          {activeRunDistanceKm} km
+                        </dd>
+                      </div>
+                      <div className="px-1">
+                        <dt className="font-sans text-[11px] text-[var(--text-secondary)]">Climb</dt>
+                        <dd className="text-xs font-semibold text-[var(--text-primary)]">
+                          {selectedCatalogEntry.elevationStatus === 'unavailable'
+                            ? 'N/A'
+                            : `+${Math.round(selectedCatalogEntry.elevationGainM)} m`}
+                        </dd>
+                      </div>
+                      <div className="px-1">
+                        <dt className="font-sans text-[11px] text-[var(--text-secondary)]">
+                          Checkpoints
+                        </dt>
+                        <dd className="text-xs font-semibold text-[var(--text-primary)]">
+                          {selectedCatalogEntry.checkpointCount}
+                        </dd>
+                      </div>
+                    </dl>
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-2">
+                      <span className="text-[var(--text-secondary)] truncate">
+                        {selectedCatalogEntry.raceDate}
+                      </span>
+                      <div className="flex items-center gap-3 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => void handleDownloadOfflineMap()}
+                          disabled={!offlineDownloading && !offlineTarget}
+                          className="min-h-8 text-xs font-semibold text-[var(--text-primary)] hover:text-red-700 dark:hover:text-red-400 inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                        >
+                          {offlineDownloading ? (
+                            <>
+                              <X className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                              <span>
+                                Cancel
+                                {offlineProgress ? ` (${offlineProgress.completed}/${offlineProgress.total})` : ''}
+                              </span>
+                            </>
+                          ) : offlinePack ? (
+                            <>
+                              <Check className="w-3.5 h-3.5 text-emerald-700 dark:text-emerald-400 shrink-0" aria-hidden="true" />
+                              <span>Saved offline</span>
+                            </>
+                          ) : (
+                            <>
+                              <Download className="w-3.5 h-3.5 text-red-700 dark:text-red-400 shrink-0" aria-hidden="true" />
+                              <span>Save offline</span>
+                            </>
+                          )}
+                        </button>
+                        <a
+                          href={buildRaceCoursePath(
+                            selectedCatalogEntry.raceId,
+                            selectedCatalogEntry.distanceId,
+                            selectedCatalogEntry.currentPublicationId,
+                          )}
+                          onClick={(e) => {
+                            const targetUrl = buildRaceCoursePath(
+                              selectedCatalogEntry.raceId,
+                              selectedCatalogEntry.distanceId,
+                              selectedCatalogEntry.currentPublicationId,
+                            );
+                            if (isClientNavigationClick(e)) {
+                              e.preventDefault();
+                              dispatchAppNavigate(targetUrl);
+                            }
+                          }}
+                          className="inline-flex items-center gap-1 font-semibold text-red-700 hover:text-red-600 dark:text-red-400 shrink-0"
+                        >
+                          <span>Full route</span>
+                          <ChevronRight className="w-3.5 h-3.5" aria-hidden="true" />
+                        </a>
+                      </div>
+                    </div>
+                  </div>
+                ) : null}
+
+                {courseLoadError && (
+                  <p
+                    role="alert"
+                    className="font-semibold text-amber-900 dark:text-amber-300 flex items-start gap-1.5"
+                  >
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" aria-hidden="true" />
+                    <span>{courseLoadError}</span>
+                  </p>
+                )}
+
+                {offlineError && (
+                  <p role="alert" className="font-semibold text-red-700 dark:text-red-300">
+                    {offlineError}
+                  </p>
+                )}
+              </div>
+            )}
+
+            {/* Slide to Start Run Pill */}
+            <SlideToStartControl
+              label="Slide to start run"
+              loadingLabel="Loading route..."
+              loading={Boolean(selectedCourseKey && courseLoading)}
+              disabled={Boolean(selectedCourseKey && courseLoading)}
+              onComplete={() => void handleStartRun()}
+            />
+          </div>
+        )}
+      </section>
+
+      {/* Focused Run Selector Bottom Sheet */}
+      {runPickerOpen && (
+        <DialogSurface
+          variant="sheet"
+          maxWidthCss="34rem"
+          titleId={runPickerTitleId}
+          onRequestClose={() => setRunPickerOpen(false)}
+          dismissOnBackdropClick
+          bodyClassName="p-4 sm:p-5 space-y-4"
+        >
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <h2
+                id={runPickerTitleId}
+                className="font-display font-semibold text-lg text-[var(--text-primary)]"
+              >
+                Choose a Run
+              </h2>
+              <p className="text-xs text-[var(--text-secondary)]">
+                Pick Free Run or select any published race route to show on your map.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setRunPickerOpen(false)}
+              aria-label="Close run picker"
+              className="min-h-11 min-w-11 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center justify-center cursor-pointer shrink-0"
+            >
+              <X className="w-4 h-4" aria-hidden="true" />
+            </button>
           </div>
 
-          {/* Slide to Start Run Pill */}
-          <SlideToStartControl
-            label="Slide to start run"
-            loadingLabel="Loading course..."
-            loading={Boolean(selectedCourseKey && courseLoading)}
-            disabled={Boolean(selectedCourseKey && courseLoading)}
-            onComplete={() => void handleStartRun()}
+          <Select
+            id={`${courseSelectId}-quick`}
+            ariaLabelledBy={runPickerTitleId}
+            value={selectedCourseKey}
+            options={courseOptions}
+            onChange={(nextKey) => {
+              handleCourseChange(nextKey);
+              setRunPickerOpen(false);
+            }}
+            searchable
+            searchPlaceholder="Search race routes..."
+            leadingIcon={<Flag className="w-4 h-4" />}
+            showSublabelInTrigger
           />
-        </section>
 
-        {/* Bottom Floating Action Row (Dark Pill + Circular Action Buttons) */}
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => setSettingsSheetOpen(true)}
-            className="flex-1 min-h-12 px-4 rounded-full bg-[#141416] hover:bg-[#23242a] dark:bg-[var(--surface-card)] dark:hover:bg-[var(--surface-hover)] dark:border dark:border-[var(--border-default)] text-white dark:text-[var(--text-primary)] text-xs font-semibold inline-flex items-center justify-center gap-2 cursor-pointer shadow-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
-          >
-            <Flag className="w-4 h-4 shrink-0 text-red-400" aria-hidden="true" />
-            <span className="truncate">
-              {selectedCourseKey ? 'Change Race Course' : 'Select Race Course'}
-            </span>
-            {routesLoaded && publishedRoutes.length > 0 && (
-              <span className="font-mono text-[11px] tabular-nums opacity-75 shrink-0">
-                ({publishedRoutes.length})
-              </span>
-            )}
-          </button>
+          {onBrowseRoutes && (
+            <button
+              type="button"
+              onClick={() => {
+                setRunPickerOpen(false);
+                onBrowseRoutes();
+              }}
+              className="min-h-11 w-full px-4 rounded-xl border border-[var(--border-button)] bg-[var(--surface-inset)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-primary)] inline-flex items-center justify-center gap-2 cursor-pointer transition-colors"
+            >
+              <Compass
+                className="w-4 h-4 text-red-700 dark:text-red-400 shrink-0"
+                aria-hidden="true"
+              />
+              <span>Browse All Routes</span>
+            </button>
+          )}
+        </DialogSurface>
+      )}
 
-          <button
-            type="button"
-            onClick={isCheckingGnss ? geo.stopTracking : geo.startTracking}
-            aria-pressed={isCheckingGnss}
-            aria-label={isCheckingGnss ? 'Stop GPS signal check' : 'Test GPS signal'}
-            title={isCheckingGnss ? 'Stop GPS Check' : 'Test GPS Signal'}
-            className={`size-12 shrink-0 rounded-full border inline-flex items-center justify-center cursor-pointer shadow-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400 ${
-              isCheckingGnss
-                ? 'border-red-700 bg-red-700 text-white hover:bg-red-600'
-                : 'border-[var(--border-default)] bg-[var(--surface-card)] text-[var(--text-primary)] hover:bg-[var(--surface-hover)]'
-            }`}
-          >
-            {isCheckingGnss ? (
-              <Square className="w-4 h-4" aria-hidden="true" />
-            ) : (
-              <LocateFixed className="w-4 h-4" aria-hidden="true" />
-            )}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setSettingsSheetOpen(true)}
-            aria-label="Course, GPS and recording settings"
-            title="Course & GPS settings"
-            className="size-12 shrink-0 rounded-full border border-[var(--border-default)] bg-[var(--surface-card)] hover:bg-[var(--surface-hover)] text-[var(--text-primary)] inline-flex items-center justify-center cursor-pointer shadow-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
-          >
-            <SlidersHorizontal className="w-4 h-4" aria-hidden="true" />
-          </button>
-        </div>
-      </div>
-
-      {/* Course, GPS & Recording Settings Bottom Sheet */}
+      {/* Run Options & Offline Map Sheet */}
       {settingsSheetOpen && (
         <DialogSurface
           variant="sheet"
@@ -2667,16 +2748,16 @@ export default function RunnerRecordPanel({
                 id={settingsSheetTitleId}
                 className="font-display font-semibold text-lg text-[var(--text-primary)]"
               >
-                Course &amp; GPS Settings
+                Run Options
               </h2>
               <p className="text-xs text-[var(--text-secondary)]">
-                Choose a published course, inspect satellite lock, and calibrate calorie tracking.
+                Choose your route, save offline maps, check location signal, and adjust privacy.
               </p>
             </div>
             <button
               type="button"
               onClick={() => setSettingsSheetOpen(false)}
-              aria-label="Close course and GPS settings"
+              aria-label="Close run options"
               className="min-h-11 min-w-11 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center justify-center cursor-pointer shrink-0"
             >
               <X className="w-4 h-4" aria-hidden="true" />
@@ -2690,14 +2771,14 @@ export default function RunnerRecordPanel({
                   id={courseLabelId}
                   className="font-display font-semibold text-sm text-[var(--text-primary)]"
                 >
-                  Course Selection
+                  Selected Run
                 </h3>
                 <p className="text-xs text-[var(--text-secondary)]">
                   {routesLoaded
-                    ? `${publishedRoutes.length} published Philippine ${
-                        publishedRoutes.length === 1 ? 'course' : 'courses'
-                      } available.`
-                    : 'Loading published Philippine courses...'}
+                    ? `${publishedRoutes.length} Philippine race ${
+                        publishedRoutes.length === 1 ? 'route' : 'routes'
+                      } ready.`
+                    : 'Loading race routes...'}
                 </p>
               </div>
 
@@ -2726,14 +2807,14 @@ export default function RunnerRecordPanel({
               options={courseOptions}
               onChange={handleCourseChange}
               searchable
-              searchPlaceholder="Filter published courses..."
+              searchPlaceholder="Search race routes..."
               leadingIcon={<Flag className="w-4 h-4" />}
               showSublabelInTrigger
             />
 
             {courseLoading && (
               <p className="text-xs font-semibold text-[var(--text-secondary)]">
-                Loading course geometry and checkpoints...
+                Loading route map and checkpoints...
               </p>
             )}
 
@@ -2749,6 +2830,48 @@ export default function RunnerRecordPanel({
           </section>
 
           <section
+            aria-labelledby={`${baseId}-offline-heading`}
+            className="rounded-2xl border border-[var(--border-default)] bg-[var(--surface-inset)] p-3.5 flex items-center justify-between gap-3"
+          >
+            <div className="min-w-0 space-y-0.5">
+              <h3
+                id={`${baseId}-offline-heading`}
+                className="font-display font-semibold text-sm text-[var(--text-primary)]"
+              >
+                Offline Map Download
+              </h3>
+              <p className="text-xs text-[var(--text-secondary)]">
+                {offlineDownloading && offlineProgress
+                  ? `Saving map tiles (${offlineProgress.completed}/${offlineProgress.total})...`
+                  : offlinePack
+                    ? `Saved (${Math.max(0.1, offlinePack.cachedBytes / (1024 * 1024)).toFixed(1)} MB) for no-signal trails.`
+                    : 'Save this map area before heading out to weak-signal areas.'}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => void handleDownloadOfflineMap()}
+              disabled={!offlineDownloading && !offlineTarget}
+              className="min-h-11 px-3.5 rounded-xl border border-[var(--border-button)] bg-[var(--surface-card)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-primary)] inline-flex items-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+            >
+              {offlineDownloading ? (
+                <>
+                  <X className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  <span>Cancel</span>
+                </>
+              ) : (
+                <>
+                  <Download
+                    className="w-3.5 h-3.5 text-red-700 dark:text-red-400 shrink-0"
+                    aria-hidden="true"
+                  />
+                  <span>{offlinePack ? 'Refresh' : 'Save Map'}</span>
+                </>
+              )}
+            </button>
+          </section>
+
+          <section
             aria-labelledby={`${baseId}-gnss-heading`}
             className="rounded-2xl border border-[var(--border-default)] bg-[var(--surface-inset)] p-3.5 space-y-3"
           >
@@ -2759,7 +2882,7 @@ export default function RunnerRecordPanel({
                     id={`${baseId}-gnss-heading`}
                     className="font-display font-semibold text-sm text-[var(--text-primary)]"
                   >
-                    Live GNSS Signal Check
+                    Location Check
                   </h3>
                   <span
                     role="status"
@@ -2771,7 +2894,7 @@ export default function RunnerRecordPanel({
                   </span>
                 </div>
                 <p className="text-xs text-[var(--text-secondary)]">
-                  Checks satellite lock automatically when location permission is granted.
+                  Checks your location signal when permission is allowed.
                 </p>
               </div>
 
@@ -2784,7 +2907,7 @@ export default function RunnerRecordPanel({
                 {isCheckingGnss ? (
                   <>
                     <Square className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                    <span>Stop GPS Check</span>
+                    <span>Stop Check</span>
                   </>
                 ) : (
                   <>
@@ -2792,7 +2915,7 @@ export default function RunnerRecordPanel({
                       className="w-3.5 h-3.5 text-red-700 dark:text-red-400 shrink-0"
                       aria-hidden="true"
                     />
-                    <span>Test GPS Signal</span>
+                    <span>Check Location</span>
                   </>
                 )}
               </button>
@@ -2809,7 +2932,7 @@ export default function RunnerRecordPanel({
             )}
 
             {geo.position && (
-              <dl className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+              <dl className="grid grid-cols-2 gap-2">
                 <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-card)] px-3 py-2">
                   <dt className="text-[11px] text-[var(--text-secondary)]">Accuracy</dt>
                   <dd className="font-mono text-xs font-semibold tabular-nums text-[var(--text-primary)]">
@@ -2817,17 +2940,11 @@ export default function RunnerRecordPanel({
                   </dd>
                 </div>
                 <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-card)] px-3 py-2">
-                  <dt className="text-[11px] text-[var(--text-secondary)]">Coordinates</dt>
-                  <dd className="font-mono text-xs font-semibold tabular-nums text-[var(--text-primary)] truncate">
-                    {geo.position.lat.toFixed(5)}, {geo.position.lon.toFixed(5)}
-                  </dd>
-                </div>
-                <div className="col-span-2 sm:col-span-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-card)] px-3 py-2">
-                  <dt className="text-[11px] text-[var(--text-secondary)]">Signal Region</dt>
+                  <dt className="text-[11px] text-[var(--text-secondary)]">Map Area</dt>
                   <dd className="text-xs font-semibold text-[var(--text-primary)]">
                     {geo.position.insidePhilippines === false
                       ? 'Outside Philippines'
-                      : 'Philippines bounds OK'}
+                      : 'Inside Philippines'}
                   </dd>
                 </div>
               </dl>
@@ -2835,7 +2952,7 @@ export default function RunnerRecordPanel({
 
             <p className="text-xs text-[var(--text-secondary)] flex items-start gap-2">
               <Info className="w-4 h-4 text-[var(--text-secondary)] shrink-0 mt-0.5" aria-hidden="true" />
-              <span>Desktop browsers use Wi-Fi or IP geolocation without GNSS hardware.</span>
+              <span>Laptops and desktops use Wi-Fi location instead of phone GPS.</span>
             </p>
           </section>
 
@@ -2853,12 +2970,12 @@ export default function RunnerRecordPanel({
                   id={`${baseId}-privacy-trim-sheet-label`}
                   className="text-xs font-semibold text-[var(--text-primary)]"
                 >
-                  200 m Home Privacy Trim
+                  Hide Start &amp; Finish (200 m)
                 </span>
               </div>
               <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
-                Removes points within 200 m of your start and finish locations before upload or GPX
-                export. Runs under 450 m store summary metrics without GPS coordinates.
+                Hides the first and last 200 m of your saved run so your home or start spot stays
+                private.
               </p>
             </div>
 
@@ -2892,7 +3009,7 @@ export default function RunnerRecordPanel({
                 id={`${baseId}-weight-heading`}
                 className="font-display font-semibold text-sm text-[var(--text-primary)]"
               >
-                Calorie Calibration
+                Body Weight for Calories
               </h3>
               <span className="font-mono text-xs font-semibold tabular-nums text-[var(--text-primary)] inline-flex items-center gap-1.5">
                 <Scale
@@ -2904,8 +3021,8 @@ export default function RunnerRecordPanel({
             </div>
             <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
               {hasWeight
-                ? 'Your saved body weight calibrates grade-adjusted calorie expenditure during live runs.'
-                : 'Add your body weight in Profile settings to replace the 65 kg reference value for calorie estimates.'}
+                ? 'Your saved weight helps estimate calories burned on hills and flat runs.'
+                : 'Add your weight in Profile to improve calorie estimates instead of using the 65 kg default.'}
             </p>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
               <button
@@ -2931,7 +3048,7 @@ export default function RunnerRecordPanel({
                 className="min-h-11 w-full px-3 rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center justify-center gap-2 cursor-pointer transition-colors"
               >
                 <Info className="w-4 h-4 shrink-0" aria-hidden="true" />
-                <span>How Calories Are Calculated</span>
+                <span>How Calories Work</span>
               </button>
             </div>
           </section>

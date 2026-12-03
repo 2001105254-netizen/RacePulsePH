@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
@@ -15,8 +16,15 @@ import {
   formatHighlightShareSummary,
   getHighlightBibDisplay,
   getHighlightDisplayTitle,
+  HIGHLIGHT_BORDER_PRESETS,
+  HIGHLIGHT_CAPS,
+  HIGHLIGHT_CARD_EFFECTS,
+  HIGHLIGHT_CORNER_GEOMETRIES,
+  HIGHLIGHT_HEADER_STYLES,
+  HIGHLIGHT_SURFACE_FINISHES,
   isHighlightExpired,
   normalizeHighlightConfig,
+  normalizeHighlightPhotoReference,
   parseDistanceKm,
   parseDurationToSeconds,
   parsePacePulseMs,
@@ -623,4 +631,62 @@ test('sanitizeHighlightPayload caps and strips achievements & participatedEvents
   const summary = formatHighlightShareSummary(clean);
   assert.match(summary, /\(8 events\)/);
   assert.match(summary, /Badge 1 with extra long suff/);
+});
+
+test('highlight enum allowlists and photo bounds match firestore.rules isValidHighlight schema', () => {
+  const rulesText = readFileSync('firestore.rules', 'utf8');
+  const fnMatch = rulesText.match(/function isValidHighlight\(data\)\s*\{[\s\S]*?\n\s*\}/);
+  assert.ok(fnMatch, 'isValidHighlight function missing from firestore.rules');
+  const body = fnMatch[0];
+
+  const extractList = (re: RegExp, label: string): string[] => {
+    const m = body.match(re);
+    assert.ok(m, `${label} allowlist missing in isValidHighlight`);
+    return Array.from(m[1].matchAll(/'([^']+)'/g), (item) => item[1]).sort();
+  };
+
+  assert.deepEqual(
+    HIGHLIGHT_BORDER_PRESETS.map((p) => p.id).sort(),
+    extractList(/data\.borderPreset in \[([\s\S]*?)\]/, 'borderPreset'),
+  );
+  assert.deepEqual(
+    HIGHLIGHT_CORNER_GEOMETRIES.map((g) => g.id).sort(),
+    extractList(/data\.cornerGeometry in \[([^\]]+)\]/, 'cornerGeometry'),
+  );
+  assert.deepEqual(
+    HIGHLIGHT_SURFACE_FINISHES.map((s) => s.id).sort(),
+    extractList(/data\.surfaceFinish in \[([^\]]+)\]/, 'surfaceFinish'),
+  );
+  assert.deepEqual(
+    HIGHLIGHT_CARD_EFFECTS.map((f) => f.id).sort(),
+    extractList(/(?:data\.cardEffect|data\.get\('cardEffect',\s*'[^']*'\)) in \[([^\]]+)\]/, 'cardEffect'),
+  );
+  assert.deepEqual(
+    HIGHLIGHT_HEADER_STYLES.map((h) => h.id).sort(),
+    extractList(/(?:data\.headerStyle|data\.get\('headerStyle',\s*'[^']*'\)) in \[([^\]]+)\]/, 'headerStyle'),
+  );
+
+  // Client payload caps must never exceed Firestore rule string bounds
+  assert.ok(HIGHLIGHT_CAPS.runnerName <= 80);
+  assert.ok(HIGHLIGHT_CAPS.bibNumber <= 24);
+  assert.ok(HIGHLIGHT_CAPS.placement <= 40);
+  assert.ok(HIGHLIGHT_CAPS.distance <= 30);
+  assert.ok(HIGHLIGHT_CAPS.chipTime <= 30);
+  assert.ok(HIGHLIGHT_CAPS.pace <= 30);
+  assert.ok(HIGHLIGHT_CAPS.raceName <= 100);
+  assert.ok(HIGHLIGHT_CAPS.raceDate <= 30);
+  assert.ok(HIGHLIGHT_CAPS.runClub <= 60);
+  assert.ok(HIGHLIGHT_CAPS.raceCode <= 30);
+  assert.ok(HIGHLIGHT_CAPS.badgeStamp <= 30);
+
+  // Photo URL normalizer enforces rules-compatible URLs and data URI normalization
+  assert.equal(normalizeHighlightPhotoReference('/assets/hero.png'), '');
+  assert.equal(
+    normalizeHighlightPhotoReference('DATA:IMAGE/JPEG;base64,abc 123=='),
+    'data:image/jpeg;base64,abc123==',
+  );
+  assert.equal(
+    normalizeHighlightPhotoReference('https://firebasestorage.googleapis.com/v0/b/test/o/a.jpg?alt=media'),
+    'https://firebasestorage.googleapis.com/v0/b/test/o/a.jpg?alt=media',
+  );
 });
