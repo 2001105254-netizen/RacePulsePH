@@ -215,7 +215,6 @@ namespace RacePulseRfidBridge
                 {
                     try
                     {
-                        if (item == null) return;
                         OnTagRead(item.Epc, item.Ant);
                     }
                     catch (Exception ex)
@@ -443,7 +442,8 @@ namespace RacePulseRfidBridge
 
                 try
                 {
-                    var useBatch = !_batchEndpointUnsupported && batch.Count > 1 && TryResolveBatchEndpoint(_config.RacePulseEndpoint, out var batchUrl);
+                    string batchUrl = null;
+                    var useBatch = !_batchEndpointUnsupported && batch.Count > 1 && TryResolveBatchEndpoint(_config.RacePulseEndpoint, out batchUrl);
                     var targetUrl = useBatch ? batchUrl : _config.RacePulseEndpoint;
                     var json = NewJson();
                     var payload = useBatch

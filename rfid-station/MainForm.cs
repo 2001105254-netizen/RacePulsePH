@@ -74,18 +74,29 @@ namespace RacePulseTimingStation
 
         private void BuildInterface()
         {
-            var header = new Panel { Dock = DockStyle.Top, Height = 92, Padding = new Padding(24, 18, 24, 12), BackColor = Color.FromArgb(43, 20, 22) };
-            var title = new Label { Text = "RACEPULSE  TIMING STATION", Font = new Font("Segoe UI", 18F, FontStyle.Bold), Dock = DockStyle.Top, Height = 36, ForeColor = Color.White };
-            var subtitle = new Label { Text = "VF-787P reader setup, live antenna diagnostics, and RacePulse RFID bridge", Dock = DockStyle.Bottom, Height = 24, ForeColor = Color.FromArgb(205, 190, 191) };
+            var header = new Panel { Dock = DockStyle.Top, Height = 92, Padding = new Padding(24, 12, 24, 12), BackColor = Color.FromArgb(25, 22, 24) };
+            var title = new Label { Text = "Timing Station", Font = new Font("Segoe UI", 18F, FontStyle.Bold), Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft, Padding = new Padding(16, 0, 0, 0), ForeColor = Color.White };
+            var mark = new PictureBox { Dock = DockStyle.Left, Width = 64, SizeMode = PictureBoxSizeMode.Zoom };
+            using (var stream = typeof(MainForm).Assembly.GetManifestResourceStream("RacePulseTimingStation.RacePulseMark.png"))
+            {
+                if (stream != null)
+                {
+                    using (var image = Image.FromStream(stream))
+                    {
+                        mark.Image = new Bitmap(image);
+                    }
+                }
+            }
+            mark.Disposed += (sender, args) => mark.Image?.Dispose();
             header.Controls.Add(title);
-            header.Controls.Add(subtitle);
-            Controls.Add(header);
+            header.Controls.Add(mark);
 
             var content = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(24), ColumnCount = 2, RowCount = 1 };
             content.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 48));
             content.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 52));
             content.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             Controls.Add(content);
+            Controls.Add(header);
 
             var settingsPanel = BuildSettingsPanel();
             var monitorPanel = BuildMonitorPanel();
