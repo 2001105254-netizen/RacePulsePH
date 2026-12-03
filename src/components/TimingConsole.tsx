@@ -261,6 +261,7 @@ export function TimingConsoleForRace({
   const submitReadRef = useRef<(scanRaw: string, overrideTimestamp?: string, source?: 'keyboard' | 'vf787p' | 'camera', bridgeEvent?: RfidBridgeEvent) => Promise<boolean>>(async () => false);
   const processedBridgeEventsRef = useRef(new Set<string>());
   const [bridgeEndpointReady, setBridgeEndpointReady] = useState(false);
+  const [bridgeConnectionMessage, setBridgeConnectionMessage] = useState('');
 
   const [unmatchedEpcs, setUnmatchedEpcs] = useState<UnmatchedRfidEntry[]>(() => {
     if (typeof sessionStorage === 'undefined') return [];
@@ -338,11 +339,6 @@ export function TimingConsoleForRace({
     const bootstrapLan = async () => {
       try {
         await authenticatedFetch('/api/lan-session', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ raceId: race.id }),
-        }).catch(() => undefined);
-        await authenticatedFetch('/api/bridge/bind-race', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ raceId: race.id }),
@@ -610,7 +606,7 @@ export function TimingConsoleForRace({
       if (!approved) return;
     }
     setScannerArmed(true);
-    setFeedback({ type: 'success', text: `RFID ${stationName} scanner armed. Assigned chips will now record automatically.` });
+    setFeedback(null);
   };
 
   useEffect(() => {
@@ -639,7 +635,7 @@ export function TimingConsoleForRace({
   // pauses automatic RFID input. Switching inspection tabs keeps an armed mat active.
   useEffect(() => {
     setScannerArmed(false);
-  }, [selectedCheckpointId, scanSource, race.completedAt]);
+  }, [selectedCheckpointId, race.completedAt]);
 
   useEffect(() => {
     if (!armStartOnEnter || mode !== 'record' || selectedCheckpointType !== 'start' || scanSource !== 'vf787p') return;
@@ -864,6 +860,7 @@ export function TimingConsoleForRace({
     let polling = false;
     let timerId: number | null = null;
     let consecutiveFailures = 0;
+    let bound = false;
     const seqStorageKey = `racepulse_bridge_seq_v1:${race.id}:${selectedCheckpointId}`;
     let afterSeq: number | null = null;
     if (typeof sessionStorage !== 'undefined') {
@@ -873,6 +870,7 @@ export function TimingConsoleForRace({
       }
     }
     setBridgeEndpointReady(false);
+    setBridgeConnectionMessage('Connecting to the local Timing Station…');
 
     const saveSeqCursor = (nextSeq: number) => {
       afterSeq = nextSeq;
@@ -905,7 +903,12 @@ export function TimingConsoleForRace({
           const headCt = headRes.headers.get('content-type') || '';
           if (!headRes.ok || !headCt.includes('application/json')) {
             consecutiveFailures += 1;
-            if (active) setBridgeEndpointReady(false);
+            if (active) {
+              setBridgeEndpointReady(false);
+              setBridgeConnectionMessage(headRes.status === 401 || headRes.status === 403
+                ? 'Sign in with an account that can scan for this race.'
+                : 'Open this race using Open Timing Console in the Windows Timing Station.');
+            }
             nextDelay = computeBackoffMs(consecutiveFailures - 1, {
               baseMs: 1000,
               maxMs: 30_000,
@@ -918,6 +921,33 @@ export function TimingConsoleForRace({
           saveSeqCursor(Number.isFinite(Number(headPayload.latestSeq)) ? Number(headPayload.latestSeq) : 0);
         }
 
+        if (!active) return;
+        if (!bound) {
+          const binding = await authenticatedFetch('/api/bridge/bind-race', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ raceId: race.id }),
+          });
+          const result = await binding.json().catch(() => null) as { success?: boolean; bridgeRaceId?: string; bridgeConfigured?: boolean } | null;
+          if (!active) return;
+          if (!binding.ok || !result?.success || result.bridgeRaceId !== race.id || result.bridgeConfigured === false) {
+            consecutiveFailures += 1;
+            setBridgeConnectionMessage(!binding.ok || !result?.success
+              ? 'Could not connect this race to the Timing Station. Check your sign-in and reopen from the Windows app.'
+              : result.bridgeRaceId !== race.id
+                ? 'Timing Station is set to another race. Clear Active Race ID and restart the local server.'
+                : 'Restart local RacePulse from the Windows Timing Station to load its bridge key.');
+            nextDelay = computeBackoffMs(consecutiveFailures - 1, {
+              baseMs: 1000,
+              maxMs: 30_000,
+              jitterRatio: 0.2,
+              retryAfterSec: parseRetryAfterSeconds(binding),
+            });
+            return;
+          }
+          bound = true;
+        }
+
         const response = await authenticatedFetch(
           `/api/rfid-events?raceId=${encodeURIComponent(race.id)}&afterSeq=${encodeURIComponent(String(afterSeq ?? 0))}`,
           { cache: 'no-store' },
@@ -925,7 +955,11 @@ export function TimingConsoleForRace({
         const contentType = response.headers.get('content-type') || '';
         if (!response.ok || !contentType.includes('application/json')) {
           consecutiveFailures += 1;
-          if (active) setBridgeEndpointReady(false);
+          bound = false;
+          if (active) {
+            setBridgeEndpointReady(false);
+            setBridgeConnectionMessage('Scan connection interrupted. Reconnecting…');
+          }
           const retryAfter = response.status === 429
             ? parseRetryAfterSeconds(response)
             : response.status === 401 || response.status === 403
@@ -959,7 +993,11 @@ export function TimingConsoleForRace({
         }
       } catch {
         consecutiveFailures += 1;
-        if (active) setBridgeEndpointReady(false);
+        bound = false;
+        if (active) {
+          setBridgeEndpointReady(false);
+          setBridgeConnectionMessage('Could not reach the local Timing Station. Reconnecting…');
+        }
         nextDelay = computeBackoffMs(consecutiveFailures - 1, {
           baseMs: 1000,
           maxMs: 30_000,
@@ -1008,6 +1046,9 @@ export function TimingConsoleForRace({
 
     try {
       await deleteChipReadEverywhere(read.id);
+      const scanKey = `${normalizeScanValue(read.bibNumber)}|${read.checkpointId}`;
+      inSessionRecordedKeysRef.current.delete(scanKey);
+      lastRecordedByKeyRef.current.delete(scanKey);
       setFeedback({ type: 'success', text: `Removed ${stationLabel} read for ${runnerLabel} • bib ${read.bibNumber}.` });
       notify({
         tone: 'info',
@@ -1877,12 +1918,12 @@ export function TimingConsoleForRace({
                 {selectedCheckpointType === 'checkin' ? 'Runner Check-In' : 'Race Day Station'}
               </h3>
               <span className={`inline-flex items-center gap-2 text-xs font-mono font-semibold px-3 py-1 rounded-lg border shrink-0 ${
-                scanSource === 'keyboard' || scannerArmed
+                scanSource === 'keyboard' || (scannerArmed && bridgeEndpointReady)
                   ? 'bg-emerald-500/10 border-emerald-700/30 text-emerald-700 dark:text-emerald-400'
                   : 'bg-amber-500/10 border-amber-700/30 text-amber-800 dark:text-amber-300'
               }`}>
-                <span className={`w-1.5 h-1.5 rounded-full ${scanSource === 'keyboard' || scannerArmed ? 'bg-emerald-600 dark:bg-emerald-400 animate-pulse' : 'bg-amber-600 dark:bg-amber-400'}`} />
-                {scanSource === 'keyboard' ? 'Keyboard Ready' : scannerArmed ? 'VF-787P Armed' : 'VF-787P Paused'}
+                <span className={`w-1.5 h-1.5 rounded-full ${scanSource === 'keyboard' || (scannerArmed && bridgeEndpointReady) ? 'bg-emerald-600 dark:bg-emerald-400 animate-pulse' : 'bg-amber-600 dark:bg-amber-400'}`} />
+                {scanSource === 'keyboard' ? 'Keyboard Ready' : scannerArmed && bridgeEndpointReady ? 'RFID Ready' : scannerArmed ? 'RFID Connecting' : 'RFID Paused'}
               </span>
             </div>
 
@@ -1932,8 +1973,8 @@ export function TimingConsoleForRace({
                 type="button"
                 onClick={() => {
                   setScanSource('vf787p');
-                  setScannerArmed(false);
-                  setFeedback({ type: 'warning', text: 'VF-787P selected. Arm this station when you are ready to accept automatic tag reads.' });
+                  setScannerArmed(selectedCheckpointType === 'checkin' && !isRaceCompleted);
+                  setFeedback(null);
                 }}
                 className={`min-w-0 min-h-11 rounded-xl border px-3 py-2 text-left text-xs font-semibold transition-colors flex items-center gap-2 ${
                   scanSource === 'vf787p'
@@ -1942,18 +1983,18 @@ export function TimingConsoleForRace({
                 }`}
               >
                 <Radio className="w-4 h-4 shrink-0" aria-hidden="true" />
-                <span className="truncate">VF-787P Bridge</span>
+                <span className="truncate">{selectedCheckpointType === 'checkin' ? 'RFID Check-in' : 'VF-787P Bridge'}</span>
               </button>
             </div>
 
             {scanSource === 'vf787p' && (
               <div className={`rounded-xl border px-3 py-3 flex flex-wrap sm:flex-nowrap items-center justify-between gap-3 ${
-                scannerArmed
+                scannerArmed && bridgeEndpointReady
                   ? 'border-emerald-700/35 bg-emerald-500/10'
                   : 'border-amber-700/35 bg-amber-500/10'
               }`}>
-                <p className={`text-xs font-semibold min-w-0 ${scannerArmed ? 'text-emerald-700 dark:text-emerald-400' : 'text-amber-800 dark:text-amber-300'}`}>
-                  {scannerArmed ? `Auto-recording at ${stationName}` : `Paused until you arm ${stationName}`}
+                <p role="status" className={`text-xs font-semibold min-w-0 ${scannerArmed && bridgeEndpointReady ? 'text-emerald-700 dark:text-emerald-400' : 'text-amber-800 dark:text-amber-300'}`}>
+                  {scannerArmed ? bridgeEndpointReady ? `Ready to scan at ${stationName}` : bridgeConnectionMessage : `RFID paused at ${stationName}`}
                 </p>
                 <button
                   type="button"
@@ -1965,7 +2006,7 @@ export function TimingConsoleForRace({
                       : 'bg-emerald-700 hover:bg-emerald-600 text-white'
                   }`}
                 >
-                  {isRaceCompleted ? 'Closed' : scannerArmed ? 'Pause' : `Arm ${stationName}`}
+                  {isRaceCompleted ? 'Closed' : scannerArmed ? 'Pause' : selectedCheckpointType === 'checkin' ? 'Resume Check-in' : `Arm ${stationName}`}
                 </button>
               </div>
             )}

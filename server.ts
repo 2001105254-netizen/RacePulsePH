@@ -1072,7 +1072,11 @@ async function startServer() {
     if (!process.env.RACEPULSE_BRIDGE_RACE_ID) {
       runtimeBridgeRaceId = raceId;
     }
-    res.json({ success: true, bridgeRaceId: getEffectiveBridgeRaceId() });
+    res.json({
+      success: true,
+      bridgeRaceId: getEffectiveBridgeRaceId(),
+      bridgeConfigured: (process.env.RACEPULSE_BRIDGE_KEY || '').length >= 32,
+    });
   });
 
   // ========== LOCAL SYNC APIS ==========
