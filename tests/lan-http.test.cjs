@@ -1,5 +1,29 @@
 const {test,before,after}=require('node:test'),assert=require('node:assert/strict'),http=require('node:http'),fs=require('node:fs'),os=require('node:os'),path=require('node:path');
 const {spawn}=require('node:child_process');let fixture,child,directory;
+async function stopChildAndRemoveDir(proc, dir) {
+ if (proc && proc.exitCode === null && proc.signalCode === null) {
+  await new Promise((resolve) => {
+   let settled = false;
+   const done = () => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(killTimer);
+    resolve();
+   };
+   const killTimer = setTimeout(() => {
+    try { proc.kill('SIGKILL'); } catch {}
+    done();
+   }, 3000);
+   killTimer.unref();
+   proc.once('exit', done);
+   proc.once('close', done);
+   try { proc.kill(); } catch { done(); }
+  });
+ }
+ if (dir) {
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+ }
+}
 const port=31743;
 const operator={uid:'operator',permissions:{'timing.scan':true,'timing.view':true,'engraving.view':true,'engraving.create':true,'engraving.status':true},scope:'selected',allowedRaceIds:['race_a']};
 const runner={uid:'runner',permissions:{'personal.engraving':true},scope:'owned-assigned',allowedRaceIds:[]};
@@ -11,7 +35,7 @@ before(async()=>{
  let serverOutput='';child.stdout.on('data',chunk=>{serverOutput+=chunk;});child.stderr.on('data',chunk=>{serverOutput+=chunk;});
  const deadline=Date.now()+90000;while(Date.now()<deadline){if(child.exitCode!==null)throw Error('Test server exited ('+child.exitCode+'). '+serverOutput);try{const res=await fetch(`http://127.0.0.1:${port}/api/orders`);if(res.status===401)return;}catch{}await new Promise(r=>setTimeout(r,100));}throw Error('Test server did not start. '+serverOutput);
 });
-after(async()=>{child?.kill();await new Promise(resolve=>fixture.close(resolve));});
+after(async()=>{await stopChildAndRemoveDir(child, directory);await new Promise(resolve=>fixture.close(resolve));});
 const request=(route,method='GET',token,body)=>fetch(`http://127.0.0.1:${port}/api/${route}`,{method,headers:{'Content-Type':'application/json',...(token?{Authorization:`Bearer ${token}`}:{})},...(body?{body:JSON.stringify(body)}:{})});
 test('actual local HTTP routes deny anonymous reads and unpaired bridge input',async()=>{
  const health=await(await request('health')).json();assert.equal(health.status,'ok');assert.equal(health.bridgeConfigured,true);
@@ -165,8 +189,7 @@ test('local HTTP returns 503 without partial memory corruption when persistence 
   const afterData = await listAfterFail.json();
   assert.equal(afterData.chipReads.some((r) => r.id === 'scan_should_fail'), false);
  } finally {
-  failChild.kill();
-  fs.rmSync(failDir, { recursive: true, force: true });
+  await stopChildAndRemoveDir(failChild, failDir);
  }
 });
 
@@ -288,8 +311,7 @@ test('local HTTP rejects legacy key when RACEPULSE_BRIDGE_REQUIRE_HMAC=true and 
   });
   assert.equal(hmacTampered.status, 401);
  } finally {
-  strictChild.kill();
-  fs.rmSync(strictDir, { recursive: true, force: true });
+  await stopChildAndRemoveDir(strictChild, strictDir);
  }
 });
 
@@ -382,8 +404,7 @@ test('local HTTP safely rejects multibyte bridge keys, preserves Vary headers on
   assert.match(varyHeader, /\borigin\b/);
   assert.match(varyHeader, /\baccept-encoding\b/);
  } finally {
-  hardenChild.kill();
-  fs.rmSync(hardenDir, { recursive: true, force: true });
+  await stopChildAndRemoveDir(hardenChild, hardenDir);
  }
 });
 
@@ -568,8 +589,7 @@ test('local HTTP supports >64-char chipRead IDs, batch RFID/chip-reads, afterSeq
   });
   assert.equal(postRevokeLease.status, 401);
  } finally {
-  leaseChild.kill();
+  await stopChildAndRemoveDir(leaseChild, leaseDir);
   await new Promise((resolve) => mockAccess.close(resolve));
-  fs.rmSync(leaseDir, { recursive: true, force: true });
  }
 });
