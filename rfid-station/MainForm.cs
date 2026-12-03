@@ -107,8 +107,9 @@ namespace RacePulseTimingStation
         private Control BuildSettingsPanel()
         {
             var panel = NewPanel();
-            var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(18), ColumnCount = 2, RowCount = 11 };
-            layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 140));
+            panel.AutoScroll = true;
+            var layout = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Padding = new Padding(18), ColumnCount = 2, RowCount = 11 };
+            layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 112));
             layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             panel.Controls.Add(layout);
 
@@ -161,7 +162,9 @@ namespace RacePulseTimingStation
 
             var antennaBox = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, FlowDirection = FlowDirection.LeftToRight };
             for (var antenna = 1; antenna <= 8; antenna++) _antennas.Items.Add(antenna, antenna <= 2);
-            _antennas.Height = 76;
+            _antennas.MultiColumn = true;
+            _antennas.ColumnWidth = 44;
+            _antennas.Size = new Size(190, 48);
             _antennas.CheckOnClick = true;
             _antennas.BackColor = Color.FromArgb(27, 27, 31);
             _antennas.ForeColor = Color.White;
@@ -177,7 +180,8 @@ namespace RacePulseTimingStation
                 ForeColor = Color.FromArgb(182, 182, 191),
                 Padding = new Padding(0, 5, 0, 8)
             };
-            layout.Controls.Add(helper, 1, 9);
+            layout.Controls.Add(helper, 0, 9);
+            layout.SetColumnSpan(helper, 2);
 
             var actionFlow = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, FlowDirection = FlowDirection.LeftToRight, Padding = new Padding(0, 8, 0, 0) };
             ConfigureButton(_testButton, "Test reader", Color.FromArgb(62, 88, 154));
@@ -193,7 +197,8 @@ namespace RacePulseTimingStation
             actionFlow.Controls.Add(_startBridgeButton);
             actionFlow.Controls.Add(_stopBridgeButton);
             actionFlow.Controls.Add(_replayDeadLetterButton);
-            layout.Controls.Add(actionFlow, 1, 10);
+            layout.Controls.Add(actionFlow, 0, 10);
+            layout.SetColumnSpan(actionFlow, 2);
             return panel;
         }
 
