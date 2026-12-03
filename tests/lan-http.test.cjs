@@ -41,6 +41,11 @@ test('actual local HTTP routes deny anonymous reads and unpaired bridge input',a
  const health=await(await request('health')).json();assert.equal(health.status,'ok');assert.equal(health.bridgeConfigured,true);
  assert.equal((await request('orders')).status,401);assert.equal((await request('rfid-events','POST',undefined,{epc:'DEADBEEF'})).status,401);
 });
+test('check-in can confirm the station is paired to the selected race',async()=>{
+ const response=await request('bridge/bind-race','POST','operator',{raceId:'race_a'});
+ assert.equal(response.status,200);
+ assert.deepEqual(await response.json(),{success:true,bridgeRaceId:'race_a',bridgeConfigured:true});
+});
 test('actual local HTTP routes enforce record owner, scope and status authority',async()=>{
  const order={id:'test_order',ownerUid:'runner',runnerName:'Runner',bibNumber:'5-001',distance:'5K',finishingTime:'00:20:00',status:'queued',createdAt:'2026-10-28',updatedAt:'2026-10-28'};
  assert.equal((await request('orders','POST','runner',{...order,id:'__proto__'})).status,400);
