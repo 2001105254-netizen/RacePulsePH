@@ -84,18 +84,29 @@ namespace RacePulseTimingStation
 
         private void BuildInterface()
         {
-            var header = new Panel { Dock = DockStyle.Top, Height = 92, Padding = new Padding(24, 18, 24, 12), BackColor = Color.FromArgb(43, 20, 22) };
-            var title = new Label { Text = "RACEPULSE  TIMING STATION", Font = new Font("Segoe UI", 18F, FontStyle.Bold), Dock = DockStyle.Top, Height = 36, ForeColor = Color.White };
-            var subtitle = new Label { Text = "VF-787P reader setup, live antenna diagnostics, and RacePulse RFID bridge", Dock = DockStyle.Bottom, Height = 24, ForeColor = Color.FromArgb(205, 190, 191) };
+            var header = new Panel { Dock = DockStyle.Top, Height = 92, Padding = new Padding(24, 12, 24, 12), BackColor = Color.FromArgb(25, 22, 24) };
+            var title = new Label { Text = "Timing Station", Font = new Font("Segoe UI", 18F, FontStyle.Bold), Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft, Padding = new Padding(16, 0, 0, 0), ForeColor = Color.White };
+            var mark = new PictureBox { Dock = DockStyle.Left, Width = 64, SizeMode = PictureBoxSizeMode.Zoom };
+            using (var stream = typeof(MainForm).Assembly.GetManifestResourceStream("RacePulseTimingStation.RacePulseMark.png"))
+            {
+                if (stream != null)
+                {
+                    using (var image = Image.FromStream(stream))
+                    {
+                        mark.Image = new Bitmap(image);
+                    }
+                }
+            }
+            mark.Disposed += (sender, args) => mark.Image?.Dispose();
             header.Controls.Add(title);
-            header.Controls.Add(subtitle);
-            Controls.Add(header);
+            header.Controls.Add(mark);
 
             var content = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(24), ColumnCount = 2, RowCount = 1 };
             content.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 48));
             content.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 52));
             content.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             Controls.Add(content);
+            Controls.Add(header);
 
             var settingsPanel = BuildSettingsPanel();
             var monitorPanel = BuildMonitorPanel();
@@ -106,8 +117,9 @@ namespace RacePulseTimingStation
         private Control BuildSettingsPanel()
         {
             var panel = NewPanel();
-            var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(18), ColumnCount = 2, RowCount = 12 };
-            layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 140));
+            panel.AutoScroll = true;
+            var layout = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Padding = new Padding(18), ColumnCount = 2, RowCount = 12 };
+            layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 112));
             layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             panel.Controls.Add(layout);
 
@@ -174,7 +186,9 @@ namespace RacePulseTimingStation
 
             var antennaBox = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, FlowDirection = FlowDirection.LeftToRight };
             for (var antenna = 1; antenna <= 8; antenna++) _antennas.Items.Add(antenna, antenna <= 2);
-            _antennas.Height = 76;
+            _antennas.MultiColumn = true;
+            _antennas.ColumnWidth = 44;
+            _antennas.Size = new Size(190, 48);
             _antennas.CheckOnClick = true;
             _antennas.BackColor = Color.FromArgb(27, 27, 31);
             _antennas.ForeColor = Color.White;
@@ -190,7 +204,8 @@ namespace RacePulseTimingStation
                 ForeColor = Color.FromArgb(182, 182, 191),
                 Padding = new Padding(0, 5, 0, 8)
             };
-            layout.Controls.Add(helper, 1, 10);
+            layout.Controls.Add(helper, 0, 10);
+            layout.SetColumnSpan(helper, 2);
 
             var actionFlow = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, FlowDirection = FlowDirection.LeftToRight, Padding = new Padding(0, 8, 0, 0) };
             ConfigureButton(_testButton, "Test reader", Color.FromArgb(62, 88, 154));
@@ -210,7 +225,8 @@ namespace RacePulseTimingStation
             actionFlow.Controls.Add(_stopBridgeButton);
             actionFlow.Controls.Add(_clearDedupeButton);
             actionFlow.Controls.Add(_replayDeadLetterButton);
-            layout.Controls.Add(actionFlow, 1, 11);
+            layout.Controls.Add(actionFlow, 0, 11);
+            layout.SetColumnSpan(actionFlow, 2);
             return panel;
         }
 

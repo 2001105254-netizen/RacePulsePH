@@ -25,6 +25,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <EmbeddedResource Include="..\public\assets\racepulse-mark-192.png" LogicalName="RacePulseTimingStation.RacePulseMark.png" />
     <None Include="..\rfid-bridge\vendor\rfid.dll" Link="rfid.dll" CopyToOutputDirectory="PreserveNewest" />
     <None Include="..\rfid-bridge\vendor\rfid_core.dll" Link="rfid_core.dll" CopyToOutputDirectory="PreserveNewest" />
     <None Update="timing-station.config.example.json" CopyToOutputDirectory="PreserveNewest" />
