@@ -6,9 +6,8 @@ import {
   Compass,
   ImagePlus,
   Inbox,
-  LocateFixed,
+  Map as MapIcon,
   MapPin,
-  Navigation,
   Newspaper,
   PlusCircle,
   RefreshCw,
@@ -210,9 +209,9 @@ export default function SocialsDashboard({
       ? [
           {
             key: 'record',
-            icon: <LocateFixed className="w-4 h-4" aria-hidden="true" />,
-            label: 'Record',
-            shortLabel: 'Record',
+            icon: <MapIcon className="w-4 h-4" aria-hidden="true" />,
+            label: 'Map',
+            shortLabel: 'Map',
             active: false,
             onClick: () => onOpenPersonalTarget({ tab: 'record' }),
           },
@@ -499,8 +498,8 @@ export default function SocialsDashboard({
                     onClick={() => onOpenPersonalTarget({ tab: 'record' })}
                     className="min-h-11 px-3 rounded-xl border border-[var(--border-button)] bg-[var(--surface-inset)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-primary)] inline-flex items-center justify-center gap-1.5 cursor-pointer"
                   >
-                    <Navigation className="w-3.5 h-3.5 text-red-700 dark:text-red-400 shrink-0" aria-hidden="true" />
-                    <span>Record Run</span>
+                    <MapIcon className="w-3.5 h-3.5 text-red-700 dark:text-red-400 shrink-0" aria-hidden="true" />
+                    <span>Open Map</span>
                   </button>
                 )}
                 {canFriends && (

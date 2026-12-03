@@ -293,6 +293,8 @@ async function enforceRateLimit({
  * - mode='off': bypassed
  * - mode='monitor': allows missing token (logs/annotates), rejects forged/invalid tokens
  * - mode='enforce': requires valid App Check token
+ * @param {any} request
+ * @param {{ admin?: any, mode?: string, consumeReplay?: boolean }} [options]
  */
 async function verifyAppCheckRequest(request, { admin, mode, consumeReplay = false } = {}) {
   const defaultStrict = process.env.RACEPULSE_ZERO_TRUST_STRICT === 'true';
@@ -390,6 +392,8 @@ function rememberTurnstileToken(token, nowMs) {
 
 /**
  * Verifies Cloudflare Turnstile response tokens when TURNSTILE_SECRET_KEY is configured.
+ * @param {any} request
+ * @param {{ secret?: string, mode?: string, expectedAction?: string, allowedHostnames?: Set<string>, fetchImpl?: Function, now?: () => number }} [options]
  */
 async function verifyTurnstileRequest(
   request,
@@ -663,6 +667,11 @@ function applyApiSecurityHeaders(response) {
   setResponseHeader(response, 'X-XSS-Protection', '0');
 }
 
+/**
+ * @param {any} request
+ * @param {any} response
+ * @param {{ allowedOrigins?: Set<string> | string[], methods?: string }} [options]
+ */
 function setScopedCors(request, response, { allowedOrigins = getDefaultAllowedOrigins(), methods = 'GET, POST, OPTIONS' } = {}) {
   const origin = typeof request?.get === 'function' ? request.get('origin') : undefined;
   const allowSet = allowedOrigins instanceof Set ? allowedOrigins : new Set(allowedOrigins);

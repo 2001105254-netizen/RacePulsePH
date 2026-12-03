@@ -261,3 +261,70 @@ test('clean fixture with valid repo path, trigger, guardrails, validation, and d
   assert.equal(report.warnings, 0, JSON.stringify(report.results));
   assert.equal(report.exitCode, 0);
 });
+
+test('fails on unregistered skill category when categories[] taxonomy is defined', () => {
+  const dir = createFixtureRepo([
+    {
+      name: 'racepulse-timing',
+      description: 'Validate race timing state transitions accurately. Use when editing race timing calculators.',
+      body: [
+        '# RacePulse timing',
+        'Inspect `src/lib/timing.ts` cleanly.',
+        '## Guardrails',
+        'Never mutate raw chip reads.',
+        '## Verify',
+        'Run `npm test` and confirm exit `0`.',
+      ].join('\n'),
+    },
+  ]);
+
+  const regPath = path.join(dir, '.agents', 'skills', 'skills-library.json');
+  const lib = JSON.parse(fs.readFileSync(regPath, 'utf8'));
+  lib.categories = [
+    {
+      id: 'quality-governance',
+      label: 'Quality Governance',
+      summary: 'Core filters.',
+      researchAnchors: ['arXiv:2602.12430'],
+      latestTechniques: ['Progressive disclosure'],
+    },
+  ];
+  lib.skills[0].category = 'quality-governance';
+  lib.skills[1].category = 'unregistered-bucket';
+  fs.writeFileSync(regPath, JSON.stringify(lib, null, 2));
+
+  const report = validateSkillLibrary(dir, { strict: true });
+  assert.equal(report.exitCode, 1);
+  assert.ok(
+    report.results.some((r) => r.level === 'FAIL' && r.message.includes('unregistered-bucket')),
+    JSON.stringify(report.results),
+  );
+});
+
+test('fails on circular dependsOn cycle in skill dependency DAG', () => {
+  const dir = createFixtureRepo([
+    {
+      name: 'racepulse-alpha',
+      description: 'First cyclic module for testing dependency DAG cycle detection. Use when testing alpha.',
+      body: '# Alpha\nNever skip checks.\n## Verify\nRun `npm test` (exit `0`).',
+    },
+    {
+      name: 'racepulse-beta',
+      description: 'Second cyclic module handling export checks for testing DAG cycles. Use when testing beta.',
+      body: '# Beta\nAvoid skipping checks.\n## Verify\nRun `npm run lint` (exit `0`).',
+    },
+  ]);
+
+  const regPath = path.join(dir, '.agents', 'skills', 'skills-library.json');
+  const lib = JSON.parse(fs.readFileSync(regPath, 'utf8'));
+  lib.skills[1].dependsOn = ['racepulse-beta'];
+  lib.skills[2].dependsOn = ['racepulse-alpha'];
+  fs.writeFileSync(regPath, JSON.stringify(lib, null, 2));
+
+  const report = validateSkillLibrary(dir, { strict: true });
+  assert.equal(report.exitCode, 1);
+  assert.ok(
+    report.results.some((r) => r.level === 'FAIL' && r.id === 'dependency-dag'),
+    JSON.stringify(report.results),
+  );
+});

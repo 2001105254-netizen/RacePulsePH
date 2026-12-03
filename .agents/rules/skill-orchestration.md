@@ -2,6 +2,21 @@
 
 Full reference for RacePulsePH skill routing, execution pipelines, conflict precedence, and regression feedback. Loaded on demand when planning multi-step changes; keep [AGENTS.md](../../AGENTS.md) minimal for normal edits.
 
+## 0. Canonical 8-Category Taxonomy & Research Basis
+
+Per *SPEM* (`arXiv:2610.26995`, Oct 2026) and *Compositional Skill Routing* (`arXiv:2606.18051`, Jun 2026), all 45 workspace skills in `.agents/skills/skills-library.json` are organized into 8 non-overlapping categories with an enforced acyclic dependency graph (`dependsOn` DAG) and deterministic verifiers (*SkillsBench*, `arXiv:2602.12670`, Feb 2026):
+
+| Category ID | Primary Focus | Latest Research & Technique Anchors | Max Concurrent |
+| :--- | :--- | :--- | :-: |
+| `quality-governance` | Anti-slop filter, copy/code hygiene, skill & agent makers | Progressive disclosure (`arXiv:2602.12430`), SkillsBench verifiers, MACLA contrastive refinement (`arXiv:2512.18950`) | 2 |
+| `ui-ux-accessibility` | UI design, WCAG 2.2, ISO layouts, feedback, motion, all-screen audit | WCAG 2.2 SC 2.5.8 target sizing, Fitts's Law thumb-zone coupling, INP < 200ms, Playwright visual gates | 2 |
+| `mobile-native-gnss` | Capacitor Android, edge-to-edge insets, GNSS filtering | Speed-adaptive Kalman + Barron M-estimator outlier rejection, FGO & 3DMA/TDCP course snapping (2025) | 2 |
+| `gis-cartography` | MapLibre GL JS v6, PMTiles, terrain, sprites, glyphs, Native parity | MapLibre v6 `setMissingStyleImageResolver`, `{ diff: false }`, type-guarded style filters | 1 |
+| `security-access` | Zero-Trust RBAC, rules validation, AppSec deep, pre-launch audit | Formal Policy-as-Code negative verification (2024-2025), OWASP API Top 10 & LLMSVS boundaries | 2 |
+| `data-resilience-realtime` | Firestore transactions, idempotency, race-day DR, live sync | Local-first deterministic sync (Ink & Switch), monotonic BigInt ticks, decorrelated exponential jitter | 2 |
+| `performance-observability` | Vite bundles, CDN headers, Functions latency, telemetry | Route-scoped CSS/JS splitting, partitioned CDN Cache-Control, OpenTelemetry conventions & tail sampling | 2 |
+| `launch-release-cicd` | SEO, legal trust, launch UX, release engineering, CI/CD, Play Store | Mutation-guided & PBT testing (`arXiv:2506.02954`, `Ephyra`), SLSA checksums, SemVer & hook parity | 2 |
+
 ## 1. Skill Inventory & Phase Mapping
 
 Every installed workspace skill is mapped to one lifecycle phase with a trigger condition:
@@ -47,6 +62,7 @@ Every installed workspace skill is mapped to one lifecycle phase with a trigger 
 ### Phase 4: Test & Verify
 - `antislop-human`: Trigger to run automated contrast checks (WCAG AA), keyboard navigation audits, and focus-ring verification.
 - `iso-ui-layout-auditor`: Trigger to audit rendered desktop (100vh) or mobile (100dvh) layouts against ISO ergonomic density rules.
+- `racepulse-all-screen-audit`: Trigger for exhaustive app-wide UI reviews covering every reachable screen, role, state, viewport, and theme with manifest verification.
 - `racepulse-launch-ux-states`: Trigger to verify above-the-fold CTA placement, loading skeletons, error states, and submission confirmations.
 - `racepulse-launch-seo`: Trigger to audit Open Graph cards, route metadata, sitemaps, robots.txt, and image alt attributes.
 

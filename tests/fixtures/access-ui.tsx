@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import '../../src/index.css';
+import '../../src/access-ui.css';
 import FeedbackProvider, { useFeedback } from '../../src/components/ui/FeedbackProvider';
 import AccessWorkspace from '../../src/components/AccessWorkspace';
 import { AccessDraft, draftKey } from '../../src/lib/accessDraft';

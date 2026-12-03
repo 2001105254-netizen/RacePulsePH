@@ -594,10 +594,10 @@ export default function AuthGate({
         <div className="flex flex-col items-center text-center space-y-3">
           <div className="w-36 rounded-2xl border border-zinc-800 dark:border-zinc-700/80 bg-[#141416] px-4 py-3 flex items-center justify-center shadow-sm">
             <img
-              src="/assets/racepulse-logo.png"
+              src="/assets/racepulse-logo.webp"
               alt="RacePulsePH"
               width={144}
-              height={42}
+              height={144}
               className="w-full h-auto object-contain select-none"
             />
           </div>

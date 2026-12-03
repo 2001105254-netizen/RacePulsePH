@@ -30,3 +30,8 @@ Harvested from the backend concepts list (items 56 to 66: Health Checks, Livenes
   - Pending offline scan queue depth (`pendingCount` and `queueError` in `src/lib/offlineScanQueue.ts`).
   - Reader sequence continuity (`readerSequence` gaps per antenna).
 - **Evidence gate (`R-36`, `C-5`, `docs/finish-precision.md`):** never invent SLO percentages or timing accuracy numbers. As documented in `docs/finish-precision.md`, retained 7-digit timestamp precision (`0.1` microsecond tick units) is for calculation and tie preservation and does not establish hardware detection accuracy unless calibrated against finish-line camera footage.
+
+## 5. Latest Techniques and Research (2025-2026)
+
+- **OpenTelemetry Semantic Conventions & Tail-Based Sampling:** Standardize correlation fields (`requestId`, `route`, `workspace`, `raceId`, `bridgeEventId`) across Express LAN logs, Cloud Functions `logSecurityEvent`, and client error boundaries while sampling verbose telemetry at the tail (errors/slow paths) to control Firestore/log cost.
+- **Privacy-Safe Client Telemetry (`functions/telemetry-service.js`):** Hash presence sessions with daily rotating context salts (`hashPresenceSession`) and avoid logging raw PII, `Authorization` headers, or unredacted stack payloads in browser `ErrorBoundary` or Crashlytics hooks.

@@ -46,7 +46,10 @@ function toNonNegativeFinite(value, fallback = 0) {
   return Number.isFinite(num) && num >= 0 ? num : fallback;
 }
 
-/** Format any timestamp or Date into `YYYY-MM-DD` in Asia/Manila (UTC+8). */
+/**
+ * Format any timestamp or Date into `YYYY-MM-DD` in Asia/Manila (UTC+8).
+ * @param {Date | number | string} [input]
+ */
 function phtDateKey(input = new Date()) {
   const date = input instanceof Date ? input : new Date(input);
   const ms = Number.isFinite(date.getTime()) ? date.getTime() : Date.now();
@@ -54,7 +57,11 @@ function phtDateKey(input = new Date()) {
   return pht.toISOString().slice(0, 10);
 }
 
-/** Return ascending list of `days` `YYYY-MM-DD` PHT keys ending on `anchorInput`'s PHT date. */
+/**
+ * Return ascending list of `days` `YYYY-MM-DD` PHT keys ending on `anchorInput`'s PHT date.
+ * @param {number} [days]
+ * @param {Date | number | string} [anchorInput]
+ */
 function recentPhtDateKeys(days = 14, anchorInput = new Date()) {
   const count = Math.max(1, Math.min(90, Math.floor(Number(days) || 14)));
   const endKey = typeof anchorInput === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(anchorInput)

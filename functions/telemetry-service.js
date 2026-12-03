@@ -1,5 +1,6 @@
 'use strict';
 
+const crypto = require('node:crypto');
 const {
   STORAGE_PREFIX_BUCKETS,
   aggregateShardedRollups,
@@ -17,9 +18,10 @@ const FORCE_REFRESH_COOLDOWN_MS = 10 * 1000;
 const PRESENCE_TTL_MS = 20 * 60 * 1000;
 const PRESENCE_SHARDS = 10;
 const PRESENCE_CONTEXT = 'racepulse-presence-v1';
+const CLIENT_ERROR_TTL_MS = 14 * 24 * 60 * 60 * 1000;
 
 const VALID_PLATFORMS = new Set(['web', 'android', 'ios']);
-const VALID_WORKSPACES = new Set(['personal', 'operations']);
+const VALID_WORKSPACES = new Set(['personal', 'operations', 'socials']);
 const TRACKED_COLLECTIONS = [
   'users',
   'userAccess',
@@ -64,6 +66,10 @@ function clearTelemetrySnapshotCache() {
   cachedSnapshotEntry = null;
 }
 
+/**
+ * @param {any} db
+ * @param {{ uid?: string, role?: string, platform?: string, workspace?: string, now?: Date | number | string, salt?: string }} [options]
+ */
 async function recordPresenceHeartbeat(
   db,
   { uid, role = 'runner', platform = 'web', workspace = 'personal', now = new Date(), salt } = {},
@@ -141,6 +147,112 @@ async function recordPresenceHeartbeat(
   };
 }
 
+/**
+ * Strips emails, Bearer/JWT tokens, query strings, and long token-like runs before storing client error text.
+ * @param {unknown} raw
+ * @param {number} [maxLen]
+ */
+function redactClientErrorText(raw, maxLen = 240) {
+  const text = typeof raw === 'string' ? raw : raw == null ? '' : String(raw);
+  const sanitized = text
+    .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [redacted]')
+    .replace(/\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9._-]+\.[A-Za-z0-9._-]+\b/g, '[jwt-redacted]')
+    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '[email-redacted]')
+    .replace(/\?[^\s#)\]]+/g, '?[redacted]')
+    .replace(/\b[A-Za-z0-9_-]{32,}\b/g, '[token-redacted]')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return sanitized.slice(0, Math.max(1, maxLen));
+}
+
+function sanitizeClientRoute(raw) {
+  const text = typeof raw === 'string' ? raw.trim() : '';
+  const withoutQuery = text.split(/[?#]/)[0] || '/';
+  return withoutQuery.slice(0, 120) || '/';
+}
+
+/**
+ * Records a deduplicated daily client error fingerprint without raw PII or unbounded document writes.
+ * @param {any} db
+ * @param {{ uid?: string, role?: string, platform?: string, workspace?: string, boundary?: string, errorName?: string, message?: string, route?: string, appVersion?: string, now?: Date | number | string }} [options]
+ */
+async function recordClientErrorEvent(
+  db,
+  {
+    uid,
+    role = 'runner',
+    platform = 'web',
+    workspace = 'personal',
+    boundary = 'ErrorBoundary',
+    errorName = 'Error',
+    message = 'Unknown runtime error',
+    route = '/',
+    appVersion = '',
+    now = new Date(),
+  } = {},
+) {
+  if (typeof uid !== 'string' || !uid.trim()) {
+    throw createHttpError('Authenticated uid is required.', 401);
+  }
+  const cleanPlatform = typeof platform === 'string' ? platform.trim().toLowerCase() : 'web';
+  const safePlatform = VALID_PLATFORMS.has(cleanPlatform) ? cleanPlatform : 'web';
+  const cleanWorkspace = typeof workspace === 'string' ? workspace.trim().toLowerCase() : 'personal';
+  const safeWorkspace = VALID_WORKSPACES.has(cleanWorkspace) ? cleanWorkspace : 'personal';
+  const cleanRole = typeof role === 'string' && role.trim() ? role.trim().toLowerCase().slice(0, 32) : 'runner';
+  const safeBoundary = redactClientErrorText(boundary || 'ErrorBoundary', 64) || 'ErrorBoundary';
+  const safeErrorName = redactClientErrorText(errorName || 'Error', 64) || 'Error';
+  const safeRoute = sanitizeClientRoute(route);
+  const safeMessage = redactClientErrorText(message || safeErrorName, 240) || safeErrorName;
+  const safeVersion = typeof appVersion === 'string' ? appVersion.trim().slice(0, 32) : '';
+
+  const nowDate = now instanceof Date ? now : new Date(now);
+  const nowMs = Number.isFinite(nowDate.getTime()) ? nowDate.getTime() : Date.now();
+  const dayKey = phtDateKey(nowMs);
+  const nowIso = new Date(nowMs).toISOString();
+  const expiresAt = toFirestoreDateOrTimestamp(nowMs + CLIENT_ERROR_TTL_MS);
+
+  const fingerprint = crypto
+    .createHash('sha256')
+    .update(`${safeBoundary}|${safeErrorName}|${safeRoute}|${safePlatform}`)
+    .digest('hex')
+    .slice(0, 16);
+  const docRef = db.doc(`clientErrors/${dayKey}_${fingerprint}`);
+
+  const outcome = await db.runTransaction(async (tx) => {
+    const snap = await tx.get(docRef);
+    const prev = snap.exists ? snap.data() || {} : null;
+    const count = Math.max(0, Number(prev?.count || 0)) + 1;
+    tx.set(
+      docRef,
+      {
+        fingerprint,
+        dayKey,
+        boundary: safeBoundary,
+        errorName: safeErrorName,
+        sampleMessage: safeMessage,
+        route: safeRoute,
+        platform: safePlatform,
+        workspace: safeWorkspace,
+        lastRole: cleanRole,
+        ...(safeVersion ? { appVersion: safeVersion } : {}),
+        count,
+        firstSeenAt: prev?.firstSeenAt || nowIso,
+        lastSeenAt: nowIso,
+        expiresAt,
+      },
+      { merge: true },
+    );
+    return { count };
+  });
+
+  return {
+    ok: true,
+    fingerprint,
+    dayKey,
+    count: outcome.count,
+  };
+}
+
 function buildEmptyStoragePrefixes() {
   const prefixes = {};
   for (const bucket of STORAGE_PREFIX_BUCKETS) {
@@ -149,6 +261,10 @@ function buildEmptyStoragePrefixes() {
   return prefixes;
 }
 
+/**
+ * @param {any} db
+ * @param {{ name?: string, size?: number | string, direction?: string, now?: Date | number | string }} [options]
+ */
 async function applyStorageObjectTelemetryDelta(
   db,
   { name, size, direction = 'finalize', now = new Date() } = {},
@@ -329,6 +445,10 @@ async function safeCountCollection(queryOrRef) {
   return snap.docs ? snap.docs.length : 0;
 }
 
+/**
+ * @param {any} db
+ * @param {{ forceRefresh?: boolean, monitoringFetcher?: Function, now?: Date | number | string, projectId?: string }} [options]
+ */
 async function getSystemTelemetrySnapshot(
   db,
   { forceRefresh = false, monitoringFetcher, now = new Date(), projectId } = {},
@@ -355,9 +475,18 @@ async function getSystemTelemetrySnapshot(
 
   const todayKey = phtDateKey(nowMs);
   const oldest30DayKey = recentPhtDateKeys(30, todayKey)[0];
+  const recentErrorStartKey = recentPhtDateKeys(2, todayKey)[0];
   const cutoffTs = toFirestoreDateOrTimestamp(nowMs);
 
-  const [presenceSnap, rollupSnap, storageSummarySnap, openReportsCount, pendingClubReqsCount, collectionCountsEntries] =
+  const [
+    presenceSnap,
+    rollupSnap,
+    storageSummarySnap,
+    openReportsCount,
+    pendingClubReqsCount,
+    clientErrorsSnap,
+    ...collectionCountsEntries
+  ] =
     await Promise.all([
       db.collection('activePresence').where('expiresAt', '>', cutoffTs).get(),
       db
@@ -368,17 +497,20 @@ async function getSystemTelemetrySnapshot(
       db.doc('systemTelemetry/storageSummary').get(),
       safeCountCollection(db.collection('contentReports').where('status', '==', 'open')).catch(() => 0),
       safeCountCollection(db.collection('clubRequests').where('status', '==', 'pending')).catch(() => 0),
-      Promise.all(
-        TRACKED_COLLECTIONS.map(async (colName) => [
-          colName,
-          await safeCountCollection(db.collection(colName)).catch(() => 0),
-        ]),
-      ),
+      db
+        .collection('clientErrors')
+        .where('dayKey', '>=', recentErrorStartKey)
+        .get()
+        .catch(() => ({ docs: [] })),
+      ...TRACKED_COLLECTIONS.map(async (colName) => [
+        colName,
+        await safeCountCollection(db.collection(colName)).catch(() => 0),
+      ]),
     ]);
 
   const byRole = {};
   const byPlatform = { web: 0, android: 0, ios: 0 };
-  const byWorkspace = { personal: 0, operations: 0 };
+  const byWorkspace = { personal: 0, operations: 0, socials: 0 };
   for (const docSnap of presenceSnap.docs || []) {
     const data = docSnap.data() || {};
     const roleKey = typeof data.role === 'string' && data.role ? data.role : 'runner';
@@ -430,6 +562,23 @@ async function getSystemTelemetrySnapshot(
   const totalMessages = Math.max(0, Number(collectionCounts.messages) || 0);
   const dauForGauge = Math.max(rollups.dauToday, (presenceSnap.docs || []).length);
 
+  const errorDocs = (clientErrorsSnap?.docs || []).map((d) => d.data() || {});
+  const total24hErrors = errorDocs.reduce((sum, item) => sum + Math.max(0, Number(item.count || 0)), 0);
+  const recentClientErrors = errorDocs
+    .map((item) => ({
+      fingerprint: String(item.fingerprint || ''),
+      boundary: String(item.boundary || 'ErrorBoundary'),
+      errorName: String(item.errorName || 'Error'),
+      sampleMessage: String(item.sampleMessage || ''),
+      route: String(item.route || '/'),
+      platform: VALID_PLATFORMS.has(item.platform) ? item.platform : 'web',
+      workspace: VALID_WORKSPACES.has(item.workspace) ? item.workspace : 'personal',
+      count: Math.max(1, Number(item.count || 1)),
+      lastSeenAt: String(item.lastSeenAt || ''),
+    }))
+    .sort((a, b) => b.lastSeenAt.localeCompare(a.lastSeenAt))
+    .slice(0, 10);
+
   const snapshot = {
     generatedAt: new Date(nowMs).toISOString(),
     cache: {
@@ -458,6 +607,11 @@ async function getSystemTelemetrySnapshot(
     moderation: {
       openReports: openReportsCount,
       pendingClubRequests: pendingClubReqsCount,
+    },
+    clientErrors: {
+      total24h: total24hErrors,
+      uniqueFingerprints24h: errorDocs.length,
+      recent: recentClientErrors,
     },
     monitoring: {
       source: monitoring.source || 'unavailable',
@@ -493,5 +647,7 @@ module.exports = {
   applyStorageObjectTelemetryDelta,
   clearTelemetrySnapshotCache,
   getSystemTelemetrySnapshot,
+  recordClientErrorEvent,
   recordPresenceHeartbeat,
+  redactClientErrorText,
 };

@@ -1,4 +1,5 @@
 import React from 'react';
+import { reportClientError } from '../../lib/telemetry/errorReporter';
 
 interface ErrorBoundaryProps {
   children: React.ReactNode;
@@ -25,6 +26,10 @@ export default class ErrorBoundary extends React.Component<ErrorBoundaryProps, E
 
   componentDidCatch(error: Error): void {
     console.error('RacePulsePH UI error boundary triggered:', error?.name || 'Error');
+    void reportClientError({
+      boundary: this.props.title || 'ErrorBoundary',
+      error,
+    });
   }
 
   private handleReset = (): void => {

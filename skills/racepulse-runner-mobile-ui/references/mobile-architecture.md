@@ -40,3 +40,9 @@ Architectural specification for RacePulsePH mobile and foldable runner workflows
 - **Compact (`< 600px`)**: Single-pane flow with `56px + env(safe-area-inset-bottom)` bottom navigation bar (`BottomNav`) and 3-detent active inspector sheet.
 - **Medium / Foldable / Landscape (`600px-1023px`)**: Automatic transition to a `64px` vertical `NavigationRail` on the left plus a two-pane split view (`clamp(240px, 42%, 340px)` / `340px` left queue + flexible `minmax(0, 1fr)` right active-run canvas) inside `100dvh` (`h-dvh overflow-hidden`) with one vertical scroll region per pane.
 - **Expanded (`>= 1024px`)**: Persistent collapsible `DesktopSidebar` + two-pane split workspace + top `.brand-nav` controls.
+
+## 3. Latest Techniques and Research (2025-2026)
+
+- **WCAG 2.2 SC 2.5.8 + Fitts's Law Motor Coupling:** Interactive targets require >= 24x24 CSS px minimum (RacePulsePH targets >= 44x44 CSS px for active runner controls) paired with bottom-sheet thumb-zone placement to minimize Fitts Index of Difficulty ($T = a + b \log_2(2D/W)$) under physical fatigue.
+- **Interaction to Next Paint (INP < 200ms) Feedback Loop:** Keep tap-to-paint latency under 200ms (`antislop-ui/references/CORE-WEB-VITALS.md`) by yielding main-thread work on route/tab transitions and keeping visual press confirmation GPU-composited (`transform`/`opacity`), preventing accidental double-taps on race day.
+- **Deterministic Responsive Gate:** Verify `document.documentElement.scrollWidth <= window.innerWidth` across `390x844` mobile and `1440x900` desktop in both themes (`tests/` + headless Playwright visual inspection via `read_file`).

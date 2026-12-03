@@ -136,20 +136,25 @@ jobs:
       - name: Verify SemVer and Android version parity
         run: npm run version:check
 
-      - name: Validate skill library
-        run: node .agents/skills/racepulse-skill-maker/scripts/validate-skill-library.cjs
+      - name: Validate skill and agent libraries
+        run: npm run skills:check
+
+      - name: Verify shared Cloud Functions parity
+        run: npm run functions:parity
 
       - name: TypeScript typecheck
         run: npm run lint
 
+      - name: Biome static code lint
+        run: npm run lint:code
+
+      - name: Cloud Functions JS typecheck
+        run: npm run lint:functions
+
       - name: Build web app and LAN server
-        env:
-          VITE_GOOGLE_MAPS_API_KEY: ${{ secrets.VITE_GOOGLE_MAPS_API_KEY }}
         run: npm run build
 
       - name: Inspect built distribution for leaked secrets or server files
-        env:
-          VITE_GOOGLE_MAPS_API_KEY: ${{ secrets.VITE_GOOGLE_MAPS_API_KEY }}
         run: node scripts/security-audit.cjs --dist
 
       - name: Run unit and security tests
@@ -171,9 +176,40 @@ jobs:
             dist/
           if-no-files-found: error
 
+  ui-smoke:
+    name: Headless Playwright UI smoke gate
+    needs: [verify]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Download web distribution artifact
+        uses: actions/download-artifact@v7
+        with:
+          name: racepulseph-web-dist
+          path: dist
+
+      - name: Install Playwright Chromium
+        run: npx playwright install --with-deps chromium
+
+      - name: Run Playwright UI smoke checks
+        run: npm run test:ui:smoke
+
   android-release:
     name: Build signed RacePulsePH APK/AAB and publish GitHub Release
-    needs: [security, rules-security, verify]
+    needs: [security, rules-security, verify, ui-smoke]
     permissions:
       contents: write
     if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish_release)

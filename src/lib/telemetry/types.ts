@@ -1,6 +1,18 @@
 export type TelemetryPlatform = 'web' | 'android' | 'ios';
-export type TelemetryWorkspace = 'personal' | 'operations';
+export type TelemetryWorkspace = 'personal' | 'operations' | 'socials';
 export type TelemetryTriggerStatus = 'ok' | 'watch' | 'scale';
+
+export interface ClientErrorEntry {
+  fingerprint: string;
+  boundary: string;
+  errorName: string;
+  sampleMessage: string;
+  route: string;
+  platform: TelemetryPlatform;
+  workspace: TelemetryWorkspace;
+  count: number;
+  lastSeenAt: string;
+}
 
 export interface DailyRollupPoint {
   dayKey: string;
@@ -88,6 +100,11 @@ export interface SystemTelemetrySnapshot {
   moderation: {
     openReports: number;
     pendingClubRequests: number;
+  };
+  clientErrors?: {
+    total24h: number;
+    uniqueFingerprints24h: number;
+    recent: ClientErrorEntry[];
   };
   monitoring: MonitoringHealth;
   triggers: AdrTriggerGauge[];

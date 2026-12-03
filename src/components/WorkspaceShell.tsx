@@ -279,7 +279,7 @@ export default function WorkspaceShell({
         } focus:outline-none ${mainLockClass}`}
       >
         {showWorkspaceSwitch && workspaceSwitch && (
-          <div className={`${showMediumRail ? 'min-[600px]:hidden' : 'lg:hidden'} px-3 pt-2 shrink-0`}>
+          <div className={`${showMediumRail ? 'min-[600px]:hidden' : 'lg:hidden'} px-3 py-2 shrink-0`}>
             <div
               role="group"
               aria-label="Workspace mode"

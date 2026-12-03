@@ -1,6 +1,8 @@
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { collection, doc, getDoc, getDocs, onSnapshot, query, setDoc, updateDoc, where, writeBatch } from 'firebase/firestore';
 import { useAccess, accessCommand } from '../lib/access';
+import { useWorkspaceHeader } from '../lib/workspaceHeader';
 import {
   ADMIN_NAV_ITEM_META,
   ADMIN_TAB_ORDER,
@@ -8,7 +10,7 @@ import {
   partitionAdminMobileNav,
   type AdminTab,
 } from '../lib/adminNav';
-import { db, signOutUser } from '../firebase';
+import { db } from '../firebase';
 import { RunnerProfile, UserProfile } from '../types';
 import WorkspaceShell from './WorkspaceShell';
 import type { WorkspaceNavItem } from './BottomNav';
@@ -22,7 +24,7 @@ import type { RaceSetupLaunchRequest } from './RaceSetupPanel';
 import type { LiveBroadcastLaunchRequest } from './LiveBroadcastPanel';
 import type { EngravingLaunchRequest } from './OperatorDashboard';
 import {
-  Award, Building2, CalendarDays, Timer, Tv, Flag, LayoutGrid, MapPinned, Medal, UserCog, Users, LogOut, CheckCircle, X, XCircle, ShieldAlert, ShieldCheck, Search, Trash2, Printer, Sparkles, Sliders,
+  Award, Building2, CalendarDays, Timer, Tv, Flag, LayoutGrid, MapPinned, Medal, UserCog, Users, CheckCircle, X, XCircle, ShieldAlert, ShieldCheck, Search, Trash2, Printer, Sparkles, Sliders,
 } from 'lucide-react';
 
 const LiveBroadcastPanel = lazy(() => import('./LiveBroadcastPanel'));
@@ -201,6 +203,21 @@ export default function AdminDashboard({ profile, workspaceSwitch, pendingApprov
       : []),
   ];
 
+  const [isDesktop, setIsDesktop] = useState<boolean>(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return true;
+    return window.matchMedia('(min-width: 1024px)').matches;
+  });
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mql = window.matchMedia('(min-width: 1024px)');
+    const update = () => setIsDesktop(mql.matches);
+    update();
+    mql.addEventListener('change', update);
+    return () => mql.removeEventListener('change', update);
+  }, []);
+
+  const headerCtx = useWorkspaceHeader();
   const isLocked = active === 'engraving' || active === 'events' || active === 'hub' || active === 'timing' || active === 'routes';
   const isRouteViewportLocked = active === 'routes';
   const activePanelOwnsH1 =
@@ -212,51 +229,85 @@ export default function AdminDashboard({ profile, workspaceSwitch, pendingApprov
     active === 'organizers' ||
     active === 'runners';
 
-  const mobileConsoleHeader = (
-    <div
-      className={`lg:hidden ${
-        isRouteViewportLocked ? 'shrink-0 mx-3 mt-2' : isLocked ? 'mx-3 sm:mx-4 mt-2' : 'mb-3'
-      } glass-panel hero-glow flex flex-col min-[460px]:flex-row min-[460px]:items-center justify-between gap-2 ${
-        active === 'timing'
-          ? 'px-3 py-2'
-          : 'px-4 py-3'
-      }`}
-    >
-      <div className="min-w-0">
-        <span className="text-xs tracking-wider font-semibold text-red-700 dark:text-red-400 uppercase block truncate">{spaceTitle}</span>
-        {activePanelOwnsH1 ? (
-          <p className="heading-float font-semibold tracking-tight font-display text-[var(--text-primary)] truncate text-lg sm:text-xl mt-0.5">{profile.displayName}</p>
-        ) : (
-          <h1 className={`heading-float font-semibold tracking-tight font-display text-[var(--text-primary)] truncate ${active === 'timing' ? 'text-sm' : 'text-lg sm:text-xl mt-0.5'}`}>{profile.displayName}</h1>
-        )}
-      </div>
-      <div className="flex flex-wrap items-center gap-2 shrink-0">
+  const activeTitle = ADMIN_NAV_ITEM_META[active]?.label || spaceTitle;
+  const avatarInitial = (profile.nickname || profile.displayName || 'R').trim().charAt(0).toUpperCase() || 'R';
+
+  const mobileHeaderLeftMarkup = (
+    <div className="flex items-center gap-2 min-w-0 flex-1">
+      <span className="h-4 w-px bg-white/15 shrink-0" aria-hidden="true" />
+      {activePanelOwnsH1 ? (
+        <span className="font-display font-semibold text-sm sm:text-base text-white truncate">
+          {activeTitle}
+        </span>
+      ) : (
+        <h1 className="font-display font-semibold text-sm sm:text-base text-white truncate">
+          {activeTitle}
+        </h1>
+      )}
+      <span className="hidden min-[440px]:inline text-xs font-medium text-zinc-300 truncate">
+        {spaceTitle}
+      </span>
+    </div>
+  );
+
+  const mobileHeaderRightMarkup = (
+    <div className="flex items-center gap-1 shrink-0">
+      <button
+        type="button"
+        onClick={() => setShowAccountPrivacy(true)}
+        aria-label="Open profile and account settings"
+        title="Profile and Account Settings"
+        className="min-w-[44px] min-h-[44px] rounded-full inline-flex items-center justify-center hover:bg-white/10 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/80"
+      >
+        <span
+          className="w-8 h-8 rounded-full overflow-hidden border border-white/25 bg-red-700 text-white text-xs font-semibold flex items-center justify-center"
+          aria-hidden="true"
+        >
+          {profile.photoURL ? (
+            <img src={profile.photoURL} alt="" width={32} height={32} className="w-full h-full object-cover" />
+          ) : (
+            avatarInitial
+          )}
+        </span>
+      </button>
+    </div>
+  );
+
+  const fallbackMobileHeader =
+    !isDesktop && active !== 'timing' && !headerCtx?.leftSlotEl ? (
+      <header className="shrink-0 h-12 px-3 sm:px-4 border-b border-[var(--border-default)] bg-[var(--surface-card)] flex items-center justify-between gap-2">
+        <div className="min-w-0 flex items-baseline gap-2">
+          {activePanelOwnsH1 ? (
+            <span className="font-display font-semibold text-base text-[var(--text-primary)] truncate">
+              {activeTitle}
+            </span>
+          ) : (
+            <h1 className="font-display font-semibold text-base text-[var(--text-primary)] truncate">
+              {activeTitle}
+            </h1>
+          )}
+          <span className="text-xs font-medium text-[var(--text-secondary)] truncate">{spaceTitle}</span>
+        </div>
         <button
           type="button"
           onClick={() => setShowAccountPrivacy(true)}
-          aria-label="Open profile settings"
+          aria-label="Open profile and account settings"
           title="Profile and Account Settings"
-          className="min-h-11 shrink-0 text-xs text-[var(--text-primary)] border border-[var(--border-default)] hover:border-red-500/40 hover:text-red-700 dark:hover:text-red-400 font-semibold px-3 py-2 rounded-[20px] transition flex items-center gap-2 uppercase tracking-wider"
+          className="min-w-[44px] min-h-[44px] rounded-full inline-flex items-center justify-center hover:bg-[var(--surface-hover)] shrink-0"
         >
-          <span className="w-5 h-5 rounded-full overflow-hidden bg-red-700 text-white flex items-center justify-center text-xs font-semibold shrink-0" aria-hidden="true">
+          <span
+            className="w-8 h-8 rounded-full overflow-hidden border border-[var(--border-default)] bg-red-700 text-white text-xs font-semibold flex items-center justify-center"
+            aria-hidden="true"
+          >
             {profile.photoURL ? (
-              <img src={profile.photoURL} alt="" width={20} height={20} className="w-full h-full object-cover" />
+              <img src={profile.photoURL} alt="" width={32} height={32} className="w-full h-full object-cover" />
             ) : (
-              (profile.nickname || profile.displayName || 'R').charAt(0).toUpperCase()
+              avatarInitial
             )}
           </span>
-          <span>Profile</span>
         </button>
-        <button
-          type="button"
-          onClick={() => signOutUser()}
-          className="min-h-11 shrink-0 text-xs text-[var(--text-secondary)] border border-[var(--border-default)] hover:bg-[var(--surface-inset)] hover:text-[var(--text-primary)] font-semibold px-3 py-2 rounded-[20px] transition flex items-center gap-2 uppercase tracking-wider"
-        >
-          <LogOut className="w-3.5 h-3.5" aria-hidden="true" /> Sign Out
-        </button>
-      </div>
-    </div>
-  );
+      </header>
+    ) : null;
 
   return (
     <WorkspaceShell
@@ -277,8 +328,19 @@ export default function AdminDashboard({ profile, workspaceSwitch, pendingApprov
       compactGutters
       onOpenProfile={() => setShowAccountPrivacy(true)}
     >
-      {/* Mobile-only compact console header + account privacy + sign out; scrolls with content except on viewport-locked Route Studio */}
-      {isRouteViewportLocked && mobileConsoleHeader}
+      {/* Portal active operations module + profile trigger into the persistent header bar on < lg viewports */}
+      {!isDesktop && active !== 'timing' && headerCtx?.leftSlotEl
+        ? createPortal(mobileHeaderLeftMarkup, headerCtx.leftSlotEl)
+        : null}
+      {!isDesktop && headerCtx?.rightSlotEl
+        ? createPortal(mobileHeaderRightMarkup, headerCtx.rightSlotEl)
+        : null}
+
+      {!activePanelOwnsH1 && (isDesktop || active === 'timing') && (
+        <h1 className="sr-only">{activeTitle}</h1>
+      )}
+
+      {isRouteViewportLocked && fallbackMobileHeader}
 
       <AnimatedTabView
         tabKey={active}
@@ -292,7 +354,7 @@ export default function AdminDashboard({ profile, workspaceSwitch, pendingApprov
               : 'flex-1 min-h-0 overflow-y-auto overscroll-y-contain rp-runner-scroll px-3 sm:px-4 py-3 sm:py-4'
         }
       >
-        {!isRouteViewportLocked && mobileConsoleHeader}
+        {!isRouteViewportLocked && fallbackMobileHeader}
         <Suspense fallback={<ViewLoadingSkeleton label="Loading module" compact />}>
           {active === 'engraving' && <OperatorDashboard launchRequest={engravingLaunch} />}
           {active === 'timing' && <TimingConsole uid={profile.uid} canSeeAllRaces launchRequest={timingLaunch} />}

@@ -33,3 +33,8 @@ Before any production deploy, run the repository verification pipeline in order:
   - Android: `npm run android:sync` builds `dist/` and syncs Capacitor into `android/`.
   - Windows Timing Station: `rfid-station/package-station.ps1` packages the desktop wrapper around `dist/server.cjs`.
 - **Never patch compiled files:** per `R-33` and `AGENTS.md`, always edit source files under `src/`, `functions/`, `server.ts` or `scripts/firestore-base.rules` and run the build/generator scripts.
+
+## 5. Latest Techniques and Research (2025-2026)
+
+- **Mutation-Guided & Property-Based Verification (2025-2026):** Recent testing research (*MutGen*, `arXiv:2506.02954`; *Scientific Debugging*, `arXiv:2503.08182`; *Ephyra* PBT, 2026; *LLM4TDD*, 2024) shows line coverage misses subtle boundary regressions; enforce invariant/property assertions (monotonic tick ordering, idempotent webhook replay, strict RBAC denial) in unit tests before release.
+- **SLSA Provenance & Automated Browser Layout Gating:** Pair `SHA256SUMS.txt` binary verification and `security-audit.cjs --dist` with automated headless Playwright viewport/theme checks (`scrollWidth <= innerWidth`, zero console errors) prior to tagging releases.

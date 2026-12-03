@@ -9,7 +9,9 @@ const {
   applyStorageObjectTelemetryDelta,
   clearTelemetrySnapshotCache,
   getSystemTelemetrySnapshot,
+  recordClientErrorEvent,
   recordPresenceHeartbeat,
+  redactClientErrorText,
 } = require('../functions/telemetry-service');
 
 function toComparable(value) {
@@ -415,4 +417,84 @@ test('accessApi enforces RBAC strictly on /presence/heartbeat and /telemetry', a
   assert.equal(telSuperAdmin.status, 200);
   assert.equal(Array.isArray(telSuperAdmin.body.triggers), true);
   assert.equal(telSuperAdmin.body.onlineNow.total >= 1, true);
+
+  const errRunner = await invokeApp(app, {
+    uid: 'runner_active',
+    path: '/telemetry/client-error',
+    body: {
+      platform: 'android',
+      workspace: 'socials',
+      boundary: 'RunnerSocials',
+      errorName: 'TypeError',
+      message: 'Failed for runner@example.com with Bearer eyJhbGciOiJIUzI1NiJ9.aaa.bbb',
+      route: '/socials?tab=feed',
+    },
+  });
+  assert.equal(errRunner.status, 200);
+  assert.equal(errRunner.body.ok, true);
+  assert.equal(errRunner.body.count, 1);
+
+  const errUnauth = await invokeApp(app, {
+    uid: null,
+    path: '/telemetry/client-error',
+    body: { message: 'Unauth' },
+  });
+  assert.equal(errUnauth.status, 401);
+});
+
+test('socials workspace heartbeat and client error deduplication + PII redaction integrate into snapshot', async () => {
+  clearTelemetrySnapshotCache();
+  const { db, docs } = createTelemetryMockDb();
+  const baseNow = new Date('2026-12-03T04:00:00.000Z');
+
+  await recordPresenceHeartbeat(db, {
+    uid: 'runner-soc-1',
+    role: 'runner',
+    platform: 'android',
+    workspace: 'socials',
+    now: baseNow,
+    salt: 'test-salt',
+  });
+
+  const redacted = redactClientErrorText('Auth failure for jane@test.ph Bearer eyJ123456.abc.def at /race?secret=xyz');
+  assert.equal(redacted.includes('jane@test.ph'), false);
+  assert.equal(redacted.includes('secret=xyz'), false);
+
+  const firstErr = await recordClientErrorEvent(db, {
+    uid: 'runner-soc-1',
+    role: 'runner',
+    platform: 'android',
+    workspace: 'socials',
+    boundary: 'RunnerPortal',
+    errorName: 'RangeError',
+    message: 'Invalid split for jane@test.ph',
+    route: '/runner/home?bib=101',
+    now: baseNow,
+  });
+  const secondErr = await recordClientErrorEvent(db, {
+    uid: 'runner-soc-2',
+    role: 'runner',
+    platform: 'android',
+    workspace: 'socials',
+    boundary: 'RunnerPortal',
+    errorName: 'RangeError',
+    message: 'Invalid split for other@test.ph',
+    route: '/runner/home?bib=202',
+    now: new Date(baseNow.getTime() + 60_000),
+  });
+  assert.equal(firstErr.fingerprint, secondErr.fingerprint);
+  assert.equal(secondErr.count, 2);
+
+  const stored = docs.get(`clientErrors/${firstErr.dayKey}_${firstErr.fingerprint}`);
+  assert.equal(stored.route, '/runner/home');
+  assert.equal(stored.sampleMessage.includes('@'), false);
+
+  const snap = await getSystemTelemetrySnapshot(db, {
+    now: new Date(baseNow.getTime() + 120_000),
+    monitoringFetcher: async () => ({ source: 'unavailable', reason: 'disabled' }),
+  });
+  assert.equal(snap.onlineNow.byWorkspace.socials, 1);
+  assert.equal(snap.clientErrors.total24h, 2);
+  assert.equal(snap.clientErrors.uniqueFingerprints24h, 1);
+  assert.equal(snap.clientErrors.recent[0].count, 2);
 });

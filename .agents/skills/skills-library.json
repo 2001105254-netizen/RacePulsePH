@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updated": "2026-11-17",
+  "updated": "2026-12-02",
   "canonicalRoot": ".agents/skills",
   "mirrorRoot": "skills",
   "namingConvention": {
@@ -117,26 +117,162 @@
       "rule": "R-35"
     }
   ],
+  "categories": [
+    {
+      "id": "quality-governance",
+      "label": "Quality Governance and Meta-Engineering",
+      "summary": "Core anti-slop engineering rules, copy and comment hygiene, and skill/agent registry governance.",
+      "primaryPhase": "Review & Harden",
+      "maxConcurrent": 2,
+      "researchAnchors": [
+        "Agent Skills for Large Language Models: Architecture, Acquisition, Security, and the Path Forward (arXiv:2602.12430, Feb 2026)",
+        "SkillsBench: Benchmarking How Well Agent Skills Work Across Diverse Tasks (Li et al., arXiv:2602.12670, Feb 2026)",
+        "SPEM: Structure-Aware Procedural Memory for Efficient Skill Use in LLM Agents (arXiv:2610.26995, Oct 2026)",
+        "MACLA: Learning Hierarchical Procedural Memory through Bayesian Selection and Contrastive Refinement (arXiv:2512.18950, Dec 2025)"
+      ],
+      "latestTechniques": [
+        "Progressive context disclosure (keep SKILL.md under 120 lines; lazy-load references/*.md)",
+        "Deterministic verifier gates paired with every skill (skills:check --strict, AST guards)",
+        "Acyclic dependency-aware Skill-DAG routing and contrastive post-mortem rule refinement"
+      ]
+    },
+    {
+      "id": "ui-ux-accessibility",
+      "label": "UI, UX, Motion and Accessibility",
+      "summary": "Visual design systems, WCAG 2.2 accessibility, responsive layouts, ISO ergonomics, feedback dialogs, and motion transitions.",
+      "primaryPhase": "Implement & Design",
+      "maxConcurrent": 2,
+      "researchAnchors": [
+        "WCAG 2.2 Success Criterion 2.5.8 Target Size (Minimum 24x24 CSS px; 44x44 touch targets)",
+        "Fitts Law and Mobile Thumb-Zone Ergonomics coupled with Core Web Vitals INP (< 200ms)",
+        "ISO 9241-110 / 9241-112 / 9241-125 / 9241-920 Dialogue and Ergonomic Standards"
+      ],
+      "latestTechniques": [
+        "Thumb-zone primary action anchoring (bottom-center sheets) minimizing Fitts Index of Difficulty",
+        "GPU-composited transitions (transform/opacity under 300ms) with prefers-reduced-motion support",
+        "Full-inventory Playwright viewport/theme verification (scrollWidth <= innerWidth, visual read_file audit)"
+      ]
+    },
+    {
+      "id": "mobile-native-gnss",
+      "label": "Mobile Native and GNSS Positioning",
+      "summary": "Capacitor Android packaging, edge-to-edge WindowInsets, foreground location services, and smartphone GNSS filtering.",
+      "primaryPhase": "Implement & Design",
+      "maxConcurrent": 2,
+      "researchAnchors": [
+        "Adaptive Factor Graph-Based Tightly Coupled GNSS/IMU Fusion for Robust Positioning (Barron loss / M-estimators, 2025)",
+        "Open-Source Factor Graph Optimization Package for GNSS (gtsam_gnss / GraphGNSSLib, 2025)",
+        "3D Map-Aided Smartphone GNSS Positioning Using TDCP-Constrained Clustering and FGO (Satellite Navigation, 2025)"
+      ],
+      "latestTechniques": [
+        "Speed-adaptive Kalman gain and robust M-estimator outlier rejection against urban/canopy multipath",
+        "Corridor map-matching and stationary drift clamping preserving slow uphill trail movement",
+        "Android 15/16+ edge-to-edge safe-area insets and Foreground Service WakeLock continuity"
+      ]
+    },
+    {
+      "id": "gis-cartography",
+      "label": "GIS and MapLibre Cartography",
+      "summary": "MapLibre GL JS v6 vector styles, PMTiles serverless hosting, terrain DEM rendering, sprites, glyphs, and Native parity.",
+      "primaryPhase": "Implement & Design",
+      "maxConcurrent": 1,
+      "researchAnchors": [
+        "MapLibre GL JS v6 Specification and Style-Spec Expression Semantics",
+        "PMTiles Single-File HTTP Range-Request Tile Architecture"
+      ],
+      "latestTechniques": [
+        "MapLibre v6 setMissingStyleImageResolver and { diff: false } full style swaps",
+        "Type-guarded numeric style filter expressions preventing null-property evaluation warnings",
+        "Vector tile vs GeoJSON source selection by feature-count and payload thresholds"
+      ]
+    },
+    {
+      "id": "security-access",
+      "label": "Security, Zero-Trust and Access Control",
+      "summary": "Role presets, overrides, race scoping, Firestore/Storage rules validation, AppSec hardening, and pre-launch audits.",
+      "primaryPhase": "Review & Harden",
+      "maxConcurrent": 2,
+      "researchAnchors": [
+        "Formal Verification of Zero-Trust Architecture Policies (Model Checking & Policy-as-Code, 2024-2025)",
+        "OWASP API Security Top 10 and OWASP LLM Security Verification Standard (LLMSVS)"
+      ],
+      "latestTechniques": [
+        "Authoritative policy single-source generation across client presets, Functions, and Firestore rules",
+        "Emulator-backed negative authorization tests proving cross-tenant and privilege-escalation denial",
+        "Strict CORS allowlists, App Check / Turnstile verification, and secret-redacted structured audit logs"
+      ]
+    },
+    {
+      "id": "data-resilience-realtime",
+      "label": "Data Integrity, Resilience and Realtime",
+      "summary": "Firestore transactions, composite indexes, idempotent webhooks, offline scan queues, race-day DR, and live sync.",
+      "primaryPhase": "Implement & Design",
+      "maxConcurrent": 2,
+      "researchAnchors": [
+        "Local-First Software and Deterministic Offline-First Conflict Resolution (Ink & Switch / CRDT ordering principles)",
+        "Idempotent Mutation and Outbox Consistency Patterns in Distributed Systems"
+      ],
+      "latestTechniques": [
+        "Storage-backed idempotency keys and ACID transactions with deterministic lock ordering",
+        "Monotonic BigInt tick timing precision resistant to wall-clock NTP jumps on race day",
+        "Bounded exponential backoff with jitter and dual-sync channel selection (onSnapshot vs LAN polling)"
+      ]
+    },
+    {
+      "id": "performance-observability",
+      "label": "Performance and Observability",
+      "summary": "Core Web Vitals (INP/LCP/CLS), Vite asset budgets, CDN cache headers, Cloud Functions latency, and telemetry.",
+      "primaryPhase": "Debug & Fix",
+      "maxConcurrent": 2,
+      "researchAnchors": [
+        "Core Web Vitals Interaction to Next Paint (INP < 200ms) Main-Thread Responsiveness",
+        "OpenTelemetry Semantic Conventions and Tail-Based Sampling for Cost-Bounded Diagnostics"
+      ],
+      "latestTechniques": [
+        "Route-scoped CSS/JS code splitting and WebP asset optimization keeping cold starts lean",
+        "Partitioned Cache-Control headers (immutable for hashed chunks, stale-while-revalidate for unhashed assets)",
+        "Redacted client error reporting and sharded privacy-preserving active-presence telemetry"
+      ]
+    },
+    {
+      "id": "launch-release-cicd",
+      "label": "Launch, Release Engineering and CI/CD",
+      "summary": "SEO metadata, legal trust disclosures, launch UX gates, mutation/PBT testing, SemVer, GitHub Releases, and Play Store AAB.",
+      "primaryPhase": "Test & Verify",
+      "maxConcurrent": 2,
+      "researchAnchors": [
+        "MutGen: Mutation-Guided Unit Test Generation with LLMs (arXiv:2506.02954) & Scientific Debugging (arXiv:2503.08182)",
+        "Ephyra Property-Based Testing (2026) & LLM4TDD Iterative Test-First Synthesis (ACM, 2024)",
+        "SLSA Build Provenance and Reproducible Artifact Integrity Verification"
+      ],
+      "latestTechniques": [
+        "Automated pre-commit and CI gates combining typecheck, security/Gitleaks scan, rules emulator, and SemVer parity",
+        "Mutation-aware and property-based boundary testing beyond line coverage",
+        "Signed Android APK/AAB checksum verification (SHA256SUMS + apksigner) and one-pass release pipelines"
+      ]
+    }
+  ],
   "skills": [
     {
       "name": "antislop",
       "path": ".agents/skills/antislop",
       "origin": "vendor",
       "status": "active",
-      "category": "filter",
+      "category": "quality-governance",
       "description": "Anti Slop: Rules for AI Coding Agents. The core filter. Load always to stop generic AI slop.",
       "dependsOn": [],
       "rules": [],
       "references": [],
       "scripts": [],
-      "mirror": null
+      "mirror": null,
+      "subcategory": "filter"
     },
     {
       "name": "antislop-ui",
       "path": ".agents/skills/antislop-ui",
       "origin": "vendor",
       "status": "active",
-      "category": "ui",
+      "category": "ui-ux-accessibility",
       "description": "UI and visual skill for antislop. Use when building or editing any interface: color, layout, components, motion, and page performance. Load with the core.",
       "dependsOn": [
         "antislop"
@@ -147,14 +283,15 @@
         "WEB-BASELINE.md"
       ],
       "scripts": [],
-      "mirror": null
+      "mirror": null,
+      "subcategory": "ui"
     },
     {
       "name": "antislop-human",
       "path": ".agents/skills/antislop-human",
       "origin": "vendor",
       "status": "active",
-      "category": "accessibility",
+      "category": "ui-ux-accessibility",
       "description": "Human and accessibility skill for antislop. Contrast, keyboard, focus, states, and interaction affordances for real people. Includes the contrast checker.",
       "dependsOn": [
         "antislop"
@@ -168,14 +305,15 @@
         "contrast-check.py",
         "contrast-mcp.py"
       ],
-      "mirror": null
+      "mirror": null,
+      "subcategory": "accessibility"
     },
     {
       "name": "antislop-layoutmobile",
       "path": ".agents/skills/antislop-layoutmobile",
       "origin": "vendor",
       "status": "active",
-      "category": "layout",
+      "category": "ui-ux-accessibility",
       "description": "Mobile layout skill for antislop. Use for layouts that reflow across screen sizes, phone to desktop: grids, overflow, tap targets. Load with the core.",
       "dependsOn": [
         "antislop"
@@ -183,14 +321,15 @@
       "rules": [],
       "references": [],
       "scripts": [],
-      "mirror": null
+      "mirror": null,
+      "subcategory": "layout"
     },
     {
       "name": "antislop-copywriting",
       "path": ".agents/skills/antislop-copywriting",
       "origin": "vendor",
       "status": "active",
-      "category": "copy",
+      "category": "quality-governance",
       "description": "Copy and text skill for antislop. Use when writing or editing prose: headlines, tone, CTAs, and anti-AI-writing patterns. Load with the core.",
       "dependsOn": [
         "antislop"
@@ -198,14 +337,15 @@
       "rules": [],
       "references": [],
       "scripts": [],
-      "mirror": null
+      "mirror": null,
+      "subcategory": "copy"
     },
     {
       "name": "antislop-code",
       "path": ".agents/skills/antislop-code",
       "origin": "vendor",
       "status": "active",
-      "category": "code",
+      "category": "quality-governance",
       "description": "Code comment hygiene for AI coding agents: remove generic AI-slop comments, keep the valuable ones, never touch the code.",
       "dependsOn": [
         "antislop"
@@ -213,14 +353,15 @@
       "rules": [],
       "references": [],
       "scripts": [],
-      "mirror": null
+      "mirror": null,
+      "subcategory": "code"
     },
     {
       "name": "racepulse-access",
       "path": ".agents/skills/racepulse-access",
       "origin": "repo",
       "status": "active",
-      "category": "access",
+      "category": "security-access",
       "description": "Implement or review RacePulsePH role presets, individual overrides, race scope, access history, and permission enforcement. Use for this repository's access-control work.",
       "dependsOn": [],
       "rules": [
@@ -234,14 +375,15 @@
         "implementation.md"
       ],
       "scripts": [],
-      "mirror": "skills/racepulse-access"
+      "mirror": "skills/racepulse-access",
+      "subcategory": "access"
     },
     {
       "name": "racepulse-access-validation",
       "path": ".agents/skills/racepulse-access-validation",
       "origin": "repo",
       "status": "active",
-      "category": "access",
+      "category": "security-access",
       "description": "Validate RacePulsePH access policies and plan staged deployment of cloud rules, Functions, Storage and local race-day authorization. Use when auditing or deploying Firestore/Storage rules or permission matrices.",
       "dependsOn": [
         "racepulse-access"
@@ -254,14 +396,15 @@
       ],
       "references": [],
       "scripts": [],
-      "mirror": "skills/racepulse-access-validation"
+      "mirror": "skills/racepulse-access-validation",
+      "subcategory": "access"
     },
     {
       "name": "racepulse-feedback",
       "path": ".agents/skills/racepulse-feedback",
       "origin": "repo",
       "status": "active",
-      "category": "feedback",
+      "category": "ui-ux-accessibility",
       "description": "Add consistent RacePulsePH in-app confirmations, success and error notifications, and unsaved-change handling using the shared accessible feedback components. Use when adding or editing toast notifications, action confirmations, or unsaved-change dialogs.",
       "dependsOn": [
         "antislop"
@@ -278,14 +421,15 @@
         "integration.md"
       ],
       "scripts": [],
-      "mirror": "skills/racepulse-feedback"
+      "mirror": "skills/racepulse-feedback",
+      "subcategory": "feedback"
     },
     {
       "name": "racepulse-responsive-ui",
       "path": ".agents/skills/racepulse-responsive-ui",
       "origin": "repo",
       "status": "active",
-      "category": "layout",
+      "category": "ui-ux-accessibility",
       "description": "Build or revise RacePulsePH operational screens with spacious responsive layouts, clear section navigation and reachable actions across desktop, tablet and phone. Use when changing desktop, tablet, or race-day admin and timing screens.",
       "dependsOn": [
         "antislop",
@@ -299,14 +443,15 @@
         "layout.md"
       ],
       "scripts": [],
-      "mirror": "skills/racepulse-responsive-ui"
+      "mirror": "skills/racepulse-responsive-ui",
+      "subcategory": "layout"
     },
     {
       "name": "racepulse-skill-maker",
       "path": ".agents/skills/racepulse-skill-maker",
       "origin": "repo",
       "status": "active",
-      "category": "meta",
+      "category": "quality-governance",
       "description": "Author, register, mirror, and lint RacePulsePH SKILL.md modules against skills-library.json and workspace rules. Use when adding or revising a skill, or turning a checklist or screenshot into one.",
       "dependsOn": [
         "antislop"
@@ -324,19 +469,21 @@
       "references": [
         "rules-and-implications.md",
         "skill-library.md",
-        "skill-template.md"
+        "skill-template.md",
+        "research-foundations.md"
       ],
       "scripts": [
         "scripts/validate-skill-library.cjs"
       ],
-      "mirror": "skills/racepulse-skill-maker"
+      "mirror": "skills/racepulse-skill-maker",
+      "subcategory": "meta"
     },
     {
       "name": "racepulse-launch-seo",
       "path": ".agents/skills/racepulse-launch-seo",
       "origin": "repo",
       "status": "active",
-      "category": "launch",
+      "category": "launch-release-cicd",
       "description": "Audit and maintain RacePulsePH public discoverability, route metadata, Open Graph cards, favicons, robots.txt, sitemap.xml and image alt text. Use when changing public routes, index.html, public assets or share previews.",
       "dependsOn": [
         "antislop",
@@ -359,14 +506,15 @@
         "checklist.md"
       ],
       "scripts": [],
-      "mirror": "skills/racepulse-launch-seo"
+      "mirror": "skills/racepulse-launch-seo",
+      "subcategory": "launch"
     },
     {
       "name": "racepulse-launch-trust-legal",
       "path": ".agents/skills/racepulse-launch-trust-legal",
       "origin": "repo",
       "status": "active",
-      "category": "launch",
+      "category": "launch-release-cicd",
       "description": "Verify RacePulsePH privacy policy, terms of use, browser storage disclosure, analytics consent gating and real support contact links. Use when editing public legal views, footer links, registration disclosures or tracking scripts.",
       "dependsOn": [
         "antislop",
@@ -387,14 +535,15 @@
         "checklist.md"
       ],
       "scripts": [],
-      "mirror": "skills/racepulse-launch-trust-legal"
+      "mirror": "skills/racepulse-launch-trust-legal",
+      "subcategory": "launch"
     },
     {
       "name": "racepulse-launch-ux-states",
       "path": ".agents/skills/racepulse-launch-ux-states",
       "origin": "repo",
       "status": "active",
-      "category": "launch",
+      "category": "launch-release-cicd",
       "description": "Audit RacePulsePH above-the-fold primary actions, mobile breakpoints, sticky action bars, loading states, inline form error states and post-submission confirmation views. Use when building or reviewing public pages, registration flows or payment returns.",
       "dependsOn": [
         "antislop",
@@ -418,14 +567,15 @@
         "checklist.md"
       ],
       "scripts": [],
-      "mirror": "skills/racepulse-launch-ux-states"
+      "mirror": "skills/racepulse-launch-ux-states",
+      "subcategory": "launch"
     },
     {
       "name": "racepulse-security-prelaunch",
       "path": ".agents/skills/racepulse-security-prelaunch",
       "origin": "repo",
       "status": "active",
-      "category": "security",
+      "category": "security-access",
       "description": "Run the 20-point RacePulsePH pre-launch security audit across secrets, Firebase rules, Functions auth, input validation, Storage uploads, response trimming and dependencies. Use before deploying Functions, Firestore or Storage rules, or public releases.",
       "dependsOn": [
         "racepulse-access",
@@ -444,14 +594,15 @@
         "checklist.md"
       ],
       "scripts": [],
-      "mirror": "skills/racepulse-security-prelaunch"
+      "mirror": "skills/racepulse-security-prelaunch",
+      "subcategory": "security"
     },
     {
       "name": "racepulse-appsec-deep",
       "path": ".agents/skills/racepulse-appsec-deep",
       "origin": "repo",
       "status": "active",
-      "category": "security",
+      "category": "security-access",
       "description": "Review RacePulsePH application and protocol security across secrets rotation, IAM, token revocation, TLS, CORS allowlists, CSRF avoidance, XSS/HTML escaping and SSRF prevention. Use when adding or modifying Cloud Functions, LAN endpoints, outbound fetches or email templates.",
       "dependsOn": [
         "racepulse-access",
@@ -470,14 +621,15 @@
         "checklist.md"
       ],
       "scripts": [],
-      "mirror": "skills/racepulse-appsec-deep"
+      "mirror": "skills/racepulse-appsec-deep",
+      "subcategory": "security"
     },
     {
       "name": "racepulse-resilience-patterns",
       "path": ".agents/skills/racepulse-resilience-patterns",
       "origin": "repo",
       "status": "active",
-      "category": "resilience",
+      "category": "data-resilience-realtime",
       "description": "Design and verify RacePulsePH timeouts, retries, idempotency keys, webhook deduplication, offline scan queues and backpressure across Cloud Functions, PayMongo, SMTP and the LAN server. Use when editing network calls, webhooks, background queues or RFID event ingestion.",
       "dependsOn": [
         "racepulse-access"
@@ -494,14 +646,15 @@
         "checklist.md"
       ],
       "scripts": [],
-      "mirror": "skills/racepulse-resilience-patterns"
+      "mirror": "skills/racepulse-resilience-patterns",
+      "subcategory": "resilience"
     },
     {
       "name": "racepulse-data-integrity",
       "path": ".agents/skills/racepulse-data-integrity",
       "origin": "repo",
       "status": "active",
-      "category": "data",
+      "category": "data-resilience-realtime",
       "description": "Preserve RacePulsePH Firestore concurrency, bib counter serialization, composite indexes, query efficiency, dual-sync merge rules and backward-compatible schema migrations. Use when writing Firestore transactions, queries, indexes, bib assignment logic or migration scripts.",
       "dependsOn": [
         "racepulse-access",
@@ -519,14 +672,15 @@
         "checklist.md"
       ],
       "scripts": [],
-      "mirror": "skills/racepulse-data-integrity"
+      "mirror": "skills/racepulse-data-integrity",
+      "subcategory": "data"
     },
     {
       "name": "racepulse-delivery-performance",
       "path": ".agents/skills/racepulse-delivery-performance",
       "origin": "repo",
       "status": "active",
-      "category": "performance",
+      "category": "performance-observability",
       "description": "Optimize RacePulsePH caching, CDN headers, asset budgets, Cloud Functions cold starts, serverless concurrency limits and Firestore read cost during live race rankings. Use when changing Vite build config, static assets, firebase.json, Functions options or live leaderboard queries.",
       "dependsOn": [
         "antislop",
@@ -546,14 +700,15 @@
         "checklist.md"
       ],
       "scripts": [],
-      "mirror": "skills/racepulse-delivery-performance"
+      "mirror": "skills/racepulse-delivery-performance",
+      "subcategory": "performance"
     },
     {
       "name": "racepulse-release-engineering",
       "path": ".agents/skills/racepulse-release-engineering",
       "origin": "repo",
       "status": "active",
-      "category": "release",
+      "category": "launch-release-cicd",
       "description": "Manage RacePulsePH build pipelines, generated Firestore rules, rollout flags, staged deployments, rollbacks, versioning and dependency lockfiles. Use when preparing releases, editing firebase.json, running deploy scripts or updating dependencies.",
       "dependsOn": [
         "racepulse-access-validation"
@@ -571,14 +726,15 @@
         "checklist.md"
       ],
       "scripts": [],
-      "mirror": "skills/racepulse-release-engineering"
+      "mirror": "skills/racepulse-release-engineering",
+      "subcategory": "release"
     },
     {
       "name": "racepulse-github-release-cicd",
       "path": ".agents/skills/racepulse-github-release-cicd",
       "origin": "repo",
       "status": "active",
-      "category": "release",
+      "category": "launch-release-cicd",
       "description": "Automate RacePulsePH semantic versioning, commit hooks, always-RacePulsePH Android APK/AAB naming, GitHub Actions CI/CD, and standard GitHub Releases. Use when setting up CI/CD workflows, versioning hooks, or publishing app releases.",
       "dependsOn": [
         "racepulse-release-engineering",
@@ -597,14 +753,15 @@
         "checklist.md"
       ],
       "scripts": [],
-      "mirror": "skills/racepulse-github-release-cicd"
+      "mirror": "skills/racepulse-github-release-cicd",
+      "subcategory": "release"
     },
     {
       "name": "racepulse-observability",
       "path": ".agents/skills/racepulse-observability",
       "origin": "repo",
       "status": "active",
-      "category": "observability",
+      "category": "performance-observability",
       "description": "Implement and verify RacePulsePH health checks, LAN/bridge liveness status, structured credential-safe logging, operational diagnostics and error-rate alerts. Use when adding logging, health endpoints, bridge diagnostics or monitoring checks.",
       "dependsOn": [
         "racepulse-access"
@@ -622,14 +779,15 @@
         "checklist.md"
       ],
       "scripts": [],
-      "mirror": "skills/racepulse-observability"
+      "mirror": "skills/racepulse-observability",
+      "subcategory": "observability"
     },
     {
       "name": "racepulse-reliability-dr",
       "path": ".agents/skills/racepulse-reliability-dr",
       "origin": "repo",
       "status": "active",
-      "category": "reliability",
+      "category": "data-resilience-realtime",
       "description": "Maintain RacePulsePH race-day continuity across network partitions, local JSON persistence, monotonic clock skew protection, 7-digit BigInt tick precision and incident recovery. Use when editing timing calculations, server.ts storage, rfid-bridge, rfid-station or recovery scripts.",
       "dependsOn": [
         "racepulse-data-integrity",
@@ -647,14 +805,15 @@
         "checklist.md"
       ],
       "scripts": [],
-      "mirror": "skills/racepulse-reliability-dr"
+      "mirror": "skills/racepulse-reliability-dr",
+      "subcategory": "reliability"
     },
     {
       "name": "racepulse-realtime-delivery",
       "path": ".agents/skills/racepulse-realtime-delivery",
       "origin": "repo",
       "status": "active",
-      "category": "realtime",
+      "category": "data-resilience-realtime",
       "description": "Choose and maintain RacePulsePH live update channels across Firestore onSnapshot listeners, LAN HTTP polling in useDualSync and RFID bridge polling. Use when adding or modifying live rankings, broadcast screens, engraving queues or checkpoint scan feeds.",
       "dependsOn": [
         "racepulse-data-integrity",
@@ -672,14 +831,15 @@
         "checklist.md"
       ],
       "scripts": [],
-      "mirror": "skills/racepulse-realtime-delivery"
+      "mirror": "skills/racepulse-realtime-delivery",
+      "subcategory": "realtime"
     },
     {
       "name": "iso-ui-layout-auditor",
       "path": ".agents/skills/iso-ui-layout-auditor",
       "origin": "repo",
       "status": "active",
-      "category": "layout",
+      "category": "ui-ux-accessibility",
       "description": "Critique, audit, and refactor web and mobile UI screenshots or React/Tailwind code into high-density, zero-waste layouts governed by ISO ergonomics standards with separate Desktop (100vh) and Mobile (100dvh) checklists and blueprints. Use when auditing or refactoring consoles, dashboards, or field-staff views.",
       "dependsOn": [
         "antislop",
@@ -724,14 +884,15 @@
         "desktop-mobile-blueprints.md"
       ],
       "scripts": [],
-      "mirror": "skills/iso-ui-layout-auditor"
+      "mirror": "skills/iso-ui-layout-auditor",
+      "subcategory": "layout"
     },
     {
       "name": "capacitor-android-architect",
       "path": ".agents/skills/capacitor-android-architect",
       "origin": "repo",
       "status": "active",
-      "category": "mobile",
+      "category": "mobile-native-gnss",
       "description": "Convert React Native or React applications into production-ready Capacitor Android apps with optimal performance and native integration. Use when the user asks to convert React Native to Capacitor, migrate a mobile app to Capacitor, wrap a React or React Native Web project into an Android APK/AAB, replace React Native modules with Capacitor plugins, or optimize a Capacitor Android build.",
       "dependsOn": [
         "antislop",
@@ -761,14 +922,15 @@
         "android-hardening.md"
       ],
       "scripts": [],
-      "mirror": "skills/capacitor-android-architect"
+      "mirror": "skills/capacitor-android-architect",
+      "subcategory": "mobile"
     },
     {
       "name": "android-layout-specialist",
       "path": ".agents/skills/android-layout-specialist",
       "origin": "repo",
       "status": "active",
-      "category": "layout",
+      "category": "mobile-native-gnss",
       "description": "Design, build, debug, and optimize native and hybrid Android UI layouts across Jetpack Compose, XML ConstraintLayout, and Capacitor/React Native WebViews. Use when the user asks to create Android screens, fix broken edge-to-edge WindowInsets on Android 15/16+, eliminate nested scroll crashes, build adaptive/foldable UIs with WindowSizeClass, or eliminate frame drops and unnecessary recompositions.",
       "dependsOn": [
         "antislop",
@@ -800,14 +962,15 @@
         "adaptive-performance.md"
       ],
       "scripts": [],
-      "mirror": "skills/android-layout-specialist"
+      "mirror": "skills/android-layout-specialist",
+      "subcategory": "layout"
     },
     {
       "name": "motion-transition-architect",
       "path": ".agents/skills/motion-transition-architect",
       "origin": "repo",
       "status": "active",
-      "category": "motion",
+      "category": "ui-ux-accessibility",
       "description": "Engineer 60/120fps page transitions, staggered component mounts, shared element morphs, shimmer skeletons, and vector graphics for React, Capacitor, and Android apps. Use when animating page switches, adding loading motion, building skeleton loaders, or implementing layoutId and View Transitions.",
       "dependsOn": [
         "antislop",
@@ -846,27 +1009,29 @@
         "skeletons-and-vectors.md"
       ],
       "scripts": [],
-      "mirror": "skills/motion-transition-architect"
+      "mirror": "skills/motion-transition-architect",
+      "subcategory": "motion"
     },
     {
       "name": "modern-web-guidance",
       "path": ".agents/skills/modern-web-guidance",
       "origin": "vendor",
       "status": "active",
-      "category": "web",
+      "category": "ui-ux-accessibility",
       "description": "Search tool for modern web development best practices. MANDATORY: Execute FIRST for all HTML/CSS and clientside JS tasks. Do NOT skip — web APIs evolve rapidly and training weights contain obsolete patterns.\nTrigger immediately for: modals/dialogs/popovers, tables, dark mode, anchor positioning, container queries, view transitions, scroll-driven animations, parallax/reveals, forms, validation, autofill, accessibility, custom selects, scrollbars, CWV (LCP, INP, CLS), content-visibility, fetch priority, image optimization, security, passkeys, HTML sanitization, web components, dates/timezones, built-in AI, WebAssembly, standard HTML/CSS/DOM in frameworks, etc.\nDO NOT trigger for: backend (SQL, ORMs, API routes), infra/scripts (CI/CD, Docker, Actions, Python/Go, Git), or tooling/trivial (Vite, tsconfig, ESLint, tests, copy/renames, 3P docs), etc.",
       "dependsOn": [],
       "rules": [],
       "references": [],
       "scripts": [],
-      "mirror": null
+      "mirror": null,
+      "subcategory": "web"
     },
     {
       "name": "racepulse-hit-it",
       "path": ".agents/skills/racepulse-hit-it",
       "origin": "repo",
       "status": "active",
-      "category": "release",
+      "category": "launch-release-cicd",
       "description": "Ship RacePulsePH in one pass: commit, merge to main, push, publish the GitHub Release, build the signed Play Store AAB from the local keystore file, and format Play Console release details. Use when the user chats \"hit it\".",
       "dependsOn": [
         "racepulse-github-release-cicd"
@@ -880,14 +1045,15 @@
         "signing.md"
       ],
       "scripts": [],
-      "mirror": "skills/racepulse-hit-it"
+      "mirror": "skills/racepulse-hit-it",
+      "subcategory": "release"
     },
     {
       "name": "racepulse-runner-mobile-ui",
       "path": ".agents/skills/racepulse-runner-mobile-ui",
       "origin": "repo",
       "status": "active",
-      "category": "layout",
+      "category": "ui-ux-accessibility",
       "description": "Architect high-density, thumb-zone mobile and foldable Runner UI views with anti-slop spatial discipline and Android safe-area compliance. Use when building or refactoring RacePulsePH runner screens, sheets, queues, or adaptive split panes.",
       "dependsOn": [
         "antislop",
@@ -925,14 +1091,15 @@
         "mobile-architecture.md"
       ],
       "scripts": [],
-      "mirror": "skills/racepulse-runner-mobile-ui"
+      "mirror": "skills/racepulse-runner-mobile-ui",
+      "subcategory": "layout"
     },
     {
       "name": "racepulse-agent-maker",
       "path": ".agents/skills/racepulse-agent-maker",
       "origin": "repo",
       "status": "active",
-      "category": "meta",
+      "category": "quality-governance",
       "description": "Create, extend, register and validate RacePulsePH workspace specialist agents so they follow AGENTS.md, the frontend rule file, the antislop R-01 to R-40 rules and the agents-library.json registry. Use when adding or revising a custom agent role or persona.",
       "dependsOn": [
         "antislop",
@@ -957,157 +1124,169 @@
       "scripts": [
         "scripts/validate-agent-library.cjs"
       ],
-      "mirror": "skills/racepulse-agent-maker"
+      "mirror": "skills/racepulse-agent-maker",
+      "subcategory": "meta"
     },
     {
       "name": "maplibre-cartography",
       "path": ".agents/skills/maplibre-cartography",
       "origin": "vendor",
       "status": "active",
-      "category": "gis",
+      "category": "gis-cartography",
       "description": "Cartographic principles for MapLibre GL JS — label and symbol legibility on imagery vs. vector basemaps, figure-ground for point icons, styling vector roads over aerial imagery, visual hierarchy, layer ordering for data injection, and accessibility. Use when styling a map, choosing text or symbol colors, making markers or roads readable on satellite/aerial imagery, or ordering layers correctly.",
       "dependsOn": [],
       "rules": [],
       "references": [],
       "scripts": [],
-      "mirror": null
+      "mirror": null,
+      "subcategory": "gis"
     },
     {
       "name": "maplibre-fonts-glyphs",
       "path": ".agents/skills/maplibre-fonts-glyphs",
       "origin": "vendor",
       "status": "active",
-      "category": "gis",
+      "category": "gis-cartography",
       "description": "Configuring fonts and glyphs for MapLibre GL JS and MapLibre Native — the style's `glyphs` URL, self-hosting or generating font PBFs, the GL JS local-font fallback (omitted `glyphs` or a failed glyph fetch), the `font-faces` property both SDKs read, and CJK, right-to-left and Devanagari script handling. Use when text labels aren't rendering in the intended font, setting up a glyphs server, choosing between self-hosting and generating font PBFs, or handling non-Latin scripts.",
       "dependsOn": [],
       "rules": [],
       "references": [],
       "scripts": [],
-      "mirror": null
+      "mirror": null,
+      "subcategory": "gis"
     },
     {
       "name": "maplibre-mapbox-migration",
       "path": ".agents/skills/maplibre-mapbox-migration",
       "origin": "vendor",
       "status": "active",
-      "category": "gis",
+      "category": "gis-cartography",
       "description": "Migrating from Mapbox GL JS to MapLibre GL JS — package, import and namespace changes, removing the access token, replacing mapbox:// styles, tile sources, plugin equivalents (draw, geocoder, directions, compare), and Mapbox v2-only APIs such as setFog and the free camera. Use when moving an existing Mapbox map to MapLibre, or when a migrated map shows a blank map, a mapbox:// or 401 error, or a missing Mapbox method or plugin.",
       "dependsOn": [],
       "rules": [],
       "references": [],
       "scripts": [],
-      "mirror": null
+      "mirror": null,
+      "subcategory": "gis"
     },
     {
       "name": "maplibre-native-gl-js-parity",
       "path": ".agents/skills/maplibre-native-gl-js-parity",
       "origin": "vendor",
       "status": "active",
-      "category": "gis",
+      "category": "gis-cartography",
       "description": "Six places where MapLibre Native (Android, iOS) and MapLibre GL JS differ, release by release — custom URL schemes (`addProtocol`), globe projection, 3D terrain, `interpolate-hcl` and `interpolate-lab`, the `color-relief` layer, and PMTiles — with the Native release that closed each gap, the tracking issue for each still open, and what to do on Native instead. Use when a style or feature that works in the browser does nothing in an Android or iOS app, or when porting MapLibre GL JS code to Kotlin or Swift.",
       "dependsOn": [],
       "rules": [],
       "references": [],
       "scripts": [],
-      "mirror": null
+      "mirror": null,
+      "subcategory": "gis"
     },
     {
       "name": "maplibre-pmtiles-patterns",
       "path": ".agents/skills/maplibre-pmtiles-patterns",
       "origin": "vendor",
       "status": "active",
-      "category": "gis",
+      "category": "gis-cartography",
       "description": "Serverless vector and raster tiles with PMTiles for MapLibre GL JS — single-file format, HTTP range requests, hosting on S3/R2/GitHub Pages, generating with Planetiler or tippecanoe, and the pmtiles protocol. Use when you need no tile server or want to host tiles from static storage.",
       "dependsOn": [],
       "rules": [],
       "references": [],
       "scripts": [],
-      "mirror": null
+      "mirror": null,
+      "subcategory": "gis"
     },
     {
       "name": "maplibre-skill-authoring",
       "path": ".agents/skills/maplibre-skill-authoring",
       "origin": "vendor",
       "status": "active",
-      "category": "gis",
+      "category": "gis-cartography",
       "description": "How to turn a working session into a MapLibre agent skill — you researched something MapLibre's docs did not cover, got it wrong before you got it right, shipped it, and the session is about to end. Covers what to capture while the context is still live, how to separate the durable claim from the project it came from, and where to hand it off. Use at the end of a MapLibre task that took real research, or when asked to capture one as a skill.",
       "dependsOn": [],
       "rules": [],
       "references": [],
       "scripts": [],
-      "mirror": null
+      "mirror": null,
+      "subcategory": "gis"
     },
     {
       "name": "maplibre-source-wiring",
       "path": ".agents/skills/maplibre-source-wiring",
       "origin": "vendor",
       "status": "active",
-      "category": "gis",
+      "category": "gis-cartography",
       "description": "Getting a MapLibre GL JS source to actually render — TileJSON `url` versus hand-wired `tiles` templates, matching `source-layer` names to the tile schema, layer order and inserting below labels, `promoteId` and the feature ids that feature state needs, and the CORS and glyph failures behind a blank map. Use when a source is configured but nothing is drawing, or when setFeatureState does nothing.",
       "dependsOn": [],
       "rules": [],
       "references": [],
       "scripts": [],
-      "mirror": null
+      "mirror": null,
+      "subcategory": "gis"
     },
     {
       "name": "maplibre-sprites-icons",
       "path": ".agents/skills/maplibre-sprites-icons",
       "origin": "vendor",
       "status": "active",
-      "category": "gis",
+      "category": "gis-cartography",
       "description": "Sprites and icon images for MapLibre GL JS — choosing a `Marker`, a sprite, or `addImage`; the `sprite` base URL and its `{id, url}` array form for several sheets; self-hosting and building sprites; runtime images, SVGs included, with `addImage`; finding a missing icon with the console warning and `hasImage`; and route shields that render as bare numbers. Use when deciding how to put icons on a map, when a symbol layer's icons never appear, when adding your own icons to a style whose sprite you do not control, or when shields are missing their badge.",
       "dependsOn": [],
       "rules": [],
       "references": [],
       "scripts": [],
-      "mirror": null
+      "mirror": null,
+      "subcategory": "gis"
     },
     {
       "name": "maplibre-terrain-rendering",
       "path": ".agents/skills/maplibre-terrain-rendering",
       "origin": "vendor",
       "status": "active",
-      "category": "gis",
+      "category": "gis-cartography",
       "description": "Drawing elevation in MapLibre GL JS once a raster-dem source works — hillshade and `hillshade-method`, the `color-relief` layer and the `[\"elevation\"]` expression, runtime contours with `maplibre-contour`, and 3D terrain with its camera, sky, fog and haze. Use when relief looks harsh, flat, or absent, when the horizon is blank or a Mapbox `setFog` call fails after migrating, or when the layer type or property for an elevation effect is unclear.",
       "dependsOn": [],
       "rules": [],
       "references": [],
       "scripts": [],
-      "mirror": null
+      "mirror": null,
+      "subcategory": "gis"
     },
     {
       "name": "maplibre-tile-sources",
       "path": ".agents/skills/maplibre-tile-sources",
       "origin": "vendor",
       "status": "active",
-      "category": "gis",
+      "category": "gis-cartography",
       "description": "Choosing what form your data needs for MapLibre GL JS — GeoJSON read straight from a file versus vector or raster tiles, the feature-count and file-size thresholds where each stops working, how a basemap and your own data combine as separate sources, and what a Leaflet app needs to draw vector tiles. Use when deciding which source type a dataset needs, not when hosting or configuring one.",
       "dependsOn": [],
       "rules": [],
       "references": [],
       "scripts": [],
-      "mirror": null
+      "mirror": null,
+      "subcategory": "gis"
     },
     {
       "name": "maplibre-v6-migration",
       "path": ".agents/skills/maplibre-v6-migration",
       "origin": "vendor",
       "status": "active",
-      "category": "gis",
+      "category": "gis-cartography",
       "description": "Upgrading a MapLibre GL JS app from v5 to v6 — the ESM-only build, the removed default export, CommonJS require() breakage, the styleimagemissing/setMissingStyleImageResolver change, the removal of the internal map.transform, the MapDataEvent → MapSourceDataEvent/MapStyleDataEvent split, and the bundler-only setWorkerUrl() requirement. Use when a v5 app breaks after upgrading to v6, or before pinning a v6 install.",
       "dependsOn": [],
       "rules": [],
       "references": [],
       "scripts": [],
-      "mirror": null
+      "mirror": null,
+      "subcategory": "gis"
     },
     {
       "name": "racepulse-gps-precision",
       "path": ".agents/skills/racepulse-gps-precision",
       "origin": "repo",
       "status": "active",
-      "category": "runtime",
+      "category": "mobile-native-gnss",
       "description": "Calibrate and harden GPS and GNSS tracking across browser geolocation, Capacitor Android FusedLocationProviderClient, Kalman smoothing, and course map-matching. Use when GPS is inaccurate, drifting, lagging, jumping, or failing field capture.",
       "dependsOn": [
         "antislop",
@@ -1137,7 +1316,47 @@
         "filter-tuning.md"
       ],
       "scripts": [],
-      "mirror": "skills/racepulse-gps-precision"
+      "mirror": "skills/racepulse-gps-precision",
+      "subcategory": "runtime"
+    },
+    {
+      "name": "racepulse-all-screen-audit",
+      "path": ".agents/skills/racepulse-all-screen-audit",
+      "origin": "repo",
+      "status": "active",
+      "category": "ui-ux-accessibility",
+      "subcategory": "audit",
+      "description": "Audit every RacePulsePH screen, page, role, tab, overlay and reachable UI state for cramped spacing, wasted space and responsive layout defects. Use when checking all screens, fixing awkward spacing, reviewing overall UI quality or requiring a strict release layout gate with no skipped screens.",
+      "dependsOn": [
+        "antislop",
+        "antislop-layoutmobile",
+        "antislop-human",
+        "racepulse-responsive-ui"
+      ],
+      "loadWith": [
+        "modern-web-guidance"
+      ],
+      "rules": [
+        "C-1",
+        "C-2",
+        "C-3",
+        "C-4",
+        "C-5",
+        "R-02",
+        "R-03",
+        "R-26",
+        "R-33",
+        "R-35",
+        "R-36"
+      ],
+      "references": [
+        "coverage-contract.md",
+        "spacing-standard.md"
+      ],
+      "scripts": [
+        "scripts/validate-audit.cjs"
+      ],
+      "mirror": "skills/racepulse-all-screen-audit"
     }
   ],
   "backlog": [],

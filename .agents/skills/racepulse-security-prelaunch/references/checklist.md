@@ -24,3 +24,9 @@ Harvested from the 20-item pre-launch security list (`millee.md`) and translated
 | 18 | Add security headers | Set explicit `Cache-Control: no-store` and strict CORS origin allowlists on Functions (`functions/index.js`, `functions/auth-api.js`, `functions/race-bib-claim-api.js`), and review `firebase.json` hosting headers when changing static asset rules. |
 | 19 | Force HTTPS | Firebase Hosting and `cloudfunctions.net` enforce HTTPS in production. Only the local on-site LAN server (`server.ts`) and localhost dev servers use HTTP on the local network. |
 | 20 | Scan dependencies | Run `npm audit --omit=dev` in the repository root and `npm --prefix functions audit --omit=dev` before shipping. |
+
+## Latest Techniques and Research (2025-2026)
+
+- **Zero-Trust Policy-as-Code Verification (2024-2025):** Formal ZTA policy verification research shows hand-written authorization checks drift silently; generate `firestore.rules` and policy tables from a single source (`npm run generate:access`) and back every boundary with emulator-executed negative tests (`tests/access-rules.test.cjs`, `tests/storage-access.test.cjs`).
+- **OWASP API Security Top 10 & LLMSVS Tool Boundaries:** Enforce object-level authorization (BOLA) and field-level response trimming on every endpoint, treat AI/automation inputs as untrusted at Cloud Functions boundaries, and keep App Check (`src/lib/botProtection.ts`) + Gitleaks CI scanning (`ci-cd-release.yml`) active without `--no-verify`.
+- **Artifact & Release Provenance (SLSA Practices):** Verify `SHA256SUMS.txt` checksums and clean bundle audits (`node scripts/security-audit.cjs --dist`) before publishing hosting or Android release binaries.

@@ -7,6 +7,7 @@ import {
   ArrowLeftRight,
   Camera,
   CheckCircle2,
+  ChevronDown,
   Compass,
   Copy,
   Crosshair,
@@ -230,6 +231,7 @@ export default function RouteStudioPanel({
   const activeTerrainScenarioRef = useRef(activeTerrainScenario);
   activeTerrainScenarioRef.current = activeTerrainScenario;
   const [mobileInspectorOpen, setMobileInspectorOpen] = useState(false);
+  const [mobileControlsOpen, setMobileControlsOpen] = useState(false);
 
   const headerCtx = useWorkspaceHeader();
   const setDesktopLocked = headerCtx?.setDesktopLocked;
@@ -1932,8 +1934,8 @@ export default function RouteStudioPanel({
   const isPanCurrentlyLocked = mapPanLocked || (drawMode !== 'view' && drawMode !== 'set-start');
 
   const studioContextualBar = (
-    <div className="shrink-0 rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] px-2.5 py-1.5 flex flex-wrap items-center justify-between gap-2 text-xs">
-      <div className="flex flex-wrap items-center gap-2 font-mono tabular-nums">
+    <div className="shrink-0 rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] px-2 py-1.5 flex flex-col sm:flex-row sm:flex-wrap sm:items-center sm:justify-between gap-1.5 text-xs">
+      <div className="flex flex-wrap items-center gap-2 font-mono tabular-nums min-w-0">
         <span className="font-semibold text-[var(--text-primary)]">
           {isCanvasEmpty
             ? '0.00 km (Empty)'
@@ -1949,15 +1951,15 @@ export default function RouteStudioPanel({
         </span>
       </div>
 
-      <div className="flex flex-wrap items-center gap-1.5">
+      <div className="flex items-center gap-1 overflow-x-auto max-w-full racepulse-horizontal-scroll sm:flex-wrap sm:overflow-visible">
         {drawMode === 'erase' && (
-          <div className="flex items-center gap-1" role="group" aria-label="Eraser radius presets">
+          <div className="flex items-center gap-1 shrink-0" role="group" aria-label="Eraser radius presets">
             {[15, 25, 50, 100].map((r) => (
               <button
                 key={r}
                 type="button"
                 onClick={() => setEraseRadiusM(r)}
-                className={`min-h-11 lg:min-h-9 rounded-lg border px-2 font-mono font-semibold ${
+                className={`min-h-11 lg:min-h-9 rounded-lg border px-2 font-mono font-semibold shrink-0 ${
                   eraseRadiusM === r
                     ? 'border-red-600 bg-red-700 text-white'
                     : 'border-[var(--border-default)] bg-[var(--surface-inset)] text-[var(--text-primary)]'
@@ -1970,13 +1972,13 @@ export default function RouteStudioPanel({
         )}
 
         {(drawMode === 'paint' || drawMode === 'draw') && (
-          <div className="flex items-center gap-1" role="group" aria-label="Paint step presets">
+          <div className="flex items-center gap-1 shrink-0" role="group" aria-label="Paint step presets">
             {[5, 12, 25].map((s) => (
               <button
                 key={s}
                 type="button"
                 onClick={() => setPaintSpacingM(s)}
-                className={`min-h-11 lg:min-h-9 rounded-lg border px-2 font-mono font-semibold ${
+                className={`min-h-11 lg:min-h-9 rounded-lg border px-2 font-mono font-semibold shrink-0 ${
                   paintSpacingM === s
                     ? 'border-red-600 bg-red-700 text-white'
                     : 'border-[var(--border-default)] bg-[var(--surface-inset)] text-[var(--text-primary)]'
@@ -1995,14 +1997,14 @@ export default function RouteStudioPanel({
           <button
             type="button"
             onClick={handleRemoveStartPoint}
-            className="inline-flex min-h-11 lg:min-h-9 items-center gap-1 rounded-lg border border-red-500/40 bg-red-500/10 px-2 font-semibold text-red-700 hover:bg-red-500/20 dark:text-red-300"
+            className="inline-flex min-h-11 lg:min-h-9 items-center gap-1 rounded-lg border border-red-500/40 bg-red-500/10 px-2 font-semibold text-red-700 hover:bg-red-500/20 dark:text-red-300 shrink-0"
           >
             <Trash2 className="h-3 w-3" aria-hidden="true" />
             Remove start dot
           </button>
         )}
 
-        <div className="inline-flex items-center">
+        <div className="inline-flex items-center shrink-0">
           <label htmlFor="route-studio-color-mode" className="sr-only">
             Map color layer
           </label>
@@ -2029,7 +2031,7 @@ export default function RouteStudioPanel({
           disabled={undoStack.length === 0}
           aria-label="Undo course edit"
           title="Undo (Ctrl+Z)"
-          className="inline-flex min-h-11 lg:min-h-9 items-center gap-1 rounded-lg border border-[var(--border-default)] px-2 font-semibold disabled:opacity-40"
+          className="inline-flex min-h-11 min-w-11 lg:min-h-9 lg:min-w-9 justify-center items-center gap-1 rounded-lg border border-[var(--border-default)] px-2 font-semibold disabled:opacity-40 shrink-0"
         >
           <Undo2 className="h-3.5 w-3.5" aria-hidden="true" />
           <span className="hidden xl:inline">Undo</span>
@@ -2040,7 +2042,7 @@ export default function RouteStudioPanel({
           disabled={redoStack.length === 0}
           aria-label="Redo course edit"
           title="Redo (Ctrl+Y)"
-          className="inline-flex min-h-11 lg:min-h-9 items-center gap-1 rounded-lg border border-[var(--border-default)] px-2 font-semibold disabled:opacity-40"
+          className="inline-flex min-h-11 min-w-11 lg:min-h-9 lg:min-w-9 justify-center items-center gap-1 rounded-lg border border-[var(--border-default)] px-2 font-semibold disabled:opacity-40 shrink-0"
         >
           <Redo2 className="h-3.5 w-3.5" aria-hidden="true" />
           <span className="hidden xl:inline">Redo</span>
@@ -2049,8 +2051,9 @@ export default function RouteStudioPanel({
           type="button"
           disabled={!hasRoutePath}
           onClick={handleReverseCourse}
+          aria-label="Reverse direction"
           title="Reverse direction"
-          className="inline-flex min-h-11 lg:min-h-9 items-center gap-1 rounded-lg border border-[var(--border-default)] px-2 font-semibold hover:border-red-600/50 disabled:opacity-40 disabled:cursor-not-allowed"
+          className="inline-flex min-h-11 min-w-11 lg:min-h-9 lg:min-w-9 justify-center items-center gap-1 rounded-lg border border-[var(--border-default)] px-2 font-semibold hover:border-red-600/50 disabled:opacity-40 disabled:cursor-not-allowed shrink-0"
         >
           <ArrowLeftRight className="h-3.5 w-3.5" aria-hidden="true" />
           <span className="hidden xl:inline">Reverse</span>
@@ -2059,7 +2062,7 @@ export default function RouteStudioPanel({
           type="button"
           aria-pressed={isPanCurrentlyLocked}
           onClick={() => setMapPanLocked((v) => !v)}
-          className="hidden sm:inline-flex min-h-11 lg:min-h-9 items-center gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--surface-inset)] px-2 font-semibold text-[var(--text-primary)] hover:border-red-600/50"
+          className="hidden sm:inline-flex min-h-11 lg:min-h-9 items-center gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--surface-inset)] px-2 font-semibold text-[var(--text-primary)] hover:border-red-600/50 shrink-0"
         >
           {isPanCurrentlyLocked ? (
             <Lock className="h-3 w-3 text-amber-600 dark:text-amber-400" aria-hidden="true" />
@@ -2074,7 +2077,7 @@ export default function RouteStudioPanel({
             onClick={handleCenterOnGps}
             aria-label="Center map on live GPS position"
             title={`Center on GPS (${latestGpsFix.latitude.toFixed(5)}, ${latestGpsFix.longitude.toFixed(5)} · ±${Math.round(latestGpsFix.accuracyM)}m)`}
-            className="inline-flex min-h-11 lg:min-h-9 items-center gap-1 rounded-lg border border-red-500/50 bg-red-500/10 px-2 font-semibold text-red-700 hover:bg-red-500/20 dark:text-red-300"
+            className="inline-flex min-h-11 min-w-11 lg:min-h-9 lg:min-w-9 justify-center items-center gap-1 rounded-lg border border-red-500/50 bg-red-500/10 px-2 font-semibold text-red-700 hover:bg-red-500/20 dark:text-red-300 shrink-0"
           >
             <LocateFixed className="h-3 w-3" aria-hidden="true" />
             <span className="hidden xl:inline">Center GPS</span>
@@ -2085,7 +2088,7 @@ export default function RouteStudioPanel({
             onClick={handleCenterOnGps}
             aria-label="Acquire and center on live GPS position"
             title="Acquire live GPS lock and center map"
-            className="inline-flex min-h-11 lg:min-h-9 items-center gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--surface-inset)] px-2 font-semibold text-[var(--text-primary)] hover:border-red-600/50"
+            className="inline-flex min-h-11 min-w-11 lg:min-h-9 lg:min-w-9 justify-center items-center gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--surface-inset)] px-2 font-semibold text-[var(--text-primary)] hover:border-red-600/50 shrink-0"
           >
             <LocateFixed className="h-3 w-3" aria-hidden="true" />
             <span className="hidden xl:inline">Center GPS</span>
@@ -2184,204 +2187,378 @@ export default function RouteStudioPanel({
         )}
 
       {/* Compact Top Studio Command Bar & Slim Section Tabs */}
-      <div className="shrink-0 border-b border-[var(--border-default)] bg-[var(--surface-card)] px-2.5 py-1.5 space-y-1.5">
-        <div className="flex flex-wrap items-center justify-between gap-1.5">
-          <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-            {!onBackHome && (
-              <h1 className="mr-1 text-sm sm:text-base font-semibold text-[var(--text-primary)]">
-                Route Studio
-              </h1>
-            )}
-            <div className="inline-flex items-center">
-              <label htmlFor="route-studio-race-select" className="sr-only">
-                Select existing race
-              </label>
-              <Select
-                id="route-studio-race-select"
-                aria-label="Select existing race"
-                value={targetRace.id}
-                onChange={setTargetRaceId}
-                searchable={allRaces.length >= 6}
-                searchPlaceholder="Filter existing races..."
-                surface="inset"
-                size="sm"
-                className="w-auto min-w-[150px] sm:min-w-[180px]"
-                triggerClassName="min-h-11 lg:min-h-9 text-xs"
-                options={allRaces.map((r) => ({
-                  value: r.id,
-                  label: `${r.name} (${r.date})`,
-                }))}
-              />
+      <div className={`shrink-0 border-b border-[var(--border-default)] ${!onBackHome ? 'border-t lg:border-t-0' : ''} bg-[var(--surface-card)] px-2.5 py-1.5`}>
+        {/* Desktop Top Bar & Section Tabs */}
+        <div className="hidden lg:block space-y-1.5">
+          <div className="flex flex-wrap items-center justify-between gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+              {!onBackHome && (
+                <h1 className="mr-1 text-sm sm:text-base font-semibold text-[var(--text-primary)]">
+                  Route Studio
+                </h1>
+              )}
+              <div className="inline-flex items-center">
+                <label htmlFor="route-studio-race-select" className="sr-only">
+                  Select existing race
+                </label>
+                <Select
+                  id="route-studio-race-select"
+                  aria-label="Select existing race"
+                  value={targetRace.id}
+                  onChange={setTargetRaceId}
+                  searchable={allRaces.length >= 6}
+                  searchPlaceholder="Filter existing races..."
+                  surface="inset"
+                  size="sm"
+                  className="w-auto min-w-[150px] sm:min-w-[180px]"
+                  triggerClassName="min-h-11 lg:min-h-9 text-xs"
+                  options={allRaces.map((r) => ({
+                    value: r.id,
+                    label: `${r.name} (${r.date})`,
+                  }))}
+                />
+              </div>
+              <div className="inline-flex items-center">
+                <label htmlFor="route-studio-distance-select" className="sr-only">
+                  Select race distance
+                </label>
+                <Select
+                  id="route-studio-distance-select"
+                  aria-label="Select race distance"
+                  value={targetDistanceId}
+                  onChange={setTargetDistanceId}
+                  surface="inset"
+                  size="sm"
+                  className="w-auto min-w-[115px]"
+                  minMenuWidth={240}
+                  triggerClassName="min-h-11 lg:min-h-9 text-xs"
+                  options={buildDistanceOptions(false)}
+                />
+              </div>
+              <div className="inline-flex items-center max-w-full">
+                <label htmlFor="route-studio-preset-select" className="sr-only">
+                  Select route preset
+                </label>
+                <Select
+                  id="route-studio-preset-select"
+                  aria-label="Select route preset"
+                  value={selectedPresetId}
+                  onChange={(val) => {
+                    if (!val) {
+                      resetWorkspaceToEmpty();
+                    } else {
+                      setSelectedPresetId(val);
+                    }
+                  }}
+                  searchable={presetList.length >= 6}
+                  searchPlaceholder="Filter route presets..."
+                  surface="inset"
+                  size="sm"
+                  className="w-auto min-w-[190px] max-w-[300px]"
+                  minMenuWidth={320}
+                  triggerClassName="min-h-11 lg:min-h-9 text-xs"
+                  options={[
+                    ...(!selectedPresetId || presetList.length === 0
+                      ? [
+                          {
+                            value: '',
+                            label: 'Unconfigured (Empty)',
+                            sublabel: 'No route configuration selected',
+                            badge: 'Not active',
+                            badgeTone: 'neutral' as const,
+                          },
+                        ]
+                      : []),
+                    ...presetList.map((p) => {
+                      const cfg = describePresetConfigStatus(p, store, targetRace.id, targetDistanceId);
+                      return {
+                        value: p.id,
+                        label: p.title,
+                        sublabel: cfg.sublabel,
+                        badge: cfg.badge,
+                        badgeTone: cfg.badgeTone,
+                        accentDot: cfg.accentDot,
+                      };
+                    }),
+                  ]}
+                />
+              </div>
             </div>
-            <div className="inline-flex items-center">
-              <label htmlFor="route-studio-distance-select" className="sr-only">
-                Select race distance
-              </label>
-              <Select
-                id="route-studio-distance-select"
-                aria-label="Select race distance"
-                value={targetDistanceId}
-                onChange={setTargetDistanceId}
-                surface="inset"
-                size="sm"
-                className="w-auto min-w-[115px]"
-                minMenuWidth={240}
-                triggerClassName="min-h-11 lg:min-h-9 text-xs"
-                options={buildDistanceOptions(false)}
-              />
-            </div>
-            <div className="inline-flex items-center max-w-full">
-              <label htmlFor="route-studio-preset-select" className="sr-only">
-                Select route preset
-              </label>
-              <Select
-                id="route-studio-preset-select"
-                aria-label="Select route preset"
-                value={selectedPresetId}
-                onChange={(val) => {
-                  if (!val) {
-                    resetWorkspaceToEmpty();
-                  } else {
-                    setSelectedPresetId(val);
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                hidden={!canCreateRoute}
+                onClick={handleNewPreset}
+                title="New variant"
+                className="hidden md:inline-flex min-h-11 lg:min-h-9 items-center gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--surface-inset)] px-2.5 text-xs font-semibold text-[var(--text-primary)] hover:border-red-600/50"
+              >
+                <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                New
+              </button>
+              <button
+                type="button"
+                hidden={!canCreateRoute}
+                disabled={!activePreset}
+                onClick={handleDuplicatePreset}
+                title="Duplicate"
+                className="hidden md:inline-flex min-h-11 lg:min-h-9 items-center gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--surface-inset)] px-2.5 text-xs font-semibold text-[var(--text-primary)] hover:border-red-600/50 disabled:opacity-45 disabled:cursor-not-allowed"
+              >
+                <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                Dup
+              </button>
+              {activePreset && (
+                <button
+                  type="button"
+                  hidden={!canArchiveRoute}
+                  onClick={() =>
+                    archivePresetCommand({
+                      actorUid: profile.uid,
+                      actorName: profile.displayName || profile.email,
+                      presetId: activePreset.id,
+                      archived: !activePreset.archived,
+                    })
                   }
-                }}
-                searchable={presetList.length >= 6}
-                searchPlaceholder="Filter route presets..."
-                surface="inset"
-                size="sm"
-                className="w-auto min-w-[190px] max-w-[300px]"
-                minMenuWidth={320}
-                triggerClassName="min-h-11 lg:min-h-9 text-xs"
-                options={[
-                  ...(!selectedPresetId || presetList.length === 0
-                    ? [
-                        {
-                          value: '',
-                          label: 'Unconfigured (Empty)',
-                          sublabel: 'No route configuration selected',
-                          badge: 'Not active',
-                          badgeTone: 'neutral' as const,
-                        },
-                      ]
-                    : []),
-                  ...presetList.map((p) => {
-                    const cfg = describePresetConfigStatus(p, store, targetRace.id, targetDistanceId);
-                    return {
-                      value: p.id,
-                      label: p.title,
-                      sublabel: cfg.sublabel,
-                      badge: cfg.badge,
-                      badgeTone: cfg.badgeTone,
-                      accentDot: cfg.accentDot,
-                    };
-                  }),
-                ]}
-              />
+                  title={activePreset.archived ? 'Restore' : 'Archive'}
+                  className="hidden xl:inline-flex min-h-11 lg:min-h-9 items-center gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--surface-inset)] px-2.5 text-xs font-semibold text-[var(--text-primary)] hover:border-red-600/50"
+                >
+                  <Archive className="h-3.5 w-3.5" aria-hidden="true" />
+                  {activePreset.archived ? 'Restore' : 'Archive'}
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={!canEditRoute}
+                onClick={handleSaveDraft}
+                className="hidden sm:inline-flex min-h-11 lg:min-h-9 items-center gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--surface-inset)] px-3 text-xs font-semibold text-[var(--text-primary)] hover:border-red-600/50 disabled:opacity-45 disabled:cursor-not-allowed"
+              >
+                <Save className="h-3.5 w-3.5" aria-hidden="true" />
+                Save {dirty ? '*' : ''}
+              </button>
+              <button
+                type="button"
+                disabled={!canPublishRoute || !canAssignRoute}
+                onClick={handleQuickAttachAndPublish}
+                className="inline-flex min-h-11 items-center gap-1 rounded-lg bg-red-700 px-3 text-xs font-semibold text-white hover:bg-red-600 disabled:opacity-45 disabled:cursor-not-allowed"
+              >
+                <Flag className="h-3.5 w-3.5" aria-hidden="true" />
+                Attach &amp; Publish
+              </button>
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-1.5">
+          <div className="flex items-center justify-between gap-2 border-t border-[var(--border-default)] pt-1.5">
+            <div
+              role="tablist"
+              aria-label="Route Studio sections"
+              className="flex items-center gap-1.5 overflow-x-auto"
+            >
+              {(
+                [
+                  ['course', 'Course, GPS & Paint', Layers],
+                  ['markers', 'Checkpoints', MapPin],
+                  ['photos', 'Photo Landmarks', Camera],
+                  ['analytics', 'Race Intelligence', Activity],
+                  ['versions', 'Versions', History],
+                  ['publish', 'Publish & Bind', Flag],
+                ] as const
+              ).map(([id, label, Icon]) => (
+                <button
+                  key={id}
+                  type="button"
+                  role="tab"
+                  aria-selected={activeTab === id}
+                  onClick={() => setActiveTab(id)}
+                  className={`inline-flex min-h-9 shrink-0 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-semibold transition ${
+                    activeTab === id
+                      ? 'border-red-600 bg-red-700 text-white'
+                      : 'border-[var(--border-default)] bg-[var(--surface-inset)] text-[var(--text-primary)] hover:border-red-600/50'
+                  }`}
+                >
+                  <Icon className="h-3.5 w-3.5" aria-hidden="true" />
+                  {label}
+                </button>
+              ))}
+            </div>
+            <div className="shrink-0 min-w-0 max-w-[340px]">
+              {activeConfigStatusControl}
+            </div>
+          </div>
+        </div>
+
+        {/* Mobile Compact Collapsible Command Bar */}
+        <div className="lg:hidden">
+          {!onBackHome && <h1 className="sr-only lg:hidden">Route Studio</h1>}
+          <div className="flex items-center gap-2">
             <button
               type="button"
-              hidden={!canCreateRoute}
-              onClick={handleNewPreset}
-              title="New variant"
-              className="hidden md:inline-flex min-h-11 lg:min-h-9 items-center gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--surface-inset)] px-2.5 text-xs font-semibold text-[var(--text-primary)] hover:border-red-600/50"
+              aria-expanded={mobileControlsOpen}
+              aria-controls="route-studio-mobile-controls"
+              onClick={() => setMobileControlsOpen((open) => !open)}
+              className="flex-1 min-w-0 min-h-11 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] px-2.5 py-1.5 text-left flex items-center justify-between gap-2 hover:border-red-600/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
             >
-              <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-              New
-            </button>
-            <button
-              type="button"
-              hidden={!canCreateRoute}
-              disabled={!activePreset}
-              onClick={handleDuplicatePreset}
-              title="Duplicate"
-              className="hidden md:inline-flex min-h-11 lg:min-h-9 items-center gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--surface-inset)] px-2.5 text-xs font-semibold text-[var(--text-primary)] hover:border-red-600/50 disabled:opacity-45 disabled:cursor-not-allowed"
-            >
-              <Copy className="h-3.5 w-3.5" aria-hidden="true" />
-              Dup
-            </button>
-            {activePreset && (
-              <button
-                type="button"
-                hidden={!canArchiveRoute}
-                onClick={() =>
-                  archivePresetCommand({
-                    actorUid: profile.uid,
-                    actorName: profile.displayName || profile.email,
-                    presetId: activePreset.id,
-                    archived: !activePreset.archived,
-                  })
-                }
-                title={activePreset.archived ? 'Restore' : 'Archive'}
-                className="hidden xl:inline-flex min-h-11 lg:min-h-9 items-center gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--surface-inset)] px-2.5 text-xs font-semibold text-[var(--text-primary)] hover:border-red-600/50"
-              >
-                <Archive className="h-3.5 w-3.5" aria-hidden="true" />
-                {activePreset.archived ? 'Restore' : 'Archive'}
-              </button>
-            )}
-            <button
-              type="button"
-              disabled={!canEditRoute}
-              onClick={handleSaveDraft}
-              className="hidden sm:inline-flex min-h-11 lg:min-h-9 items-center gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--surface-inset)] px-3 text-xs font-semibold text-[var(--text-primary)] hover:border-red-600/50 disabled:opacity-45 disabled:cursor-not-allowed"
-            >
-              <Save className="h-3.5 w-3.5" aria-hidden="true" />
-              Save {dirty ? '*' : ''}
+              <span className="min-w-0 flex-1">
+                <span className="block truncate text-xs font-semibold text-[var(--text-primary)]">
+                  {targetRace.name} &middot; {distLabel}
+                </span>
+                <span className="mt-0.5 flex items-center gap-1.5 text-[11px] text-[var(--text-secondary)]">
+                  <span
+                    className={`h-1.5 w-1.5 rounded-full shrink-0 ${
+                      currentPublication?.status === 'published' && currentBinding
+                        ? 'bg-emerald-500'
+                        : currentPublication?.status === 'withdrawn'
+                          ? 'bg-amber-500'
+                          : 'bg-zinc-400 dark:bg-zinc-500'
+                    }`}
+                    aria-hidden="true"
+                  />
+                  <span className="truncate">
+                    {activePreset ? activePreset.title : 'Unconfigured (Empty)'}
+                  </span>
+                </span>
+              </span>
+              <ChevronDown
+                className={`h-4 w-4 shrink-0 text-[var(--text-secondary)] transition-transform duration-150 ${
+                  mobileControlsOpen ? 'rotate-180' : ''
+                }`}
+                aria-hidden="true"
+              />
             </button>
             <button
               type="button"
               disabled={!canPublishRoute || !canAssignRoute}
               onClick={handleQuickAttachAndPublish}
-              className="inline-flex min-h-11 items-center gap-1 rounded-lg bg-red-700 px-3 text-xs font-semibold text-white hover:bg-red-600 disabled:opacity-45 disabled:cursor-not-allowed"
+              className="inline-flex min-h-11 shrink-0 items-center gap-1 rounded-xl bg-red-700 px-3 text-xs font-semibold text-white hover:bg-red-600 disabled:opacity-45 disabled:cursor-not-allowed"
             >
               <Flag className="h-3.5 w-3.5" aria-hidden="true" />
-              Attach &amp; Publish
+              <span className="sm:hidden">Publish</span>
+              <span className="hidden sm:inline">Attach &amp; Publish</span>
             </button>
           </div>
-        </div>
 
-        {/* Desktop Slim Section Tabs Bar & Persistent Active Configuration Bar */}
-        <div className="hidden lg:flex items-center justify-between gap-2 border-t border-[var(--border-default)] pt-1.5">
-          <div
-            role="tablist"
-            aria-label="Route Studio sections"
-            className="flex items-center gap-1.5 overflow-x-auto"
-          >
-            {(
-              [
-                ['course', 'Course, GPS & Paint', Layers],
-                ['markers', 'Checkpoints', MapPin],
-                ['photos', 'Photo Landmarks', Camera],
-                ['analytics', 'Race Intelligence', Activity],
-                ['versions', 'Versions', History],
-                ['publish', 'Publish & Bind', Flag],
-              ] as const
-            ).map(([id, label, Icon]) => (
-              <button
-                key={id}
-                type="button"
-                role="tab"
-                aria-selected={activeTab === id}
-                onClick={() => setActiveTab(id)}
-                className={`inline-flex min-h-9 shrink-0 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-semibold transition ${
-                  activeTab === id
-                    ? 'border-red-600 bg-red-700 text-white'
-                    : 'border-[var(--border-default)] bg-[var(--surface-inset)] text-[var(--text-primary)] hover:border-red-600/50'
-                }`}
-              >
-                <Icon className="h-3.5 w-3.5" aria-hidden="true" />
-                {label}
-              </button>
-            ))}
-          </div>
-          <div className="shrink-0 min-w-0 max-w-[340px]">
-            {activeConfigStatusControl}
-          </div>
-        </div>
-        <div className="flex lg:hidden items-center justify-between gap-2 border-t border-[var(--border-default)] pt-1.5">
-          {activeConfigStatusControl}
+          {mobileControlsOpen && (
+            <div
+              id="route-studio-mobile-controls"
+              className="mt-2 pt-2 border-t border-[var(--border-default)] space-y-2"
+            >
+              <div>
+                <label htmlFor="route-studio-race-select-mobile" className="sr-only">
+                  Select existing race
+                </label>
+                <Select
+                  id="route-studio-race-select-mobile"
+                  aria-label="Select existing race"
+                  value={targetRace.id}
+                  onChange={setTargetRaceId}
+                  searchable={allRaces.length >= 6}
+                  searchPlaceholder="Filter existing races..."
+                  surface="inset"
+                  size="sm"
+                  className="w-full"
+                  triggerClassName="min-h-11 text-xs"
+                  options={allRaces.map((r) => ({
+                    value: r.id,
+                    label: `${r.name} (${r.date})`,
+                  }))}
+                />
+              </div>
+
+              <div className="grid grid-cols-1 min-[380px]:grid-cols-[minmax(0,1fr)_minmax(0,1.4fr)] gap-2">
+                <div>
+                  <label htmlFor="route-studio-distance-select-mobile" className="sr-only">
+                    Select race distance
+                  </label>
+                  <Select
+                    id="route-studio-distance-select-mobile"
+                    aria-label="Select race distance"
+                    value={targetDistanceId}
+                    onChange={setTargetDistanceId}
+                    surface="inset"
+                    size="sm"
+                    className="w-full"
+                    minMenuWidth={240}
+                    triggerClassName="min-h-11 text-xs"
+                    options={buildDistanceOptions(false)}
+                  />
+                </div>
+                <div>
+                  <label htmlFor="route-studio-preset-select-mobile" className="sr-only">
+                    Select route preset
+                  </label>
+                  <Select
+                    id="route-studio-preset-select-mobile"
+                    aria-label="Select route preset"
+                    value={selectedPresetId}
+                    onChange={(val) => {
+                      if (!val) {
+                        resetWorkspaceToEmpty();
+                      } else {
+                        setSelectedPresetId(val);
+                      }
+                    }}
+                    searchable={presetList.length >= 6}
+                    searchPlaceholder="Filter route presets..."
+                    surface="inset"
+                    size="sm"
+                    className="w-full"
+                    minMenuWidth={280}
+                    triggerClassName="min-h-11 text-xs"
+                    options={[
+                      ...(!selectedPresetId || presetList.length === 0
+                        ? [
+                            {
+                              value: '',
+                              label: 'Unconfigured (Empty)',
+                              sublabel: 'No route configuration selected',
+                              badge: 'Not active',
+                              badgeTone: 'neutral' as const,
+                            },
+                          ]
+                        : []),
+                      ...presetList.map((p) => {
+                        const cfg = describePresetConfigStatus(p, store, targetRace.id, targetDistanceId);
+                        return {
+                          value: p.id,
+                          label: p.title,
+                          sublabel: cfg.sublabel,
+                          badge: cfg.badge,
+                          badgeTone: cfg.badgeTone,
+                          accentDot: cfg.accentDot,
+                        };
+                      }),
+                    ]}
+                  />
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="min-w-0 flex-1">{activeConfigStatusControl}</div>
+                {canCreateRoute && (
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={handleNewPreset}
+                      title="New variant"
+                      className="inline-flex min-h-11 items-center gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--surface-inset)] px-2.5 text-xs font-semibold text-[var(--text-primary)] hover:border-red-600/50"
+                    >
+                      <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                      New
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!activePreset}
+                      onClick={handleDuplicatePreset}
+                      title="Duplicate"
+                      className="inline-flex min-h-11 items-center gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--surface-inset)] px-2.5 text-xs font-semibold text-[var(--text-primary)] hover:border-red-600/50 disabled:opacity-45 disabled:cursor-not-allowed"
+                    >
+                      <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                      Dup
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
         </div>
       </div>
 
@@ -2416,15 +2593,15 @@ export default function RouteStudioPanel({
 
       {/* Synchronized Workspace visible in Course, Checkpoints, Photos, Intelligence tabs */}
       {activeTab !== 'versions' && activeTab !== 'publish' && selection && (
-        <div className="flex flex-1 min-h-0 flex-col lg:grid lg:grid-cols-[minmax(0,64%)_36%] lg:overflow-hidden">
-          <div className="flex flex-1 min-h-0 flex-col gap-1.5 p-2 lg:overflow-hidden">
+        <div className="flex flex-1 min-h-0 flex-col overflow-y-auto overflow-x-hidden overscroll-y-contain lg:grid lg:grid-cols-[minmax(0,64%)_36%] lg:overflow-hidden">
+          <div className="flex flex-1 min-h-fit lg:min-h-0 flex-col gap-1.5 p-2 lg:overflow-hidden">
             {studioContextualBar}
 
             <div className="flex flex-1 min-h-0 flex-col gap-1.5 sm:flex-row">
               {/* Vertical Quick Trail Tool Rail */}
               <aside
                 aria-label="Quick trail tool dock"
-                className="flex flex-row sm:w-12 shrink-0 items-center justify-start gap-1 overflow-x-auto sm:flex-col sm:overflow-y-auto rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] p-1"
+                className="flex flex-row sm:w-12 shrink-0 items-center justify-start gap-1 overflow-x-auto racepulse-horizontal-scroll sm:flex-col sm:overflow-y-auto rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] p-1"
               >
                 {(
                   [
@@ -2493,7 +2670,7 @@ export default function RouteStudioPanel({
                 </button>
               </aside>
 
-              <div className="relative min-w-0 flex-1 min-h-[240px]">
+              <div className="relative min-w-0 flex-1 min-h-[240px] lg:min-h-0 overflow-hidden rounded-xl">
                 <div className="absolute inset-0">
                   <RouteMapCanvas
                   route={processedRoute}
@@ -4283,7 +4460,13 @@ export default function RouteStudioPanel({
       )}
 
       {/* Mobile Sticky Bottom Thumb-Zone Dock */}
-      <div className="lg:hidden shrink-0 border-t border-[var(--border-default)] bg-[var(--surface-card)] px-2.5 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] grid grid-cols-3 gap-2">
+      <div
+        className={`lg:hidden relative z-10 shrink-0 border-t border-[var(--border-default)] bg-[var(--surface-card)] px-2.5 pt-2 ${
+          onBackHome
+            ? 'pb-[max(0.5rem,env(safe-area-inset-bottom))]'
+            : 'pb-2 min-[600px]:pb-[max(0.5rem,env(safe-area-inset-bottom))]'
+        } grid grid-cols-3 gap-2`}
+      >
         {gpsState.status !== 'tracking' ? (
           <button
             type="button"

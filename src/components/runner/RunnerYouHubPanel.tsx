@@ -7,7 +7,7 @@ import {
   Download,
   HelpCircle,
   Lock,
-  Navigation,
+  Map as MapIcon,
   QrCode,
   RefreshCw,
   Scale,
@@ -664,11 +664,11 @@ export default function RunnerYouHubPanel({
                 <div className="px-4 py-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
                   <div className="flex items-start sm:items-center gap-3 min-w-0 flex-1">
                     <span className="w-10 h-10 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] flex items-center justify-center text-red-700 dark:text-red-400 shrink-0">
-                      <Navigation className="w-4 h-4" aria-hidden="true" />
+                      <MapIcon className="w-4 h-4" aria-hidden="true" />
                     </span>
                     <div className="min-w-0 flex-1">
                       <h3 className="font-display font-semibold text-sm sm:text-base text-[var(--text-primary)]">
-                        Recorded Runs &amp; GPS
+                        GPS Runs &amp; Map
                       </h3>
                       <p className="text-xs font-normal text-[var(--text-secondary)] tabular-nums">
                         {!recordedRunsLoaded
@@ -686,8 +686,8 @@ export default function RunnerYouHubPanel({
                         onClick={onOpenRecord}
                         className="min-h-11 px-3 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-primary)] inline-flex items-center gap-1.5 cursor-pointer transition-colors"
                       >
-                        <Navigation className="w-3.5 h-3.5 text-red-700 dark:text-red-400 shrink-0" aria-hidden="true" />
-                        <span>Record Run</span>
+                        <MapIcon className="w-3.5 h-3.5 text-red-700 dark:text-red-400 shrink-0" aria-hidden="true" />
+                        <span>Open Map</span>
                       </button>
                     )}
                     {showRunsSection && (
@@ -850,8 +850,8 @@ export default function RunnerYouHubPanel({
                   onClick={onOpenRecord}
                   className="min-h-11 px-4 rounded-xl bg-red-700 hover:bg-red-600 text-white text-xs font-semibold inline-flex items-center justify-center gap-2 whitespace-nowrap shrink-0 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
                 >
-                  <Navigation className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                  <span>Record Run</span>
+                  <MapIcon className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  <span>Open Map</span>
                 </button>
               )}
             </div>
@@ -872,12 +872,12 @@ export default function RunnerYouHubPanel({
               </div>
             ) : !recordedRunsError && recordedRuns.length === 0 ? (
               <div className="rounded-2xl border border-[var(--border-default)] bg-[var(--surface-card)] p-6 text-center space-y-3">
-                <Navigation className="w-7 h-7 text-[var(--text-secondary)] mx-auto" aria-hidden="true" />
+                <MapIcon className="w-7 h-7 text-[var(--text-secondary)] mx-auto" aria-hidden="true" />
                 <h3 className="font-display font-semibold text-base text-[var(--text-primary)]">
-                  No recorded runs yet
+                  No saved runs yet
                 </h3>
                 <p className="text-xs font-normal text-[var(--text-secondary)] max-w-md mx-auto">
-                  Record a Free Run or follow a published Philippine race course to save splits, elevation gain, and GPX tracks.
+                  Track a Free Run or follow a published Philippine race course on the Map to save splits, elevation gain, and GPX tracks.
                 </p>
                 {onOpenRecord && (
                   <button
@@ -885,8 +885,8 @@ export default function RunnerYouHubPanel({
                     onClick={onOpenRecord}
                     className="min-h-11 px-4 rounded-xl bg-red-700 hover:bg-red-600 text-white text-xs font-semibold inline-flex items-center justify-center gap-2 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
                   >
-                    <Navigation className="w-4 h-4 shrink-0" aria-hidden="true" />
-                    <span>Start Recording</span>
+                    <MapIcon className="w-4 h-4 shrink-0" aria-hidden="true" />
+                    <span>Open Map</span>
                   </button>
                 )}
               </div>

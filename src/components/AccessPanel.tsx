@@ -1,4 +1,5 @@
 import { Suspense, lazy, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import '../access-ui.css';
 import { collection, doc, onSnapshot } from 'firebase/firestore';
 import { Activity, ArrowRight, Search, ShieldCheck, X } from 'lucide-react';
 import { db } from '../firebase';

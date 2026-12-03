@@ -173,7 +173,7 @@ export function buildDevE2eTelemetrySnapshot(): SystemTelemetrySnapshot {
       windowMinutes: 20,
       byRole: { runner: 41, organizer: 4, admin: 1, superadmin: 1 },
       byPlatform: { web: 22, android: 21, ios: 4 },
-      byWorkspace: { personal: 41, operations: 6 },
+      byWorkspace: { personal: 27, socials: 14, operations: 6 },
     },
     rollups: {
       todayKey: '2026-11-25',
@@ -210,6 +210,11 @@ export function buildDevE2eTelemetrySnapshot(): SystemTelemetrySnapshot {
     moderation: {
       openReports: 2,
       pendingClubRequests: 3,
+    },
+    clientErrors: {
+      total24h: 0,
+      uniqueFingerprints24h: 0,
+      recent: [],
     },
     monitoring: {
       source: 'unavailable',

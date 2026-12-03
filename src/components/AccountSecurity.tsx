@@ -33,7 +33,7 @@ function useCountdown(persistKey?: string) {
 
 function SecurityFrame({ title, detail, children }: { title: string; detail: React.ReactNode; children: React.ReactNode }) {
   return <section className="w-full max-w-md mx-auto space-y-7 animate-fadeIn" aria-label={title}>
-    <div className="flex justify-center"><div className="w-40 rounded-[22px] px-4 py-3 border border-zinc-800 bg-[#141416] shadow-sm transition-colors"><img src="/assets/racepulse-logo.png" alt="RacePulsePH" className="w-full h-auto" /></div></div>
+    <div className="flex justify-center"><div className="w-40 rounded-[22px] px-4 py-3 border border-zinc-800 bg-[#141416] shadow-sm transition-colors"><img src="/assets/racepulse-logo.webp" alt="RacePulsePH" width={160} height={160} className="w-full h-auto" /></div></div>
     <div className="glass-panel p-6 sm:p-8 space-y-6">
       <div className="space-y-3"><h1 className="font-display font-semibold text-2xl tracking-tight text-[var(--text-primary)]">{title}</h1><div className="text-sm leading-relaxed text-[var(--text-secondary)] break-words">{detail}</div></div>
       {children}

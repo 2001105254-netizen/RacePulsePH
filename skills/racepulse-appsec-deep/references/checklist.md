@@ -36,3 +36,9 @@ Harvested from the backend concepts list (items 67 to 80: Secrets Management, IA
 - **NoSQL / path injection:** validate IDs (`raceId`, `paymentId`, `challengeId`) with strict regular expressions before constructing `db.doc(...)` paths.
 - **XSS:** keep React JSX auto-escaping intact and escape user names in `functions/account-email.js`.
 - **SSRF:** outbound `fetch` calls in `functions/index.js` and `server.ts` must only call fixed origins (`https://api.paymongo.com/v2/checkout_sessions` and the configured `accessApi` URL), never a URL read from `req.body` or `req.query`.
+
+## 7. Latest Techniques and Research (2025-2026)
+
+- **Zero-Trust Authorization & Prototype Pollution Hardening:** Strip `__proto__`, `constructor`, and `prototype` keys (`stripPrototypePollution` in `functions/request-guard.js`) and enforce strict `Object.hasOwn` lookups before touching in-memory or Firestore stores.
+- **Scoped Request Body Caps & Timing-Safe Secrets:** Match `express.json({ limit })` caps to each endpoint's contract (`64kb` for LAN/auth, higher only on explicit media/upload paths) and verify webhook/LAN secrets using constant-time comparison (`crypto.timingSafeEqual`).
+- **OWASP LLMSVS & CSP Minimization:** Keep `firebase.json` `Content-Security-Policy` trimmed to actively used origins only (removing retired SDKs like unused Google Maps origins) and audit `functions/` + `functions/rbac/` parity cleanly.

@@ -1,6 +1,6 @@
 /* Fonts loaded non-blocking via <link> in index.html */
 @import "tailwindcss";
-@import './access-ui.css';
+@import './styles/ui-primitives.css';
 @import './components/public-landing.css';
 @import './components/timing-console.css';
 @import './components/runner/runner-portal.css';
@@ -484,7 +484,7 @@ html[data-live-rankings-open="true"] .brand-nav {
   color: oklch(86% 0.02 25 / 0.22);
 }
 
-/* Clean charcoal athletic panel for split auth stage (sharp contrast for racepulse-logo.png in both modes) */
+/* Clean charcoal athletic panel for split auth stage (sharp contrast for racepulse-logo.webp in both modes) */
 .auth-stage-panel {
   background-color: #141416;
   color: #f5f5f7;

@@ -10,7 +10,7 @@ import {
   Flag,
   Home,
   Inbox,
-  LocateFixed,
+  Map as MapIcon,
   Search,
   Trophy,
   User,
@@ -392,9 +392,9 @@ export default function RunnerDashboard({
         const leave = await confirm({
           title: 'Leave active run?',
           message:
-            'Leaving Record stops live GPS tracking. Your latest saved snapshot stays recoverable when you return to Record.',
-          confirmLabel: 'Leave Record',
-          cancelLabel: 'Stay on Record',
+            'Leaving Map stops live GPS tracking. Your latest saved snapshot stays recoverable when you return to Map.',
+          confirmLabel: 'Leave Map',
+          cancelLabel: 'Stay on Map',
         });
         if (!leave) return false;
       }
@@ -419,9 +419,9 @@ export default function RunnerDashboard({
         return confirm({
           title: 'Leave active run?',
           message:
-            'Leaving Record stops live GPS tracking. Your latest saved snapshot stays recoverable when you return to Record.',
-          confirmLabel: 'Leave Record',
-          cancelLabel: 'Stay on Record',
+            'Leaving Map stops live GPS tracking. Your latest saved snapshot stays recoverable when you return to Map.',
+          confirmLabel: 'Leave Map',
+          cancelLabel: 'Stay on Map',
         });
       }
       return true;
@@ -1392,9 +1392,9 @@ export default function RunnerDashboard({
           case 'record':
             return {
               key: 'record',
-              icon: <LocateFixed className="w-4 h-4" />,
-              label: 'Record',
-              shortLabel: 'Record',
+              icon: <MapIcon className="w-4 h-4" />,
+              label: 'Map',
+              shortLabel: 'Map',
               emphasis: 'primary-record',
               active: tab === 'record',
               onClick: () => selectTab('record'),
@@ -1550,9 +1550,9 @@ export default function RunnerDashboard({
       items.push({
         key: 'record',
         group: 'Portal & Training',
-        icon: <LocateFixed className="w-4 h-4" />,
-        label: 'Record',
-        shortLabel: 'Record',
+        icon: <MapIcon className="w-4 h-4" />,
+        label: 'Map',
+        shortLabel: 'Map',
         emphasis: 'primary-record',
         active: activeDesktopNavKey === 'record',
         onClick: () => selectTab('record'),
@@ -1614,8 +1614,8 @@ export default function RunnerDashboard({
       icon: <Compass className="w-4 h-4 text-red-400 shrink-0" aria-hidden="true" />,
     },
     record: {
-      title: 'Record',
-      icon: <LocateFixed className="w-4 h-4 text-red-400 shrink-0" aria-hidden="true" />,
+      title: 'Map',
+      icon: <MapIcon className="w-4 h-4 text-red-400 shrink-0" aria-hidden="true" />,
     },
     inbox: {
       title: 'Inbox',

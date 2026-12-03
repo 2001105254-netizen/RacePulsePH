@@ -408,15 +408,15 @@ test('getWorkspaceNavBadge formats badge counts and appends unread context to ar
   const recordItem: WorkspaceNavItem = {
     key: 'record',
     icon: null,
-    label: 'Record Run',
-    shortLabel: 'Record',
+    label: 'Map',
+    shortLabel: 'Map',
     active: false,
     onClick: () => {},
     emphasis: 'primary-record',
   };
   assert.deepEqual(getWorkspaceNavBadge(recordItem), {
     badgeText: null,
-    ariaLabel: 'Record Run',
+    ariaLabel: 'Map',
   });
 
   assert.deepEqual(getWorkspaceNavBadge({ label: 'Inbox', badgeCount: 0 }), {

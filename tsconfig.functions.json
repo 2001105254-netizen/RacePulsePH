@@ -1,0 +1,25 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "CommonJS",
+    "moduleResolution": "node",
+    "allowJs": true,
+    "checkJs": true,
+    "noEmit": true,
+    "strict": false,
+    "noImplicitAny": false,
+    "skipLibCheck": true,
+    "esModuleInterop": true,
+    "resolveJsonModule": true
+  },
+  "include": [
+    "functions/access-api.js",
+    "functions/access-service.js",
+    "functions/payments-service.js",
+    "functions/request-guard.js",
+    "functions/telemetry-service.js",
+    "functions/telemetry-engine.js",
+    "functions/lan-policy.js",
+    "functions/access-policy.js"
+  ]
+}

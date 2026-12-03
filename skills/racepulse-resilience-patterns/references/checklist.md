@@ -34,3 +34,8 @@ Harvested from the backend concepts list (items 1, 10 to 17, 20, 21, 44, 101: Ra
   - Holds rejected items in the queue and surfaces `queueError` (`Race access changed. Queued scans require review.`) as a dead-letter state until an operator inspects or discards them.
 - **RFID bridge hand-off queue (`server.ts`):**
   - Persists raw `RfidBridgeEvent` sightings in `local_rfid_events.json` and prunes only entries older than 12 hours (`pruneRfidEvents`), preserving all events during high-density finish bursts (`docs/finish-precision.md`).
+
+## 5. Latest Techniques and Research (2025-2026)
+
+- **Decorrelated Jitter & Bounded Backpressure (`src/lib/resilientFetch.ts`):** Combine bounded retry counts with exponential backoff plus random jitter to avoid thundering-herd spikes when venue cellular connectivity returns simultaneously for hundreds of phones.
+- **Deterministic Queue Replay & Dead-Letter Isolation:** Route offline mutations through the shared proxy/URL resolver with deterministic IDs (`chipReadId.ts`) so repeated network timeouts remain idempotent, and surface non-retryable `4xx`/auth changes as explicit dead-letter states rather than silent drops.

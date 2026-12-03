@@ -12,7 +12,7 @@ import {
   Compass,
   Flag,
   HelpCircle,
-  Navigation,
+  Map as MapIcon,
   Newspaper,
   QrCode,
   Trophy,
@@ -236,7 +236,7 @@ export default function RunnerHomePanel({
       ? [
           {
             id: 'first_run' as const,
-            label: 'Record a GPS Run',
+            label: 'Track a GPS Run on Map',
             done: trailProgress.completed.includes('first_run'),
             onClick: onOpenRecord,
           },
@@ -353,8 +353,8 @@ export default function RunnerHomePanel({
                   onClick={onOpenRecord}
                   className="min-h-11 px-3.5 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-primary)] inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
                 >
-                  <Navigation className="w-3.5 h-3.5 text-red-700 dark:text-red-400 shrink-0" aria-hidden="true" />
-                  <span>Record Run</span>
+                  <MapIcon className="w-3.5 h-3.5 text-red-700 dark:text-red-400 shrink-0" aria-hidden="true" />
+                  <span>Open Map</span>
                 </button>
               )}
 
@@ -834,7 +834,7 @@ export default function RunnerHomePanel({
                   <p className="text-xs font-normal text-[var(--text-secondary)]">
                     {latestRun
                       ? 'Verified GPS track with 200 m home privacy trim.'
-                      : 'Record Free Runs or pace a published Philippine course.'}
+                      : 'Track Free Runs or pace a published Philippine course on the Map.'}
                   </p>
                 </div>
                 {onOpenRecord && (
@@ -843,8 +843,8 @@ export default function RunnerHomePanel({
                     onClick={onOpenRecord}
                     className="min-h-11 px-3 rounded-xl border border-[var(--border-button)] bg-[var(--surface-inset)] hover:border-red-600/50 hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-primary)] inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
                   >
-                    <Navigation className="w-3.5 h-3.5 text-red-700 dark:text-red-400 shrink-0" aria-hidden="true" />
-                    <span>Record Run</span>
+                    <MapIcon className="w-3.5 h-3.5 text-red-700 dark:text-red-400 shrink-0" aria-hidden="true" />
+                    <span>Open Map</span>
                   </button>
                 )}
               </div>

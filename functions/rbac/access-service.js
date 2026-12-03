@@ -1,6 +1,6 @@
 const crypto = require('crypto');
 const policy = require('./access-policy');
-const { getSystemTelemetrySnapshot, recordPresenceHeartbeat } = require('./telemetry-service');
+const { getSystemTelemetrySnapshot, recordClientErrorEvent, recordPresenceHeartbeat } = require('./telemetry-service');
 function fail(message, status = 400) { throw Object.assign(new Error(message), { status }); }
 function createAccessService(db, auth = null) {
   const userRef = uid => db.doc(`users/${uid}`), accessRef = uid => db.doc(`userAccess/${uid}`);
@@ -19,6 +19,19 @@ function createAccessService(db, auth = null) {
         workspace: input?.workspace || 'personal',
       });
     }
+    if (path === '/telemetry/client-error') {
+      return recordClientErrorEvent(db, {
+        uid: actorUid,
+        role: actor.role,
+        platform: input?.platform || 'web',
+        workspace: input?.workspace || 'personal',
+        boundary: input?.boundary,
+        errorName: input?.errorName,
+        message: input?.message,
+        route: input?.route,
+        appVersion: input?.appVersion,
+      });
+    }
     if (path === '/session') {
       const existingPerms = actorState.exists ? (actorState.data()?.permissions || {}) : null;
       const missingPermissionKey = !actorState.exists || policy.keys.some(key => typeof existingPerms[key] !== 'boolean');
@@ -27,6 +40,7 @@ function createAccessService(db, auth = null) {
           const [latestUser, latestAccess] = await Promise.all([tx.get(userRef(actorUid)), tx.get(accessRef(actorUid))]);
           if (!latestUser.exists) return;
           if (!latestAccess.exists) {
+            /** @type {any} */
             const baseline = policy.accessFor(latestUser.data());
             baseline.permissions = Object.fromEntries(policy.keys.map(key => [key, policy.can(latestUser.data(), baseline, key)]));
             tx.create(accessRef(actorUid), baseline);
@@ -108,6 +122,7 @@ function createAccessService(db, auth = null) {
         tx.set(registryRef, { members: [...members] });
       }
       const at = new Date().toISOString();
+      /** @type {any} */
       const after = { ...next, revision: input.revision + 1, updatedBy: actorUid, updatedAt: at };
       after.permissions = Object.fromEntries(policy.keys.map(key => [key, policy.can({ ...target.data(), role: change.role, approved }, after, key)]));
       tx.set(accessRef(input.uid), after);

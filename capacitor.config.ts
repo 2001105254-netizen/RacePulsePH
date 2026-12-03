@@ -29,7 +29,7 @@ const config: CapacitorConfig = {
   },
   plugins: {
     SocialLogin: {
-      logLevel: 2,
+      logLevel: process.env.NODE_ENV === 'development' ? 2 : 0,
       providers: {
         google: true,
         facebook: false,

@@ -21,3 +21,8 @@ Harvested from the backend concepts list (items 2, 48 to 50, 88 to 94, 97, 99: C
 - **Filter and rank in memory:** `src/lib/liveRankings.ts` (`finishScanOrder`) and `src/components/LiveRankingsScreen.tsx` filter distances, divisions and search terms against the active snapshot in memory rather than issuing a new Firestore query on every keystroke.
 - **Single-query bib lookup (`functions/race-bib-claim-api.js`):** scopes by `where('raceId', '==', raceId)` once per preview/claim request.
 - **Avoid fabricated latency numbers:** per `R-36` and `C-5`, never publish P99 latency or accuracy figures in the UI or docs unless measured and reproducible from repo benchmarks.
+
+## 4. Latest Techniques and Research (2025-2026)
+
+- **INP (< 200ms) & Route-Scoped CSS/JS Splitting:** Keep initial CSS/JS critical paths lean by extracting heavy role-gated stylesheets (such as `src/access-ui.css`) into lazy-loaded chunks while keeping shared dialog/toast primitives in `src/styles/ui-primitives.css`.
+- **Partitioned CDN Cache Control (`firebase.json` + `public/sw.js`):** Apply `max-age=31536000, immutable` only to content-hashed Vite bundles and pair unhashed static images in `/assets/*.@(png|webp|jpg|jpeg|svg|ico)` with `max-age=3600, stale-while-revalidate=86400`, resizing/converting large brand PNGs to WebP.

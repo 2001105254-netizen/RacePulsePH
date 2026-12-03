@@ -3,7 +3,10 @@ import {createRoot} from 'react-dom/client';
 import App from './App.tsx';
 import ErrorBoundary from './components/ui/ErrorBoundary';
 import FeedbackProvider from './components/ui/FeedbackProvider';
+import { installGlobalErrorListeners } from './lib/telemetry/errorReporter';
 import './index.css';
+
+installGlobalErrorListeners();
 
 const appFonts = document.querySelector<HTMLLinkElement>('#app-fonts');
 if (appFonts) appFonts.rel = 'stylesheet';

@@ -8,7 +8,7 @@ allowed-tools: Bash(node *) Read Write Edit Glob Grep
 
 Every skill in this repository is registered in `.agents/skills/skills-library.json` and checked by a read-only validator. Author skills through this workflow so they inherit the project rules instead of drifting from them.
 
-Rule precedence: `AGENTS.md`, then `.agents/rules/frontend.md`, then the `antislop` core (R-01 to R-40, C-1 to C-5), then repo skills. Details and consequences for skill content: [rules and implications](references/rules-and-implications.md).
+Rule precedence: `AGENTS.md`, then `.agents/rules/frontend.md`, then the `antislop` core (R-01 to R-40, C-1 to C-5), then repo skills. Details and empirical basis: [rules and implications](references/rules-and-implications.md) and [research foundations](references/research-foundations.md).
 
 ## Before writing
 
@@ -46,7 +46,7 @@ Start from [skill template](references/skill-template.md).
 
 ## Register and mirror
 
-1. Add or update the entry in `skills-library.json`. Field rules: [library schema](references/skill-library.md). Copy the `description` text exactly from the frontmatter.
+1. Add or update the entry in `skills-library.json`. Field rules: [library schema](references/skill-library.md). Assign `category` to one of the 8 canonical `categories[]` IDs, keep `dependsOn` acyclic (Skill-DAG), and copy `description` text verbatim from frontmatter.
 2. Remove the matching `backlog` entry when a skill is promoted.
 3. Copy the whole skill folder to `skills/<name>/` so both trees stay identical, and set `mirror` to that path.
 

@@ -11,6 +11,12 @@ import {
   triggerPercent,
   triggerStatusLabel,
 } from '../src/lib/telemetry/formatters';
+import {
+  createClientErrorThrottle,
+  redactClientErrorMessage,
+  sanitizeErrorRoute,
+  shouldIgnoreRuntimeError,
+} from '../src/lib/telemetry/errorReporter';
 
 test('formatBytes formats byte sizes cleanly across B, KB, MB, and GB', () => {
   assert.equal(formatBytes(0), '0 B');
@@ -69,4 +75,26 @@ test('buildDevE2eTelemetrySnapshot returns deterministic non-empty snapshot with
   const json = JSON.stringify(snap);
   assert.equal(json.includes('@'), false);
   assert.equal(/"(uid|email|ip)"\s*:/i.test(json), false);
+  assert.equal(typeof snap.onlineNow.byWorkspace.socials, 'number');
+});
+
+test('errorReporter redacts PII/tokens, sanitizes routes, and throttles bursts cleanly', () => {
+  const redacted = redactClientErrorMessage(
+    'Failed for runner@example.com with Bearer eyJhbGciOiJIUzI1NiJ9.abc.def at https://racepulseph.com/run?token=secret123',
+  );
+  assert.equal(redacted.includes('runner@example.com'), false);
+  assert.equal(redacted.includes('eyJhbGciOiJIUzI1NiJ9'), false);
+  assert.equal(redacted.includes('secret123'), false);
+  assert.equal(redacted.includes('[email-redacted]'), true);
+  assert.equal(redacted.includes('Bearer [redacted]'), true);
+
+  assert.equal(sanitizeErrorRoute('/runner/home?payment=paid#top'), '/runner/home');
+  assert.equal(shouldIgnoreRuntimeError('ResizeObserver loop completed with undelivered notifications'), true);
+  assert.equal(shouldIgnoreRuntimeError('Cannot read properties of undefined'), false);
+
+  const throttle = createClientErrorThrottle(60_000, 2);
+  assert.equal(throttle.canSend('Boundary|TypeError|/run', 1000), true);
+  assert.equal(throttle.canSend('Boundary|TypeError|/run', 20_000), false);
+  assert.equal(throttle.canSend('Boundary|RangeError|/run', 25_000), true);
+  assert.equal(throttle.canSend('Boundary|Error|/home', 90_000), false);
 });

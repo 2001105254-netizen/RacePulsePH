@@ -39,3 +39,9 @@ When a runner is on an active course, raw GNSS readings should be projected to t
 2. Compute perpendicular cross-track error (`offsetMeters`).
 3. If `offsetMeters <= 50m`, snap runner position to the route centerline for exact chainage, progress percentage, and elevation sampling.
 4. If `offsetMeters > 50m`, render the runner off-course with visual warning telemetry (`X meters off course`).
+
+## 4. Latest Techniques and Research (2025-2026)
+
+- **Robust M-Estimator & Barron Loss Outlier Suppression:** 2025 smartphone GNSS/IMU research (*Adaptive Factor Graph-Based Tightly Coupled GNSS/IMU Fusion for Robust Positioning*, 2025) shows standard Gaussian noise assumptions fail under urban-canyon and mountain-canopy Non-Line-of-Sight (NLOS) multipath; pair speed-adaptive gating with bounded-influence M-estimator rejection so single erratic fixes never poison position history.
+- **Sliding-Window Factor Graph Optimization (FGO) vs. Vanilla EKF:** When post-processing recorded trail breadcrumbs (`runRecorder.ts` / `trailTools.ts`), multi-epoch smoothing and re-linearization (*Open-Source Factor Graph Optimization Package for GNSS*, `gtsam_gnss`, 2025) outperform single-epoch EKF against sharp switchback distortion.
+- **3D Map-Aided (3DMA) & Corridor Constraints:** Recent smartphone studies (*3D map-aided smartphone GNSS positioning using TDCP-constrained clustering and factor graph multi-observation fusion*, Satellite Navigation, 2025) validate binding raw pseudoranges to verified course geometry (`projectCoordinateToRoute`) whenever cross-track error stays within the course corridor.

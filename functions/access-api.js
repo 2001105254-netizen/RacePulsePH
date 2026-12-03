@@ -16,6 +16,9 @@ function getAccessCorsOrigins() {
   return getDefaultAllowedOrigins();
 }
 
+/**
+ * @param {{ admin?: any, db?: any, appCheckMode?: string }} [options]
+ */
 function createAccessApp({ admin: adminClient, db, appCheckMode } = {}) {
   return async (req, res) => {
     applyApiSecurityHeaders(res);
@@ -55,12 +58,19 @@ function createAccessApp({ admin: adminClient, db, appCheckMode } = {}) {
 
       const isMutation = ['/save', '/restore', '/remove'].includes(path);
       const isHeartbeat = path === '/presence/heartbeat';
+      const isClientError = path === '/telemetry/client-error';
       await enforceRateLimit({
         db,
-        namespace: isMutation ? 'access_mut_u' : isHeartbeat ? 'access_hb_u' : 'access_uid',
+        namespace: isMutation
+          ? 'access_mut_u'
+          : isHeartbeat
+            ? 'access_hb_u'
+            : isClientError
+              ? 'access_err_u'
+              : 'access_uid',
         identifier: identity.uid,
-        limit: isMutation ? 20 : isHeartbeat ? 12 : path === '/telemetry' ? 30 : 60,
-        windowMs: isHeartbeat ? 15 * 60 * 1000 : 60 * 1000,
+        limit: isMutation ? 20 : isHeartbeat ? 12 : isClientError ? 10 : path === '/telemetry' ? 30 : 60,
+        windowMs: isHeartbeat || isClientError ? 15 * 60 * 1000 : 60 * 1000,
         message: 'Too many access requests. Please wait a moment.',
         memoryOnly: !isMutation,
       });

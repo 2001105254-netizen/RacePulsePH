@@ -14,6 +14,7 @@ Location: `.agents/skills/skills-library.json`. Version 1. The validator in `scr
 | `rulesSources` | string[] | Rule files that must exist. |
 | `coreRules` | object | `skill`, `version`, and the rule IDs per tier. Compared to `antislop`. |
 | `projectGates` | object[] | `id`, `summary`, `rule` for the AGENTS.md prohibitions. |
+| `categories` | object[] | Canonical taxonomy buckets (`id`, `label`, `summary`, `primaryPhase`, `maxConcurrent`, `researchAnchors`, `latestTechniques`). |
 | `skills` | object[] | Installed skills. |
 | `backlog` | object[] | Planned skills with their sources. |
 | `deferredTopics` | object[] | Harvested topics that do not fit this stack, each with a reason. |
@@ -27,7 +28,7 @@ Location: `.agents/skills/skills-library.json`. Version 1. The validator in `scr
 | `path` | yes | `.agents/skills/<name>`. |
 | `origin` | yes | `vendor` (read-only) or `repo` (editable, full checks). |
 | `status` | yes | `active` or `deprecated`. |
-| `category` | yes | Short topic label. |
+| `category` | yes | Canonical category `id` from `categories[]` (narrower topic stored in optional `subcategory`). |
 | `description` | yes | Identical to the frontmatter description. |
 | `dependsOn` | yes | Names of other registered skills. May be empty. |
 | `loadWith` | no | Skills that should load alongside. |

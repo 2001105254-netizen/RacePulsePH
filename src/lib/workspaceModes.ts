@@ -75,7 +75,7 @@ export function resolveEffectiveWorkspaceMode(
 }
 
 export function resolveWorkspacePresenceMode(mode: WorkspaceMode): TelemetryWorkspace {
-  return mode === 'operations' ? 'operations' : 'personal';
+  return mode;
 }
 
 export function resolveWorkspaceDirection(from: WorkspaceMode, to: WorkspaceMode): NavDirection {

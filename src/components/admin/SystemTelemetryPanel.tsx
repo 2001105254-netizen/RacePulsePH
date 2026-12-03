@@ -192,6 +192,9 @@ export default function SystemTelemetryPanel({
               <p className="text-xs text-[var(--text-secondary)] tabular-nums">
                 Web {snapshot.onlineNow.byPlatform.web} · Android {snapshot.onlineNow.byPlatform.android} · iOS {snapshot.onlineNow.byPlatform.ios}
               </p>
+              <p className="text-[11px] text-[var(--text-secondary)] tabular-nums">
+                Personal {snapshot.onlineNow.byWorkspace.personal} · Socials {snapshot.onlineNow.byWorkspace.socials ?? 0} · Ops {snapshot.onlineNow.byWorkspace.operations}
+              </p>
             </article>
 
             <article className="glass-panel p-4 space-y-2">
@@ -412,6 +415,56 @@ export default function SystemTelemetryPanel({
               </dl>
             </section>
           </div>
+
+          {/* Client Runtime & ErrorBoundary Observability (24h, PII-redacted) */}
+          <section
+            aria-labelledby={`${baseId}-client-errors-heading`}
+            className="glass-panel p-4 sm:p-5 space-y-3"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3
+                  id={`${baseId}-client-errors-heading`}
+                  className="font-display font-semibold text-base text-[var(--text-primary)]"
+                >
+                  Client Runtime Errors (24h)
+                </h3>
+                <p className="text-xs text-[var(--text-secondary)]">
+                  Deduplicated ErrorBoundary and uncaught runtime reports (PII and tokens redacted).
+                </p>
+              </div>
+              <span className="text-xs font-mono font-semibold text-[var(--text-primary)] tabular-nums">
+                {snapshot.clientErrors?.total24h ?? 0} events · {snapshot.clientErrors?.uniqueFingerprints24h ?? 0} fingerprints
+              </span>
+            </div>
+
+            {!snapshot.clientErrors || snapshot.clientErrors.recent.length === 0 ? (
+              <p className="text-xs text-[var(--text-secondary)]">
+                No client runtime errors reported in the last 24h.
+              </p>
+            ) : (
+              <ul className="divide-y divide-[var(--border-subtle)]">
+                {snapshot.clientErrors.recent.map((err) => (
+                  <li key={`${err.fingerprint}-${err.lastSeenAt}`} className="py-2.5 flex items-start justify-between gap-3">
+                    <div className="min-w-0 space-y-0.5">
+                      <p className="text-xs font-semibold text-[var(--text-primary)] truncate">
+                        {err.errorName} · {err.boundary}
+                      </p>
+                      <p className="text-xs text-[var(--text-secondary)] break-words">
+                        {err.sampleMessage}
+                      </p>
+                      <p className="text-[11px] font-mono text-[var(--text-secondary)] truncate">
+                        {err.route} · {err.platform} · {err.workspace}
+                      </p>
+                    </div>
+                    <span className="text-xs font-mono font-semibold text-red-700 dark:text-red-400 tabular-nums shrink-0">
+                      {err.count}x
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
 
           {/* Storage Buckets & Firestore Sizing */}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">

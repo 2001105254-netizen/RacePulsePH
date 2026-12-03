@@ -225,6 +225,43 @@ function validateSkillLibrary(rootDir = process.cwd(), options = {}) {
 
   const registered = new Map(lib.skills.map((skill) => [skill.name, skill]));
   if (registered.size !== lib.skills.length) fail('registry', 'duplicate skill names');
+
+  let registeredCategories = null;
+  if ('categories' in lib) {
+    if (!Array.isArray(lib.categories) || lib.categories.length === 0) {
+      fail('category-taxonomy', 'categories must be a non-empty array');
+    } else {
+      registeredCategories = new Set();
+      let catOk = true;
+      for (const cat of lib.categories) {
+        if (!cat || typeof cat.id !== 'string' || !cat.id.trim()) {
+          fail('category-taxonomy', 'category entry is missing a valid id');
+          catOk = false;
+          continue;
+        }
+        if (registeredCategories.has(cat.id)) {
+          fail('category-taxonomy', `duplicate category id "${cat.id}"`);
+          catOk = false;
+        }
+        registeredCategories.add(cat.id);
+        if (typeof cat.label !== 'string' || !cat.label.trim() || typeof cat.summary !== 'string' || !cat.summary.trim()) {
+          fail('category-taxonomy', `category "${cat.id}" must have non-empty label and summary`);
+          catOk = false;
+        }
+        if (!Array.isArray(cat.researchAnchors) || cat.researchAnchors.length === 0) {
+          fail('category-taxonomy', `category "${cat.id}" must include at least one researchAnchors citation`);
+          catOk = false;
+        }
+        if (!Array.isArray(cat.latestTechniques) || cat.latestTechniques.length === 0) {
+          fail('category-taxonomy', `category "${cat.id}" must include at least one latestTechniques entry`);
+          catOk = false;
+        }
+      }
+      if (catOk) {
+        pass('category-taxonomy', `${registeredCategories.size} canonical categories cover ${lib.skills.length} skills`);
+      }
+    }
+  }
   const onDisk = fs
     .readdirSync(canonical, { withFileTypes: true })
     .filter((entry) => entry.isDirectory() && fs.existsSync(path.join(canonical, entry.name, 'SKILL.md')))
@@ -261,6 +298,9 @@ function validateSkillLibrary(rootDir = process.cwd(), options = {}) {
     }
     if (!['vendor', 'repo'].includes(skill.origin)) bad(`origin "${skill.origin}" must be vendor or repo`);
     if (!['active', 'deprecated'].includes(skill.status)) bad(`status "${skill.status}" must be active or deprecated`);
+    if (registeredCategories && (!skill.category || !registeredCategories.has(skill.category))) {
+      bad(`category "${skill.category || ''}" is not in categories[]`);
+    }
     for (const dep of skill.dependsOn || []) if (!registered.has(dep)) bad(`dependsOn "${dep}" is not registered`);
     for (const rule of skill.rules || []) if (!RULE_ID.test(rule)) bad(`invalid rule id ${rule}`);
     for (const ref of skill.references || []) if (!fs.existsSync(path.join(dir, 'references', ref))) bad(`references/${ref} is missing`);
@@ -347,6 +387,41 @@ function validateSkillLibrary(rootDir = process.cwd(), options = {}) {
       }
     }
   }
+
+  // Verify dependsOn forms a directed acyclic graph (DAG) with zero cycles.
+  (function checkDependencyDag() {
+    const state = new Map(); // 0/undefined = unvisited, 1 = visiting, 2 = visited
+    const stack = [];
+    let cycleFound = false;
+
+    function visit(name) {
+      if (cycleFound) return;
+      const cur = state.get(name) || 0;
+      if (cur === 2) return;
+      if (cur === 1) {
+        const startIdx = stack.indexOf(name);
+        const cycle = stack.slice(startIdx).concat(name).join(' -> ');
+        fail('dependency-dag', `circular dependsOn cycle detected: ${cycle}`);
+        cycleFound = true;
+        return;
+      }
+      state.set(name, 1);
+      stack.push(name);
+      const skill = registered.get(name);
+      for (const dep of (skill && skill.dependsOn) || []) {
+        if (registered.has(dep)) visit(dep);
+      }
+      stack.pop();
+      state.set(name, 2);
+    }
+
+    for (const name of registered.keys()) {
+      if ((state.get(name) || 0) === 0) visit(name);
+    }
+    if (!cycleFound) {
+      pass('dependency-dag', `verified acyclic dependency graph across ${registered.size} skills`);
+    }
+  })();
 
   const backlogNames = new Set();
   for (const item of lib.backlog) {

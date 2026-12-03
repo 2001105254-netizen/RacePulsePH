@@ -121,10 +121,10 @@ test('resolveDefaultWorkspaceMode and resolveEffectiveWorkspaceMode honor deep l
   assert.equal(workspaceModes.resolveEffectiveWorkspaceMode('operations', []), null);
 });
 
-test('resolveWorkspacePresenceMode maps socials onto personal heartbeat telemetry', () => {
+test('resolveWorkspacePresenceMode tracks operations, personal, and socials distinctly', () => {
   assert.equal(workspaceModes.resolveWorkspacePresenceMode('operations'), 'operations');
   assert.equal(workspaceModes.resolveWorkspacePresenceMode('personal'), 'personal');
-  assert.equal(workspaceModes.resolveWorkspacePresenceMode('socials'), 'personal');
+  assert.equal(workspaceModes.resolveWorkspacePresenceMode('socials'), 'socials');
 });
 
 test('resolveWorkspaceDirection orders operations -> personal -> socials transitions', () => {

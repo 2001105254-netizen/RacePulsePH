@@ -10,6 +10,7 @@
     "output",
     "release",
     "tmp",
+    "my-app",
     "rfid-bridge",
     "rfid-station",
     "public",

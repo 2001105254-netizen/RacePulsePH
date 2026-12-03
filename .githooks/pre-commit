@@ -22,5 +22,9 @@ fi
 # Block staged secrets, passwords, signing material, and unsafe client/backend patterns before committing.
 node scripts/security-audit.cjs --staged
 
+# Keep shared functions/ and functions/rbac/ modules synchronized and lint staged code files.
+node scripts/check-functions-parity.cjs
+npx biome lint --staged --no-errors-on-unmatched
+
 node scripts/release-version.cjs --auto --stage
 

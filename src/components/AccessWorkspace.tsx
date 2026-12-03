@@ -1,4 +1,5 @@
 import { formatDateTime } from '../lib/preciseTime';
+import '../access-ui.css';
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,

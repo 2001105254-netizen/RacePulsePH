@@ -155,7 +155,7 @@ function collectMatches(relPath, content, re, ruleId, detailBuilder, filterFn) {
 function isAllowedGoogleApiKey(key, relPath) {
   const norm = normalizePath(relPath);
   if (norm.startsWith('dist/assets/') && norm.endsWith('.js')) {
-    return key === PUBLIC_DIST_FIREBASE_KEY || key === process.env.VITE_GOOGLE_MAPS_API_KEY;
+    return key === PUBLIC_DIST_FIREBASE_KEY;
   }
   const allowedFiles = ALLOWED_FIREBASE_WEB_KEYS.get(key);
   return Boolean(allowedFiles && allowedFiles.has(norm));
