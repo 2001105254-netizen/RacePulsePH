@@ -262,6 +262,7 @@ export function TimingConsoleForRace({
   const submitReadRef = useRef<(scanRaw: string, overrideTimestamp?: string, source?: 'keyboard' | 'vf787p' | 'camera', bridgeEvent?: RfidBridgeEvent) => Promise<boolean>>(async () => false);
   const submitBridgeBatchRef = useRef<(events: RfidBridgeEvent[], targetCheckpointOverride?: Checkpoint, bypassProcessedCache?: boolean) => Promise<{ recordedCount: number; unmatchedCount: number; skippedCount: number }>>(async () => ({ recordedCount: 0, unmatchedCount: 0, skippedCount: 0 }));
   const replayAfterTimestampRef = useRef<string | null>(null);
+  const [startReplayNonce, setStartReplayNonce] = useState(0);
   const lastChimeAtRef = useRef(0);
   const processedBridgeEventsRef = useRef(new Set<string>());
   const [bridgeEndpointReady, setBridgeEndpointReady] = useState(false);
@@ -633,7 +634,11 @@ export function TimingConsoleForRace({
         updatedAt,
         status: isRaceCompleted ? 'completed' : hasWaveStarted ? 'live' : 'upcoming',
         totalRegistered: runnerProfiles.length,
-        totalStarted: new Set(chipReads.filter((read) => read.checkpointId === startCheckpoint?.id).map((read) => read.bibNumber)).size,
+        totalStarted: new Set(
+          chipReads
+            .filter((read) => startCheckpointIds.includes(read.checkpointId))
+            .map((read) => normalizeScanValue(read.bibNumber)),
+        ).size,
         totalFinished: finishedCount,
         leaders,
         officialResults,
@@ -735,6 +740,41 @@ export function TimingConsoleForRace({
     setFeedback({ type: 'success', text: 'Official gun time saved. Start RFID scanner is armed and ready for runner chips.' });
   }, [armStartOnEnter, mode, scanSource, selectedCheckpointType]);
 
+  // Sweep the start window whenever a wave fires while the Start scanner is already armed.
+  useEffect(() => {
+    if (
+      startReplayNonce === 0
+      || !scannerArmed
+      || scanSource !== 'vf787p'
+      || !startCheckpoint
+      || selectedCheckpointId !== startCheckpoint.id
+      || isRaceCompleted
+    ) {
+      return;
+    }
+    const replayIso = replayAfterTimestampRef.current;
+    if (!replayIso) return;
+    replayAfterTimestampRef.current = null;
+    let active = true;
+    void (async () => {
+      try {
+        const replayRes = await authenticatedFetch(
+          `/api/rfid-events?raceId=${encodeURIComponent(race.id)}&afterTimestamp=${encodeURIComponent(replayIso)}`,
+          { cache: 'no-store' },
+        );
+        const replayCt = replayRes.headers.get('content-type') || '';
+        if (active && replayRes.ok && replayCt.includes('application/json')) {
+          const replayPayload = await replayRes.json() as { events?: RfidBridgeEvent[] };
+          await submitBridgeBatchRef.current(replayPayload.events || [], startCheckpoint, true);
+          setBridgeEndpointReady(true);
+        }
+      } catch {
+        // Keep SSE stream running; operator can also trigger Recover Start Window manually.
+      }
+    })();
+    return () => { active = false; };
+  }, [startReplayNonce, scannerArmed, scanSource, selectedCheckpointId, startCheckpoint, race.id, isRaceCompleted]);
+
   // Keep a keyboard-wedge RFID reader ready after every scan. This also makes
   // the manual fallback quick: operators can simply type a known bib and Enter.
   useEffect(() => {
@@ -755,6 +795,7 @@ export function TimingConsoleForRace({
     // Replay the trailing 5s before the horn so front-row runners who crossed
     // right on the gun are captured even if the browser was mid-switch.
     replayAfterTimestampRef.current = new Date(safeAnchorMs - 5000).toISOString();
+    setStartReplayNonce((n) => n + 1);
     setBibInput('');
     setScanSource('vf787p');
     setArmStartOnEnter(true);
@@ -879,6 +920,7 @@ export function TimingConsoleForRace({
       ? (incomingIsPreGunStart
           ? existingForStation[0]
           : existingForStation.find((read) => {
+              if (read.clockSource === 'corral-gun-start') return false;
               const readMs = Date.parse(read.timestamp);
               return Number.isNaN(minValidStartMs) || Number.isNaN(readMs) || readMs >= minValidStartMs;
             }))
@@ -1053,6 +1095,7 @@ export function TimingConsoleForRace({
           ? (incomingIsPreGunStart
               ? existingForStation[0]
               : existingForStation.find((read) => {
+                  if (read.clockSource === 'corral-gun-start') return false;
                   const readMs = Date.parse(read.timestamp);
                   return Number.isNaN(minValidStartMs) || Number.isNaN(readMs) || readMs >= minValidStartMs;
                 }))
@@ -1191,7 +1234,7 @@ export function TimingConsoleForRace({
         notify({
           tone: 'info',
           title: 'Start window up to date',
-          message: `Checked ${waveEvents.length} raw bridge sighting(s); no missing ${distance} start scans found in the local WAL.`,
+          message: `Checked ${waveEvents.length} raw bridge sighting(s); no missing ${distance} start scans found in the local WAL. Use Start in corral (gun) for runners missed by the mat.`,
         });
       }
     } catch (err: unknown) {
@@ -1201,6 +1244,70 @@ export function TimingConsoleForRace({
         message: err instanceof Error ? err.message : 'Connect to the local RacePulse Timing Station server to replay raw RFID sightings.',
       });
     }
+  };
+
+  const startCorralRunners = async (
+    distance: string,
+    waveStartIso: string,
+    targetRunners: RunnerProfile[],
+  ) => {
+    if (!can('timing.scan')) {
+      notify({ tone: 'error', title: 'Scanning disabled', message: 'Your account cannot record start scans for this race.' });
+      return;
+    }
+    if (isRaceCompleted) {
+      notify({ tone: 'info', title: 'Race timing closed', message: 'Reopen timing before starting corral runners.' });
+      return;
+    }
+    if (!startCheckpoint) {
+      notify({ tone: 'error', title: 'No Start checkpoint', message: 'Configure a Start checkpoint in Race Setup first.' });
+      return;
+    }
+    const waveMs = Date.parse(waveStartIso);
+    if (Number.isNaN(waveMs)) {
+      notify({ tone: 'error', title: 'Gun time missing', message: `Start the ${distance} wave before starting corral runners.` });
+      return;
+    }
+
+    const minValidStartMs = waveMs - DEFAULT_PRE_GUN_START_GRACE_MS;
+    const seenBibs = new Set<string>();
+    const pendingRunners = targetRunners.filter((runner) => {
+      const bibKey = normalizeScanValue(runner.bibNumber);
+      if (!bibKey || seenBibs.has(bibKey)) return false;
+      seenBibs.add(bibKey);
+      return !startCheckpointIds.some((cpId) => Boolean(hasValidStartForBib(bibKey, cpId, minValidStartMs)));
+    });
+
+    if (pendingRunners.length === 0) {
+      notify({ tone: 'info', title: 'Already started', message: `All selected runners in ${distance} already have a start record.` });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    const records: ChipRead[] = pendingRunners.map((runner) => ({
+      id: buildChipReadId({
+        raceId: race.id,
+        bibNumber: runner.bibNumber,
+        checkpointId: startCheckpoint.id,
+        uniqueSuffix: 'corral_gun',
+      }),
+      raceId: race.id,
+      bibNumber: runner.bibNumber,
+      ...(runner.chipId ? { chipId: runner.chipId } : {}),
+      checkpointId: startCheckpoint.id,
+      timestamp: waveStartIso,
+      clockSource: 'corral-gun-start',
+      source: 'manual',
+      recordedBy: uid,
+      createdAt: nowIso,
+    }));
+
+    const queued = enqueueScanBatch(records);
+    notify({
+      tone: 'success',
+      title: `Started ${queued || records.length} runner(s) in ${distance}`,
+      message: `Anchored to gun time (${formatClockTime(waveStartIso)}). Any later RFID start crossing will still upgrade to chip time.`,
+    });
   };
 
   // The reader bridge sends raw EPC sightings to the local RacePulse server.
@@ -1302,6 +1409,9 @@ export function TimingConsoleForRace({
           }
         }
       }
+      if (typeof latestSeq === 'number' && Number.isFinite(latestSeq) && afterSeq !== null && latestSeq < afterSeq) {
+        saveSeqCursor(0);
+      }
       let maxSeq = afterSeq ?? 0;
       for (const ev of events) {
         const seq = Number(ev.serverSeq);
@@ -1399,8 +1509,29 @@ export function TimingConsoleForRace({
               if (!active) return;
               consecutiveFailures = 0;
               setBridgeEndpointReady(true);
-              if (typeof latestSeq === 'number' && Number.isFinite(latestSeq) && afterSeq === null) {
-                saveSeqCursor(latestSeq);
+              if (typeof latestSeq === 'number' && Number.isFinite(latestSeq)) {
+                if (afterSeq === null) {
+                  saveSeqCursor(latestSeq);
+                } else if (latestSeq < afterSeq) {
+                  saveSeqCursor(0);
+                  if (latestSeq > 0) {
+                    void (async () => {
+                      try {
+                        const catchUpRes = await authenticatedFetch(
+                          `/api/rfid-events?raceId=${encodeURIComponent(race.id)}&afterSeq=0`,
+                          { cache: 'no-store', signal: controller.signal },
+                        );
+                        const catchUpCt = catchUpRes.headers.get('content-type') || '';
+                        if (active && catchUpRes.ok && catchUpCt.includes('application/json')) {
+                          const payload = await catchUpRes.json() as { events?: RfidBridgeEvent[]; latestSeq?: number };
+                          await ingestBridgeEvents(payload.events || [], payload.latestSeq);
+                        }
+                      } catch {
+                        // Retry on next reconnect or manual recovery.
+                      }
+                    })();
+                  }
+                }
               }
             },
             onEvents: async (events, latestSeq) => {
@@ -1972,7 +2103,11 @@ export function TimingConsoleForRace({
         updatedAt: completedAt,
         status: 'completed',
         totalRegistered: runnerProfiles.length,
-        totalStarted: new Set(chipReads.filter((read) => read.checkpointId === startCheckpoint?.id).map((read) => read.bibNumber)).size,
+        totalStarted: new Set(
+          chipReads
+            .filter((read) => startCheckpointIds.includes(read.checkpointId))
+            .map((read) => normalizeScanValue(read.bibNumber)),
+        ).size,
         totalFinished: finishedCount,
         leaders: publicLeaders,
         officialResults: publicOfficialResults,
@@ -1998,7 +2133,11 @@ export function TimingConsoleForRace({
         updatedAt,
         status: 'completed',
         totalRegistered: runnerProfiles.length,
-        totalStarted: new Set(chipReads.filter((read) => read.checkpointId === startCheckpoint?.id).map((read) => read.bibNumber)).size,
+        totalStarted: new Set(
+          chipReads
+            .filter((read) => startCheckpointIds.includes(read.checkpointId))
+            .map((read) => normalizeScanValue(read.bibNumber)),
+        ).size,
         totalFinished: finishedCount,
         leaders: publicLeaders,
         officialResults: publicOfficialResults,
@@ -2376,6 +2515,7 @@ export function TimingConsoleForRace({
             onOpenStartScanner={openStartScanner}
             onWaveUpdate={applyLocalWaveOverride}
             onRecoverStartWindow={recoverStartWindow}
+            onStartCorralRunners={startCorralRunners}
           />
         </div>
       )}

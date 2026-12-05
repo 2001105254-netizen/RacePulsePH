@@ -782,3 +782,63 @@ test('staged future waves and check-in scans do not mark runners started or on c
   assert.match(ssrHtml, /Checked in/);
   assert.equal(/Awaiting first finisher/.test(ssrHtml), false);
 });
+
+test('5s horn grace accepts -4s start scan while ignoring -30s, and RFID crossing upgrades corral-gun-start fallback', () => {
+  const { computeResults, selectValidStartRead } = loadTs(path.join(root, 'src/lib/timing.ts'));
+  const checkpoints = [
+    { id: 'checkin', label: 'Check-In', order: 0, type: 'checkin' },
+    { id: 'start', label: 'Start', order: 1, type: 'start' },
+    { id: 'finish', label: 'Finish', order: 2, type: 'finish' },
+  ];
+  const gunIso = '2026-12-06T00:00:00.000Z';
+  const offsetIso = (sec) => new Date(Date.parse(gunIso) + sec * 1000).toISOString();
+  const race = {
+    id: 'race_corral_upgrade',
+    checkpoints,
+    waveStartTimes: { '30K Solo': gunIso },
+    distances: ['30K'],
+  };
+
+  const runners = [
+    runner('30-001', 'solo', { distance: '30K' }), // -30s ignored, -4s accepted within 5s grace
+    runner('30-002', 'solo', { distance: '30K' }), // started via corral-gun-start only
+    runner('30-003', 'solo', { distance: '30K' }), // corral-gun-start + recovered RFID crossing at +7s -> RFID wins
+  ];
+
+  const reads = [
+    { id: 'r1_pre', raceId: race.id, bibNumber: '30-001', checkpointId: 'start', timestamp: offsetIso(-30), source: 'rfid-bridge', recordedBy: 'op', createdAt: offsetIso(-30) },
+    { id: 'r1_grace4', raceId: race.id, bibNumber: '30-001', checkpointId: 'start', timestamp: offsetIso(-4), source: 'rfid-bridge', recordedBy: 'op', createdAt: offsetIso(-4) },
+    { id: 'r1_fin', raceId: race.id, bibNumber: '30-001', checkpointId: 'finish', timestamp: offsetIso(1496), source: 'rfid-bridge', recordedBy: 'op', createdAt: offsetIso(1496) },
+
+    { id: 'r2_corral_gun', raceId: race.id, bibNumber: '30-002', checkpointId: 'start', timestamp: gunIso, clockSource: 'corral-gun-start', source: 'manual', recordedBy: 'op', createdAt: gunIso },
+    { id: 'r2_fin', raceId: race.id, bibNumber: '30-002', checkpointId: 'finish', timestamp: offsetIso(1500), source: 'rfid-bridge', recordedBy: 'op', createdAt: offsetIso(1500) },
+
+    { id: 'r3_corral_gun', raceId: race.id, bibNumber: '30-003', checkpointId: 'start', timestamp: gunIso, clockSource: 'corral-gun-start', source: 'manual', recordedBy: 'op', createdAt: gunIso },
+    { id: 'r3_rfid', raceId: race.id, bibNumber: '30-003', checkpointId: 'start', timestamp: offsetIso(7), source: 'rfid-bridge', recordedBy: 'op', createdAt: offsetIso(7) },
+    { id: 'r3_fin', raceId: race.id, bibNumber: '30-003', checkpointId: 'finish', timestamp: offsetIso(1507), source: 'rfid-bridge', recordedBy: 'op', createdAt: offsetIso(1507) },
+  ];
+
+  const directSelect = selectValidStartRead(
+    [reads[5], reads[6]],
+    gunIso,
+  );
+  assert.equal(directSelect.validStartRead?.id, 'r3_rfid');
+
+  const results = computeResults(checkpoints, reads, runners, [], race);
+
+  const r1 = byBib(results, '30-001');
+  assert.equal(r1.startStatus, 'scanned');
+  assert.equal(r1.ignoredPreGunStartReads, 1);
+  assert.equal(r1.chipTime, '00:25:0000000');
+
+  const r2 = byBib(results, '30-002');
+  assert.equal(r2.startStatus, 'scanned');
+  assert.equal(r2.gunTime, '00:25:0000000');
+  assert.equal(r2.chipTime, '00:25:0000000');
+
+  const r3 = byBib(results, '30-003');
+  assert.equal(r3.startStatus, 'scanned');
+  assert.equal(r3.chipTime, '00:25:0000000');
+  assert.equal(r3.gunTime, '00:25:0700000');
+  assert.equal(r3.splits.find((s) => s.checkpointId === 'start')?.timestamp, offsetIso(7));
+});

@@ -22,7 +22,10 @@ interface StartRollCallPanelProps {
   onOpenStartScanner: (distance: string, startedAt?: string) => void;
   onWaveUpdate?: (distance: string, action: 'start' | 'reset', startedAt?: string) => void;
   onRecoverStartWindow?: (distance: string, waveStartIso: string) => Promise<void>;
+  onStartCorralRunners?: (distance: string, waveStartIso: string, runners: RunnerProfile[]) => Promise<void>;
 }
+
+type StartChecklistStatusFilter = 'all' | 'started' | 'corral' | 'pending';
 
 // Roster checklist for the gun start: tracks start mat scans, pre-start corral
 // check-ins, and downstream course splits so missed starts can be spotted and
@@ -38,15 +41,19 @@ export function StartRollCallPanel({
   onOpenStartScanner,
   onWaveUpdate,
   onRecoverStartWindow,
+  onStartCorralRunners,
 }: StartRollCallPanelProps) {
   const { can } = useAccess();
   const { confirm, notify } = useFeedback();
   const [settingDistance, setSettingDistance] = useState<string | null>(null);
   const [recoveringDistance, setRecoveringDistance] = useState<string | null>(null);
+  const [startingCorralDistance, setStartingCorralDistance] = useState<string | null>(null);
+  const [startingSingleKey, setStartingSingleKey] = useState<string | null>(null);
   const [editingGunTimeDistance, setEditingGunTimeDistance] = useState<string | null>(null);
   const [gunTimeInput, setGunTimeInput] = useState('');
   const [rollCallSearch, setRollCallSearch] = useState('');
   const [rollCallDistanceFilter, setRollCallDistanceFilter] = useState('all');
+  const [statusFilter, setStatusFilter] = useState<StartChecklistStatusFilter>('all');
 
   const resolvedStartIds = useMemo(() => {
     const ids = startCheckpointIds && startCheckpointIds.length > 0
@@ -127,25 +134,69 @@ export function StartRollCallPanel({
     return { scanned, corral, courseFallback };
   }, [runnerProfiles, resultByBib, fallbackStartedBibs, fallbackCheckedInBibs]);
 
+  const scopedChecklistStats = useMemo(() => {
+    const scopedGroups = distanceGroups.filter(
+      (group) => rollCallDistanceFilter === 'all' || group.distance === rollCallDistanceFilter,
+    );
+    let total = 0;
+    let started = 0;
+    let corral = 0;
+    let pending = 0;
+    for (const group of scopedGroups) {
+      for (const r of group.runners) {
+        total += 1;
+        const status = getRunnerStartStatus(r);
+        if (status === 'scanned' || status === 'course-fallback') started += 1;
+        else if (status === 'corral-fallback') corral += 1;
+        else pending += 1;
+      }
+    }
+    return { total, started, corral, pending };
+  }, [distanceGroups, rollCallDistanceFilter, resultByBib, fallbackStartedBibs, fallbackCheckedInBibs]);
+
   const visibleChecklistGroups = useMemo(() => {
     const term = rollCallSearch.trim().toUpperCase().replace(/^#/, '');
     return distanceGroups
       .filter((group) => rollCallDistanceFilter === 'all' || group.distance === rollCallDistanceFilter)
-      .map((group) => ({
-        ...group,
-        runners: group.runners.filter((r) =>
-          !term || r.bibNumber.toUpperCase().includes(term) || runnerTimingName(r).toUpperCase().includes(term)
-        ),
-      }))
+      .map((group) => {
+        let groupStarted = 0;
+        const corralRunners: RunnerProfile[] = [];
+        for (const r of group.runners) {
+          const status = getRunnerStartStatus(r);
+          if (status === 'scanned') groupStarted += 1;
+          else if (status === 'corral-fallback') corralRunners.push(r);
+        }
+        const filteredRunners = group.runners.filter((r) => {
+          const matchesSearch = !term
+            || r.bibNumber.toUpperCase().includes(term)
+            || runnerTimingName(r).toUpperCase().includes(term);
+          if (!matchesSearch) return false;
+          if (statusFilter === 'all') return true;
+          const status = getRunnerStartStatus(r);
+          if (statusFilter === 'started') return status === 'scanned' || status === 'course-fallback';
+          if (statusFilter === 'corral') return status === 'corral-fallback';
+          return status === 'pending';
+        });
+        return {
+          distance: group.distance,
+          totalCount: group.runners.length,
+          groupStarted,
+          corralRunners,
+          runners: filteredRunners,
+        };
+      })
       .filter((group) => group.runners.length > 0);
-  }, [distanceGroups, rollCallDistanceFilter, rollCallSearch]);
+  }, [distanceGroups, rollCallDistanceFilter, rollCallSearch, statusFilter, resultByBib, fallbackStartedBibs, fallbackCheckedInBibs]);
 
   const persistWaveAction = async (
     distance: string,
     action: 'start' | 'reset',
     startedAt?: string,
+    skipOptimisticUpdate = false,
   ) => {
-    onWaveUpdate?.(distance, action, startedAt);
+    if (!skipOptimisticUpdate) {
+      onWaveUpdate?.(distance, action, startedAt);
+    }
     void authenticatedFetch('/api/wave-starts', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -183,16 +234,54 @@ export function StartRollCallPanel({
     }
     setSettingDistance(distance);
     const startedAt = new Date().toISOString();
+    // Apply wave start time before arming so replayed WAL crossings evaluate against the live gun time.
+    onWaveUpdate?.(distance, 'start', startedAt);
     // Open the scan station immediately with the exact gun anchor so trailing
     // crossings are replayed from the WAL while Firestore sync queues safely.
     onOpenStartScanner(distance, startedAt);
     try {
-      await persistWaveAction(distance, 'start', startedAt);
+      await persistWaveAction(distance, 'start', startedAt, true);
     } catch (err: any) {
       if (typeof navigator !== 'undefined' && !navigator.onLine) return;
       notify({ tone: 'error', title: 'Start wave failed', message: err.message || `Failed to start the ${distance} clock.` });
     } finally {
       setSettingDistance(null);
+    }
+  };
+
+  const handleStartCorralGroup = async (
+    distance: string,
+    waveStartIso: string,
+    corralRunners: RunnerProfile[],
+  ) => {
+    if (!onStartCorralRunners || corralRunners.length === 0 || startingCorralDistance) return;
+    const approved = await confirm({
+      title: `Start ${corralRunners.length} ${distance} runner${corralRunners.length === 1 ? '' : 's'} in corral?`,
+      message: `Marks ${corralRunners.length} corral-checked-in runner${corralRunners.length === 1 ? '' : 's'} as Started at the ${distance} gun time (${formatClockTime(waveStartIso)}). Any RFID crossing recovered later will still upgrade them to chip time.`,
+      confirmLabel: `Start ${corralRunners.length} at gun time`,
+      cancelLabel: 'Cancel',
+    });
+    if (!approved) return;
+    setStartingCorralDistance(distance);
+    try {
+      await onStartCorralRunners(distance, waveStartIso, corralRunners);
+    } finally {
+      setStartingCorralDistance(null);
+    }
+  };
+
+  const handleStartSingleRunner = async (
+    distance: string,
+    waveStartIso: string,
+    runner: RunnerProfile,
+  ) => {
+    if (!onStartCorralRunners || startingSingleKey) return;
+    const rowKey = `${runner.uid}_${runner.bibNumber}`;
+    setStartingSingleKey(rowKey);
+    try {
+      await onStartCorralRunners(distance, waveStartIso, [runner]);
+    } finally {
+      setStartingSingleKey(null);
     }
   };
 
@@ -270,7 +359,7 @@ export function StartRollCallPanel({
             </h3>
             <p className="text-xs text-[var(--text-secondary)] mt-1">Post-gun Start mat scans, corral check-ins, and gun-fallback status update live.</p>
           </div>
-          <div className="flex flex-wrap items-center gap-2 shrink-0 tabular-nums">
+          <div className="flex flex-wrap items-center gap-2 min-w-0 max-w-full tabular-nums">
             <span className="text-xs font-mono font-semibold text-[var(--text-primary)]">{summaryCounts.scanned} / {runnerProfiles.length} started</span>
             {summaryCounts.corral > 0 && (
               <span className="text-xs font-mono font-semibold px-2 py-0.5 rounded-full bg-sky-500/10 border border-sky-700/30 text-sky-700 dark:text-sky-300">
@@ -313,6 +402,32 @@ export function StartRollCallPanel({
           )}
         </div>
 
+        <div role="group" aria-label="Filter start checklist by status" className="flex flex-wrap gap-2 shrink-0">
+          {([
+            ['all', `All (${scopedChecklistStats.total})`],
+            ['started', `Started (${scopedChecklistStats.started})`],
+            ['corral', `In corral (${scopedChecklistStats.corral})`],
+            ['pending', `Pending (${scopedChecklistStats.pending})`],
+          ] as const).map(([value, label]) => {
+            const active = statusFilter === value;
+            return (
+              <button
+                key={value}
+                type="button"
+                aria-pressed={active}
+                onClick={() => setStatusFilter(value)}
+                className={`min-h-11 rounded-xl border px-3 text-xs font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400 ${
+                  active
+                    ? 'border-red-700 bg-red-700 text-white'
+                    : 'border-[var(--border-default)] bg-[var(--surface-inset)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                {label}
+              </button>
+            );
+          })}
+        </div>
+
         <div className="space-y-4 max-h-[28rem] overflow-y-auto pr-1 lg:flex-1 lg:min-h-0 lg:max-h-none">
           {resolvedStartIds.size === 0 ? (
             <p className="text-xs font-semibold text-red-700 dark:text-red-400 py-2">This race has no Start checkpoint configured yet. Add one in Race Setup first.</p>
@@ -322,16 +437,33 @@ export function StartRollCallPanel({
             <p className="text-xs text-[var(--text-secondary)] py-2">No runners match your filter.</p>
           ) : (
             visibleChecklistGroups.map((group) => {
-              const groupStarted = group.runners.filter((r) => getRunnerStartStatus(r) === 'scanned').length;
+              const waveStartTime = getWaveStartTime(race, group.distance);
+              const canMarkGroupStarted = Boolean(waveStartTime) && !race.completedAt && can('timing.scan') && Boolean(onStartCorralRunners);
               return (
                 <div key={group.distance} className="space-y-2">
-                  <div className="flex items-center justify-between gap-2 sticky top-0 bg-[var(--surface-card)] py-1 z-10 border-b border-[var(--border-default)]">
+                  <div className="flex flex-wrap items-center justify-between gap-2 sticky top-0 bg-[var(--surface-card)] py-1 z-10 border-b border-[var(--border-default)]">
                     <h4 className="text-xs font-semibold uppercase tracking-wider text-red-700 dark:text-red-400">{group.distance}</h4>
-                    <span className="text-xs font-mono font-semibold text-[var(--text-secondary)] tabular-nums">{groupStarted}/{group.runners.length} started</span>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-xs font-mono font-semibold text-[var(--text-secondary)] tabular-nums">
+                        {group.groupStarted}/{group.totalCount} started{group.corralRunners.length > 0 ? ` · ${group.corralRunners.length} in corral` : ''}
+                      </span>
+                      {canMarkGroupStarted && group.corralRunners.length > 0 && waveStartTime && (
+                        <button
+                          type="button"
+                          onClick={() => void handleStartCorralGroup(group.distance, waveStartTime, group.corralRunners)}
+                          disabled={startingCorralDistance === group.distance}
+                          className="min-h-11 px-3 rounded-xl border border-sky-700/35 bg-sky-500/10 text-xs font-semibold uppercase tracking-wider text-sky-700 dark:text-sky-300 hover:bg-sky-700 hover:text-white disabled:opacity-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
+                        >
+                          {startingCorralDistance === group.distance ? 'Starting...' : `Start ${group.corralRunners.length} in corral`}
+                        </button>
+                      )}
+                    </div>
                   </div>
                   <div className="space-y-2">
                     {group.runners.map((r) => {
                       const status = getRunnerStartStatus(r);
+                      const rowKey = `${r.uid}_${r.bibNumber}`;
+                      const showSingleStartButton = canMarkGroupStarted && (status === 'corral-fallback' || status === 'pending');
                       const rowClass = status === 'scanned'
                         ? 'bg-emerald-500/10 border-emerald-700/25'
                         : status === 'course-fallback'
@@ -354,7 +486,7 @@ export function StartRollCallPanel({
                             ? 'text-sky-700 dark:text-sky-300'
                             : 'text-[var(--text-secondary)]';
                       return (
-                        <div key={r.uid} className={`flex items-center justify-between px-3 py-3 text-xs gap-2 rounded-xl border ${rowClass}`}>
+                        <div key={rowKey} className={`flex items-center justify-between px-3 py-3 text-xs gap-2 rounded-xl border ${rowClass}`}>
                           {status === 'scanned' ? (
                             <CheckCircle2 className="w-4 h-4 text-emerald-700 dark:text-emerald-400 shrink-0" aria-hidden="true" />
                           ) : status === 'course-fallback' ? (
@@ -366,9 +498,22 @@ export function StartRollCallPanel({
                           )}
                           <span className="font-mono font-semibold text-[var(--text-primary)] w-16 shrink-0">#{r.bibNumber}</span>
                           <span className="min-w-0 flex-1 truncate text-[var(--text-primary)] font-semibold">{runnerTimingName(r)}</span>
-                          <span className={`text-xs font-semibold uppercase tracking-wider shrink-0 ${statusTextClass}`}>
-                            {statusLabel}
-                          </span>
+                          <div className="flex items-center gap-2 shrink-0">
+                            <span className={`text-xs font-semibold uppercase tracking-wider shrink-0 ${statusTextClass}`}>
+                              {statusLabel}
+                            </span>
+                            {showSingleStartButton && waveStartTime && (
+                              <button
+                                type="button"
+                                aria-label={`Mark ${runnerTimingName(r)} bib ${r.bibNumber} started at gun time`}
+                                onClick={() => void handleStartSingleRunner(group.distance, waveStartTime, r)}
+                                disabled={startingSingleKey === rowKey || startingCorralDistance === group.distance}
+                                className="min-h-11 px-3 rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] text-xs font-semibold text-[var(--text-primary)] hover:border-red-700 hover:bg-red-700 hover:text-white disabled:opacity-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
+                              >
+                                {startingSingleKey === rowKey ? 'Saving...' : 'Mark started'}
+                              </button>
+                            )}
+                          </div>
                         </div>
                       );
                     })}
@@ -395,6 +540,7 @@ export function StartRollCallPanel({
             const waveStartTime = getWaveStartTime(race, group.distance);
             const settingThisWave = settingDistance === group.distance;
             const editingThisWave = editingGunTimeDistance === group.distance;
+            const waveCorralRunners = group.runners.filter((r) => getRunnerStartStatus(r) === 'corral-fallback');
             return (
               <div key={group.distance} className="glass-inset px-4 py-3 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -443,6 +589,17 @@ export function StartRollCallPanel({
                         >
                           {recoveringDistance === group.distance ? <RefreshCw className="w-3.5 h-3.5 animate-spin" aria-hidden="true" /> : <History className="w-3.5 h-3.5" aria-hidden="true" />}
                           {recoveringDistance === group.distance ? 'Recovering...' : 'Recover Start Window'}
+                        </button>
+                      )}
+                      {onStartCorralRunners && !race.completedAt && can('timing.scan') && waveCorralRunners.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => void handleStartCorralGroup(group.distance, waveStartTime, waveCorralRunners)}
+                          disabled={!!settingDistance || startingCorralDistance === group.distance}
+                          className="min-h-11 px-3 rounded-xl bg-red-700 hover:bg-red-600 text-xs font-semibold uppercase tracking-wider text-white disabled:opacity-50 flex items-center gap-2 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
+                        >
+                          {startingCorralDistance === group.distance ? <RefreshCw className="w-3.5 h-3.5 animate-spin" aria-hidden="true" /> : <ShieldCheck className="w-3.5 h-3.5" aria-hidden="true" />}
+                          {startingCorralDistance === group.distance ? 'Starting...' : `Start ${waveCorralRunners.length} in corral (gun)`}
                         </button>
                       )}
                       <button

@@ -258,6 +258,8 @@ export function useOfflineScanQueue(raceId: string) {
   const [queueError, setQueueError] = useState('');
   const entriesRef = useRef<QueuedScanEntry[]>([]);
   const flushing = useRef(false);
+  const pendingFlushRef = useRef(false);
+  const flushRef = useRef<(manualTrigger?: boolean) => Promise<void>>(async () => undefined);
   const inFlightLanIdsRef = useRef<Set<string>>(new Set());
   const verifiedSessionCacheRef = useRef<{ key: string; expiresAt: number } | null>(null);
   const batchCooldownUntilRef = useRef(0);
@@ -446,7 +448,11 @@ export function useOfflineScanQueue(raceId: string) {
 
   const flush = useCallback(
     async (manualTrigger = false) => {
-      if (flushing.current || !uid || auth.currentUser?.uid !== uid || !can('timing.scan')) {
+      if (!uid || auth.currentUser?.uid !== uid || !can('timing.scan')) {
+        return;
+      }
+      if (flushing.current) {
+        pendingFlushRef.current = true;
         return;
       }
       const snapshot = entriesRef.current.filter((e) => e.uid === uid && e.raceId === raceId);
@@ -612,10 +618,23 @@ export function useOfflineScanQueue(raceId: string) {
         setQueueError(message);
       } finally {
         flushing.current = false;
+        if (pendingFlushRef.current) {
+          pendingFlushRef.current = false;
+          if (typeof window !== 'undefined') {
+            window.setTimeout(() => {
+              void flushRef.current(false);
+            }, 0);
+          } else {
+            queueMicrotask(() => {
+              void flushRef.current(false);
+            });
+          }
+        }
       }
     },
     [uid, raceId, version, can, persistUpsert, persistRemoveByIds, syncLanSubset],
   );
+  flushRef.current = flush;
 
   const scheduleDebouncedFlush = useCallback(() => {
     if (typeof window === 'undefined') {

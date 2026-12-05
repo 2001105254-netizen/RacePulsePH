@@ -28,7 +28,7 @@ export function getWaveStartTime(
   return race.gunStartTime || undefined;
 }
 
-export const DEFAULT_PRE_GUN_START_GRACE_MS = 2000;
+export const DEFAULT_PRE_GUN_START_GRACE_MS = 5000;
 
 export function checkpointType(checkpoint: Checkpoint, index: number, total: number): CheckpointType {
   if (checkpoint.type) return checkpoint.type;
@@ -181,20 +181,26 @@ export function selectValidStartRead(
   if (candidates.length === 0) return { ignoredPreGunStartReads: 0 };
   const gunTicks = gunStart ? preciseTimestampTicks(gunStart) : undefined;
   if (gunTicks === undefined) {
-    return { validStartRead: candidates[0], ignoredPreGunStartReads: 0 };
+    const chipCandidate = candidates.find((c) => c.clockSource !== 'corral-gun-start');
+    return { validStartRead: chipCandidate ?? candidates[0], ignoredPreGunStartReads: 0 };
   }
   const graceTicks = BigInt(Math.max(0, Math.round(preGunGraceMs))) * 10000n;
   const minAllowedTicks = gunTicks - graceTicks;
   let ignoredPreGunStartReads = 0;
+  let firstCorralFallback: ChipRead | undefined;
   for (const candidate of candidates) {
     const readTicks = preciseTimestampTicks(candidate.timestamp);
     if (readTicks !== undefined && readTicks < minAllowedTicks) {
       ignoredPreGunStartReads += 1;
       continue;
     }
+    if (candidate.clockSource === 'corral-gun-start') {
+      if (!firstCorralFallback) firstCorralFallback = candidate;
+      continue;
+    }
     return { validStartRead: candidate, ignoredPreGunStartReads };
   }
-  return { ignoredPreGunStartReads };
+  return { validStartRead: firstCorralFallback, ignoredPreGunStartReads };
 }
 
 // Derives per-runner splits, finish time and rank from raw checkpoint scans.
