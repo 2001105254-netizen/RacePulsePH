@@ -68,6 +68,14 @@ namespace RacePulseRfidBridge
                 throw new InvalidOperationException("Plain HTTP endpoints are allowed only on localhost or private LAN addresses; use HTTPS for remote hosts.");
         }
 
+        public static bool IsLocalOrPrivateUri(string url)
+        {
+            Uri uri;
+            if (string.IsNullOrWhiteSpace(url) || !Uri.TryCreate(url.Trim(), UriKind.Absolute, out uri))
+                return false;
+            return uri.IsLoopback || IsPrivateLanHost(uri.Host);
+        }
+
         private static bool IsPrivateLanHost(string host)
         {
             IPAddress address;
@@ -92,16 +100,36 @@ namespace RacePulseRfidBridge
         public string ClockSource { get; set; } = "bridge-receipt";
     }
 
+    public enum BridgeLogCategory
+    {
+        System,
+        Reader,
+        Scan,
+        Delivery,
+        Server,
+        Warning,
+        Error
+    }
+
     public sealed class BridgeLogEventArgs : EventArgs
     {
         public BridgeLogEventArgs(string message, bool isError = false)
+            : this(message, isError ? BridgeLogCategory.Error : BridgeLogCategory.System, 0)
+        {
+        }
+
+        public BridgeLogEventArgs(string message, BridgeLogCategory category, int antenna = 0)
         {
             Message = message;
-            IsError = isError;
+            Category = category;
+            Antenna = antenna;
+            IsError = category == BridgeLogCategory.Error;
         }
 
         public string Message { get; private set; }
         public bool IsError { get; private set; }
+        public BridgeLogCategory Category { get; private set; }
+        public int Antenna { get; private set; }
     }
 
     public sealed class TagReadEventArgs : EventArgs
@@ -118,6 +146,10 @@ namespace RacePulseRfidBridge
     {
         public bool Success { get; set; }
         public string Message { get; set; }
+        public string ReaderVersion { get; set; } = "";
+        public int DetectedAntennaPorts { get; set; }
+        public int[] AntennaPowersDbm { get; set; } = new int[0];
+        public int[] ConfiguredAntennas { get; set; } = new int[0];
     }
 
     public enum BridgeHealthState
@@ -125,6 +157,7 @@ namespace RacePulseRfidBridge
         Stopped,
         Connecting,
         Connected,
+        WaitingForRace,
         Reconnecting,
         AuthError,
         EndpointError

@@ -78,3 +78,13 @@ test('LAN authorizes batch chip reads, wave starts, and lan-session with strict 
  assert.equal(authorize({ ...starter, permissions: { ...starter.permissions, 'timing.reset': true } }, 'POST', '/api/wave-starts', { raceId: 'race_a', action: 'reset', distance: '10K Solo' }), true);
  assert.equal(authorize({ ...starter, permissions: { ...starter.permissions, 'timing.reset': true } }, 'POST', '/api/wave-starts', { raceId: 'race_a', distance: '10K Solo' }, { '10K Solo': '2026-10-28T00:00:00.000Z' }), true);
 });
+
+test('LAN DELETE /api/chip-reads/:id allows idempotent absent-read cleanup in scope but keeps existing.raceId authoritative', () => {
+ const corrector = { uid: 'corrector', permissions: { 'timing.correct': true, 'timing.scan': true, 'timing.view': true }, scope: 'selected', allowedRaceIds: ['race_a'] };
+ assert.equal(authorize(corrector, 'DELETE', '/api/chip-reads/absent_1', { raceId: 'race_a' }, undefined), true);
+ assert.equal(authorize({ ...operator, authority: true }, 'DELETE', '/api/chip-reads/absent_1', { raceId: 'race_a' }, undefined), true);
+ assert.equal(authorize(corrector, 'DELETE', '/api/chip-reads/absent_1', {}, undefined), false);
+ assert.equal(authorize(corrector, 'DELETE', '/api/chip-reads/absent_1', { raceId: 'race_b' }, undefined), false);
+ assert.equal(authorize(operator, 'DELETE', '/api/chip-reads/absent_1', { raceId: 'race_a' }, undefined), false);
+ assert.equal(authorize(corrector, 'DELETE', '/api/chip-reads/other_race_read', { raceId: 'race_a' }, { raceId: 'race_b' }), false);
+});

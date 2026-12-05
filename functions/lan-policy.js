@@ -49,7 +49,10 @@ function authorize(s, method, route, body, existing) {
     return can(s, 'engraving.status') && (!payload.status || ['queued', 'inprogress', 'ready', 'completed'].includes(payload.status)) && Object.keys(payload).every(key => ['status','updatedAt'].includes(key) || JSON.stringify(payload[key]) === JSON.stringify(existing[key]));
   }
   if (cleanRoute === '/api/chip-reads' || cleanRoute === '/api/chip-reads/batch' || /^\/api\/chip-reads\/[^/]+$/.test(cleanRoute)) {
-    if (method === 'DELETE' && cleanRoute !== '/api/chip-reads' && cleanRoute !== '/api/chip-reads/batch') return !!existing && scope(s, existing.raceId) && (s.authority === true || can(s, 'timing.correct'));
+    if (method === 'DELETE' && cleanRoute !== '/api/chip-reads' && cleanRoute !== '/api/chip-reads/batch') {
+      const targetRaceId = existing ? existing.raceId : (typeof payload.raceId === 'string' ? payload.raceId : '');
+      return Boolean(targetRaceId) && scope(s, targetRaceId) && (s.authority === true || can(s, 'timing.correct'));
+    }
     return method === 'POST' && (cleanRoute === '/api/chip-reads' || cleanRoute === '/api/chip-reads/batch') && can(s, 'timing.scan') && payload.recordedBy === s.uid && typeof payload.raceId === 'string' && scope(s, payload.raceId) && (!existing || ['raceId','bibNumber','chipId','checkpointId','timestamp','source','recordedBy','bridgeEventId','antenna','readerSequence','monotonicTicks','monotonicFrequency','clockSource'].every(key => payload[key] === existing[key]));
   }
   return false;

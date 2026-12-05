@@ -5,6 +5,8 @@ using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Linq;
+using System.Net.Http;
+using System.Net.Sockets;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
@@ -14,12 +16,31 @@ namespace RacePulseTimingStation
 {
     internal sealed class MainForm : Form
     {
+        private sealed class LogEntry
+        {
+            public string Text { get; set; }
+            public Color Color { get; set; }
+            public bool IsErrorOrWarning { get; set; }
+        }
+
+        private sealed class LocalHealthStatus
+        {
+            public bool Healthy { get; set; }
+            public bool BridgeKeyLoaded { get; set; }
+            public bool BridgeConfigured { get; set; }
+            public string BridgeRaceId { get; set; } = "";
+        }
+
+        private static readonly HttpClient HealthHttpClient = new HttpClient(new HttpClientHandler { UseProxy = false }) { Timeout = TimeSpan.FromMilliseconds(1500) };
+
         private readonly JavaScriptSerializer _json = new JavaScriptSerializer();
         private readonly RfidBridgeService _bridge = new RfidBridgeService();
         private readonly Dictionary<int, Label> _antennaStatus = new Dictionary<int, Label>();
         private readonly Dictionary<int, int> _antennaReadCounts = new Dictionary<int, int>();
         private readonly ConcurrentDictionary<int, int> _pendingAntennaIncrements = new ConcurrentDictionary<int, int>();
-        private readonly ConcurrentQueue<string> _pendingLogLines = new ConcurrentQueue<string>();
+        private readonly ConcurrentQueue<LogEntry> _pendingLogEntries = new ConcurrentQueue<LogEntry>();
+        private readonly List<string> _allLogLines = new List<string>();
+        private readonly List<string> _errorLogLines = new List<string>();
         private readonly Timer _uiRefreshTimer = new Timer();
 
         private readonly TextBox _readerIp = new TextBox();
@@ -34,7 +55,8 @@ namespace RacePulseTimingStation
         private readonly Button _generateKeyButton = new Button();
         private readonly CheckedListBox _antennas = new CheckedListBox();
         private readonly Label _bridgeStatus = new Label();
-        private readonly ListBox _logs = new ListBox();
+        private readonly Label _countersLabel = new Label();
+        private readonly RichTextBox _logs = new RichTextBox();
         private readonly Button _testButton = new Button();
         private readonly Button _startBridgeButton = new Button();
         private readonly Button _stopBridgeButton = new Button();
@@ -42,9 +64,20 @@ namespace RacePulseTimingStation
         private readonly Button _replayDeadLetterButton = new Button();
         private readonly Button _startConsoleButton = new Button();
         private readonly Button _openConsoleButton = new Button();
+        private readonly Button _setupPresetsButton = new Button();
         private Process _localConsoleProcess;
         private string _spoolDirectory = "";
+        private string _runningConsoleBridgeKey = "";
+        private string _runningConsoleRaceId = "";
+        private string _boundRaceLabel = "Unbound";
         private bool _applyingPreset;
+        private bool _healthPollInFlight;
+        private int _healthPollTickCounter;
+        private int _totalScansCount;
+        private int _totalDeliveredCount;
+        private int _totalErrorsCount;
+        private int _detectedAntennaPorts;
+        private int[] _antennaPowersDbm = new int[0];
 
         private string SettingsPath
         {
@@ -99,6 +132,11 @@ namespace RacePulseTimingStation
             }
             mark.Disposed += (sender, args) => mark.Image?.Dispose();
             header.Controls.Add(title);
+            ConfigureButton(_setupPresetsButton, "Laptop Setup & Presets", Color.FromArgb(60, 60, 68));
+            _setupPresetsButton.Dock = DockStyle.Right;
+            _setupPresetsButton.Margin = new Padding(0, 12, 0, 12);
+            _setupPresetsButton.Click += (sender, args) => OpenSetupPresetsDialog();
+            header.Controls.Add(_setupPresetsButton);
             header.Controls.Add(mark);
 
             var content = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(24), ColumnCount = 2, RowCount = 1 };
@@ -138,6 +176,9 @@ namespace RacePulseTimingStation
             {
                 "Finish Line (4000 ms, ANT1-ANT2)",
                 "Mass Start + Mat (750 ms, ANT1-ANT4)",
+                "Check-in / Kit Desk (2000 ms, ANT1)",
+                "Full 8-Port / Dual Mat (1500 ms, ANT1-ANT8)",
+                "Secondary Laptop (LAN Host)",
                 "Custom"
             });
             _stationProfile.SelectedIndex = 0;
@@ -233,7 +274,9 @@ namespace RacePulseTimingStation
         private Control BuildMonitorPanel()
         {
             var panel = NewPanel();
-            var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(18), ColumnCount = 1, RowCount = 5 };
+            var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(18), ColumnCount = 1, RowCount = 7 };
+            layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
@@ -243,29 +286,43 @@ namespace RacePulseTimingStation
 
             AddHeading(layout, "RACE DAY CONTROLS", 0);
             _bridgeStatus.AutoSize = true;
+            _bridgeStatus.MaximumSize = new Size(560, 0);
             _bridgeStatus.Padding = new Padding(12, 8, 12, 8);
-            _bridgeStatus.Margin = new Padding(0, 0, 0, 12);
+            _bridgeStatus.Margin = new Padding(0, 0, 0, 10);
+            var statusMenu = new ContextMenuStrip();
+            statusMenu.Items.Add("Copy Status", null, (s, e) => { if (!string.IsNullOrWhiteSpace(_bridgeStatus.Text)) Clipboard.SetText(_bridgeStatus.Text); });
+            _bridgeStatus.ContextMenuStrip = statusMenu;
             layout.Controls.Add(_bridgeStatus, 0, 1);
 
-            var consoleActions = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, Padding = new Padding(0, 0, 0, 14) };
+            var consoleActions = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, Padding = new Padding(0, 0, 0, 10) };
             ConfigureButton(_startConsoleButton, "Start local RacePulse", Color.FromArgb(62, 88, 154));
             ConfigureButton(_openConsoleButton, "Open Timing Console", Color.FromArgb(212, 62, 50));
-            _startConsoleButton.Click += (sender, args) => StartLocalConsole();
-            _openConsoleButton.Click += (sender, args) => OpenTimingConsole();
+            _startConsoleButton.Click += async (sender, args) => await StartLocalConsoleAsync();
+            _openConsoleButton.Click += async (sender, args) => await OpenTimingConsoleAsync();
             consoleActions.Controls.Add(_startConsoleButton);
             consoleActions.Controls.Add(_openConsoleButton);
             layout.Controls.Add(consoleActions, 0, 2);
 
-            var antennaGrid = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, Padding = new Padding(0, 0, 0, 14) };
+            var antennaHeader = new Label
+            {
+                Text = "ANTENNA STATUS & SCAN COUNTS (ANT1-ANT8)",
+                AutoSize = true,
+                Font = new Font("Segoe UI", 8.5F, FontStyle.Bold),
+                ForeColor = Color.FromArgb(182, 182, 191),
+                Margin = new Padding(0, 0, 0, 6)
+            };
+            layout.Controls.Add(antennaHeader, 0, 3);
+
+            var antennaGrid = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, Padding = new Padding(0, 0, 0, 8) };
             for (var antenna = 1; antenna <= 8; antenna++)
             {
                 var card = new Label
                 {
                     AutoSize = false,
                     Width = 92,
-                    Height = 50,
+                    Height = 58,
                     Margin = new Padding(0, 0, 8, 8),
-                    Padding = new Padding(8),
+                    Padding = new Padding(8, 6, 8, 6),
                     BorderStyle = BorderStyle.FixedSingle,
                     BackColor = Color.FromArgb(28, 28, 33),
                     ForeColor = Color.FromArgb(160, 160, 168),
@@ -274,15 +331,65 @@ namespace RacePulseTimingStation
                 _antennaStatus[antenna] = card;
                 antennaGrid.Controls.Add(card);
             }
-            layout.Controls.Add(antennaGrid, 0, 3);
+            layout.Controls.Add(antennaGrid, 0, 4);
+
+            var logHeaderPanel = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 1, RowCount = 2, Margin = new Padding(0, 0, 0, 6) };
+            var logHeaderRow = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, WrapContents = true };
+            logHeaderRow.Controls.Add(new Label
+            {
+                Text = "LIVE LOG (SCANS, DELIVERY & ERRORS)",
+                AutoSize = true,
+                Font = new Font("Segoe UI", 8.5F, FontStyle.Bold),
+                ForeColor = Color.FromArgb(182, 182, 191),
+                Padding = new Padding(0, 4, 12, 0)
+            });
+            _countersLabel.AutoSize = true;
+            _countersLabel.Font = new Font("Segoe UI", 8.5F, FontStyle.Regular);
+            _countersLabel.ForeColor = Color.FromArgb(160, 210, 255);
+            _countersLabel.Padding = new Padding(0, 4, 0, 0);
+            _countersLabel.Text = "Scans: 0 | Delivered: 0 | Queued: 0 | Errors: 0 | Race: Unbound";
+            logHeaderRow.Controls.Add(_countersLabel);
+
+            var logToolbar = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, Margin = new Padding(0, 4, 0, 0) };
+            logToolbar.Controls.Add(CreateLogToolButton("Copy Selected", Color.FromArgb(60, 60, 68), (s, e) => CopySelectedLogs()));
+            logToolbar.Controls.Add(CreateLogToolButton("Copy All", Color.FromArgb(62, 88, 154), (s, e) => CopyAllLogs()));
+            logToolbar.Controls.Add(CreateLogToolButton("Copy Errors", Color.FromArgb(164, 58, 48), (s, e) => CopyErrorLogs()));
+            logToolbar.Controls.Add(CreateLogToolButton("Clear View", Color.FromArgb(52, 52, 60), (s, e) => ClearLogView()));
+
+            logHeaderPanel.Controls.Add(logHeaderRow, 0, 0);
+            logHeaderPanel.Controls.Add(logToolbar, 0, 1);
+            layout.Controls.Add(logHeaderPanel, 0, 5);
 
             _logs.Dock = DockStyle.Fill;
+            _logs.ReadOnly = true;
+            _logs.WordWrap = true;
+            _logs.DetectUrls = false;
+            _logs.ScrollBars = RichTextBoxScrollBars.Vertical;
+            _logs.Font = new Font("Consolas", 9.25F);
             _logs.BackColor = Color.FromArgb(12, 12, 14);
             _logs.ForeColor = Color.FromArgb(224, 224, 228);
             _logs.BorderStyle = BorderStyle.FixedSingle;
-            _logs.HorizontalScrollbar = true;
-            layout.Controls.Add(_logs, 0, 4);
+            var logMenu = new ContextMenuStrip();
+            logMenu.Items.Add("Copy Selected", null, (s, e) => CopySelectedLogs());
+            logMenu.Items.Add("Copy All Logs", null, (s, e) => CopyAllLogs());
+            logMenu.Items.Add("Copy Errors Only", null, (s, e) => CopyErrorLogs());
+            logMenu.Items.Add(new ToolStripSeparator());
+            logMenu.Items.Add("Clear View", null, (s, e) => ClearLogView());
+            _logs.ContextMenuStrip = logMenu;
+            layout.Controls.Add(_logs, 0, 6);
             return panel;
+        }
+
+        private static Button CreateLogToolButton(string text, Color color, EventHandler onClick)
+        {
+            var btn = new Button();
+            ConfigureButton(btn, text, color);
+            btn.Height = 26;
+            btn.Font = new Font("Segoe UI", 8.25F, FontStyle.Bold);
+            btn.Padding = new Padding(8, 0, 8, 0);
+            btn.Margin = new Padding(0, 0, 6, 0);
+            btn.Click += onClick;
+            return btn;
         }
 
         private static Panel NewPanel()
@@ -352,27 +459,39 @@ namespace RacePulseTimingStation
             ApplyConfig(config);
         }
 
+        private static readonly string[] ProfileKeys = new[]
+        {
+            "finish-standard",
+            "start-burst",
+            "checkin-desk",
+            "full-8port",
+            "lan-client",
+            "custom"
+        };
+
         private void ApplyStationProfileSelection()
         {
             if (_applyingPreset) return;
             _applyingPreset = true;
             try
             {
-                if (_stationProfile.SelectedIndex == 1)
+                switch (_stationProfile.SelectedIndex)
                 {
-                    _dedupe.Value = 750;
-                    _dedupeAcrossAntennas.Checked = true;
-                    for (var index = 0; index < _antennas.Items.Count; index++)
-                        _antennas.SetItemChecked(index, (int)_antennas.Items[index] <= 4);
-                    AddLog("Applied Mass Start + Mat preset (750 ms dedupe, ANT1-ANT4).", false);
-                }
-                else if (_stationProfile.SelectedIndex == 0)
-                {
-                    _dedupe.Value = 4000;
-                    _dedupeAcrossAntennas.Checked = true;
-                    for (var index = 0; index < _antennas.Items.Count; index++)
-                        _antennas.SetItemChecked(index, (int)_antennas.Items[index] <= 2);
-                    AddLog("Applied Finish Line preset (4000 ms dedupe, ANT1-ANT2).", false);
+                    case 0:
+                        ApplyAntennaAndDedupePreset(4000, new[] { 1, 2 }, "Finish Line (4000 ms dedupe, ANT1-ANT2)");
+                        break;
+                    case 1:
+                        ApplyAntennaAndDedupePreset(750, new[] { 1, 2, 3, 4 }, "Mass Start + Mat (750 ms dedupe, ANT1-ANT4)");
+                        break;
+                    case 2:
+                        ApplyAntennaAndDedupePreset(2000, new[] { 1 }, "Check-in / Kit Desk (2000 ms dedupe, ANT1)");
+                        break;
+                    case 3:
+                        ApplyAntennaAndDedupePreset(1500, new[] { 1, 2, 3, 4, 5, 6, 7, 8 }, "Full 8-Port / Dual Mat (1500 ms dedupe, ANT1-ANT8)");
+                        break;
+                    case 4:
+                        AddLog("Secondary Laptop (LAN Host): set RacePulse API to http://<PRIMARY_LAPTOP_IP>:3000/api/rfid-events or click Laptop Setup & Presets.", false, BridgeLogCategory.System);
+                        break;
                 }
             }
             finally
@@ -381,11 +500,20 @@ namespace RacePulseTimingStation
             }
         }
 
+        private void ApplyAntennaAndDedupePreset(int dedupeMs, int[] antennas, string label)
+        {
+            _dedupe.Value = dedupeMs;
+            _dedupeAcrossAntennas.Checked = true;
+            var activeSet = new HashSet<int>(antennas);
+            for (var index = 0; index < _antennas.Items.Count; index++)
+                _antennas.SetItemChecked(index, activeSet.Contains((int)_antennas.Items[index]));
+            AddLog("Applied " + label + " preset.", false, BridgeLogCategory.System);
+        }
+
         private string SelectedStationProfileKey()
         {
-            if (_stationProfile.SelectedIndex == 1) return "start-burst";
-            if (_stationProfile.SelectedIndex == 0) return "finish-standard";
-            return "custom";
+            var idx = _stationProfile.SelectedIndex;
+            return idx >= 0 && idx < ProfileKeys.Length ? ProfileKeys[idx] : "custom";
         }
 
         private void ApplyConfig(BridgeConfig config)
@@ -402,13 +530,33 @@ namespace RacePulseTimingStation
                 _dedupeAcrossAntennas.Checked = config.DedupeAcrossAntennas;
                 _raceId.Text = config.RaceId ?? "";
                 var profile = (config.StationProfile ?? "finish-standard").Trim().ToLowerInvariant();
-                _stationProfile.SelectedIndex = profile == "start-burst" ? 1 : profile == "custom" ? 2 : 0;
+                var idx = Array.IndexOf(ProfileKeys, profile);
+                _stationProfile.SelectedIndex = idx >= 0 ? idx : 0;
                 for (var index = 0; index < _antennas.Items.Count; index++)
                     _antennas.SetItemChecked(index, (config.Antennas ?? new int[0]).Contains((int)_antennas.Items[index]));
             }
             finally
             {
                 _applyingPreset = false;
+            }
+        }
+
+        private void OpenSetupPresetsDialog()
+        {
+            using (var dialog = new SetupPresetsForm(ReadConfig(), _bridge, applied =>
+            {
+                ApplyConfig(applied);
+                try
+                {
+                    SaveSettings(applied);
+                }
+                catch (Exception ex)
+                {
+                    AddLog("Could not save updated station settings: " + ex.Message, true);
+                }
+            }))
+            {
+                dialog.ShowDialog(this);
             }
         }
 
@@ -449,9 +597,19 @@ namespace RacePulseTimingStation
                 var config = ReadConfig();
                 SaveSettings(config);
                 _testButton.Enabled = false;
-                AddLog("Testing reader connection…", false);
+                AddLog("Testing reader connection…", false, BridgeLogCategory.Reader);
                 var result = await Task.Run(() => _bridge.TestConnection(config));
-                AddLog(result.Message, !result.Success);
+                AddLog(result.Message, !result.Success, result.Success ? BridgeLogCategory.Reader : BridgeLogCategory.Error);
+                if (result.Success)
+                {
+                    _detectedAntennaPorts = result.DetectedAntennaPorts;
+                    _antennaPowersDbm = result.AntennaPowersDbm ?? new int[0];
+                    UpdateAntennaDetectionCards(
+                        result.ConfiguredAntennas != null && result.ConfiguredAntennas.Length > 0 ? result.ConfiguredAntennas : config.Antennas,
+                        _detectedAntennaPorts,
+                        _antennaPowersDbm,
+                        _bridge.IsRunning);
+                }
             }
             catch (Exception ex)
             {
@@ -473,14 +631,75 @@ namespace RacePulseTimingStation
                 SaveSettings(config);
                 _startBridgeButton.Enabled = false;
                 _testButton.Enabled = false;
-                AddLog("Starting RFID bridge…", false);
+
+                Uri endpointUri;
+                if (Uri.TryCreate(config.RacePulseEndpoint, UriKind.Absolute, out endpointUri) && endpointUri.IsLoopback)
+                {
+                    var localReady = await StartLocalConsoleAsync(true);
+                    if (!localReady)
+                    {
+                        UpdateBridgeState(false);
+                        return;
+                    }
+                }
+
+                _antennaReadCounts.Clear();
+                _totalScansCount = 0;
+                _totalDeliveredCount = 0;
+                int ignored;
+                foreach (var key in _pendingAntennaIncrements.Keys.ToArray())
+                    _pendingAntennaIncrements.TryRemove(key, out ignored);
+                AddLog("Starting RFID bridge…", false, BridgeLogCategory.Reader);
                 await Task.Run(() => _bridge.Start(config));
+                _detectedAntennaPorts = _bridge.DetectedAntennaPorts;
+                _antennaPowersDbm = _bridge.AntennaPowersDbm ?? new int[0];
                 UpdateBridgeState(true);
+                UpdateAntennaDetectionCards(config.Antennas, _detectedAntennaPorts, _antennaPowersDbm, true);
             }
             catch (Exception ex)
             {
                 AddLog(ex.Message, true);
                 UpdateBridgeState(false);
+            }
+        }
+
+        private void UpdateAntennaDetectionCards(int[] activeAntennas, int detectedPortCount, int[] antennaPowersDbm, bool isLive)
+        {
+            var activeSet = new HashSet<int>(activeAntennas ?? new int[0]);
+            for (var antenna = 1; antenna <= 8; antenna++)
+            {
+                Label card;
+                if (!_antennaStatus.TryGetValue(antenna, out card))
+                    continue;
+
+                int count;
+                if (isLive && _antennaReadCounts.TryGetValue(antenna, out count) && count > 0)
+                {
+                    card.Text = "ANT" + antenna + "\r\n" + count + " read(s)";
+                    card.BackColor = Color.FromArgb(17, 78, 56);
+                    card.ForeColor = Color.FromArgb(92, 240, 178);
+                }
+                else if (detectedPortCount > 0 && antenna > detectedPortCount)
+                {
+                    card.Text = "ANT" + antenna + "\r\nN/A";
+                    card.BackColor = Color.FromArgb(24, 24, 28);
+                    card.ForeColor = Color.FromArgb(105, 105, 115);
+                }
+                else if (activeSet.Contains(antenna))
+                {
+                    var powerSuffix = (antennaPowersDbm != null && antenna >= 1 && antenna <= antennaPowersDbm.Length)
+                        ? (" " + antennaPowersDbm[antenna - 1] + "dBm")
+                        : "";
+                    card.Text = "ANT" + antenna + "\r\n" + (isLive ? "Live" : "Ready") + powerSuffix;
+                    card.BackColor = Color.FromArgb(24, 54, 86);
+                    card.ForeColor = Color.FromArgb(147, 197, 253);
+                }
+                else
+                {
+                    card.Text = "ANT" + antenna + "\r\nOff";
+                    card.BackColor = Color.FromArgb(28, 28, 33);
+                    card.ForeColor = Color.FromArgb(130, 130, 140);
+                }
             }
         }
 
@@ -524,7 +743,13 @@ namespace RacePulseTimingStation
                     UpdateBridgeState(false);
                     return;
                 }
-                if (args.State == BridgeHealthState.AuthError || args.State == BridgeHealthState.EndpointError || args.State == BridgeHealthState.Reconnecting)
+                if (args.State == BridgeHealthState.WaitingForRace)
+                {
+                    _bridgeStatus.Text = "WAITING FOR RACE: " + args.Detail;
+                    _bridgeStatus.BackColor = Color.FromArgb(108, 66, 16);
+                    _bridgeStatus.ForeColor = Color.FromArgb(255, 224, 130);
+                }
+                else if (args.State == BridgeHealthState.AuthError || args.State == BridgeHealthState.EndpointError || args.State == BridgeHealthState.Reconnecting)
                 {
                     _bridgeStatus.Text = args.State == BridgeHealthState.Reconnecting
                         ? "RECONNECTING READER (" + args.PendingCount + " spooled)"
@@ -543,30 +768,73 @@ namespace RacePulseTimingStation
             });
         }
 
-        private void StartLocalConsole()
+        private async Task<bool> StartLocalConsoleAsync(bool forceRestartIfMismatched = false)
         {
+            var bridgeKey = _bridgeKeyBox.Text.Trim();
+            var raceId = _raceId.Text.Trim();
+
             if (_localConsoleProcess != null && !_localConsoleProcess.HasExited)
             {
-                AddLog("Local RacePulse is already running.", false);
-                return;
+                var keyMatched = string.Equals(_runningConsoleBridgeKey, bridgeKey, StringComparison.Ordinal);
+                var raceMatched = string.Equals(_runningConsoleRaceId, raceId, StringComparison.Ordinal);
+                if (!forceRestartIfMismatched || (keyMatched && raceMatched))
+                {
+                    if (!forceRestartIfMismatched)
+                        AddLog("Local RacePulse is already running.", false, BridgeLogCategory.Server);
+                    return true;
+                }
+                AddLog("Restarting local RacePulse to apply updated Bridge Key / Race ID…", false, BridgeLogCategory.Server);
+                StopLocalConsoleProcess();
             }
 
             var baseDirectory = AppDomain.CurrentDomain.BaseDirectory;
-            var nodePath = Path.Combine(baseDirectory, "runtime", "node.exe");
-            var serverPath = Path.Combine(baseDirectory, "app", "server.cjs");
-            if (!File.Exists(nodePath) || !File.Exists(serverPath))
+            LocalConsolePackage package;
+            if (!LocalConsoleLocator.TryResolve(baseDirectory, out package))
             {
-                AddLog("Local RacePulse package is missing. Re-run the Timing Station installer/package build.", true);
-                return;
+                AddLog("Local RacePulse package is missing (checked " + baseDirectory + " and parent release/dist folders). Run rfid-station\\package-station.ps1.", true);
+                return false;
             }
 
+            if (IsLocalPortInUse(3000))
+            {
+                var health = await GetLocalHealthStatusAsync();
+                if (health.Healthy && health.BridgeKeyLoaded && !forceRestartIfMismatched)
+                {
+                    AddLog("Local RacePulse is already online at http://127.0.0.1:3000.", false, BridgeLogCategory.Server);
+                    return true;
+                }
+                if (health.Healthy && package.IsBundledRuntime)
+                {
+                    StopOrphanedLocalConsole(package.NodePath);
+                }
+                else if (!health.Healthy)
+                {
+                    AddLog("Port 3000 is already in use by another application. Close the other server on port 3000, then click Start local RacePulse again.", true);
+                    return false;
+                }
+                else if (forceRestartIfMismatched && !health.BridgeKeyLoaded)
+                {
+                    AddLog("Port 3000 is running a RacePulse server without a Bridge Key. Stop it and click Start local RacePulse.", true);
+                    return false;
+                }
+            }
+            else if (package.IsBundledRuntime)
+            {
+                StopOrphanedLocalConsole(package.NodePath);
+            }
+
+            _startConsoleButton.Enabled = false;
+            _openConsoleButton.Enabled = false;
             try
             {
+                if (!string.Equals(package.SourceDescription, "application folder", StringComparison.Ordinal))
+                    AddLog("Resolved local RacePulse from " + package.SourceDescription + ".", false, BridgeLogCategory.Server);
+
                 var info = new ProcessStartInfo
                 {
-                    FileName = nodePath,
-                    Arguments = "\"" + serverPath + "\"",
-                    WorkingDirectory = Path.GetDirectoryName(serverPath),
+                    FileName = package.NodePath,
+                    Arguments = "\"" + package.ServerPath + "\"",
+                    WorkingDirectory = package.WorkingDirectory,
                     UseShellExecute = false,
                     CreateNoWindow = true,
                     RedirectStandardInput = true,
@@ -577,26 +845,160 @@ namespace RacePulseTimingStation
                 var dataDirectory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "RacePulseTimingStation", "data");
                 Directory.CreateDirectory(dataDirectory);
                 info.EnvironmentVariables["RACEPULSE_DATA_DIR"] = dataDirectory;
-                var bridgeKey = _bridgeKeyBox.Text.Trim();
                 if (!string.IsNullOrWhiteSpace(bridgeKey))
                     info.EnvironmentVariables["RACEPULSE_BRIDGE_KEY"] = bridgeKey;
-                if (!string.IsNullOrWhiteSpace(_raceId.Text))
-                    info.EnvironmentVariables["RACEPULSE_BRIDGE_RACE_ID"] = _raceId.Text.Trim();
+                if (!string.IsNullOrWhiteSpace(raceId))
+                    info.EnvironmentVariables["RACEPULSE_BRIDGE_RACE_ID"] = raceId;
+
+                _runningConsoleBridgeKey = bridgeKey;
+                _runningConsoleRaceId = raceId;
                 _localConsoleProcess = new Process { StartInfo = info, EnableRaisingEvents = true };
-                _localConsoleProcess.OutputDataReceived += (sender, args) => { if (!string.IsNullOrWhiteSpace(args.Data)) AddLog("RacePulse: " + args.Data, false); };
-                _localConsoleProcess.ErrorDataReceived += (sender, args) => { if (!string.IsNullOrWhiteSpace(args.Data)) AddLog("RacePulse: " + args.Data, true); };
-                _localConsoleProcess.Exited += (sender, args) => AddLog("Local RacePulse stopped.", true);
+                _localConsoleProcess.OutputDataReceived += (sender, args) => { if (!string.IsNullOrWhiteSpace(args.Data)) HandleLocalServerOutput(args.Data, false); };
+                _localConsoleProcess.ErrorDataReceived += (sender, args) => { if (!string.IsNullOrWhiteSpace(args.Data)) HandleLocalServerOutput(args.Data, true); };
+                _localConsoleProcess.Exited += (sender, args) => AddLog("Local RacePulse stopped.", false, BridgeLogCategory.Warning);
                 _localConsoleProcess.Start();
                 _localConsoleProcess.BeginOutputReadLine();
                 _localConsoleProcess.BeginErrorReadLine();
-                AddLog("Starting local RacePulse at http://127.0.0.1:3000…", false);
+                AddLog("Starting local RacePulse at http://127.0.0.1:3000…", false, BridgeLogCategory.Server);
+
+                for (var attempt = 0; attempt < 30; attempt++)
+                {
+                    if (_localConsoleProcess == null || _localConsoleProcess.HasExited)
+                    {
+                        AddLog("Local RacePulse exited before becoming healthy.", true);
+                        return false;
+                    }
+                    var status = await GetLocalHealthStatusAsync();
+                    if (status.Healthy)
+                    {
+                        _boundRaceLabel = string.IsNullOrWhiteSpace(status.BridgeRaceId) ? "Unbound" : status.BridgeRaceId;
+                        AddLog("Local RacePulse is online at http://127.0.0.1:3000 (BridgeKeyLoaded=" + status.BridgeKeyLoaded + ", Race=" + _boundRaceLabel + ").", false, BridgeLogCategory.Server);
+                        return true;
+                    }
+                    await Task.Delay(200);
+                }
+
+                AddLog("Local RacePulse process started; waiting for http://127.0.0.1:3000 to finish booting.", false, BridgeLogCategory.Warning);
+                return true;
             }
-            catch (Exception ex) { AddLog("Could not start local RacePulse: " + ex.Message, true); }
+            catch (Exception ex)
+            {
+                AddLog("Could not start local RacePulse: " + ex.Message, true);
+                return false;
+            }
+            finally
+            {
+                _startConsoleButton.Enabled = true;
+                _openConsoleButton.Enabled = true;
+            }
         }
 
-        private void OpenTimingConsole()
+        private void StopLocalConsoleProcess()
         {
-            StartLocalConsole();
+            if (_localConsoleProcess == null) return;
+            try
+            {
+                if (!_localConsoleProcess.HasExited)
+                {
+                    try { _localConsoleProcess.StandardInput?.Close(); } catch { }
+                    if (!_localConsoleProcess.WaitForExit(1500))
+                        _localConsoleProcess.Kill();
+                }
+            }
+            catch (Exception ex)
+            {
+                AddLog("Local console shutdown warning: " + ex.Message, false, BridgeLogCategory.Warning);
+            }
+            finally
+            {
+                try { _localConsoleProcess.Dispose(); } catch { }
+                _localConsoleProcess = null;
+            }
+        }
+
+        private async Task<LocalHealthStatus> GetLocalHealthStatusAsync()
+        {
+            try
+            {
+                using (var response = await HealthHttpClient.GetAsync("http://127.0.0.1:3000/api/health"))
+                {
+                    if (!response.IsSuccessStatusCode) return new LocalHealthStatus();
+                    var body = await response.Content.ReadAsStringAsync();
+                    if (body.IndexOf("racepulse-lan-hub", StringComparison.OrdinalIgnoreCase) < 0)
+                        return new LocalHealthStatus();
+
+                    var map = _json.Deserialize<Dictionary<string, object>>(body);
+                    var keyLoaded = map != null && map.ContainsKey("bridgeKeyLoaded") && Convert.ToBoolean(map["bridgeKeyLoaded"]);
+                    var configured = map != null && map.ContainsKey("bridgeConfigured") && Convert.ToBoolean(map["bridgeConfigured"]);
+                    var raceId = map != null && map.ContainsKey("bridgeRaceId") && map["bridgeRaceId"] != null ? map["bridgeRaceId"].ToString() : "";
+                    return new LocalHealthStatus
+                    {
+                        Healthy = true,
+                        BridgeKeyLoaded = keyLoaded,
+                        BridgeConfigured = configured,
+                        BridgeRaceId = raceId
+                    };
+                }
+            }
+            catch
+            {
+                return new LocalHealthStatus();
+            }
+        }
+
+        private void HandleLocalServerOutput(string rawLine, bool isStderr)
+        {
+            var trimmed = (rawLine ?? string.Empty).Trim();
+            if (string.IsNullOrEmpty(trimmed)) return;
+
+            if (trimmed.StartsWith("{", StringComparison.Ordinal) && trimmed.EndsWith("}", StringComparison.Ordinal))
+            {
+                try
+                {
+                    var obj = _json.Deserialize<Dictionary<string, object>>(trimmed);
+                    if (obj != null)
+                    {
+                        object kindVal;
+                        if (obj.TryGetValue("kind", out kindVal) && string.Equals(Convert.ToString(kindVal), "security_event", StringComparison.OrdinalIgnoreCase))
+                        {
+                            var ev = obj.ContainsKey("event") ? Convert.ToString(obj["event"]) : "security_event";
+                            var code = obj.ContainsKey("code") ? Convert.ToString(obj["code"]) : "none";
+                            var status = obj.ContainsKey("status") ? Convert.ToString(obj["status"]) : "";
+                            var reqId = obj.ContainsKey("requestId") ? Convert.ToString(obj["requestId"]) : "";
+                            AddLog("Server security alert: " + ev + " (HTTP " + status + ", code=" + code + ", req=" + reqId + ")", true, BridgeLogCategory.Error);
+                            return;
+                        }
+
+                        if (obj.ContainsKey("path") && obj.ContainsKey("status"))
+                        {
+                            var path = Convert.ToString(obj["path"]);
+                            var statusNum = Convert.ToInt32(obj["status"]);
+                            if (string.Equals(path, "/api/health", StringComparison.OrdinalIgnoreCase) && statusNum == 200)
+                                return;
+                            if (statusNum >= 400)
+                            {
+                                var method = obj.ContainsKey("method") ? Convert.ToString(obj["method"]) : "HTTP";
+                                var reqId = obj.ContainsKey("requestId") ? Convert.ToString(obj["requestId"]) : "";
+                                var isWarn = statusNum == 409;
+                                AddLog("Server " + method + " " + path + " -> HTTP " + statusNum + " (req=" + reqId + ")", !isWarn, isWarn ? BridgeLogCategory.Warning : BridgeLogCategory.Error);
+                            }
+                            return;
+                        }
+                    }
+                }
+                catch
+                {
+                    // Fall through to plain line logging if JSON parsing fails.
+                }
+            }
+
+            AddLog(trimmed, isStderr, isStderr ? BridgeLogCategory.Error : BridgeLogCategory.Server);
+        }
+
+        private async Task OpenTimingConsoleAsync()
+        {
+            var started = await StartLocalConsoleAsync();
+            if (!started) return;
             try
             {
                 Process.Start(new ProcessStartInfo { FileName = "http://127.0.0.1:3000", UseShellExecute = true });
@@ -606,17 +1008,186 @@ namespace RacePulseTimingStation
 
         private void BridgeOnLogReceived(object sender, BridgeLogEventArgs args)
         {
-            AddLog(args.Message, args.IsError);
+            if (args.Category == BridgeLogCategory.Delivery)
+            {
+                var deliveredInMsg = ExtractFirstInt(args.Message, 1);
+                System.Threading.Interlocked.Add(ref _totalDeliveredCount, deliveredInMsg);
+            }
+            AddLog(args.Message, args.IsError, args.Category, args.Antenna);
+        }
+
+        private static int ExtractFirstInt(string text, int fallback)
+        {
+            if (string.IsNullOrWhiteSpace(text)) return fallback;
+            var digits = new string(text.SkipWhile(c => !char.IsDigit(c)).TakeWhile(char.IsDigit).ToArray());
+            int value;
+            return int.TryParse(digits, out value) && value > 0 ? value : fallback;
         }
 
         private void BridgeOnTagRead(object sender, TagReadEventArgs args)
         {
+            System.Threading.Interlocked.Increment(ref _totalScansCount);
             _pendingAntennaIncrements.AddOrUpdate(args.Read.Antenna, 1, (key, existing) => existing + 1);
         }
 
-        private void AddLog(string message, bool isError)
+        private void StopOrphanedLocalConsole(string nodePath)
         {
-            _pendingLogLines.Enqueue("[" + DateTime.Now.ToString("HH:mm:ssfffff") + "] " + (isError ? "ERROR  " : "") + message);
+            var fullNodePath = Path.GetFullPath(nodePath);
+            foreach (var proc in Process.GetProcessesByName("node"))
+            {
+                try
+                {
+                    if (proc.HasExited) continue;
+                    var procPath = proc.MainModule != null ? proc.MainModule.FileName : null;
+                    if (!string.IsNullOrEmpty(procPath) && string.Equals(Path.GetFullPath(procPath), fullNodePath, StringComparison.OrdinalIgnoreCase))
+                    {
+                        proc.Kill();
+                        proc.WaitForExit(1500);
+                        AddLog("Stopped previous local RacePulse instance on port 3000.", false);
+                    }
+                }
+                catch
+                {
+                    // Ignore processes we cannot inspect or that already exited.
+                }
+                finally
+                {
+                    proc.Dispose();
+                }
+            }
+        }
+
+        private static bool IsLocalPortInUse(int port)
+        {
+            try
+            {
+                using (var client = new TcpClient())
+                {
+                    var result = client.BeginConnect("127.0.0.1", port, null, null);
+                    var connected = result.AsyncWaitHandle.WaitOne(250);
+                    if (!connected) return false;
+                    client.EndConnect(result);
+                    return true;
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private void AddLog(string message, bool isError, BridgeLogCategory? category = null, int antenna = 0)
+        {
+            var resolvedCategory = category ?? (isError ? BridgeLogCategory.Error : BridgeLogCategory.System);
+            if (resolvedCategory == BridgeLogCategory.Error)
+                System.Threading.Interlocked.Increment(ref _totalErrorsCount);
+
+            string tag;
+            Color color;
+            switch (resolvedCategory)
+            {
+                case BridgeLogCategory.Scan:
+                    tag = antenna > 0 ? "[ANT" + antenna + " SCAN] " : "[SCAN]      ";
+                    color = Color.FromArgb(92, 240, 178);
+                    break;
+                case BridgeLogCategory.Delivery:
+                    tag = "[DELIVERED] ";
+                    color = Color.FromArgb(134, 239, 172);
+                    break;
+                case BridgeLogCategory.Reader:
+                    tag = "[READER]    ";
+                    color = Color.FromArgb(147, 197, 253);
+                    break;
+                case BridgeLogCategory.Server:
+                    tag = "[SERVER]    ";
+                    color = Color.FromArgb(196, 204, 218);
+                    break;
+                case BridgeLogCategory.Warning:
+                    tag = "[WARNING]   ";
+                    color = Color.FromArgb(255, 224, 130);
+                    break;
+                case BridgeLogCategory.Error:
+                    tag = "[ERROR]     ";
+                    color = Color.FromArgb(255, 140, 134);
+                    break;
+                default:
+                    tag = "[SYSTEM]    ";
+                    color = Color.FromArgb(218, 218, 226);
+                    break;
+            }
+
+            _pendingLogEntries.Enqueue(new LogEntry
+            {
+                Text = "[" + DateTime.Now.ToString("HH:mm:ss.fff") + "] " + tag + message,
+                Color = color,
+                IsErrorOrWarning = resolvedCategory == BridgeLogCategory.Error || resolvedCategory == BridgeLogCategory.Warning
+            });
+        }
+
+        private void CopySelectedLogs()
+        {
+            var selected = _logs.SelectedText;
+            if (!string.IsNullOrEmpty(selected))
+                Clipboard.SetText(selected);
+            else
+                CopyAllLogs();
+        }
+
+        private void CopyAllLogs()
+        {
+            if (_allLogLines.Count > 0)
+                Clipboard.SetText(string.Join(Environment.NewLine, _allLogLines));
+        }
+
+        private void CopyErrorLogs()
+        {
+            if (_errorLogLines.Count > 0)
+                Clipboard.SetText(string.Join(Environment.NewLine, _errorLogLines));
+            else
+                MessageBox.Show(this, "No errors or warnings have been recorded in this session.", "Copy Errors", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        }
+
+        private void ClearLogView()
+        {
+            _logs.Clear();
+            _allLogLines.Clear();
+            _errorLogLines.Clear();
+            _totalErrorsCount = 0;
+            UpdateCountersLabel();
+        }
+
+        private void UpdateCountersLabel()
+        {
+            var scans = System.Threading.Volatile.Read(ref _totalScansCount);
+            var delivered = System.Threading.Volatile.Read(ref _totalDeliveredCount);
+            var errors = System.Threading.Volatile.Read(ref _totalErrorsCount);
+            var queued = _bridge.PendingCount;
+            _countersLabel.Text = "Scans: " + scans + " | Delivered: " + delivered + " | Queued: " + queued + " | Errors: " + errors + " | Race: " + _boundRaceLabel;
+        }
+
+        private async Task PollLocalHealthBadgeAsync()
+        {
+            if (_healthPollInFlight || IsDisposed || Disposing) return;
+            _healthPollInFlight = true;
+            try
+            {
+                var status = await GetLocalHealthStatusAsync();
+                if (!IsDisposed && !Disposing)
+                {
+                    if (status.Healthy)
+                        _boundRaceLabel = string.IsNullOrWhiteSpace(status.BridgeRaceId) ? "Unbound" : status.BridgeRaceId;
+                    else
+                        _boundRaceLabel = string.IsNullOrWhiteSpace(_raceId.Text) ? "Server Off" : _raceId.Text.Trim();
+                }
+            }
+            catch
+            {
+                // Ignore transient poll errors.
+            }
+            finally
+            {
+                _healthPollInFlight = false;
+            }
         }
 
         private void FlushPendingUiUpdates()
@@ -639,27 +1210,56 @@ namespace RacePulseTimingStation
                 }
             }
 
-            if (!_pendingLogLines.IsEmpty)
+            if (!_pendingLogEntries.IsEmpty)
             {
-                _logs.BeginUpdate();
-                try
+                var added = 0;
+                LogEntry entry;
+                var shouldAutoScroll = _logs.SelectionLength == 0;
+                while (added < 150 && _pendingLogEntries.TryDequeue(out entry))
                 {
-                    var added = 0;
-                    string line;
-                    while (added < 150 && _pendingLogLines.TryDequeue(out line))
+                    _allLogLines.Add(entry.Text);
+                    if (_allLogLines.Count > 500) _allLogLines.RemoveAt(0);
+                    if (entry.IsErrorOrWarning)
                     {
-                        _logs.Items.Add(line);
-                        added += 1;
+                        _errorLogLines.Add(entry.Text);
+                        if (_errorLogLines.Count > 200) _errorLogLines.RemoveAt(0);
                     }
-                    while (_logs.Items.Count > 400) _logs.Items.RemoveAt(0);
-                    if (_logs.Items.Count > 0)
-                        _logs.TopIndex = _logs.Items.Count - 1;
+
+                    _logs.SelectionStart = _logs.TextLength;
+                    _logs.SelectionLength = 0;
+                    _logs.SelectionColor = entry.Color;
+                    _logs.AppendText((_logs.TextLength > 0 ? Environment.NewLine : "") + entry.Text);
+                    added += 1;
                 }
-                finally
+
+                if (_logs.Lines.Length > 520)
                 {
-                    _logs.EndUpdate();
+                    var removeLines = _logs.Lines.Length - 450;
+                    var cutIndex = _logs.GetFirstCharIndexFromLine(removeLines);
+                    if (cutIndex > 0)
+                    {
+                        _logs.ReadOnly = false;
+                        _logs.Select(0, cutIndex);
+                        _logs.SelectedText = string.Empty;
+                        _logs.ReadOnly = true;
+                    }
+                }
+
+                if (shouldAutoScroll)
+                {
+                    _logs.SelectionStart = _logs.TextLength;
+                    _logs.ScrollToCaret();
                 }
             }
+
+            _healthPollTickCounter += 1;
+            if (_healthPollTickCounter >= 30)
+            {
+                _healthPollTickCounter = 0;
+                var _ = PollLocalHealthBadgeAsync();
+            }
+
+            UpdateCountersLabel();
 
             if (antennasUpdated)
             {
@@ -683,19 +1283,7 @@ namespace RacePulseTimingStation
             _uiRefreshTimer.Stop();
             _uiRefreshTimer.Dispose();
             _bridge.Dispose();
-            if (_localConsoleProcess != null && !_localConsoleProcess.HasExited)
-            {
-                try
-                {
-                    try { _localConsoleProcess.StandardInput?.Close(); } catch (Exception ex) { AddLog("Local console stdin close warning: " + ex.Message, true); }
-                    if (!_localConsoleProcess.WaitForExit(1500))
-                        _localConsoleProcess.Kill();
-                }
-                catch (Exception ex)
-                {
-                    AddLog("Local console shutdown warning: " + ex.Message, true);
-                }
-            }
+            StopLocalConsoleProcess();
             base.OnFormClosing(e);
         }
     }

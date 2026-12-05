@@ -11,11 +11,18 @@ export interface ResolveCloudFunctionBaseUrlParams {
   locationHostname?: string;
 }
 
+const PRIVATE_LAN_HOST_RE = /^(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})$/;
+
+function isLocalHubHostname(hostname: string): boolean {
+  const host = hostname.trim().toLowerCase();
+  return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]' || PRIVATE_LAN_HOST_RE.test(host);
+}
+
 /**
  * Resolves a Cloud Function base URL.
- * In browser DEV mode on http://localhost or http://127.0.0.1 (non-Capacitor),
- * routes through the same-origin local Express dev proxy so production Cloud Functions
- * can keep Zero Trust CORS strictly locked to production origins.
+ * When served over HTTP from a local/LAN Timing Station hub (in both dev and packaged production),
+ * routes through the same-origin Express proxy so production Cloud Functions can keep Zero Trust
+ * CORS strictly locked to hosted origins.
  */
 export function resolveCloudFunctionBaseUrl(params: ResolveCloudFunctionBaseUrlParams): string {
   const configured =
@@ -24,10 +31,6 @@ export function resolveCloudFunctionBaseUrl(params: ResolveCloudFunctionBaseUrlP
     return configured;
   }
 
-  const isDev =
-    params.isDev !== undefined
-      ? params.isDev
-      : Boolean(typeof import.meta !== 'undefined' && import.meta.env?.DEV);
   const protocol =
     params.locationProtocol !== undefined
       ? params.locationProtocol
@@ -41,7 +44,7 @@ export function resolveCloudFunctionBaseUrl(params: ResolveCloudFunctionBaseUrlP
         ? window.location.hostname
         : '';
 
-  if (isDev && protocol === 'http:' && (hostname === 'localhost' || hostname === '127.0.0.1')) {
+  if (protocol === 'http:' && isLocalHubHostname(hostname)) {
     return `${DEV_FUNCTIONS_PROXY_PREFIX}/${params.functionName}`;
   }
 

@@ -598,3 +598,204 @@ test('local HTTP supports >64-char chipRead IDs, batch RFID/chip-reads, afterSeq
   await new Promise((resolve) => mockAccess.close(resolve));
  }
 });
+
+test('unbound race returns 409 without triggering 401/429 brute-force lockout, then delivers 201 immediately once bound', async () => {
+ const { signHmacBridgePayload } = require('../functions/request-guard');
+ const unboundDir = fs.mkdtempSync(path.join(os.tmpdir(), 'racepulse-lan-unbound-'));
+ const unboundPort = 31748;
+ const bridgeSecret = require('node:crypto').randomBytes(32).toString('hex');
+ const unboundEnv = { ...process.env };
+ delete unboundEnv.RACEPULSE_BRIDGE_RACE_ID;
+ const unboundChild = spawn(process.execPath, ['dist/server.cjs'], {
+  env: {
+   ...unboundEnv,
+   NODE_ENV: 'production',
+   PORT: String(unboundPort),
+   RACEPULSE_BRIDGE_KEY: bridgeSecret,
+   RACEPULSE_DATA_DIR: unboundDir,
+   RACEPULSE_ACCESS_API_URL: `http://127.0.0.1:${fixture.address().port}`,
+  },
+  stdio: ['ignore', 'pipe', 'pipe'],
+ });
+
+ try {
+  const deadline = Date.now() + 20000;
+  let started = false;
+  while (Date.now() < deadline) {
+   try {
+    const r = await fetch(`http://127.0.0.1:${unboundPort}/api/health`);
+    if (r.status === 200) { started = true; break; }
+   } catch {}
+   await new Promise((r) => setTimeout(r, 100));
+  }
+  assert.equal(started, true);
+
+  const initialHealth = await (await fetch(`http://127.0.0.1:${unboundPort}/api/health`)).json();
+  assert.equal(initialHealth.status, 'ok');
+  assert.equal(initialHealth.bridgeKeyLoaded, true);
+  assert.equal(initialHealth.bridgeConfigured, false);
+  assert.equal(initialHealth.bridgeRaceId, undefined);
+
+  // 18 validly HMAC-signed scans while unbound must all return 409 (never 401 or 429).
+  for (let i = 0; i < 18; i += 1) {
+   const ts = Math.floor(Date.now() / 1000);
+   const nonce = `unbound_nonce_${i}_${Date.now()}`;
+   const body = JSON.stringify({
+    id: `unbound_ev_${i}`,
+    epc: 'E2801191A504007F35468D05',
+    antenna: 1,
+    timestamp: new Date().toISOString(),
+   });
+   const sig = signHmacBridgePayload({ secret: bridgeSecret, rawBody: body, timestampSec: ts, nonce });
+   const res = await fetch(`http://127.0.0.1:${unboundPort}/api/rfid-events`, {
+    method: 'POST',
+    headers: {
+     'Content-Type': 'application/json',
+     'X-RacePulse-Bridge-Timestamp': String(ts),
+     'X-RacePulse-Bridge-Nonce': nonce,
+     'X-RacePulse-Bridge-Signature': sig,
+    },
+    body,
+   });
+   assert.equal(res.status, 409, `Expected 409 when race is unbound on attempt ${i}, got ${res.status}`);
+   const payload = await res.json();
+   assert.equal(payload.code, 'bridge_race_unset');
+  }
+
+  // Bind a race as operator -> health shows configured -> very next valid scan returns 201.
+  const bindRes = await fetch(`http://127.0.0.1:${unboundPort}/api/bridge/bind-race`, {
+   method: 'POST',
+   headers: { 'Content-Type': 'application/json', Authorization: 'Bearer operator' },
+   body: JSON.stringify({ raceId: 'race_a' }),
+  });
+  assert.equal(bindRes.status, 200);
+
+  const boundHealth = await (await fetch(`http://127.0.0.1:${unboundPort}/api/health`)).json();
+  assert.equal(boundHealth.bridgeKeyLoaded, true);
+  assert.equal(boundHealth.bridgeConfigured, true);
+  assert.equal(boundHealth.bridgeRaceId, 'race_a');
+
+  const tsOk = Math.floor(Date.now() / 1000);
+  const nonceOk = `bound_nonce_${Date.now()}_abcdef0123456789`;
+  const okBody = JSON.stringify({
+   id: 'bound_ev_1',
+   epc: 'E2801191A504007F35468D05',
+   antenna: 1,
+   timestamp: new Date().toISOString(),
+  });
+  const sigOk = signHmacBridgePayload({ secret: bridgeSecret, rawBody: okBody, timestampSec: tsOk, nonce: nonceOk });
+  const okRes = await fetch(`http://127.0.0.1:${unboundPort}/api/rfid-events`, {
+   method: 'POST',
+   headers: {
+    'Content-Type': 'application/json',
+    'X-RacePulse-Bridge-Timestamp': String(tsOk),
+    'X-RacePulse-Bridge-Nonce': nonceOk,
+    'X-RacePulse-Bridge-Signature': sigOk,
+   },
+   body: okBody,
+  });
+  assert.equal(okRes.status, 201);
+  const saved = await (await fetch(`http://127.0.0.1:${unboundPort}/api/rfid-events?raceId=race_a`, {
+   headers: { Authorization: 'Bearer operator' },
+  })).json();
+  assert.equal(saved.events.length, 1);
+  assert.equal(saved.events[0].epc, 'E2801191A504007F35468D05');
+
+  // Invalid HMAC signature must still return 401.
+  const badRes = await fetch(`http://127.0.0.1:${unboundPort}/api/rfid-events`, {
+   method: 'POST',
+   headers: {
+    'Content-Type': 'application/json',
+    'X-RacePulse-Bridge-Timestamp': String(tsOk),
+    'X-RacePulse-Bridge-Nonce': `bad_nonce_${Date.now()}_abcdef`,
+    'X-RacePulse-Bridge-Signature': '0'.repeat(64),
+   },
+   body: okBody,
+  });
+  assert.equal(badRes.status, 401);
+ } finally {
+  await stopChildAndRemoveDir(unboundChild, unboundDir);
+ }
+});
+
+test('production server mounts allowlisted /_dev-functions proxy and supports idempotent DELETE /api/chip-reads/:id', async () => {
+ const proxyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'racepulse-lan-proxy-'));
+ const proxyPort = 31749;
+ const mockAuth = http.createServer((req, res) => {
+  res.setHeader('Content-Type', 'application/json');
+  const auth = req.headers.authorization;
+  const session = auth === 'Bearer corrector'
+   ? { uid: 'corrector', permissions: { 'timing.correct': true, 'timing.scan': true, 'timing.view': true }, scope: 'selected', allowedRaceIds: ['race_a'] }
+   : auth === 'Bearer scan_only'
+    ? { uid: 'scan_only', permissions: { 'timing.scan': true, 'timing.view': true }, scope: 'selected', allowedRaceIds: ['race_a'] }
+    : null;
+  res.statusCode = session ? 200 : 401;
+  res.end(JSON.stringify(session || { error: 'Unauthorized' }));
+ });
+ await new Promise((resolve) => mockAuth.listen(0, '127.0.0.1', resolve));
+ const proxyChild = spawn(process.execPath, ['dist/server.cjs'], {
+  env: {
+   ...process.env,
+   NODE_ENV: 'production',
+   PORT: String(proxyPort),
+   RACEPULSE_BRIDGE_KEY: require('node:crypto').randomBytes(32).toString('hex'),
+   RACEPULSE_DATA_DIR: proxyDir,
+   RACEPULSE_ACCESS_API_URL: `http://127.0.0.1:${mockAuth.address().port}`,
+  },
+  stdio: ['ignore', 'pipe', 'pipe'],
+ });
+
+ try {
+  const deadline = Date.now() + 20000;
+  let started = false;
+  while (Date.now() < deadline) {
+   try {
+    const r = await fetch(`http://127.0.0.1:${proxyPort}/api/health`);
+    if (r.status === 200) { started = true; break; }
+   } catch {}
+   await new Promise((r) => setTimeout(r, 100));
+  }
+  assert.equal(started, true);
+
+  // Unallowlisted function rejected with 400 (never falls through to SPA HTML).
+  const blockedFn = await fetch(`http://127.0.0.1:${proxyPort}/_dev-functions/paymentsApi/checkout`, {
+   method: 'POST',
+   headers: { 'Content-Type': 'application/json' },
+   body: '{}',
+  });
+  assert.equal(blockedFn.status, 400);
+
+  // Untrusted Origin rejected on /_dev-functions/* with 403.
+  const evilProxy = await fetch(`http://127.0.0.1:${proxyPort}/_dev-functions/accessApi/session`, {
+   method: 'POST',
+   headers: { 'Content-Type': 'application/json', Origin: 'https://evil.example' },
+   body: '{}',
+  });
+  assert.equal(evilProxy.status, 403);
+
+  // Idempotent DELETE for cloud-only absent read succeeds when raceId is in scope & caller has timing.correct.
+  const delOk = await fetch(`http://127.0.0.1:${proxyPort}/api/chip-reads/absent_read_1?raceId=race_a`, {
+   method: 'DELETE',
+   headers: { Authorization: 'Bearer corrector' },
+  });
+  assert.equal(delOk.status, 200);
+  const delBody = await delOk.json();
+  assert.equal(delBody.alreadyAbsent, true);
+
+  // Out-of-scope or missing timing.correct stays 403.
+  const delWrongRace = await fetch(`http://127.0.0.1:${proxyPort}/api/chip-reads/absent_read_1?raceId=race_b`, {
+   method: 'DELETE',
+   headers: { Authorization: 'Bearer corrector' },
+  });
+  assert.equal(delWrongRace.status, 403);
+
+  const delScanOnly = await fetch(`http://127.0.0.1:${proxyPort}/api/chip-reads/absent_read_1?raceId=race_a`, {
+   method: 'DELETE',
+   headers: { Authorization: 'Bearer scan_only' },
+  });
+  assert.equal(delScanOnly.status, 403);
+ } finally {
+  await stopChildAndRemoveDir(proxyChild, proxyDir);
+  await new Promise((resolve) => mockAuth.close(resolve));
+ }
+});

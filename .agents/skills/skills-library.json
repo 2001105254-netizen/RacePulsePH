@@ -1032,7 +1032,7 @@
       "origin": "repo",
       "status": "active",
       "category": "launch-release-cicd",
-      "description": "Ship RacePulsePH in one pass: commit, merge to main, push, publish the GitHub Release, build the signed Play Store AAB from the local keystore file, and format Play Console release details. Use when the user chats \"hit it\".",
+      "description": "Ship RacePulsePH in one pass: commit, merge to main, push, publish Android and Windows Timing Station assets to the GitHub Release, build the signed Play Store AAB, and format Play Console release details. Use when the user chats \"hit it\".",
       "dependsOn": [
         "racepulse-github-release-cicd"
       ],

@@ -11,7 +11,8 @@ separate npm command on race day.
 #>
 [CmdletBinding()]
 param(
-    [string]$NodeRuntime
+    [string]$NodeRuntime,
+    [switch]$UseInstalledDependencies
 )
 
 $ErrorActionPreference = "Stop"
@@ -38,8 +39,10 @@ if (-not (Test-Path $NodeRuntime)) { throw "node.exe was not found. Install Node
 
 Push-Location $repository
 try {
-    npm ci
-    if ($LASTEXITCODE -ne 0) { throw "npm ci failed (exit code $LASTEXITCODE)." }
+    if (-not $UseInstalledDependencies) {
+        npm ci
+        if ($LASTEXITCODE -ne 0) { throw "npm ci failed (exit code $LASTEXITCODE)." }
+    }
     npm run build
     if ($LASTEXITCODE -ne 0) { throw "RacePulse web build failed (exit code $LASTEXITCODE)." }
     dotnet build $stationProject -c Release
@@ -47,18 +50,40 @@ try {
     dotnet build $bridgeProject -c Release
     if ($LASTEXITCODE -ne 0) { throw "RFID Bridge build failed (exit code $LASTEXITCODE)." }
 
-    if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+    if (Test-Path -LiteralPath $stage) {
+        $target = Get-Item -LiteralPath $stage
+        $releaseDirectory = $target.Parent
+        if ($target.FullName -ne $stage -or (($target.Attributes -bor $releaseDirectory.Attributes) -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "Cannot replace an unexpected staging directory: $($target.FullName)"
+        }
+        Remove-Item -LiteralPath $target.FullName -Recurse -Force
+    }
     New-Item -ItemType Directory -Force -Path $stage, (Join-Path $stage "runtime"), (Join-Path $stage "app"), (Join-Path $stage "tools") | Out-Null
 
     Copy-Item (Join-Path $PSScriptRoot "bin\Release\net48\*") $stage -Recurse -Force
     Copy-Item $NodeRuntime (Join-Path $stage "runtime\node.exe") -Force
-    Copy-Item (Join-Path $repository "dist\server.cjs") (Join-Path $stage "app\server.cjs") -Force
+    $esbuildBin = Join-Path $repository "node_modules\.bin\esbuild.cmd"
+    if (-not (Test-Path -LiteralPath $esbuildBin)) { throw "esbuild was not found under node_modules\.bin." }
+    $standaloneServerPath = Join-Path $stage "app\server.cjs"
+    & $esbuildBin server.ts --bundle --platform=node --format=cjs --external:vite "--outfile=$standaloneServerPath"
+    if ($LASTEXITCODE -ne 0) { throw "Standalone Timing Station server bundle failed (exit code $LASTEXITCODE)." }
     Copy-Item (Join-Path $repository "dist") (Join-Path $stage "app\dist") -Recurse -Force
-    Copy-Item (Join-Path $repository "node_modules") (Join-Path $stage "app\node_modules") -Recurse -Force
+    foreach ($distServerFile in @("server.cjs", "server.cjs.map")) {
+        $distServerPath = Join-Path $stage "app\dist\$distServerFile"
+        if (Test-Path -LiteralPath $distServerPath) {
+            Remove-Item -LiteralPath $distServerPath -Force
+        }
+    }
     Copy-Item (Join-Path $repository "rfid-bridge\bin\Release\net48\*") (Join-Path $stage "tools") -Recurse -Force
 
-    Write-Host "Timing Station staged at: $stage" -ForegroundColor Green
-    Write-Host "Next: open rfid-station\RacePulseTimingStation.iss in Inno Setup and click Build." -ForegroundColor Yellow
+    foreach ($requiredFile in @("RacePulseTimingStation.exe", "Vup.dll", "rfid.dll", "rfid_core.dll", "runtime\node.exe", "app\server.cjs", "app\dist\index.html", "tools\RacePulseRfidBridge.exe")) {
+        if (-not (Test-Path -LiteralPath (Join-Path $stage $requiredFile) -PathType Leaf)) {
+            throw "Timing Station staging is incomplete. Missing $requiredFile."
+        }
+    }
+
+    Write-Host "Launch RacePulseTimingStation.exe from $stage. Keep the entire folder together." -ForegroundColor Green
+    Write-Host "To make an installer, open rfid-station\RacePulseTimingStation.iss in Inno Setup and click Build." -ForegroundColor Yellow
 }
 finally {
     Pop-Location

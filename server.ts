@@ -842,7 +842,7 @@ async function startServer() {
     },
   });
   app.use((req, res, next) => {
-    if (process.env.NODE_ENV !== "production" && req.path.startsWith(`${DEV_FUNCTIONS_PROXY_PREFIX}/communityApi/`)) {
+    if (req.path.startsWith(`${DEV_FUNCTIONS_PROXY_PREFIX}/communityApi/`)) {
       next();
       return;
     }
@@ -862,7 +862,7 @@ async function startServer() {
           res.sendStatus(403);
           return;
         }
-        if (req.path.startsWith('/api') && req.method !== 'GET' && req.method !== 'HEAD') {
+        if ((req.path.startsWith('/api') || req.path.startsWith(`${DEV_FUNCTIONS_PROXY_PREFIX}/`)) && req.method !== 'GET' && req.method !== 'HEAD') {
           requestGuard.logSecurityEvent({
             event: 'lan_cors_origin_rejected',
             decision: 'deny',
@@ -899,6 +899,7 @@ async function startServer() {
     res.json({
       status: 'ok',
       service: 'racepulse-lan-hub',
+      bridgeKeyLoaded: (process.env.RACEPULSE_BRIDGE_KEY || '').length >= 32,
       bridgeConfigured: Boolean((process.env.RACEPULSE_BRIDGE_KEY || '').length >= 32 && getEffectiveBridgeRaceId()),
       bridgeRaceId: getEffectiveBridgeRaceId() || undefined,
       timestamp: new Date().toISOString(),
@@ -982,8 +983,8 @@ async function startServer() {
       const requireHmac = process.env.RACEPULSE_BRIDGE_REQUIRE_HMAC === 'true';
       const hasHmacHeader = Boolean(req.get('X-RacePulse-Bridge-Signature'));
       const rawBody = (req as express.Request & { rawBody?: string }).rawBody ?? JSON.stringify(req.body);
-      let bridgeOk = false;
-      let bridgeReason = 'bridge_auth_required';
+      let authOk = false;
+      let authReason = 'bridge_auth_required';
       const activeBridgeRace = getEffectiveBridgeRaceId();
       if (hasHmacHeader || requireHmac) {
         const hmacRes = bridgeHmacVerifier.verify({
@@ -993,32 +994,38 @@ async function startServer() {
           nonceHeader: req.get('X-RacePulse-Bridge-Nonce'),
           signatureHeader: req.get('X-RacePulse-Bridge-Signature'),
         });
-        bridgeOk = Boolean(hmacRes.ok && activeBridgeRace);
-        bridgeReason = hmacRes.reason || 'bridge_race_unset';
+        authOk = Boolean(hmacRes.ok);
+        authReason = hmacRes.reason || 'invalid_signature';
       } else {
         const supplied = req.get('X-RacePulse-Bridge-Key') || '';
         const expectedBuf = Buffer.from(expected, 'utf8');
         const suppliedBuf = Buffer.from(supplied, 'utf8');
-        bridgeOk = expectedBuf.byteLength >= 32
+        authOk = expectedBuf.byteLength >= 32
           && suppliedBuf.byteLength === expectedBuf.byteLength
-          && crypto.timingSafeEqual(suppliedBuf, expectedBuf)
-          && Boolean(activeBridgeRace);
+          && crypto.timingSafeEqual(suppliedBuf, expectedBuf);
+        authReason = expectedBuf.byteLength < 32 ? 'bridge_unconfigured' : 'invalid_bridge_key';
       }
-      if (!bridgeOk) {
+      if (!authOk) {
         requestGuard.logSecurityEvent({
           event: 'rfid_bridge_rejected',
           decision: 'deny',
           route,
           requestId: String(res.locals.requestId || ''),
           status: 401,
-          code: bridgeReason,
+          code: authReason,
           ipBucket: clientIpOf(req),
         });
         const badBridge = lanLimiter.consume(`bad_bridge:${clientIp}`, { limit: 15, windowMs: 5 * 60 * 1000, penaltyMultiplier: 2 });
         if (!badBridge.allowed) {
           return sendRateLimitExceeded(res, badBridge.retryAfter, 'Too many failed bridge authentication attempts.');
         }
-        return res.status(401).json({ error: 'Bridge pairing is required.' });
+        return res.status(401).json({ error: 'Bridge pairing is required.', code: authReason });
+      }
+      if (!activeBridgeRace) {
+        return res.status(409).json({
+          error: 'No active race is bound yet. Open a race in the Timing Console or enter Active Race ID in Timing Station.',
+          code: 'bridge_race_unset',
+        });
       }
       return next();
     }
@@ -1481,7 +1488,7 @@ async function startServer() {
     const outcome = await withChipReadsLock(async () => {
       const existing = ownRecord(chipReads, readId);
       if (!existing) {
-        return { status: 404 as const, body: { error: "Chip read not found." } };
+        return { status: 200 as const, body: { success: true, alreadyAbsent: true, message: `Chip read ${readId} already absent locally.` } };
       }
       delete chipReads[readId];
       try {
@@ -1785,53 +1792,58 @@ async function startServer() {
     res.status(201).json({ success: true, accepted: outcome.results.length, newCount: outcome.newlyAdded.length, events: outcome.results });
   });
 
+  // ========== SAME-ORIGIN CLOUD FUNCTIONS PROXY (LOCAL / LAN HUB) ==========
+  // Forwards allowlisted accessApi and communityApi calls from http://localhost or LAN IPs
+  // so production Cloud Functions keep Zero Trust CORS locked to hosted origins.
+  app.use(`${DEV_FUNCTIONS_PROXY_PREFIX}/communityApi/*`, express.json({ limit: '2.5mb' }));
+  app.post(`${DEV_FUNCTIONS_PROXY_PREFIX}/:fnName/*`, async (req, res) => {
+    const fnName = String(req.params.fnName || '');
+    const subPath = String((req.params as Record<string, string>)[0] || '');
+    const upstreamUrl = resolveDevProxyUpstreamUrl(fnName, subPath);
+    if (!upstreamUrl) {
+      res.status(400).json({ error: 'Invalid dev function proxy target.' });
+      return;
+    }
+    try {
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        Origin: 'https://racepulseph.web.app',
+      };
+      const authHeader = req.get('Authorization');
+      if (authHeader) headers.Authorization = authHeader;
+      const appCheckHeader = req.get('X-Firebase-AppCheck');
+      if (appCheckHeader) headers['X-Firebase-AppCheck'] = appCheckHeader;
+      const reqIdHeader = req.get('X-Request-Id');
+      if (reqIdHeader) headers['X-Request-Id'] = reqIdHeader;
+      const idempotencyHeader = req.get('Idempotency-Key');
+      if (idempotencyHeader) headers['Idempotency-Key'] = idempotencyHeader;
+      const turnstileHeader = req.get('X-Turnstile-Token');
+      if (turnstileHeader) headers['X-Turnstile-Token'] = turnstileHeader;
+
+      const upstream = await fetch(upstreamUrl, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(req.body ?? {}),
+        signal: AbortSignal.timeout(20_000),
+      });
+
+      const retryAfter = upstream.headers.get('retry-after');
+      if (retryAfter) res.setHeader('Retry-After', retryAfter);
+      const upstreamReqId = upstream.headers.get('x-request-id');
+      if (upstreamReqId) res.setHeader('X-Request-Id', upstreamReqId);
+      const contentType = upstream.headers.get('content-type') || 'application/json';
+      res.setHeader('Content-Type', contentType);
+      const text = await upstream.text();
+      res.status(upstream.status).send(text);
+    } catch (err) {
+      console.warn('[dev-functions-proxy] upstream request failed', err instanceof Error ? err.message : String(err));
+      res.status(502).json({ error: 'Unable to reach RacePulsePH Cloud Functions from local hub proxy.' });
+    }
+  });
+
   // ========== VITE / STATIC WEB FILES SERVING ==========
 
   if (process.env.NODE_ENV !== "production") {
-    // Dev-only same-origin proxy to fixed RacePulsePH Cloud Functions so http://localhost:3000
-    // works without weakening production Zero Trust CORS allowlists.
-    app.use(`${DEV_FUNCTIONS_PROXY_PREFIX}/communityApi/*`, express.json({ limit: '2.5mb' }));
-    app.post(`${DEV_FUNCTIONS_PROXY_PREFIX}/:fnName/*`, async (req, res) => {
-      const fnName = String(req.params.fnName || '');
-      const subPath = String((req.params as Record<string, string>)[0] || '');
-      const upstreamUrl = resolveDevProxyUpstreamUrl(fnName, subPath);
-      if (!upstreamUrl) {
-        res.status(400).json({ error: 'Invalid dev function proxy target.' });
-        return;
-      }
-      try {
-        const headers: Record<string, string> = {
-          'Content-Type': 'application/json',
-          Origin: 'https://racepulseph.web.app',
-        };
-        const authHeader = req.get('Authorization');
-        if (authHeader) headers.Authorization = authHeader;
-        const appCheckHeader = req.get('X-Firebase-AppCheck');
-        if (appCheckHeader) headers['X-Firebase-AppCheck'] = appCheckHeader;
-        const reqIdHeader = req.get('X-Request-Id');
-        if (reqIdHeader) headers['X-Request-Id'] = reqIdHeader;
-
-        const upstream = await fetch(upstreamUrl, {
-          method: 'POST',
-          headers,
-          body: JSON.stringify(req.body ?? {}),
-          signal: AbortSignal.timeout(20_000),
-        });
-
-        const retryAfter = upstream.headers.get('retry-after');
-        if (retryAfter) res.setHeader('Retry-After', retryAfter);
-        const upstreamReqId = upstream.headers.get('x-request-id');
-        if (upstreamReqId) res.setHeader('X-Request-Id', upstreamReqId);
-        const contentType = upstream.headers.get('content-type') || 'application/json';
-        res.setHeader('Content-Type', contentType);
-        const text = await upstream.text();
-        res.status(upstream.status).send(text);
-      } catch (err) {
-        console.warn('[dev-functions-proxy] upstream request failed', err instanceof Error ? err.message : String(err));
-        res.status(502).json({ error: 'Unable to reach RacePulsePH Cloud Functions from dev proxy.' });
-      }
-    });
-
     const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({
       server: { middlewareMode: true },

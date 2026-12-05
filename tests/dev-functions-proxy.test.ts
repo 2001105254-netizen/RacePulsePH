@@ -8,7 +8,7 @@ import {
 } from '../src/lib/devFunctionsProxy.ts';
 import { AnimatedMetricValue, ValueSkeleton } from '../src/components/ui/MotionPrimitives.tsx';
 
-test('resolveCloudFunctionBaseUrl uses same-origin dev proxy on http://localhost in DEV mode', () => {
+test('resolveCloudFunctionBaseUrl uses same-origin proxy on local and LAN HTTP hosts in both dev and packaged mode', () => {
   const url = resolveCloudFunctionBaseUrl({
     defaultUrl: 'https://asia-southeast1-racepulseph.cloudfunctions.net/communityApi',
     functionName: 'communityApi',
@@ -21,22 +21,40 @@ test('resolveCloudFunctionBaseUrl uses same-origin dev proxy on http://localhost
   const loopbackUrl = resolveCloudFunctionBaseUrl({
     defaultUrl: 'https://asia-southeast1-racepulseph.cloudfunctions.net/accessApi',
     functionName: 'accessApi',
-    isDev: true,
+    isDev: false,
     locationProtocol: 'http:',
     locationHostname: '127.0.0.1',
   });
   assert.equal(loopbackUrl, '/_dev-functions/accessApi');
+
+  const prodLocalhostUrl = resolveCloudFunctionBaseUrl({
+    defaultUrl: 'https://asia-southeast1-racepulseph.cloudfunctions.net/accessApi',
+    functionName: 'accessApi',
+    isDev: false,
+    locationProtocol: 'http:',
+    locationHostname: 'localhost',
+  });
+  assert.equal(prodLocalhostUrl, '/_dev-functions/accessApi');
+
+  const lanUrl = resolveCloudFunctionBaseUrl({
+    defaultUrl: 'https://asia-southeast1-racepulseph.cloudfunctions.net/accessApi',
+    functionName: 'accessApi',
+    isDev: false,
+    locationProtocol: 'http:',
+    locationHostname: '192.168.1.34',
+  });
+  assert.equal(lanUrl, '/_dev-functions/accessApi');
 });
 
-test('resolveCloudFunctionBaseUrl uses direct Cloud Functions URL in production, Capacitor, and explicit env override', () => {
-  // Production web
+test('resolveCloudFunctionBaseUrl uses direct Cloud Functions URL on hosted HTTPS, Capacitor, and explicit env override', () => {
+  // Hosted production web
   assert.equal(
     resolveCloudFunctionBaseUrl({
       defaultUrl: 'https://asia-southeast1-racepulseph.cloudfunctions.net/communityApi',
       functionName: 'communityApi',
       isDev: false,
-      locationProtocol: 'http:',
-      locationHostname: 'localhost',
+      locationProtocol: 'https:',
+      locationHostname: 'racepulseph.web.app',
     }),
     'https://asia-southeast1-racepulseph.cloudfunctions.net/communityApi',
   );

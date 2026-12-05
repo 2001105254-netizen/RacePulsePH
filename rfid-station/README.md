@@ -29,6 +29,10 @@ It remains **read-only** for RFID tags. It only inventories EPCs and posts them 
 4. Open `rfid-station\\RacePulseTimingStation.iss` with **Inno Setup Compiler** and click **Build → Compile**.
 5. The installer will be created at `release\\installer\\RacePulseTimingStation-Setup.exe`. Copy that one file to any Windows timing laptop, install it, then open **RacePulse Timing Station** from the Start Menu.
 
+The packaging script also creates a portable build at `release/RacePulseTimingStation/`. Open `RacePulseTimingStation.exe` from inside that folder. If you move it to another laptop, copy the entire folder so the executable can find `runtime/node.exe`, `app/server.cjs`, the web assets, and the RFID DLLs. Complete Windows releases (`RacePulseTimingStation-Setup.exe` and `RacePulseTimingStation-win-x64.zip`) are published on GitHub Releases and built locally with `npm run release:timing-station`.
+
+If the station reports that the local RacePulse package is missing, open the executable inside the complete portable build or reinstall using `RacePulseTimingStation-Setup.exe`.
+
 ## First race-day use
 
 1. Connect Ethernet to the reader and set Windows Ethernet to `192.168.0.10`, mask `255.255.255.0`; leave gateway/DNS empty. Keep Wi-Fi on.

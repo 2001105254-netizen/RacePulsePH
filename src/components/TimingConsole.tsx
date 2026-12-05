@@ -1190,6 +1190,29 @@ export function TimingConsoleForRace({
     submitBridgeBatchRef.current = submitBridgeBatch;
   });
 
+  // Automatically bind an active race to the local Timing Station server when opened on localhost or private LAN.
+  useEffect(() => {
+    if (!race?.id || isRaceCompleted || typeof window === 'undefined') return;
+    const host = window.location.hostname.toLowerCase();
+    const isLocalOrLan = host === 'localhost'
+      || host === '127.0.0.1'
+      || host === '::1'
+      || host === '[::1]'
+      || /^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host)
+      || /^192\.168\.\d{1,3}\.\d{1,3}$/.test(host)
+      || /^172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}$/.test(host);
+    if (!isLocalOrLan) return;
+
+    const controller = new AbortController();
+    void authenticatedFetch('/api/bridge/bind-race', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ raceId: race.id }),
+      signal: controller.signal,
+    }).catch(() => undefined);
+    return () => controller.abort();
+  }, [race?.id, isRaceCompleted]);
+
   useEffect(() => {
     if (!selectedCheckpointId || scanSource !== 'vf787p' || !scannerArmed || isRaceCompleted) {
       setBridgeEndpointReady(false);
@@ -1434,7 +1457,7 @@ export function TimingConsoleForRace({
   const deleteChipReadEverywhere = async (readId: string) => {
     discardQueuedScan(readId);
     await deleteDoc(doc(db, 'chipReads', readId));
-    void authenticatedFetch(`/api/chip-reads/${encodeURIComponent(readId)}`, { method: 'DELETE' }).catch(() => undefined);
+    void authenticatedFetch(`/api/chip-reads/${encodeURIComponent(readId)}?raceId=${encodeURIComponent(race.id)}`, { method: 'DELETE' }).catch(() => undefined);
   };
 
   const undoTimingRead = async (read: ChipRead) => {
