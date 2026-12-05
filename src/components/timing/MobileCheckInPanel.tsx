@@ -1,6 +1,13 @@
 import { useMemo, useState } from 'react';
-import { QrCode, CheckCircle2, Smartphone, Search, UserCheck } from 'lucide-react';
+import { QrCode, CheckCircle2, Circle, Smartphone, Search, UserCheck } from 'lucide-react';
 import { useAccess } from '../../lib/access';
+import {
+  buildCheckInReadMap,
+  buildCheckInRosterGroups,
+  buildDistanceCheckInSummaries,
+  normalizeCheckInBib,
+  type CheckInStatusFilter,
+} from '../../lib/mobileCheckIn';
 import { formatClockTime } from '../../lib/preciseTime';
 import { entryCategoryLabels, runnerEntryCategory } from '../../lib/raceEntry';
 import QrScannerModal from '../QrScannerModal';
@@ -11,6 +18,7 @@ import { ScanFeedback, normalizeScanValue, runnerTimingName } from './timingCons
 interface MobileCheckInPanelProps {
   raceId: string;
   raceName: string;
+  raceDistances?: Race['distances'];
   runners: RunnerProfile[];
   chipReads: ChipRead[];
   checkInCheckpoint?: Race['checkpoints'][number];
@@ -24,6 +32,7 @@ interface MobileCheckInPanelProps {
 export function MobileCheckInPanel({
   raceId,
   raceName,
+  raceDistances,
   runners,
   chipReads,
   checkInCheckpoint,
@@ -35,16 +44,75 @@ export function MobileCheckInPanel({
 }: MobileCheckInPanelProps) {
   const { can } = useAccess();
   const [search, setSearch] = useState('');
+  const [distanceFilter, setDistanceFilter] = useState<string>('all');
+  const [statusFilter, setStatusFilter] = useState<CheckInStatusFilter>('all');
   const [showQrScanner, setShowQrScanner] = useState(false);
   const [qrScanError, setQrScanError] = useState('');
   const [pendingQrRunner, setPendingQrRunner] = useState<RunnerProfile | null>(null);
   const normalizedSearch = normalizeScanValue(search);
-  const checkedInBibs = useMemo(() => new Set(
-    checkInCheckpoint
-      ? chipReads.filter((read) => read.checkpointId === checkInCheckpoint.id).map((read) => read.bibNumber)
-      : []
-  ), [checkInCheckpoint, chipReads]);
-  const runnerByBib = useMemo(() => new Map(runners.map((runner) => [normalizeScanValue(runner.bibNumber), runner])), [runners]);
+
+  const checkInReadByBib = useMemo(
+    () => buildCheckInReadMap(chipReads, checkInCheckpoint?.id),
+    [chipReads, checkInCheckpoint?.id],
+  );
+  const runnerByBib = useMemo(
+    () => new Map(runners.map((runner) => [normalizeCheckInBib(runner.bibNumber), runner])),
+    [runners],
+  );
+
+  const distanceSummaries = useMemo(
+    () => buildDistanceCheckInSummaries(runners, checkInReadByBib, raceDistances),
+    [runners, checkInReadByBib, raceDistances],
+  );
+
+  const effectiveDistanceFilter = useMemo(
+    () => (distanceFilter === 'all' || distanceSummaries.some((d) => d.distance === distanceFilter) ? distanceFilter : 'all'),
+    [distanceFilter, distanceSummaries],
+  );
+
+  const overallCheckedIn = useMemo(
+    () => distanceSummaries.reduce((sum, summary) => sum + summary.checkedIn, 0),
+    [distanceSummaries],
+  );
+  const overallNotCheckedIn = Math.max(0, runners.length - overallCheckedIn);
+
+  const activeScope = useMemo(() => {
+    if (effectiveDistanceFilter !== 'all') {
+      const match = distanceSummaries.find((summary) => summary.distance === effectiveDistanceFilter);
+      if (match) {
+        return {
+          label: match.distance,
+          total: match.total,
+          checkedIn: match.checkedIn,
+          notCheckedIn: match.notCheckedIn,
+          progressPct: match.progressPct,
+        };
+      }
+    }
+    const total = runners.length;
+    const checked = runners.length > 0 ? overallCheckedIn : checkedInCount;
+    const progressPct = total > 0 ? Math.round((checked / total) * 100) : 0;
+    return {
+      label: 'All distances',
+      total,
+      checkedIn: checked,
+      notCheckedIn: overallNotCheckedIn,
+      progressPct,
+    };
+  }, [effectiveDistanceFilter, distanceSummaries, runners.length, overallCheckedIn, overallNotCheckedIn, checkedInCount]);
+
+  const rosterGroups = useMemo(
+    () =>
+      buildCheckInRosterGroups({
+        runners,
+        checkInReadByBib,
+        distanceFilter: effectiveDistanceFilter,
+        statusFilter,
+        raceDistances,
+      }),
+    [runners, checkInReadByBib, effectiveDistanceFilter, statusFilter, raceDistances],
+  );
+
   const results = useMemo(() => {
     if (!normalizedSearch) return [];
     return runners
@@ -61,6 +129,7 @@ export function MobileCheckInPanel({
       })
       .slice(0, 15);
   }, [normalizedSearch, runners]);
+
   const recentCheckIns = useMemo(() => chipReads
     .filter((read) => read.checkpointId === checkInCheckpoint?.id)
     .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime())
@@ -76,7 +145,7 @@ export function MobileCheckInPanel({
       setQrScanError('This race bib belongs to a different event.');
       return false;
     }
-    const bibNumber = normalizeScanValue(parts[2] || '');
+    const bibNumber = normalizeCheckInBib(parts[2] || '');
     const runner = runnerByBib.get(bibNumber);
     if (!runner) {
       setQrScanError(`Bib ${bibNumber || 'unknown'} is not in this race roster.`);
@@ -95,56 +164,12 @@ export function MobileCheckInPanel({
     setPendingQrRunner(null);
   };
 
-  const progressPct = runners.length > 0 ? Math.round((checkedInCount / runners.length) * 100) : 0;
+  const canCheckInRunner = Boolean(checkInCheckpoint) && can('timing.scan') && !raceCompleted;
 
   return (
-    <div className="flex flex-col lg:flex-1 lg:min-h-0 lg:grid lg:grid-cols-[minmax(0,64fr)_minmax(0,36fr)] gap-3 lg:gap-4 lg:overflow-hidden">
-      {/* Left 64% Desktop / Bottom Mobile: Live Attendance Telemetry + Check-In Feed */}
-      <section className="order-2 lg:order-1 flex flex-col glass-panel overflow-hidden lg:min-h-0 lg:flex-1">
-        <div className="px-4 py-3 bg-zinc-950 text-white border-b border-white/10 shrink-0 space-y-2">
-          <div className="flex items-center justify-between gap-3">
-            <div className="min-w-0">
-              <p className="text-xs font-semibold uppercase tracking-wider text-red-400 flex items-center gap-2">
-                <Smartphone className="w-4 h-4 shrink-0" aria-hidden="true" /> Attendance Check-In
-              </p>
-              <p className="text-xs text-white/75 mt-1 truncate">
-                {raceName} {checkInCheckpoint ? `• ${checkInCheckpoint.label}` : ''}
-              </p>
-            </div>
-            <div className="shrink-0 text-right rounded-xl border border-white/15 bg-white/5 px-3 py-2 tabular-nums">
-              <span className="font-mono font-semibold text-lg text-white">{checkedInCount}</span>
-              <span className="text-xs text-white/75 ml-1">/ {runners.length}</span>
-            </div>
-          </div>
-          <div className="h-2 rounded-full bg-white/10 overflow-hidden" aria-hidden="true">
-            <div className="h-full rounded-full bg-red-600 transition-[width] duration-200" style={{ width: `${progressPct}%` }} />
-          </div>
-        </div>
-
-        <div className="p-4 space-y-2 max-h-80 overflow-y-auto lg:flex-1 lg:min-h-0 lg:max-h-none">
-          <div className="flex items-center justify-between gap-2 pb-1">
-            <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
-              Recent check-ins
-            </h3>
-            <span className="text-xs font-mono text-[var(--text-secondary)] tabular-nums">Live sync</span>
-          </div>
-          {recentCheckIns.length === 0 ? (
-            <p className="text-xs text-[var(--text-secondary)] py-3">No runners checked in yet.</p>
-          ) : recentCheckIns.map((read) => (
-            <div key={read.id} className="flex items-center gap-3 glass-inset px-3 py-3 rounded-xl">
-              <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-700 dark:text-emerald-400" aria-hidden="true" />
-              <span className="min-w-0 flex-1 truncate text-sm font-semibold text-[var(--text-primary)]">
-                {runnerTimingName(runnerByBib.get(normalizeScanValue(read.bibNumber)), read.bibNumber)}
-              </span>
-              <span className="font-mono text-xs font-semibold text-[var(--text-secondary)] shrink-0">#{read.bibNumber}</span>
-              <span className="font-mono text-xs text-[var(--text-secondary)] tabular-nums shrink-0">{formatClockTime(read.timestamp)}</span>
-            </div>
-          ))}
-        </div>
-      </section>
-
-      {/* Right 36% Desktop / Top Mobile: QR Scan & Manual Lookup */}
-      <section className="order-1 lg:order-2 flex flex-col gap-3 lg:min-h-0 lg:overflow-y-auto">
+    <div className="flex flex-col lg:flex-1 lg:min-h-0 lg:grid lg:grid-cols-[minmax(0,64fr)_minmax(0,36fr)] lg:grid-rows-[auto_minmax(0,1fr)] gap-3 lg:gap-4 lg:overflow-hidden">
+      {/* Top Mobile / Right Top Desktop: QR Scan & Quick Lookup */}
+      <section className="order-1 lg:col-start-2 lg:row-start-1 flex flex-col gap-3">
         {!checkInCheckpoint ? (
           <div className="glass-panel p-4 text-sm font-semibold text-amber-800 dark:text-amber-300 bg-amber-500/10 border border-amber-700/30">
             Add a Check-In checkpoint in Race Setup first. This tool records attendance only and never creates a split time.
@@ -156,7 +181,7 @@ export function MobileCheckInPanel({
               type="button"
               onClick={() => { setQrScanError(''); setShowQrScanner(true); }}
               disabled={raceCompleted}
-              className="w-full min-h-12 rounded-xl bg-red-700 hover:bg-red-600 disabled:opacity-55 px-4 py-3 text-xs font-semibold uppercase tracking-wider text-white transition-colors flex items-center justify-center gap-2"
+              className="w-full min-h-12 rounded-xl bg-red-700 hover:bg-red-600 disabled:opacity-55 px-4 py-3 text-xs font-semibold uppercase tracking-wider text-white transition-colors flex items-center justify-center gap-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
             >
               <QrCode className="w-4 h-4" aria-hidden="true" /> Scan race bib QR
             </button>
@@ -192,11 +217,11 @@ export function MobileCheckInPanel({
             )}
 
             {search.trim() && (
-              <div className="space-y-2 max-h-56 lg:max-h-80 overflow-y-auto pr-1">
+              <div className="space-y-2 max-h-56 overflow-y-auto pr-1">
                 {results.length === 0 ? (
                   <p className="text-center text-xs text-[var(--text-secondary)] py-4">No runner matches "{search}".</p>
                 ) : results.map((runner) => {
-                  const alreadyCheckedIn = checkedInBibs.has(runner.bibNumber);
+                  const alreadyCheckedIn = checkInReadByBib.has(normalizeCheckInBib(runner.bibNumber));
                   const isBusy = checkingBib === runner.bibNumber;
                   return (
                     <div
@@ -211,7 +236,7 @@ export function MobileCheckInPanel({
                       <div className="min-w-0 flex-1">
                         <p className="font-semibold text-sm text-[var(--text-primary)] truncate">{runnerTimingName(runner)}</p>
                         <p className="text-xs text-[var(--text-secondary)] truncate">
-                          {runner.distance}{runner.isFreeSlot ? ' • Free Slot' : runner.entryCategory ? ` • ${entryCategoryLabels[runner.entryCategory] || runner.entryCategory}` : ''}
+                          {runner.distance}{runner.isFreeSlot ? ' · Free Slot' : runner.entryCategory ? ` · ${entryCategoryLabels[runner.entryCategory] || runner.entryCategory}` : ''}
                         </p>
                       </div>
                       {alreadyCheckedIn ? (
@@ -223,7 +248,8 @@ export function MobileCheckInPanel({
                           type="button"
                           disabled={raceCompleted || !!checkingBib}
                           onClick={() => { void onCheckIn(runner); }}
-                          className="shrink-0 min-h-11 rounded-xl bg-red-700 hover:bg-red-600 disabled:opacity-55 px-4 text-xs font-semibold uppercase tracking-wider text-white transition-colors"
+                          aria-label={`Check in ${runnerTimingName(runner)} bib ${runner.bibNumber}`}
+                          className="shrink-0 min-h-11 rounded-xl bg-red-700 hover:bg-red-600 disabled:opacity-55 px-4 text-xs font-semibold uppercase tracking-wider text-white transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
                         >
                           {isBusy ? 'Saving...' : <span className="inline-flex items-center gap-2"><UserCheck className="w-4 h-4" aria-hidden="true" /> Check in</span>}
                         </button>
@@ -235,6 +261,237 @@ export function MobileCheckInPanel({
             )}
           </div>
         )}
+      </section>
+
+      {/* Middle Mobile / Left Full-Height Desktop: Attendance by Distance */}
+      <section className="order-2 lg:col-start-1 lg:row-start-1 lg:row-span-2 flex flex-col glass-panel overflow-hidden lg:min-h-0">
+        <div className="px-4 py-3 bg-zinc-950 text-white border-b border-white/10 shrink-0 space-y-2">
+          <div className="flex items-center justify-between gap-3">
+            <div className="min-w-0">
+              <p className="text-xs font-semibold uppercase tracking-wider text-red-400 flex items-center gap-2">
+                <Smartphone className="w-4 h-4 shrink-0" aria-hidden="true" /> Attendance Check-In
+              </p>
+              <p className="text-xs text-white/75 mt-1 truncate">
+                {raceName}{checkInCheckpoint ? ` · ${checkInCheckpoint.label}` : ''}
+              </p>
+            </div>
+            <div className="shrink-0 text-right rounded-xl border border-white/15 bg-white/5 px-3 py-2 tabular-nums">
+              <div>
+                <span className="font-mono font-semibold text-lg text-white">{activeScope.checkedIn}</span>
+                <span className="text-xs text-white/75 ml-1">/ {activeScope.total}</span>
+              </div>
+              <p className="text-xs text-white/75">
+                {effectiveDistanceFilter === 'all'
+                  ? `${activeScope.notCheckedIn} not checked in`
+                  : `${activeScope.label} · ${activeScope.notCheckedIn} left`}
+              </p>
+            </div>
+          </div>
+          <div
+            role="progressbar"
+            aria-valuenow={activeScope.progressPct}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-label={`Check-in progress for ${activeScope.label}`}
+            className="h-2 rounded-full bg-white/10 overflow-hidden"
+          >
+            <div className="h-full rounded-full bg-red-600 transition-[width] duration-200" style={{ width: `${activeScope.progressPct}%` }} />
+          </div>
+        </div>
+
+        <div className="px-4 py-3 border-b border-[var(--border-default)] bg-[var(--surface-card)] space-y-2 shrink-0">
+          {distanceSummaries.length > 0 && (
+            <div role="group" aria-label="Filter attendance by distance" className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                aria-pressed={effectiveDistanceFilter === 'all'}
+                onClick={() => setDistanceFilter('all')}
+                className={`min-h-11 rounded-xl border px-3 py-2 text-xs font-semibold transition-colors inline-flex items-center gap-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400 ${
+                  effectiveDistanceFilter === 'all'
+                    ? 'border-red-700 bg-red-700 text-white'
+                    : 'border-[var(--border-default)] bg-[var(--surface-inset)] text-[var(--text-primary)] hover:bg-[var(--surface-hover)]'
+                }`}
+              >
+                <span>All</span>
+                <span className="font-mono tabular-nums opacity-90">{overallCheckedIn}/{runners.length}</span>
+              </button>
+              {distanceSummaries.map((summary) => {
+                const active = effectiveDistanceFilter === summary.distance;
+                return (
+                  <button
+                    key={summary.distance}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => setDistanceFilter(summary.distance)}
+                    className={`min-h-11 rounded-xl border px-3 py-2 text-xs font-semibold transition-colors inline-flex items-center gap-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400 ${
+                      active
+                        ? 'border-red-700 bg-red-700 text-white'
+                        : 'border-[var(--border-default)] bg-[var(--surface-inset)] text-[var(--text-primary)] hover:bg-[var(--surface-hover)]'
+                    }`}
+                  >
+                    <span>{summary.distance}</span>
+                    <span className="font-mono tabular-nums">{summary.checkedIn}/{summary.total}</span>
+                    <span className={`font-normal tabular-nums ${active ? 'text-white/85' : 'text-[var(--text-secondary)]'}`}>
+                      {summary.notCheckedIn === 0 ? 'All in' : `${summary.notCheckedIn} left`}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          <div role="group" aria-label="Filter runners by check-in status" className="flex flex-wrap gap-2">
+            {([
+              ['all', `All (${activeScope.total})`],
+              ['checked-in', `Checked in (${activeScope.checkedIn})`],
+              ['not-checked-in', `Not checked in (${activeScope.notCheckedIn})`],
+            ] as const).map(([value, label]) => {
+              const active = statusFilter === value;
+              return (
+                <button
+                  key={value}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => setStatusFilter(value)}
+                  className={`min-h-11 rounded-xl border px-3 text-xs font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400 ${
+                    active
+                      ? 'border-red-700 bg-red-700 text-white'
+                      : 'border-[var(--border-default)] bg-[var(--surface-inset)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  {label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="p-4 space-y-4 max-h-[28rem] overflow-y-auto lg:flex-1 lg:min-h-0 lg:max-h-none">
+          {runners.length === 0 ? (
+            <p className="text-xs text-[var(--text-secondary)] py-3">No runners registered yet.</p>
+          ) : rosterGroups.length === 0 ? (
+            <p className="text-xs text-[var(--text-secondary)] py-3">
+              {statusFilter === 'checked-in'
+                ? `No runners checked in for ${activeScope.label} yet.`
+                : statusFilter === 'not-checked-in'
+                  ? `Everyone in ${activeScope.label} is checked in.`
+                  : 'No runners match the selected filters.'}
+            </p>
+          ) : (
+            rosterGroups.map((group) => (
+              <div key={group.distance} className="space-y-2">
+                <div className="flex items-center justify-between gap-2 sticky top-0 bg-[var(--surface-card)] py-1 z-10 border-b border-[var(--border-default)]">
+                  <h3 className="text-xs font-semibold uppercase tracking-wider text-red-700 dark:text-red-400">
+                    {group.distance}
+                  </h3>
+                  <span className="text-xs font-mono font-semibold text-[var(--text-secondary)] tabular-nums">
+                    {group.checkedIn}/{group.total} in · {group.notCheckedIn} left
+                  </span>
+                </div>
+                <ul role="list" className="space-y-2">
+                  {group.entries.map((entry) => {
+                    const { runner, checkedIn, checkInRead } = entry;
+                    const entryCategory = runnerEntryCategory(runner);
+                    const detailLabel = runner.isFreeSlot
+                      ? 'Free Slot'
+                      : entryCategory !== 'solo'
+                        ? entryCategoryLabels[entryCategory] || entryCategory
+                        : '';
+                    const isBusy = checkingBib === runner.bibNumber;
+                    return (
+                      <li
+                        key={`${runner.uid}_${runner.bibNumber}`}
+                        className={`rounded-xl border px-3 py-3 flex items-center gap-3 ${
+                          checkedIn
+                            ? 'border-emerald-700/30 bg-emerald-500/10'
+                            : 'glass-inset border-[var(--border-default)]'
+                        }`}
+                      >
+                        {checkedIn ? (
+                          <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-700 dark:text-emerald-400" aria-hidden="true" />
+                        ) : (
+                          <Circle className="w-4 h-4 shrink-0 text-[var(--text-secondary)]" aria-hidden="true" />
+                        )}
+                        <span className="font-mono font-semibold text-xs text-[var(--text-primary)] w-16 shrink-0">
+                          #{runner.bibNumber}
+                        </span>
+                        <div className="min-w-0 flex-1">
+                          <p className="text-sm font-semibold text-[var(--text-primary)] truncate">
+                            {runnerTimingName(runner)}
+                          </p>
+                          {detailLabel && (
+                            <p className="text-xs text-[var(--text-secondary)] truncate">{detailLabel}</p>
+                          )}
+                        </div>
+                        {checkedIn ? (
+                          <div className="shrink-0 text-right">
+                            <p className="text-xs font-semibold text-emerald-700 dark:text-emerald-400">Checked in</p>
+                            {checkInRead && (
+                              <p className="font-mono text-xs text-[var(--text-secondary)] tabular-nums">
+                                {formatClockTime(checkInRead.timestamp)}
+                              </p>
+                            )}
+                          </div>
+                        ) : canCheckInRunner ? (
+                          <div className="shrink-0 flex items-center gap-2">
+                            <span className="hidden sm:inline text-xs font-semibold text-[var(--text-secondary)]">
+                              Not checked in
+                            </span>
+                            <button
+                              type="button"
+                              disabled={!!checkingBib}
+                              onClick={() => { void onCheckIn(runner); }}
+                              aria-label={`Check in ${runnerTimingName(runner)} bib ${runner.bibNumber}`}
+                              className="min-h-11 rounded-xl bg-red-700 hover:bg-red-600 disabled:opacity-55 px-3 text-xs font-semibold uppercase tracking-wider text-white transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
+                            >
+                              {isBusy ? 'Saving...' : 'Check in'}
+                            </button>
+                          </div>
+                        ) : (
+                          <span className="shrink-0 text-xs font-semibold text-[var(--text-secondary)]">
+                            Not checked in
+                          </span>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
+              </div>
+            ))
+          )}
+        </div>
+      </section>
+
+      {/* Bottom Mobile / Right Bottom Desktop: Recent Check-Ins */}
+      <section className="order-3 lg:col-start-2 lg:row-start-2 flex flex-col glass-panel overflow-hidden lg:min-h-0">
+        <div className="px-4 py-3 border-b border-[var(--border-default)] flex items-center justify-between gap-2 shrink-0">
+          <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
+            Recent check-ins
+          </h3>
+          <span className="text-xs font-mono text-[var(--text-secondary)] tabular-nums">Live sync</span>
+        </div>
+        <div className="p-4 space-y-2 max-h-64 overflow-y-auto lg:flex-1 lg:min-h-0 lg:max-h-none">
+          {recentCheckIns.length === 0 ? (
+            <p className="text-xs text-[var(--text-secondary)] py-3">No runners checked in yet.</p>
+          ) : recentCheckIns.map((read) => {
+            const matchedRunner = runnerByBib.get(normalizeCheckInBib(read.bibNumber));
+            return (
+              <div key={read.id} className="flex items-center gap-3 glass-inset px-3 py-3 rounded-xl">
+                <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-700 dark:text-emerald-400" aria-hidden="true" />
+                <div className="min-w-0 flex-1">
+                  <p className="truncate text-sm font-semibold text-[var(--text-primary)]">
+                    {runnerTimingName(matchedRunner, read.bibNumber)}
+                  </p>
+                  {matchedRunner?.distance && (
+                    <p className="text-xs text-[var(--text-secondary)] truncate">{matchedRunner.distance}</p>
+                  )}
+                </div>
+                <span className="font-mono text-xs font-semibold text-[var(--text-secondary)] shrink-0">#{read.bibNumber}</span>
+                <span className="font-mono text-xs text-[var(--text-secondary)] tabular-nums shrink-0">{formatClockTime(read.timestamp)}</span>
+              </div>
+            );
+          })}
+        </div>
       </section>
 
       {showQrScanner && (
@@ -250,7 +507,7 @@ export function MobileCheckInPanel({
       )}
 
       {pendingQrRunner && (() => {
-        const alreadyCheckedIn = checkedInBibs.has(pendingQrRunner.bibNumber);
+        const alreadyCheckedIn = checkInReadByBib.has(normalizeCheckInBib(pendingQrRunner.bibNumber));
         const isSaving = checkingBib === pendingQrRunner.bibNumber;
         const entry = runnerEntryCategory(pendingQrRunner);
         const emergencyContact = [pendingQrRunner.emergencyContactName, pendingQrRunner.emergencyContactPhone].filter(Boolean).join(' · ');

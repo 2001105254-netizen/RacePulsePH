@@ -1833,7 +1833,10 @@ export function TimingConsoleForRace({
       setFeedback({ type: 'error', text: 'This race has no Check-In checkpoint yet. Add one in Race Setup before using Mobile Check-In.' });
       return;
     }
-    const previousRead = chipReads.find((read) => read.bibNumber === runner.bibNumber && read.checkpointId === checkInCheckpoint.id);
+    const previousRead = chipReads.find(
+      (read) => normalizeScanValue(read.bibNumber) === normalizeScanValue(runner.bibNumber)
+        && read.checkpointId === checkInCheckpoint.id,
+    );
     if (previousRead) {
       setFeedback({ type: 'warning', text: `${runnerTimingName(runner)}${runner.isFreeSlot ? '' : ` • bib ${runner.bibNumber}`} is already checked in at ${formatClockTime(previousRead.timestamp)}.` });
       return;
@@ -2314,6 +2317,7 @@ export function TimingConsoleForRace({
           <MobileCheckInPanel
             raceId={race.id}
             raceName={race.name}
+            raceDistances={race.distances}
             runners={runnerProfiles}
             chipReads={chipReads}
             checkInCheckpoint={checkInCheckpoint}
