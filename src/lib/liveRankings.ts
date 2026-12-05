@@ -1,6 +1,6 @@
 import { timestampTicks } from './preciseTime';
 import { Race, RunnerResult } from '../types';
-import { getCheckpointByType, getWaveStartTime, orderFemaleOverallResults } from './timing';
+import { checkpointType, getCheckpointByType, getCheckpointsByType, getWaveStartTime, orderFemaleOverallResults } from './timing';
 import { groupRankingFolders } from './rankingFolders';
 import { entryCategoryLabels, runnerDivisionLabel, runnerEntryCategory } from './raceEntry';
 
@@ -14,7 +14,7 @@ export interface FinishScanEntry {
 
 export interface ApproachingCourseEntry {
   result: RunnerResult;
-  kind: 'approaching' | 'transition' | 'started';
+  kind: 'approaching' | 'transition' | 'started' | 'checked-in';
   checkpointLabel: string;
   splitTimestamp?: string;
   splitTicks?: bigint;
@@ -22,6 +22,7 @@ export interface ApproachingCourseEntry {
 
 export interface BroadcastCourseTelemetry {
   registered: number;
+  checkedIn: number;
   started: number;
   onCourse: number;
   approaching: number;
@@ -99,26 +100,52 @@ export function formatBroadcastClock(totalSeconds: number): string {
   return [hrs, mins, secs].map((part) => String(part).padStart(2, '0')).join(':');
 }
 
+/** Returns true only when a wave/gun timestamp is valid and has actually elapsed by nowMs. */
+export function isWaveLive(waveStart: string | undefined, nowMs = Date.now()): boolean {
+  if (!waveStart) return false;
+  const ms = Date.parse(waveStart);
+  return Number.isFinite(ms) && ms <= nowMs;
+}
+
+/** Returns true when either the race gun start or at least one scheduled wave is already live. */
+export function hasAnyLiveWave(
+  race: Pick<Race, 'gunStartTime' | 'waveStartTimes'>,
+  nowMs = Date.now(),
+): boolean {
+  if (isWaveLive(race.gunStartTime, nowMs)) return true;
+  return Object.values(race.waveStartTimes ?? {}).some((iso) => isWaveLive(iso, nowMs));
+}
+
 /** Builds live approaching/on-course entries and verified telemetry counts for a distance/race slice. */
 export function buildBroadcastCourseFeed(
   results: RunnerResult[],
   race: Pick<Race, 'checkpoints' | 'gunStartTime' | 'waveStartTimes'>,
   distanceFilter = 'all',
+  nowMs = Date.now(),
 ) {
   const orderedCheckpoints = [...race.checkpoints].sort((a, b) => a.order - b.order);
   const finishId = getCheckpointByType(orderedCheckpoints, 'finish')?.id ?? orderedCheckpoints.at(-1)?.id;
-  const startId = getCheckpointByType(orderedCheckpoints, 'start')?.id ?? orderedCheckpoints[0]?.id;
+  const explicitStartIds = getCheckpointsByType(orderedCheckpoints, 'start').map((cp) => cp.id);
+  const fallbackStartId = orderedCheckpoints.find(
+    (cp, index) => checkpointType(cp, index, orderedCheckpoints.length) !== 'checkin',
+  )?.id;
+  const startIds = new Set(
+    explicitStartIds.length > 0 ? explicitStartIds : (fallbackStartId ? [fallbackStartId] : []),
+  );
+  const checkInIds = new Set(getCheckpointsByType(orderedCheckpoints, 'checkin').map((cp) => cp.id));
   const checkpointById = new Map(orderedCheckpoints.map((cp, index) => [cp.id, { cp, index }]));
 
   const scopedResults = results.filter(
     (result) => distanceFilter === 'all' || result.runnerProfile?.distance === distanceFilter,
   );
 
+  let checkedIn = 0;
   let started = 0;
   let onCourse = 0;
   let finished = 0;
   const approaching: ApproachingCourseEntry[] = [];
   const activeOnCourse: ApproachingCourseEntry[] = [];
+  const checkedInEntries: ApproachingCourseEntry[] = [];
 
   for (const result of scopedResults) {
     if (result.disqualified) continue;
@@ -126,27 +153,41 @@ export function buildBroadcastCourseFeed(
     const waveStart = result.runnerProfile
       ? getWaveStartTime(race, result.runnerProfile.distance, runnerEntryCategory(result.runnerProfile))
       : race.gunStartTime;
-    const hasStartSplit = !!startId && result.splits.some((split) => split.checkpointId === startId);
+    const hasStartSplit = result.splits.some((split) => startIds.has(split.checkpointId));
+    const checkInSplit = result.splits.find((split) => checkInIds.has(split.checkpointId));
+    const isCheckedIn = Boolean(checkInSplit || result.corralVerified);
     const intermediateSplits = result.splits.filter((split) => {
       const info = checkpointById.get(split.checkpointId);
       if (!info) return false;
-      const type = info.cp.type ?? (info.index === 0 ? 'start' : info.index === orderedCheckpoints.length - 1 ? 'finish' : 'intermediate');
+      const type = checkpointType(info.cp, info.index, orderedCheckpoints.length);
       return type === 'intermediate' && split.checkpointId !== finishId;
     });
 
-    const hasWaveStarted = Boolean(waveStart && Number.isFinite(Date.parse(waveStart)));
+    const hasWaveStarted = isWaveLive(waveStart, nowMs);
     const isRunning = isFinished
       || hasStartSplit
       || intermediateSplits.length > 0
       || Boolean(result.sequenceStartTime)
       || (hasWaveStarted && !result.runnerProfile?.startsAfterBib);
 
+    if (isCheckedIn) checkedIn += 1;
     if (isRunning) started += 1;
     if (isFinished) {
       finished += 1;
       continue;
     }
-    if (!isRunning) continue;
+    if (!isRunning) {
+      if (isCheckedIn) {
+        checkedInEntries.push({
+          result,
+          kind: 'checked-in',
+          checkpointLabel: checkpointById.get(checkInSplit?.checkpointId || '')?.cp.label || 'Checked in',
+          splitTimestamp: checkInSplit?.timestamp,
+          splitTicks: checkInSplit ? timestampTicks(checkInSplit.timestamp) : undefined,
+        });
+      }
+      continue;
+    }
 
     onCourse += 1;
 
@@ -183,11 +224,11 @@ export function buildBroadcastCourseFeed(
       approaching.push(entry);
       activeOnCourse.push(entry);
     } else if (hasStartSplit) {
-      const startSplit = result.splits.find((split) => split.checkpointId === startId);
+      const startSplit = result.splits.find((split) => startIds.has(split.checkpointId));
       activeOnCourse.push({
         result,
         kind: 'started',
-        checkpointLabel: checkpointById.get(startId!)?.cp.label || 'Start',
+        checkpointLabel: checkpointById.get(startSplit?.checkpointId || '')?.cp.label || 'Start',
         splitTimestamp: startSplit?.timestamp,
         splitTicks: startSplit ? timestampTicks(startSplit.timestamp) : undefined,
       });
@@ -218,16 +259,23 @@ export function buildBroadcastCourseFeed(
 
   approaching.sort(sortByLatestSplit);
   activeOnCourse.sort(sortByLatestSplit);
+  checkedInEntries.sort((a, b) => {
+    const ticksA = a.splitTicks ?? 0n;
+    const ticksB = b.splitTicks ?? 0n;
+    if (ticksA !== ticksB) return ticksB > ticksA ? 1 : -1;
+    return a.result.bibNumber.localeCompare(b.result.bibNumber, undefined, { numeric: true });
+  });
 
   const telemetry: BroadcastCourseTelemetry = {
     registered: scopedResults.filter((r) => !r.disqualified).length,
+    checkedIn,
     started,
     onCourse,
     approaching: approaching.length,
     finished,
   };
 
-  return { approaching, activeOnCourse, telemetry };
+  return { approaching, activeOnCourse, checkedInEntries, telemetry };
 }
 
 /** Builds ordered category/division views for a specific distance so shortcut keys can cycle cleanly. */

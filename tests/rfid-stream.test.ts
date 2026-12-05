@@ -63,3 +63,36 @@ test('consumeAuthenticatedRfidStream handles 401/non-SSE failures cleanly and de
   assert.equal(readySeq, 5);
   assert.deepEqual(batches, [{ count: 1, seq: 6 }]);
 });
+
+test('consumeAuthenticatedRfidStream isolates transient onEvents errors so later batches still process', async () => {
+  const encoder = new TextEncoder();
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(encoder.encode('event: rfid\ndata: {"events":[{"id":"e1","epc":"AA11","antenna":1,"timestamp":"2026-10-28T00:00:01Z","receivedAt":"2026-10-28T00:00:01Z","serverSeq":1}],"latestSeq":1}\n\n'));
+      controller.enqueue(encoder.encode('event: rfid\ndata: {"events":[{"id":"e2","epc":"BB22","antenna":2,"timestamp":"2026-10-28T00:00:02Z","receivedAt":"2026-10-28T00:00:02Z","serverSeq":2}],"latestSeq":2}\n\n'));
+      controller.close();
+    },
+  });
+
+  const deliveredIds: string[] = [];
+  let callCount = 0;
+  const outcome = await consumeAuthenticatedRfidStream({
+    url: 'http://localhost:3000/api/rfid-events/stream?raceId=r1',
+    fetcher: async () => new Response(stream, {
+      status: 200,
+      headers: { 'Content-Type': 'text/event-stream; charset=utf-8' },
+    }),
+    signal: new AbortController().signal,
+    onEvents: async (events) => {
+      callCount += 1;
+      if (callCount === 1) {
+        throw new Error('transient batch failure');
+      }
+      for (const ev of events) deliveredIds.push(ev.id);
+    },
+  });
+
+  assert.equal(outcome.ok, true);
+  assert.equal(callCount, 2);
+  assert.deepEqual(deliveredIds, ['e2']);
+});

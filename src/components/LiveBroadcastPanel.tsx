@@ -26,7 +26,8 @@ import { formatClockTime, formatDateTime, formatRaceTime } from '../lib/preciseT
 import { SAFE_IFRAME_SANDBOX } from '../lib/security';
 import { runnerDivisionLabel } from '../lib/raceEntry';
 import { buildPublicRaceStats } from '../lib/publicLandingStats';
-import { computeResults, getCheckpointByType } from '../lib/timing';
+import { hasAnyLiveWave } from '../lib/liveRankings';
+import { computeResults } from '../lib/timing';
 import { useWorkspaceHeader } from '../lib/workspaceHeader';
 import {
   ChipRead,
@@ -373,14 +374,6 @@ export default function LiveBroadcastPanel({ uid: _uid, launchRequest }: LiveBro
     [activeRace, canInspectTiming, chipReads, runnerProfiles],
   );
 
-  const startCheckpoint = useMemo(
-    () =>
-      activeRace
-        ? getCheckpointByType(activeRace.checkpoints, 'start') || activeRace.checkpoints[0]
-        : undefined,
-    [activeRace],
-  );
-
   const checkpointNameById = useMemo(() => {
     const map = new Map<string, string>();
     (activeRace?.checkpoints || []).forEach((cp) => map.set(cp.id, cp.label));
@@ -394,13 +387,12 @@ export default function LiveBroadcastPanel({ uid: _uid, launchRequest }: LiveBro
   }, [runnerProfiles]);
 
   const startedBibSet = useMemo(() => {
-    if (!startCheckpoint) return new Set<string>();
     return new Set(
-      chipReads
-        .filter((read) => read.checkpointId === startCheckpoint.id)
-        .map((read) => read.bibNumber),
+      results
+        .filter((result) => result.startStatus === 'scanned')
+        .map((result) => result.bibNumber),
     );
-  }, [chipReads, startCheckpoint]);
+  }, [results]);
 
   const startedCount = startedBibSet.size;
   const finishedResults = useMemo(() => results.filter((result) => !!result.finishTime), [results]);
@@ -439,9 +431,7 @@ export default function LiveBroadcastPanel({ uid: _uid, launchRequest }: LiveBro
     missingStartBibs.size,
   );
 
-  const hasWaveStarted =
-    !!activeRace &&
-    (Object.keys(activeRace.waveStartTimes || {}).length > 0 || !!activeRace.gunStartTime);
+  const hasWaveStarted = !!activeRace && hasAnyLiveWave(activeRace);
   const canPublishBoard = !!activeRace && (!!activeRace.completedAt || hasWaveStarted);
 
   const publishResults = useCallback(

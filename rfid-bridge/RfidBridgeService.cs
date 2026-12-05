@@ -11,7 +11,6 @@ using System.Net.NetworkInformation;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
-using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
@@ -32,6 +31,22 @@ namespace RacePulseRfidBridge
         private const int SpoolFlushBatchSize = 100;
         private const int SpoolFlushIntervalMs = 40;
         private const int AckCompactionThreshold = 250;
+        private const double IdleCompactionIntervalSeconds = 15.0;
+        private const double ActiveReadWatchdogGraceSeconds = 10.0;
+
+        [ThreadStatic]
+        private static JavaScriptSerializer _threadJson;
+
+        private static JavaScriptSerializer GetThreadJson()
+        {
+            var instance = _threadJson;
+            if (instance == null)
+            {
+                instance = new JavaScriptSerializer { MaxJsonLength = 4 * 1024 * 1024 };
+                _threadJson = instance;
+            }
+            return instance;
+        }
 
         static RfidBridgeService()
         {
@@ -61,11 +76,6 @@ namespace RacePulseRfidBridge
             }
         }
 
-        private static JavaScriptSerializer NewJson()
-        {
-            return new JavaScriptSerializer { MaxJsonLength = 4 * 1024 * 1024 };
-        }
-
         private readonly HttpClient _http = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
         private readonly HttpClient _localHttp = new HttpClient(new HttpClientHandler { UseProxy = false }) { Timeout = TimeSpan.FromSeconds(5) };
         private readonly object _queueLock = new object();
@@ -77,12 +87,18 @@ namespace RacePulseRfidBridge
         private readonly AutoResetEvent _spoolSignal = new AutoResetEvent(false);
         private readonly object _dedupeLock = new object();
         private readonly Dictionary<string, long> _lastSeen = new Dictionary<string, long>();
+        private readonly List<string> _staleKeysBuffer = new List<string>();
         private readonly Random _jitter = new Random();
 
         private long _readSequence;
         private long _anchorUtcFileTime;
         private long _anchorStopwatchTicks;
         private long _lastDriftWarnTick;
+        private long _lastTagReadTicks;
+        private long _lastCompactionTick;
+        private long _lastHealthNotifyTick;
+        private int _pendingCount;
+        private int _spoolWriteQueuedCount;
         private int _ackedSinceCompaction;
         private int _deadLetterCount;
         private int _detectedAntennaPorts;
@@ -94,12 +110,16 @@ namespace RacePulseRfidBridge
         private string _ackPath;
         private string _deadLetterPath;
         private VupReader _reader;
+        private AutoOutputDelegate _activeAutoOutputDelegate;
         private CancellationTokenSource _stopSource;
         private Task _senderTask;
         private Task _spoolWriterTask;
         private Task _watchdogTask;
         private volatile bool _isRunning;
         private volatile BridgeHealthState _healthState = BridgeHealthState.Stopped;
+        private BridgeHealthState _lastNotifiedHealthState = BridgeHealthState.Stopped;
+        private bool _lastNotifiedHadPending;
+        private int _lastNotifiedDeadLetter = -1;
 
         public event EventHandler<BridgeLogEventArgs> LogReceived;
         public event EventHandler<TagReadEventArgs> TagRead;
@@ -112,7 +132,7 @@ namespace RacePulseRfidBridge
 
         public int PendingCount
         {
-            get { lock (_queueLock) { return _pendingEvents.Count; } }
+            get { return Volatile.Read(ref _pendingCount); }
         }
 
         public int DeadLetterCount { get { return Volatile.Read(ref _deadLetterCount); } }
@@ -258,6 +278,9 @@ namespace RacePulseRfidBridge
             BridgeConfig.ValidateForDelivery(config);
             _config = config;
             _batchEndpointUnsupported = false;
+            Interlocked.Exchange(ref _lastTagReadTicks, 0);
+            _lastCompactionTick = Stopwatch.GetTimestamp();
+            Volatile.Write(ref _spoolWriteQueuedCount, 0);
             InitializeSpoolPaths(config);
             LoadPendingSpoolEvents();
             RefreshDeadLetterCount();
@@ -344,7 +367,7 @@ namespace RacePulseRfidBridge
                     throw new InvalidOperationException("Could not enter inventory mode: " + modeResult.Message);
                 }
 
-                var listenerResult = reader.ListenAutoOutput(item =>
+                _activeAutoOutputDelegate = item =>
                 {
                     try
                     {
@@ -354,7 +377,8 @@ namespace RacePulseRfidBridge
                     {
                         WriteLog("Reader callback error: " + ex.Message, true);
                     }
-                });
+                };
+                var listenerResult = reader.ListenAutoOutput(_activeAutoOutputDelegate);
                 if (!listenerResult.Success)
                 {
                     TryDisconnect(reader);
@@ -392,6 +416,7 @@ namespace RacePulseRfidBridge
             try { _reader.Disconnect(); }
             catch (Exception ex) { WriteLog("Reader disconnect warning: " + ex.Message, true); }
             _reader = null;
+            _activeAutoOutputDelegate = null;
         }
 
         public void Stop()
@@ -432,8 +457,36 @@ namespace RacePulseRfidBridge
                 _stopSource.Dispose();
                 _stopSource = null;
             }
+            CompactRemainingSpoolOnStop();
             SetHealth(BridgeHealthState.Stopped, "Bridge stopped.");
             if (wasRunning) WriteLog("Bridge stopped.", false, BridgeLogCategory.Reader);
+        }
+
+        private void CompactRemainingSpoolOnStop()
+        {
+            if (string.IsNullOrEmpty(_spoolPath)) return;
+            BridgeEvent[] snapshot = null;
+            lock (_queueLock)
+            {
+                if (_ackedSinceCompaction > 0)
+                {
+                    snapshot = _pendingEvents.ToArray();
+                    _ackedSinceCompaction = 0;
+                    _lastCompactionTick = Stopwatch.GetTimestamp();
+                }
+            }
+            if (snapshot == null) return;
+            lock (_spoolFileLock)
+            {
+                try
+                {
+                    CompactSpoolLocked(GetThreadJson(), snapshot);
+                }
+                catch (Exception ex)
+                {
+                    WriteLog("Final spool compaction warning: " + ex.Message, true);
+                }
+            }
         }
 
         private void WatchdogLoop(CancellationToken stopToken)
@@ -443,6 +496,13 @@ namespace RacePulseRfidBridge
             {
                 if (stopToken.WaitHandle.WaitOne(8000)) break;
                 if (!_isRunning || stopToken.IsCancellationRequested) break;
+
+                var lastReadTick = Interlocked.Read(ref _lastTagReadTicks);
+                if (lastReadTick > 0 && (Stopwatch.GetTimestamp() - lastReadTick) / (double)Stopwatch.Frequency < ActiveReadWatchdogGraceSeconds)
+                {
+                    missedPings = 0;
+                    continue;
+                }
 
                 bool reachable = PingReader(_config.ReaderIp, 1500);
                 if (reachable && missedPings == 0)
@@ -500,12 +560,40 @@ namespace RacePulseRfidBridge
             }
         }
 
+        private static bool IsValidHexEpc(string epc)
+        {
+            if (string.IsNullOrEmpty(epc) || epc.Length < 8 || epc.Length > 128)
+                return false;
+            for (var i = 0; i < epc.Length; i++)
+            {
+                var c = epc[i];
+                var isHex = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'F');
+                if (!isHex) return false;
+            }
+            return true;
+        }
+
         private void OnTagRead(string rawEpc, int antenna)
         {
-            var epc = (rawEpc ?? string.Empty).Trim().ToUpperInvariant();
-            if (!Regex.IsMatch(epc, "^[0-9A-F]{8,128}$")) return;
+            if (!_isRunning || string.IsNullOrWhiteSpace(rawEpc)) return;
+            var epc = rawEpc.Trim().ToUpperInvariant();
+            if (!IsValidHexEpc(epc)) return;
 
             var monotonic = Stopwatch.GetTimestamp();
+            Interlocked.Exchange(ref _lastTagReadTicks, monotonic);
+
+            var config = _config;
+            var dedupeMs = config != null ? config.DedupeMilliseconds : 4000;
+            var dedupeAcross = config == null || config.DedupeAcrossAntennas;
+            var key = dedupeAcross ? epc : (epc + "|" + antenna);
+            lock (_dedupeLock)
+            {
+                long last;
+                if (_lastSeen.TryGetValue(key, out last) && (monotonic - last) * 1000.0 / Stopwatch.Frequency < dedupeMs)
+                    return;
+                _lastSeen[key] = monotonic;
+            }
+
             var elapsed100Ns = (long)Math.Round(((double)(monotonic - _anchorStopwatchTicks) * 10_000_000.0) / Stopwatch.Frequency);
             var monotonicFileTime = _anchorUtcFileTime + elapsed100Ns;
             var monotonicUtc = DateTime.FromFileTimeUtc(monotonicFileTime);
@@ -513,22 +601,13 @@ namespace RacePulseRfidBridge
             // Diagnostic clock-drift check without ever stepping race crossing timestamps backward.
             var wallFileTime = GetPreciseUtcFileTime();
             var driftMs = Math.Abs((wallFileTime - monotonicFileTime) / 10000.0);
-            if (driftMs > 250.0 && (monotonic - _lastDriftWarnTick) / (double)Stopwatch.Frequency >= 60.0)
+            if (driftMs > 250.0 && (monotonic - Interlocked.Read(ref _lastDriftWarnTick)) / (double)Stopwatch.Frequency >= 60.0)
             {
-                _lastDriftWarnTick = monotonic;
+                Interlocked.Exchange(ref _lastDriftWarnTick, monotonic);
                 WriteLog("Windows system clock drifted by " + Math.Round(driftMs) + " ms; monotonic bridge clock retained.", false, BridgeLogCategory.Warning);
             }
 
             var sequence = Interlocked.Increment(ref _readSequence);
-            var key = (_config == null || _config.DedupeAcrossAntennas) ? epc : (epc + "|" + antenna);
-            lock (_dedupeLock)
-            {
-                long last;
-                if (_lastSeen.TryGetValue(key, out last) && (monotonic - last) * 1000.0 / Stopwatch.Frequency < _config.DedupeMilliseconds)
-                    return;
-                _lastSeen[key] = monotonic;
-                PruneDedupeCacheLocked(monotonic);
-            }
 
             var read = new BridgeEvent
             {
@@ -542,17 +621,23 @@ namespace RacePulseRfidBridge
                 ClockSource = "bridge-monotonic-precise"
             };
 
+            BridgeEvent dropped = null;
             lock (_queueLock)
             {
                 if (_pendingEvents.Count >= MaxSpoolQueuedEvents)
                 {
-                    var dropped = _pendingEvents.Dequeue();
-                    AppendDeadLetterLine(dropped, "spool_capacity_overflow");
+                    dropped = _pendingEvents.Dequeue();
                 }
                 _pendingEvents.Enqueue(read);
+                Volatile.Write(ref _pendingCount, _pendingEvents.Count);
+            }
+            if (dropped != null)
+            {
+                AppendDeadLetterLine(dropped, "spool_capacity_overflow");
             }
 
             _spoolWriteQueue.Enqueue(read);
+            Interlocked.Increment(ref _spoolWriteQueuedCount);
             _spoolSignal.Set();
             _queueSignal.Set();
             WriteLog("EPC " + epc, false, BridgeLogCategory.Scan, antenna);
@@ -577,7 +662,7 @@ namespace RacePulseRfidBridge
 
         private void SpoolWriterLoop(CancellationToken stopToken)
         {
-            while (!stopToken.IsCancellationRequested || !_spoolWriteQueue.IsEmpty)
+            while (!stopToken.IsCancellationRequested || Volatile.Read(ref _spoolWriteQueuedCount) > 0 || !_spoolWriteQueue.IsEmpty)
             {
                 if (!stopToken.IsCancellationRequested && _spoolWriteQueue.IsEmpty)
                 {
@@ -591,7 +676,7 @@ namespace RacePulseRfidBridge
                 }
 
                 // Coalesce a brief burst before flushing once to disk so OnTagRead never blocks.
-                if (!stopToken.IsCancellationRequested && _spoolWriteQueue.Count < SpoolFlushBatchSize)
+                if (!stopToken.IsCancellationRequested && Volatile.Read(ref _spoolWriteQueuedCount) < SpoolFlushBatchSize)
                 {
                     stopToken.WaitHandle.WaitOne(SpoolFlushIntervalMs);
                 }
@@ -605,6 +690,7 @@ namespace RacePulseRfidBridge
 
                 if (batch.Count > 0)
                 {
+                    Interlocked.Add(ref _spoolWriteQueuedCount, -batch.Count);
                     AppendSpoolBatchDurable(batch);
                 }
             }
@@ -632,15 +718,27 @@ namespace RacePulseRfidBridge
                     }
                 }
 
+                var nowTick = Stopwatch.GetTimestamp();
+                if ((nowTick - lastPruneTick) / (double)Stopwatch.Frequency >= 60.0)
+                {
+                    lastPruneTick = nowTick;
+                    lock (_dedupeLock) { PruneDedupeCacheLocked(nowTick); }
+                }
+                else
+                {
+                    lock (_dedupeLock)
+                    {
+                        if (_lastSeen.Count > 10000)
+                        {
+                            lastPruneTick = nowTick;
+                            PruneDedupeCacheLocked(nowTick);
+                        }
+                    }
+                }
+
                 if (batch == null || batch.Count == 0)
                 {
                     _queueSignal.WaitOne(500);
-                    var nowTick = Stopwatch.GetTimestamp();
-                    if ((nowTick - lastPruneTick) / (double)Stopwatch.Frequency >= 60)
-                    {
-                        lastPruneTick = nowTick;
-                        lock (_dedupeLock) { PruneDedupeCacheLocked(nowTick); }
-                    }
                     continue;
                 }
 
@@ -649,7 +747,7 @@ namespace RacePulseRfidBridge
                     string batchUrl = null;
                     var useBatch = !_batchEndpointUnsupported && batch.Count > 1 && TryResolveBatchEndpoint(_config.RacePulseEndpoint, out batchUrl);
                     var targetUrl = useBatch ? batchUrl : _config.RacePulseEndpoint;
-                    var json = NewJson();
+                    var json = GetThreadJson();
                     var payload = useBatch
                         ? json.Serialize(new { events = batch.Select(ToWireEvent).ToArray() })
                         : json.Serialize(ToWireEvent(batch[0]));
@@ -688,12 +786,12 @@ namespace RacePulseRfidBridge
                         var pendingNow = PendingCount;
                         var waitDetail = "Open a race in Timing Console or set Active Race ID (" + pendingNow + " queued)";
                         SetHealth(BridgeHealthState.WaitingForRace, waitDetail);
-                        var nowTick = Stopwatch.GetTimestamp();
-                        var secondsSinceWaitLog = (nowTick - lastWaitLogTick) / (double)Stopwatch.Frequency;
+                        var waitNowTick = Stopwatch.GetTimestamp();
+                        var secondsSinceWaitLog = (waitNowTick - lastWaitLogTick) / (double)Stopwatch.Frequency;
                         if (!wasWaitingForRace || secondsSinceWaitLog >= 15.0)
                         {
                             wasWaitingForRace = true;
-                            lastWaitLogTick = nowTick;
+                            lastWaitLogTick = waitNowTick;
                             WriteLog("Waiting for an active race (" + pendingNow + " scan(s) queued in spool). Open a race in Timing Console or enter Active Race ID.", false, BridgeLogCategory.Warning);
                         }
                         stopToken.WaitHandle.WaitOne(3000);
@@ -805,7 +903,7 @@ namespace RacePulseRfidBridge
             if (string.IsNullOrWhiteSpace(responseBody)) return;
             try
             {
-                var parsed = NewJson().Deserialize<Dictionary<string, object>>(responseBody);
+                var parsed = GetThreadJson().Deserialize<Dictionary<string, object>>(responseBody);
                 if (parsed == null) return;
                 object val;
                 if (parsed.TryGetValue("code", out val) && val != null)
@@ -914,6 +1012,8 @@ namespace RacePulseRfidBridge
             {
                 cleared = _pendingEvents.Count;
                 _pendingEvents.Clear();
+                Volatile.Write(ref _pendingCount, 0);
+                _ackedSinceCompaction = 0;
                 lock (_spoolFileLock)
                 {
                     if (cleared == 0 && File.Exists(spoolPath))
@@ -925,7 +1025,6 @@ namespace RacePulseRfidBridge
                         File.WriteAllText(spoolPath, string.Empty, Encoding.UTF8);
                     if (File.Exists(ackPath))
                         File.WriteAllText(ackPath, string.Empty, Encoding.UTF8);
-                    _ackedSinceCompaction = 0;
                 }
             }
 
@@ -938,7 +1037,7 @@ namespace RacePulseRfidBridge
         {
             if (string.IsNullOrEmpty(_deadLetterPath) || !File.Exists(_deadLetterPath)) return 0;
             var replayed = new List<BridgeEvent>();
-            var json = NewJson();
+            var json = GetThreadJson();
 
             lock (_queueLock)
             {
@@ -974,6 +1073,7 @@ namespace RacePulseRfidBridge
                                 _pendingEvents.Enqueue(ev);
                                 AppendLineDurable(_spoolPath, json.Serialize(ev));
                             }
+                            Volatile.Write(ref _pendingCount, _pendingEvents.Count);
                             File.WriteAllText(_deadLetterPath, string.Empty, Encoding.UTF8);
                             Volatile.Write(ref _deadLetterCount, 0);
                         }
@@ -997,8 +1097,16 @@ namespace RacePulseRfidBridge
 
         private void PruneDedupeCacheLocked(long monotonicNow)
         {
-            foreach (var stale in _lastSeen.Where(entry => (monotonicNow - entry.Value) / (double)Stopwatch.Frequency > 600).Select(entry => entry.Key).ToArray())
-                _lastSeen.Remove(stale);
+            _staleKeysBuffer.Clear();
+            var staleTicks = (long)(600.0 * Stopwatch.Frequency);
+            foreach (var entry in _lastSeen)
+            {
+                if (monotonicNow - entry.Value > staleTicks)
+                    _staleKeysBuffer.Add(entry.Key);
+            }
+            for (var i = 0; i < _staleKeysBuffer.Count; i++)
+                _lastSeen.Remove(_staleKeysBuffer[i]);
+            _staleKeysBuffer.Clear();
         }
 
         private static string ResolveSpoolDirectory(string spoolDirectory)
@@ -1019,11 +1127,18 @@ namespace RacePulseRfidBridge
 
         private void LoadPendingSpoolEvents()
         {
-            if (string.IsNullOrEmpty(_spoolPath) || !File.Exists(_spoolPath)) return;
-            var json = NewJson();
+            if (string.IsNullOrEmpty(_spoolPath) || !File.Exists(_spoolPath))
+            {
+                Volatile.Write(ref _pendingCount, 0);
+                return;
+            }
+            var json = GetThreadJson();
+            BridgeEvent[] initialSnapshot = null;
+            bool shouldCompact = false;
             lock (_queueLock)
             {
                 _pendingEvents.Clear();
+                var seenIds = new HashSet<string>(StringComparer.Ordinal);
                 lock (_spoolFileLock)
                 {
                     var ackedIds = new HashSet<string>(StringComparer.Ordinal);
@@ -1046,7 +1161,10 @@ namespace RacePulseRfidBridge
                             if (ev != null && !string.IsNullOrWhiteSpace(ev.Epc))
                             {
                                 if (ev.ReaderSequence > maxSeq) maxSeq = ev.ReaderSequence;
-                                if (!string.IsNullOrEmpty(ev.Id) && ackedIds.Contains(ev.Id)) continue;
+                                if (!string.IsNullOrEmpty(ev.Id))
+                                {
+                                    if (ackedIds.Contains(ev.Id) || !seenIds.Add(ev.Id)) continue;
+                                }
                                 _pendingEvents.Enqueue(ev);
                             }
                         }
@@ -1056,9 +1174,15 @@ namespace RacePulseRfidBridge
                         }
                     }
                     _readSequence = Math.Max(_readSequence, maxSeq);
+                    Volatile.Write(ref _pendingCount, _pendingEvents.Count);
                     if (ackedIds.Count > 0)
                     {
-                        CompactSpoolLocked(json);
+                        shouldCompact = true;
+                        initialSnapshot = _pendingEvents.ToArray();
+                    }
+                    if (shouldCompact && initialSnapshot != null)
+                    {
+                        CompactSpoolLocked(json, initialSnapshot);
                     }
                 }
                 if (_pendingEvents.Count > 0)
@@ -1090,7 +1214,7 @@ namespace RacePulseRfidBridge
         private void AppendSpoolBatchDurable(List<BridgeEvent> batch)
         {
             if (string.IsNullOrEmpty(_spoolPath) || batch == null || batch.Count == 0) return;
-            var json = NewJson();
+            var json = GetThreadJson();
             var sb = new StringBuilder(batch.Count * 240);
             foreach (var read in batch)
             {
@@ -1117,7 +1241,7 @@ namespace RacePulseRfidBridge
         private void AppendDeadLetterLine(BridgeEvent read, string reason)
         {
             if (string.IsNullOrEmpty(_deadLetterPath)) return;
-            var serialized = NewJson().Serialize(new { failedAt = DateTime.UtcNow.ToString("O"), reason = reason, ev = read });
+            var serialized = GetThreadJson().Serialize(new { failedAt = DateTime.UtcNow.ToString("O"), reason = reason, ev = read });
             lock (_spoolFileLock)
             {
                 try
@@ -1147,56 +1271,97 @@ namespace RacePulseRfidBridge
         {
             if (delivered == null || delivered.Count == 0) return;
             var deliveredIds = new HashSet<string>(delivered.Select(d => d.Id), StringComparer.Ordinal);
-            var json = NewJson();
+            var json = GetThreadJson();
 
-            // Strict lock order: _queueLock -> _spoolFileLock so compaction never races OnTagRead.
+            BridgeEvent[] compactSnapshot = null;
             lock (_queueLock)
             {
                 while (_pendingEvents.Count > 0 && deliveredIds.Contains(_pendingEvents.Peek().Id))
                 {
                     _pendingEvents.Dequeue();
                 }
+                var pendingAfter = _pendingEvents.Count;
+                Volatile.Write(ref _pendingCount, pendingAfter);
 
                 if (string.IsNullOrEmpty(_spoolPath)) return;
-                lock (_spoolFileLock)
+
+                _ackedSinceCompaction += delivered.Count;
+                var nowTick = Stopwatch.GetTimestamp();
+                var elapsedSinceCompactSec = (nowTick - _lastCompactionTick) / (double)Stopwatch.Frequency;
+                if (_ackedSinceCompaction >= AckCompactionThreshold ||
+                    (pendingAfter == 0 && _ackedSinceCompaction > 0 && elapsedSinceCompactSec >= IdleCompactionIntervalSeconds))
                 {
-                    try
+                    compactSnapshot = _pendingEvents.ToArray();
+                    _ackedSinceCompaction = 0;
+                    _lastCompactionTick = nowTick;
+                }
+            }
+
+            lock (_spoolFileLock)
+            {
+                try
+                {
+                    if (compactSnapshot != null)
                     {
-                        if (!string.IsNullOrEmpty(_ackPath))
-                        {
-                            var ackPayload = string.Join(Environment.NewLine, delivered.Select(d => d.Id)) + Environment.NewLine;
-                            var ackBytes = Encoding.UTF8.GetBytes(ackPayload);
-                            using (var fs = new FileStream(_ackPath, FileMode.Append, FileAccess.Write, FileShare.Read))
-                            {
-                                fs.Write(ackBytes, 0, ackBytes.Length);
-                                fs.Flush(true);
-                            }
-                        }
-                        _ackedSinceCompaction += delivered.Count;
-                        if (_ackedSinceCompaction >= AckCompactionThreshold || _pendingEvents.Count == 0)
-                        {
-                            CompactSpoolLocked(json);
-                        }
+                        CompactSpoolLocked(json, compactSnapshot);
                     }
-                    catch (Exception ex)
+                    else
                     {
-                        WriteLog("Could not update spool state: " + ex.Message, true);
+                        AppendAckIdsLocked(delivered);
                     }
+                }
+                catch (Exception ex)
+                {
+                    if (compactSnapshot != null)
+                    {
+                        try { AppendAckIdsLocked(delivered); } catch { }
+                    }
+                    WriteLog("Could not update spool state: " + ex.Message, true);
                 }
             }
         }
 
-        private void CompactSpoolLocked(JavaScriptSerializer json)
+        private void AppendAckIdsLocked(List<BridgeEvent> delivered)
         {
-            var snapshot = _pendingEvents.ToArray();
+            if (string.IsNullOrEmpty(_ackPath) || delivered == null || delivered.Count == 0) return;
+            var ackPayload = string.Join(Environment.NewLine, delivered.Select(d => d.Id)) + Environment.NewLine;
+            var ackBytes = Encoding.UTF8.GetBytes(ackPayload);
+            using (var fs = new FileStream(_ackPath, FileMode.Append, FileAccess.Write, FileShare.Read))
+            {
+                fs.Write(ackBytes, 0, ackBytes.Length);
+                fs.Flush(true);
+            }
+        }
+
+        private static void ReplaceFileWithRetry(string tmpPath, string targetPath)
+        {
+            for (var attempt = 0; attempt < 5; attempt++)
+            {
+                try
+                {
+                    File.Copy(tmpPath, targetPath, true);
+                    return;
+                }
+                catch (IOException) when (attempt < 4)
+                {
+                    Thread.Sleep(15 * (attempt + 1));
+                }
+                catch (UnauthorizedAccessException) when (attempt < 4)
+                {
+                    Thread.Sleep(15 * (attempt + 1));
+                }
+            }
+        }
+
+        private void CompactSpoolLocked(JavaScriptSerializer json, BridgeEvent[] snapshot)
+        {
             var tmpPath = _spoolPath + ".tmp";
             var lines = snapshot.Select(ev => json.Serialize(ev));
             File.WriteAllLines(tmpPath, lines, Encoding.UTF8);
-            File.Copy(tmpPath, _spoolPath, true);
-            File.Delete(tmpPath);
+            ReplaceFileWithRetry(tmpPath, _spoolPath);
+            try { File.Delete(tmpPath); } catch { }
             if (!string.IsNullOrEmpty(_ackPath))
                 File.WriteAllText(_ackPath, string.Empty, Encoding.UTF8);
-            _ackedSinceCompaction = 0;
         }
 
         private void SetHealth(BridgeHealthState state, string detail)
@@ -1208,10 +1373,29 @@ namespace RacePulseRfidBridge
         private void NotifyHealth(string detail = "")
         {
             var handler = HealthChanged;
-            if (handler != null)
+            if (handler == null) return;
+
+            var state = _healthState;
+            var pending = PendingCount;
+            var hasPending = pending > 0;
+            var deadLetter = DeadLetterCount;
+            var nowTick = Stopwatch.GetTimestamp();
+
+            if (state == BridgeHealthState.Connected &&
+                _lastNotifiedHealthState == BridgeHealthState.Connected &&
+                hasPending == _lastNotifiedHadPending &&
+                deadLetter == _lastNotifiedDeadLetter &&
+                (nowTick - _lastHealthNotifyTick) * 1000.0 / Stopwatch.Frequency < 500.0)
             {
-                handler(this, new BridgeHealthEventArgs(_healthState, detail, PendingCount, DeadLetterCount));
+                return;
             }
+
+            _lastNotifiedHealthState = state;
+            _lastNotifiedHadPending = hasPending;
+            _lastNotifiedDeadLetter = deadLetter;
+            _lastHealthNotifyTick = nowTick;
+
+            handler(this, new BridgeHealthEventArgs(state, detail, pending, deadLetter));
         }
 
         private void WriteLog(string message, bool isError = false, BridgeLogCategory? category = null, int antenna = 0)

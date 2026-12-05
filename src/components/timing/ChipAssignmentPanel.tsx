@@ -1,12 +1,13 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { deleteDoc, deleteField, doc, runTransaction, updateDoc, writeBatch } from 'firebase/firestore';
-import { QrCode, RefreshCw, Cpu, Keyboard, Search } from 'lucide-react';
+import { deleteDoc, deleteField, doc, updateDoc, writeBatch } from 'firebase/firestore';
+import { QrCode, RefreshCw, Cpu, Keyboard, Search, Pencil } from 'lucide-react';
 import { db } from '../../firebase';
 import { useAccess } from '../../lib/access';
 import { ChipRead, Race, RunnerProfile } from '../../types';
 import QrScannerModal from '../QrScannerModal';
 import { useFeedback } from '../ui/FeedbackProvider';
 import ManualRunnerPanel from './ManualRunnerPanel';
+import { QuickEditRunnerForm } from './QuickEditRunnerForm';
 import RosterImportPanel from './RosterImportPanel';
 import { normalizeScanValue } from './timingConsoleHelpers';
 
@@ -24,13 +25,15 @@ export function ChipAssignmentPanel({ race, runnerProfiles, chipReads }: ChipAss
   const [chipInput, setChipInput] = useState('');
   const [rosterSearch, setRosterSearch] = useState('');
   const [rosterFilter, setRosterFilter] = useState<'unassigned' | 'assigned' | 'all'>('unassigned');
-  const [editingBib, setEditingBib] = useState(false);
-  const [nextBib, setNextBib] = useState('');
+  const [editingRunner, setEditingRunner] = useState(false);
   const [showBibScanner, setShowBibScanner] = useState(false);
   const [saving, setSaving] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const bibInputRef = useRef<HTMLInputElement>(null);
   const chipInputRef = useRef<HTMLInputElement>(null);
+  const rightPanelRef = useRef<HTMLElement>(null);
+
+  const canQuickEdit = can('roster.edit') || can('roster.bibs');
 
   const foundRunner = useMemo(
     () => runnerProfiles.find((r) => normalizeScanValue(r.bibNumber) === normalizeScanValue(bibInput)),
@@ -38,16 +41,38 @@ export function ChipAssignmentPanel({ race, runnerProfiles, chipReads }: ChipAss
   );
 
   useEffect(() => {
-    if (foundRunner && rightTab === 'assign') chipInputRef.current?.focus();
-  }, [foundRunner, rightTab]);
+    if (foundRunner && rightTab === 'assign' && !editingRunner) chipInputRef.current?.focus();
+  }, [foundRunner, rightTab, editingRunner]);
+
+  useEffect(() => {
+    if (!foundRunner) setEditingRunner(false);
+  }, [foundRunner]);
 
   const selectRunner = (r: RunnerProfile) => {
     setRightTab('assign');
     setFeedback(null);
     setChipInput('');
     setBibInput(r.bibNumber);
-    setNextBib(r.bibNumber);
-    setEditingBib(false);
+    setEditingRunner(false);
+  };
+
+  const openEditRunner = (r: RunnerProfile) => {
+    setRightTab('assign');
+    setFeedback(null);
+    setChipInput('');
+    setBibInput(r.bibNumber);
+    setEditingRunner(true);
+    if (typeof window !== 'undefined' && window.innerWidth < 1024) {
+      const prefersReducedMotion =
+        typeof window.matchMedia === 'function' &&
+        window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      requestAnimationFrame(() => {
+        rightPanelRef.current?.scrollIntoView({
+          behavior: prefersReducedMotion ? 'auto' : 'smooth',
+          block: 'start',
+        });
+      });
+    }
   };
 
   const assignedCount = runnerProfiles.filter((r) => r.chipId).length;
@@ -162,8 +187,7 @@ export function ChipAssignmentPanel({ race, runnerProfiles, chipReads }: ChipAss
       await deleteDoc(doc(db, 'runners', `${foundRunner.uid}_${race.id}`));
       setBibInput('');
       setChipInput('');
-      setNextBib('');
-      setEditingBib(false);
+      setEditingRunner(false);
       setFeedback({ type: 'success', text: `${foundRunner.fullName} (bib #${foundRunner.bibNumber}) was removed from the race roster.` });
     } catch (err: any) {
       setFeedback({ type: 'error', text: err.message || 'Failed to remove the runner.' });
@@ -224,74 +248,6 @@ export function ChipAssignmentPanel({ race, runnerProfiles, chipReads }: ChipAss
       setFeedback({ type: 'success', text: `Manual payment confirmed for ${foundRunner.fullName} • ₱${amount.toFixed(2)}.` });
     } catch (err: any) {
       setFeedback({ type: 'error', text: err.message || 'Could not confirm manual payment.' });
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const handleBibUpdate = async () => {
-    if (!foundRunner) return;
-    const newBib = normalizeScanValue(nextBib);
-    if (!/^[A-Z0-9][A-Z0-9_-]{0,19}$/.test(newBib)) {
-      setFeedback({ type: 'error', text: 'Use 1-20 letters, numbers, hyphens, or underscores for the bib.' });
-      return;
-    }
-    if (newBib === foundRunner.bibNumber) {
-      setEditingBib(false);
-      return;
-    }
-    if (foundRunner.startsAfterBib || runnerProfiles.some((runner) => runner.startsAfterBib === foundRunner.bibNumber)) {
-      setFeedback({ type: 'error', text: 'Unlink consecutive entries in the roster before changing this bib number.' });
-      return;
-    }
-    if (selectedHasReads) {
-      setFeedback({ type: 'error', text: 'Bib numbers are locked once this runner has timing reads. Correct the read first instead.' });
-      return;
-    }
-    const conflict = runnerProfiles.find((runner) => normalizeScanValue(runner.bibNumber) === newBib && runner.uid !== foundRunner.uid);
-    if (conflict) {
-      setFeedback({ type: 'error', text: `Bib #${newBib} is already assigned to ${conflict.fullName}.` });
-      return;
-    }
-    const approved = await confirm({
-      title: `Change bib #${foundRunner.bibNumber} to #${newBib}?`,
-      message: `Updates the race bib number for ${foundRunner.fullName}.`,
-      confirmLabel: 'Update bib',
-      cancelLabel: 'Cancel',
-    });
-    if (!approved) return;
-
-    setSaving(true);
-    try {
-      // If an operator corrects a bib to a future generated number (for example
-      // 5-999), advance that distance's counter in the same transaction. This
-      // keeps the next online registration from receiving the same physical bib.
-      const distanceKm = race.distances.find((distance) => distance.label === foundRunner.distance)?.km;
-      const generatedPrefix = distanceKm === undefined ? null : String(distanceKm);
-      const generatedMatch = generatedPrefix
-        ? new RegExp(`^${generatedPrefix.replace('.', '\\.')}-([0-9]+)$`).exec(newBib)
-        : null;
-
-      await runTransaction(db, async (transaction) => {
-        transaction.update(doc(db, 'runners', `${foundRunner.uid}_${race.id}`), { bibNumber: newBib });
-
-        if (generatedMatch) {
-          const counterId = `${race.id}_${foundRunner.distance}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
-          const counterRef = doc(db, 'bibCounters', counterId);
-          const counterSnap = await transaction.get(counterRef);
-          const currentCount = counterSnap.exists() ? Number(counterSnap.data().count || 0) : 0;
-          const correctedSequence = Number(generatedMatch[1]);
-          if (correctedSequence > currentCount) {
-            transaction.set(counterRef, { raceId: race.id, count: correctedSequence }, { merge: true });
-          }
-        }
-      });
-      setBibInput(newBib);
-      setNextBib(newBib);
-      setEditingBib(false);
-      setFeedback({ type: 'success', text: `Race bib updated to #${newBib}.` });
-    } catch (err: any) {
-      setFeedback({ type: 'error', text: err.message || 'Failed to update race bib.' });
     } finally {
       setSaving(false);
     }
@@ -369,34 +325,49 @@ export function ChipAssignmentPanel({ race, runnerProfiles, chipReads }: ChipAss
             <p className="text-xs text-[var(--text-secondary)] py-3">No runners match "{rosterSearch}".</p>
           )}
           {filteredRoster.map((r) => (
-            <button
+            <div
               key={r.uid}
-              type="button"
-              onClick={() => selectRunner(r)}
-              className={`w-full min-h-11 flex items-center justify-between px-3 py-2 text-xs gap-2 rounded-xl border transition-colors text-left ${
+              className={`w-full min-h-11 flex items-stretch rounded-xl border transition-colors overflow-hidden ${
                 r.bibNumber.toUpperCase() === bibInput.trim().toUpperCase()
                   ? 'bg-red-600/10 border-red-600/45'
                   : 'glass-inset border-[var(--border-default)] hover:border-red-600/35'
               }`}
             >
-              <span className="font-mono font-semibold text-[var(--text-primary)] w-16 shrink-0">#{r.bibNumber}</span>
-              <span className="min-w-0 flex-1 truncate text-[var(--text-primary)] font-semibold">{r.fullName}</span>
-              <span className={`font-mono text-xs font-semibold shrink-0 max-w-[7.5rem] sm:max-w-[10rem] truncate ${
-                r.kitClaimedAt
-                  ? 'text-emerald-700 dark:text-emerald-400'
-                  : r.chipId
-                    ? 'text-amber-800 dark:text-amber-300'
-                    : 'text-[var(--text-secondary)]'
-              }`}>
-                {r.kitClaimedAt ? 'KIT CLAIMED' : r.chipId || 'UNASSIGNED'}
-              </span>
-            </button>
+              <button
+                type="button"
+                onClick={() => selectRunner(r)}
+                className="flex-1 min-w-0 min-h-11 flex items-center justify-between px-3 py-2 text-xs gap-2 text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-red-600/50"
+              >
+                <span className="font-mono font-semibold text-[var(--text-primary)] w-16 shrink-0">#{r.bibNumber}</span>
+                <span className="min-w-0 flex-1 truncate text-[var(--text-primary)] font-semibold">{r.fullName}</span>
+                <span className={`font-mono text-xs font-semibold shrink-0 max-w-[7.5rem] sm:max-w-[10rem] truncate ${
+                  r.kitClaimedAt
+                    ? 'text-emerald-700 dark:text-emerald-400'
+                    : r.chipId
+                      ? 'text-amber-800 dark:text-amber-300'
+                      : 'text-[var(--text-secondary)]'
+                }`}>
+                  {r.kitClaimedAt ? 'KIT CLAIMED' : r.chipId || 'UNASSIGNED'}
+                </span>
+              </button>
+              {canQuickEdit && (
+                <button
+                  type="button"
+                  onClick={() => openEditRunner(r)}
+                  aria-label={`Edit ${r.fullName} (bib #${r.bibNumber})`}
+                  title={can('roster.edit') ? 'Edit runner' : 'Edit bib'}
+                  className="min-w-11 min-h-11 shrink-0 flex items-center justify-center border-l border-[var(--border-default)] text-[var(--text-secondary)] hover:text-red-700 dark:hover:text-red-400 hover:bg-red-600/5 transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-red-600/50"
+                >
+                  <Pencil className="w-4 h-4" aria-hidden="true" />
+                </button>
+              )}
+            </div>
           ))}
         </div>
       </section>
 
       {/* Right 36% Desktop / Top Mobile: Sub-Mode Tabs + Kit Pairing Terminal */}
-      <section className="timing-kit-panel order-1 lg:order-2 flex flex-col glass-panel lg:min-h-0 lg:h-full">
+      <section ref={rightPanelRef} className="timing-kit-panel order-1 lg:order-2 flex flex-col glass-panel lg:min-h-0 lg:h-full">
         {(can('roster.add') || can('roster.import')) && (
           <div className="timing-kit-tabs shrink-0" role="tablist" aria-label="Chip and roster actions">
             <button
@@ -417,7 +388,7 @@ export function ChipAssignmentPanel({ race, runnerProfiles, chipReads }: ChipAss
                 type="button"
                 role="tab"
                 aria-selected={rightTab === 'add'}
-                onClick={() => setRightTab('add')}
+                onClick={() => { setRightTab('add'); setEditingRunner(false); }}
                 className={`flex-1 min-h-11 px-3 rounded-xl border text-xs font-semibold uppercase tracking-wider transition-colors ${
                   rightTab === 'add'
                     ? 'bg-red-700 border-red-700 text-white'
@@ -432,7 +403,7 @@ export function ChipAssignmentPanel({ race, runnerProfiles, chipReads }: ChipAss
                 type="button"
                 role="tab"
                 aria-selected={rightTab === 'import'}
-                onClick={() => setRightTab('import')}
+                onClick={() => { setRightTab('import'); setEditingRunner(false); }}
                 className={`flex-1 min-h-11 px-3 rounded-xl border text-xs font-semibold uppercase tracking-wider transition-colors ${
                   rightTab === 'import'
                     ? 'bg-red-700 border-red-700 text-white'
@@ -454,7 +425,29 @@ export function ChipAssignmentPanel({ race, runnerProfiles, chipReads }: ChipAss
             <RosterImportPanel race={race} runnerProfiles={runnerProfiles} />
           )}
 
-          {rightTab === 'assign' && (
+          {rightTab === 'assign' && editingRunner && foundRunner && canQuickEdit && (
+            <QuickEditRunnerForm
+              key={foundRunner.uid}
+              race={race}
+              runner={foundRunner}
+              runnerProfiles={runnerProfiles}
+              hasTimingReads={selectedHasReads}
+              canEditProfile={can('roster.edit')}
+              canEditBib={can('roster.bibs')}
+              canAdvanceBibCounter={can('roster.add') || can('roster.slots')}
+              onSaved={({ nextBib, summary }) => {
+                setBibInput(nextBib);
+                setEditingRunner(false);
+                setFeedback({ type: 'success', text: summary });
+                if (!foundRunner.chipId) {
+                  requestAnimationFrame(() => chipInputRef.current?.focus());
+                }
+              }}
+              onCancel={() => setEditingRunner(false)}
+            />
+          )}
+
+          {rightTab === 'assign' && !(editingRunner && foundRunner && canQuickEdit) && (
             <div className="space-y-6">
               <div>
                 <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-primary)] flex items-center gap-2">
@@ -463,67 +456,78 @@ export function ChipAssignmentPanel({ race, runnerProfiles, chipReads }: ChipAss
                 <p className="text-xs text-[var(--text-secondary)] mt-2 leading-relaxed">Select a bib, scan one chip with the USB keyboard scanner, then verify before assigning.</p>
               </div>
 
-              <form onSubmit={handleAssign} className="space-y-3">
-                <fieldset className="timing-kit-fields" disabled={!can('roster.chips')}>
-                  <div>
-                    <label htmlFor="timing-kit-bib" className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] mb-2">Bib Number</label>
-                    <div className="flex gap-2">
-                      <input
-                        id="timing-kit-bib"
-                        ref={bibInputRef}
-                        type="text"
-                        placeholder="TYPE OR SCAN BIB"
-                        value={bibInput}
-                        onChange={(e) => { setBibInput(e.target.value.toUpperCase()); setFeedback(null); }}
-                        className="min-w-0 flex-1 min-h-11 glass-inset px-4 py-2 text-sm font-semibold font-mono tracking-wider text-[var(--text-primary)] placeholder-[var(--text-secondary)] focus:outline-none focus:ring-2 focus:ring-red-600/50"
-                      />
-                      <button
-                        hidden={!can('roster.chips')}
-                        type="button"
-                        onClick={() => setShowBibScanner(true)}
-                        className="min-w-11 min-h-11 px-3 rounded-xl border border-[var(--border-strong)] bg-[var(--surface-inset)] hover:border-red-600 hover:text-red-700 dark:hover:text-red-400 text-[var(--text-primary)] flex items-center justify-center transition-colors"
-                        title="Scan race bib QR"
-                        aria-label="Scan race bib QR"
-                      >
-                        <QrCode className="w-4 h-4" aria-hidden="true" />
-                      </button>
-                    </div>
+              <form onSubmit={handleAssign} className="timing-kit-fields">
+                <div>
+                  <label htmlFor="timing-kit-bib" className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] mb-2">Bib Number</label>
+                  <div className="flex gap-2">
+                    <input
+                      id="timing-kit-bib"
+                      ref={bibInputRef}
+                      type="text"
+                      placeholder="TYPE OR SCAN BIB"
+                      value={bibInput}
+                      onChange={(e) => { setBibInput(e.target.value.toUpperCase()); setFeedback(null); }}
+                      disabled={!can('roster.chips') && !canQuickEdit && !can('roster.kits') && !can('payment.confirm') && !can('roster.remove')}
+                      className="min-w-0 flex-1 min-h-11 glass-inset px-4 py-2 text-sm font-semibold font-mono tracking-wider text-[var(--text-primary)] placeholder-[var(--text-secondary)] focus:outline-none focus:ring-2 focus:ring-red-600/50 disabled:opacity-50"
+                    />
+                    <button
+                      hidden={!can('roster.chips')}
+                      type="button"
+                      onClick={() => setShowBibScanner(true)}
+                      className="min-w-11 min-h-11 px-3 rounded-xl border border-[var(--border-strong)] bg-[var(--surface-inset)] hover:border-red-600 hover:text-red-700 dark:hover:text-red-400 text-[var(--text-primary)] flex items-center justify-center transition-colors"
+                      title="Scan race bib QR"
+                      aria-label="Scan race bib QR"
+                    >
+                      <QrCode className="w-4 h-4" aria-hidden="true" />
+                    </button>
                   </div>
+                </div>
 
-                  {bibInput.trim() && (
-                    foundRunner ? (
-                      <div className="glass-inset px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                        <div className="min-w-0">
-                          <p className="text-sm font-semibold text-[var(--text-primary)] truncate">{foundRunner.fullName}</p>
-                          <p className="text-xs text-[var(--text-secondary)]">{foundRunner.distance} &bull; #{foundRunner.bibNumber} &bull; Shirt {foundRunner.shirtSize || 'unset'}</p>
-                          {foundRunner.paymentStatus === 'pending' && foundRunner.paymentMethod === 'manual' && (
-                            <p className="mt-1 text-xs font-semibold text-amber-800 dark:text-amber-300">
-                              Manual payment pending &bull; ₱{Number(foundRunner.paymentAmount || 0).toFixed(2)}{foundRunner.paymentReference ? ` • Ref: ${foundRunner.paymentReference}` : ''}
-                            </p>
-                          )}
-                          {foundRunner.paymentStatus === 'paid' && (
-                            <p className="mt-1 text-xs font-semibold text-emerald-700 dark:text-emerald-400">
-                              Payment confirmed{foundRunner.paymentMethod ? ` • ${foundRunner.paymentMethod}` : ''}
-                            </p>
-                          )}
-                          {foundRunner.emergencyContactName && foundRunner.emergencyContactPhone && (
-                            <p className="mt-1 text-xs text-amber-800 dark:text-amber-300">Emergency: {foundRunner.emergencyContactName} &bull; {foundRunner.emergencyContactPhone}</p>
-                          )}
-                        </div>
-                        <div className="flex flex-col items-start sm:items-end gap-1 shrink-0 max-w-full">
-                          <span className={`text-xs font-semibold uppercase tracking-wide px-3 py-1 rounded-full max-w-full truncate ${foundRunner.chipId ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border border-emerald-700/25' : 'bg-amber-500/10 text-amber-800 dark:text-amber-300 border border-amber-700/25'}`}>
-                            {foundRunner.chipId ? `Chip: ${foundRunner.chipId}` : 'No Chip Yet'}
-                          </span>
-                          <span className={`text-xs font-semibold uppercase tracking-wide ${foundRunner.kitClaimedAt ? 'text-emerald-700 dark:text-emerald-400' : 'text-[var(--text-secondary)]'}`}>
-                            {foundRunner.kitClaimedAt ? 'Kit claimed' : 'Kit not claimed'}
-                          </span>
-                        </div>
+                {bibInput.trim() && (
+                  foundRunner ? (
+                    <div className="glass-inset px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <p className="text-sm font-semibold text-[var(--text-primary)] truncate">{foundRunner.fullName}</p>
+                        <p className="text-xs text-[var(--text-secondary)]">{foundRunner.distance} &bull; #{foundRunner.bibNumber} &bull; Shirt {foundRunner.shirtSize || 'unset'}</p>
+                        {foundRunner.paymentStatus === 'pending' && foundRunner.paymentMethod === 'manual' && (
+                          <p className="mt-1 text-xs font-semibold text-amber-800 dark:text-amber-300">
+                            Manual payment pending &bull; ₱{Number(foundRunner.paymentAmount || 0).toFixed(2)}{foundRunner.paymentReference ? ` • Ref: ${foundRunner.paymentReference}` : ''}
+                          </p>
+                        )}
+                        {foundRunner.paymentStatus === 'paid' && (
+                          <p className="mt-1 text-xs font-semibold text-emerald-700 dark:text-emerald-400">
+                            Payment confirmed{foundRunner.paymentMethod ? ` • ${foundRunner.paymentMethod}` : ''}
+                          </p>
+                        )}
+                        {foundRunner.emergencyContactName && foundRunner.emergencyContactPhone && (
+                          <p className="mt-1 text-xs text-amber-800 dark:text-amber-300">Emergency: {foundRunner.emergencyContactName} &bull; {foundRunner.emergencyContactPhone}</p>
+                        )}
                       </div>
-                    ) : (
-                      <p className="text-xs font-semibold text-red-700 dark:text-red-400">No runner found with that bib number.</p>
-                    )
-                  )}
+                      <div className="flex flex-col items-start sm:items-end gap-1.5 shrink-0 max-w-full">
+                        <span className={`text-xs font-semibold uppercase tracking-wide px-3 py-1 rounded-full max-w-full truncate ${foundRunner.chipId ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border border-emerald-700/25' : 'bg-amber-500/10 text-amber-800 dark:text-amber-300 border border-amber-700/25'}`}>
+                          {foundRunner.chipId ? `Chip: ${foundRunner.chipId}` : 'No Chip Yet'}
+                        </span>
+                        <span className={`text-xs font-semibold uppercase tracking-wide ${foundRunner.kitClaimedAt ? 'text-emerald-700 dark:text-emerald-400' : 'text-[var(--text-secondary)]'}`}>
+                          {foundRunner.kitClaimedAt ? 'Kit claimed' : 'Kit not claimed'}
+                        </span>
+                        {canQuickEdit && (
+                          <button
+                            type="button"
+                            onClick={() => setEditingRunner(true)}
+                            className="min-h-11 px-3 py-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] hover:border-red-600/50 text-xs font-semibold uppercase tracking-wider text-[var(--text-primary)] hover:text-red-700 dark:hover:text-red-400 inline-flex items-center gap-1.5 transition-colors"
+                          >
+                            <Pencil className="w-3.5 h-3.5" aria-hidden="true" />
+                            <span>{can('roster.edit') ? 'Edit runner' : 'Edit bib'}</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ) : (
+                    <p className="text-xs font-semibold text-red-700 dark:text-red-400">No runner found with that bib number.</p>
+                  )
+                )}
 
+                <fieldset className="space-y-3" disabled={!can('roster.chips')}>
                   <div>
                     <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
                       <label htmlFor="timing-kit-chip" className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">Chip ID</label>
@@ -561,41 +565,22 @@ export function ChipAssignmentPanel({ race, runnerProfiles, chipReads }: ChipAss
 
               {foundRunner && (
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
-                  {editingBib ? (
-                    <div className="sm:col-span-2 glass-inset p-3 space-y-2">
-                      <label className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">Correct race bib</label>
-                      <div className="flex gap-2">
-                        <input value={nextBib} onChange={(e) => setNextBib(e.target.value.toUpperCase())} className="min-w-0 flex-1 min-h-11 glass-inset px-3 py-2 text-xs font-semibold font-mono text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-red-600/50" />
-                        <button hidden={!can('roster.bibs')} type="button" onClick={handleBibUpdate} disabled={saving} className="min-h-11 px-4 rounded-xl bg-red-700 hover:bg-red-600 text-white text-xs font-semibold uppercase tracking-wider disabled:opacity-60">Save</button>
-                        <button type="button" onClick={() => { setEditingBib(false); setNextBib(foundRunner.bibNumber); }} className="min-h-11 px-4 rounded-xl glass-inset text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">Cancel</button>
-                      </div>
-                      {selectedHasReads && <p className="text-xs text-amber-800 dark:text-amber-300">Bib is locked because timing reads already exist.</p>}
-                    </div>
-                  ) : (
-                    <button type="button" onClick={() => setEditingBib(true)} disabled={selectedHasReads} className="min-h-11 glass-inset px-3 py-2 text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] hover:text-red-700 dark:hover:text-red-400 disabled:opacity-50 transition-colors">
-                      {selectedHasReads ? 'Bib locked after timing' : 'Correct race bib'}
-                    </button>
-                  )}
-                  {foundRunner.chipId && !editingBib && (
+                  {foundRunner.chipId && (
                     <button hidden={!can('roster.chips')} type="button" onClick={handleUnassign} disabled={saving} className="min-h-11 glass-inset px-3 py-2 text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] hover:text-red-700 dark:hover:text-red-400 disabled:opacity-50 transition-colors">
                       Remove assigned chip
                     </button>
                   )}
-                  {!editingBib && (
-                    <button hidden={!can('roster.kits')} type="button" onClick={handleKitClaim} disabled={saving} className={`min-h-11 glass-inset px-3 py-2 text-xs font-semibold uppercase tracking-wider disabled:opacity-50 transition-colors ${foundRunner.kitClaimedAt ? 'text-emerald-700 dark:text-emerald-400 hover:text-red-700' : 'text-[var(--text-secondary)] hover:text-emerald-700 dark:hover:text-emerald-400'}`}>
-                      {foundRunner.kitClaimedAt ? 'Undo kit claimed' : 'Mark kit claimed'}
-                    </button>
-                  )}
-                  {!editingBib && foundRunner.paymentStatus === 'pending' && foundRunner.paymentMethod === 'manual' && (
+                  <button hidden={!can('roster.kits')} type="button" onClick={handleKitClaim} disabled={saving} className={`min-h-11 glass-inset px-3 py-2 text-xs font-semibold uppercase tracking-wider disabled:opacity-50 transition-colors ${foundRunner.kitClaimedAt ? 'text-emerald-700 dark:text-emerald-400 hover:text-red-700' : 'text-[var(--text-secondary)] hover:text-emerald-700 dark:hover:text-emerald-400'}`}>
+                    {foundRunner.kitClaimedAt ? 'Undo kit claimed' : 'Mark kit claimed'}
+                  </button>
+                  {foundRunner.paymentStatus === 'pending' && foundRunner.paymentMethod === 'manual' && (
                     <button hidden={!can('payment.confirm')} type="button" onClick={handleConfirmManualPayment} disabled={saving} className="min-h-11 glass-inset px-3 py-2 text-xs font-semibold uppercase tracking-wider text-amber-800 dark:text-amber-300 hover:text-emerald-700 dark:hover:text-emerald-400 disabled:opacity-50 transition-colors">
                       Confirm manual payment
                     </button>
                   )}
-                  {!editingBib && (
-                    <button hidden={!can('roster.remove')} type="button" onClick={handleDeleteRunner} disabled={saving || selectedHasReads} className="sm:col-span-2 min-h-11 glass-inset px-3 py-2 text-xs font-semibold uppercase tracking-wider text-red-700 dark:text-red-400 hover:bg-red-500/10 disabled:opacity-50 transition-colors">
-                      {selectedHasReads ? 'Runner locked after timing reads' : 'Delete runner from race'}
-                    </button>
-                  )}
+                  <button hidden={!can('roster.remove')} type="button" onClick={handleDeleteRunner} disabled={saving || selectedHasReads} className="sm:col-span-2 min-h-11 glass-inset px-3 py-2 text-xs font-semibold uppercase tracking-wider text-red-700 dark:text-red-400 hover:bg-red-500/10 disabled:opacity-50 transition-colors">
+                    {selectedHasReads ? 'Runner locked after timing reads' : 'Delete runner from race'}
+                  </button>
                 </div>
               )}
 

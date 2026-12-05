@@ -1,16 +1,27 @@
-import { formatRaceTime } from '../lib/preciseTime';
 import { useAccess, authenticatedFetch } from '../lib/access';
 import { startLanJsonPoller } from '../lib/lanBridge';
-import React, { useState, useEffect, useRef } from 'react';
-import { doc, setDoc, onSnapshot, collection, query, where, getDocs, deleteDoc } from 'firebase/firestore';
+import {
+  ENGRAVING_DISTANCE_PRESETS,
+  buildCustomKmDistance,
+  buildEngravingQrPayload,
+  buildEngravingTime,
+  findDuplicateBibOrder,
+  formatEngravingDistance,
+  formatEngravingTime,
+  getOrderRefCode,
+  isValidEngravingRefCode,
+  normalizeEngravingBib,
+  parseEngravingTimeParts,
+  resolveEngravingDistanceOption,
+} from '../lib/engraving';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
+import { doc, setDoc, getDoc, onSnapshot, collection, query, where, deleteDoc } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import { EngravingOrder, EngravingStatus } from '../types';
 import { Award, Clock, ArrowRight, CheckCircle, RefreshCw, XCircle, Wifi, WifiOff, AlertTriangle, User, Hash, MapPin, Trophy, MessageSquare } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
 import { useAndroidBackHandler } from '../lib/capacitorAndroid';
-import { randomShortCode } from '../lib/security';
 import DialogSurface from './ui/DialogSurface';
-import RaceTimeText from './ui/RaceTimeText';
 import { Select } from './ui/Select';
 
 export interface EngravingRacePrefill {
@@ -31,44 +42,7 @@ interface CustomerFormProps {
   initialBibNumber?: string;
   racePrefills?: EngravingRacePrefill[];
   embedded?: boolean;
-}
-
-function resolveDistanceOption(raw?: string): { distance: string; customDistance: string } {
-  const trimmed = (raw || '').trim();
-  if (!trimmed) return { distance: 'Marathon', customDistance: '' };
-  const norm = trimmed.toUpperCase().replace(/\s+/g, '');
-  if (norm === 'MARATHON' || norm === '42K' || norm === '42KM' || norm === '42.195K' || norm === '42.195KM') {
-    return { distance: 'Marathon', customDistance: '' };
-  }
-  if (norm === 'HALFMARATHON' || norm === '21K' || norm === '21KM' || norm === '21.1K' || norm === '21.1KM') {
-    return { distance: 'Half Marathon', customDistance: '' };
-  }
-  if (norm === '10K' || norm === '10KM') {
-    return { distance: '10K', customDistance: '' };
-  }
-  if (norm === '5K' || norm === '5KM') {
-    return { distance: '5K', customDistance: '' };
-  }
-  return { distance: 'Custom', customDistance: trimmed.toUpperCase() };
-}
-
-function parseFinishingTimeParts(raw?: string): {
-  hour: string;
-  min: string;
-  sec: string;
-  fraction: string;
-} | null {
-  if (!raw) return null;
-  const formatted = formatRaceTime(raw);
-  const match = /^(\d{2,}):([0-5]\d):([0-5]\d)(?:\.(\d{1,7})|(\d{5}))?$/.exec(formatted.trim());
-  if (!match) return null;
-  const hourNum = Math.min(12, Math.max(0, parseInt(match[1], 10) || 0));
-  return {
-    hour: String(hourNum).padStart(2, '0'),
-    min: match[2],
-    sec: match[3],
-    fraction: (match[4] || match[5] || '00000').padEnd(5, '0').slice(0, 5),
-  };
+  fixtureOrders?: EngravingOrder[];
 }
 
 export default function CustomerForm({
@@ -79,55 +53,62 @@ export default function CustomerForm({
   initialBibNumber = '',
   racePrefills = [],
   embedded = false,
+  fixtureOrders,
 }: CustomerFormProps) {
   const { can } = useAccess();
   // Navigation / screen states
   const [viewState, setViewState] = useState<'form' | 'confirmed'>('form');
   const [submitting, setSubmitting] = useState(false);
   const [createdOrder, setCreatedOrder] = useState<EngravingOrder | null>(null);
+  const [visibleOrders, setVisibleOrders] = useState<EngravingOrder[]>(() => fixtureOrders || []);
+  const [conflictOrder, setConflictOrder] = useState<EngravingOrder | null>(null);
 
   // Connection co-processing state
   const [lanConnected, setLanConnected] = useState<boolean | null>(null);
 
   const defaultPrefill = racePrefills.find((p) => Boolean(p.finishingTime)) || racePrefills[0];
-  const initialDistance = resolveDistanceOption(defaultPrefill?.distance);
-  const initialTime = parseFinishingTimeParts(defaultPrefill?.finishingTime);
+  const initialDistance = resolveEngravingDistanceOption(defaultPrefill?.distance);
+  const initialTime = parseEngravingTimeParts(defaultPrefill?.finishingTime);
 
   // Form Fields
   const [selectedPrefillKey, setSelectedPrefillKey] = useState(defaultPrefill?.key || '');
   const [runnerName, setRunnerName] = useState(defaultPrefill?.runnerName || initialRunnerName);
-  const [bibNumber, setBibNumber] = useState(defaultPrefill?.bibNumber || initialBibNumber);
+  const [bibNumber, setBibNumber] = useState(() =>
+    normalizeEngravingBib(defaultPrefill?.bibNumber || initialBibNumber),
+  );
   const [distance, setDistance] = useState(initialDistance.distance);
   const [customDistance, setCustomDistance] = useState(initialDistance.customDistance);
 
-  // Robust Finishing Time parts (hours, minutes, seconds selectors to avoid typos)
+  // Robust Finishing Time parts (hours, minutes, seconds selectors + 2 decimal hundredths)
   const [timeHour, setTimeHour] = useState(initialTime?.hour || '02');
   const [timeMin, setTimeMin] = useState(initialTime?.min || '45');
   const [timeSec, setTimeSec] = useState(initialTime?.sec || '00');
-  const [timeFraction, setTimeFraction] = useState(initialTime?.fraction || '00000');
+  const [timeHundredths, setTimeHundredths] = useState(initialTime?.hundredths || '00');
 
   const [rank, setRank] = useState(defaultPrefill?.rank || '');
   const [customInscription, setCustomInscription] = useState('');
   const [submitAttempted, setSubmitAttempted] = useState(false);
 
   const hasEditedRef = useRef(false);
+  const firestoreOrdersRef = useRef<EngravingOrder[]>([]);
+  const lanOrdersRef = useRef<EngravingOrder[]>([]);
   const runnerNameInputRef = useRef<HTMLInputElement>(null);
   const bibNumberInputRef = useRef<HTMLInputElement>(null);
   const customDistanceInputRef = useRef<HTMLInputElement>(null);
 
   const applyPrefill = (prefill: EngravingRacePrefill) => {
     setSelectedPrefillKey(prefill.key);
-    setRunnerName(prefill.runnerName);
-    setBibNumber(prefill.bibNumber);
-    const resolvedDist = resolveDistanceOption(prefill.distance);
+    setRunnerName(prefill.runnerName.toUpperCase());
+    setBibNumber(normalizeEngravingBib(prefill.bibNumber));
+    const resolvedDist = resolveEngravingDistanceOption(prefill.distance);
     setDistance(resolvedDist.distance);
     setCustomDistance(resolvedDist.customDistance);
-    const parsedTime = parseFinishingTimeParts(prefill.finishingTime);
+    const parsedTime = parseEngravingTimeParts(prefill.finishingTime);
     if (parsedTime) {
       setTimeHour(parsedTime.hour);
       setTimeMin(parsedTime.min);
       setTimeSec(parsedTime.sec);
-      setTimeFraction(parsedTime.fraction);
+      setTimeHundredths(parsedTime.hundredths);
     }
     setRank(prefill.rank || '');
   };
@@ -142,7 +123,11 @@ export default function CustomerForm({
   }, [racePrefills, selectedPrefillKey]);
 
   // Stats for wait-time estimations
-  const [activeQueueCount, setActiveQueueCount] = useState(0);
+  const [activeQueueCount, setActiveQueueCount] = useState(() =>
+    fixtureOrders
+      ? fixtureOrders.filter((o) => o.status === 'queued' || o.status === 'inprogress').length
+      : 0,
+  );
   const [isQrMaximized, setIsQrMaximized] = useState(false);
   const [showCancelConfirm, setShowCancelConfirm] = useState(false);
   const [formError, setFormError] = useState('');
@@ -150,13 +135,36 @@ export default function CustomerForm({
   useAndroidBackHandler(isQrMaximized, () => setIsQrMaximized(false));
   useAndroidBackHandler(showCancelConfirm, () => setShowCancelConfirm(false));
 
+  // Sync fixture orders when provided
+  useEffect(() => {
+    if (!fixtureOrders) return;
+    setVisibleOrders(fixtureOrders);
+    setActiveQueueCount(
+      fixtureOrders.filter((o) => o.status === 'queued' || o.status === 'inprogress').length,
+    );
+  }, [fixtureOrders]);
+
+  const publishMergedVisibleOrders = () => {
+    const map = new Map<string, EngravingOrder>();
+    for (const o of firestoreOrdersRef.current) map.set(o.id, o);
+    for (const o of lanOrdersRef.current) {
+      const prev = map.get(o.id);
+      if (!prev || (Date.parse(o.updatedAt) || 0) > (Date.parse(prev.updatedAt) || 0)) {
+        map.set(o.id, o);
+      }
+    }
+    setVisibleOrders(Array.from(map.values()));
+  };
+
   // Firestore Snapshot for live order status update (runners query only own orders per firestore.rules)
   const canViewAllOrders = can('engraving.view');
   const canViewOwnOrders = Boolean(ownerUid) && can('personal.engraving');
 
   useEffect(() => {
+    if (fixtureOrders) return;
     if (!canViewAllOrders && !canViewOwnOrders) {
       setActiveQueueCount(0);
+      setVisibleOrders([]);
       return;
     }
 
@@ -165,13 +173,13 @@ export default function CustomerForm({
       : query(collection(db, 'orders'), where('ownerUid', '==', ownerUid!));
 
     const unsubscribe = onSnapshot(q, (snapshot) => {
+      const docs = snapshot.docs.map((d) => d.data() as EngravingOrder);
+      firestoreOrdersRef.current = docs;
+      publishMergedVisibleOrders();
       if (canViewAllOrders) {
         setActiveQueueCount(snapshot.size);
       } else {
-        const count = snapshot.docs.filter((d) => {
-          const status = d.data().status;
-          return status === 'queued' || status === 'inprogress';
-        }).length;
+        const count = docs.filter((d) => d.status === 'queued' || d.status === 'inprogress').length;
         setActiveQueueCount(count);
       }
     }, (error) => {
@@ -179,11 +187,11 @@ export default function CustomerForm({
       handleFirestoreError(error, OperationType.LIST, 'orders');
     });
     return () => unsubscribe();
-  }, [canViewAllOrders, canViewOwnOrders, ownerUid]);
+  }, [fixtureOrders, canViewAllOrders, canViewOwnOrders, ownerUid]);
 
   // Listen to live updates of the submitted order when active
   useEffect(() => {
-    if (!createdOrder?.id) return;
+    if (fixtureOrders || !createdOrder?.id) return;
 
     const docRef = doc(db, 'orders', createdOrder.id);
     const unsubscribe = onSnapshot(docRef, (docSnap) => {
@@ -195,13 +203,14 @@ export default function CustomerForm({
       handleFirestoreError(error, OperationType.GET, `orders/${createdOrder.id}`);
     });
     return () => unsubscribe();
-  }, [createdOrder?.id]);
+  }, [fixtureOrders, createdOrder?.id]);
 
   const createdOrderRef = useRef(createdOrder);
   createdOrderRef.current = createdOrder;
 
   // Supplement with local LAN polling interval (runs offline when connected to local server)
   useEffect(() => {
+    if (fixtureOrders) return;
     return startLanJsonPoller({
       endpoint: '/api/orders',
       fetcher: authenticatedFetch,
@@ -210,6 +219,8 @@ export default function CustomerForm({
         setLanConnected(true);
         const record = (payload && typeof payload === 'object') ? (payload as { orders?: EngravingOrder[] }) : {};
         const localOrdersList: EngravingOrder[] = record.orders || [];
+        lanOrdersRef.current = localOrdersList;
+        publishMergedVisibleOrders();
 
         // 1. Update queue count
         const activeCount = localOrdersList.filter(o => o.status === 'queued' || o.status === 'inprogress').length;
@@ -226,12 +237,14 @@ export default function CustomerForm({
       },
       onDisconnected: () => setLanConnected(false),
     });
-  }, []);
+  }, [fixtureOrders]);
 
-  // Helper generator of 8-character uppercase cryptographic code
-  const generateShortCode = (): string => {
-    return randomShortCode(8);
-  };
+  const existingBibOrder = useMemo(() => {
+    const fromList = findDuplicateBibOrder(visibleOrders, bibNumber);
+    if (fromList) return fromList;
+    if (conflictOrder) return findDuplicateBibOrder([conflictOrder], bibNumber);
+    return null;
+  }, [visibleOrders, bibNumber, conflictOrder]);
 
   // Submit form data
   const handleSubmit = async (e: React.FormEvent) => {
@@ -243,35 +256,46 @@ export default function CustomerForm({
       runnerNameInputRef.current?.focus();
       return;
     }
-    if (!bibNumber.trim()) {
-      setFormError('Please enter your bib number.');
+    const normalizedBib = normalizeEngravingBib(bibNumber);
+    if (!isValidEngravingRefCode(normalizedBib)) {
+      setFormError('Please enter a valid bib number (letters, numbers, or hyphens).');
       bibNumberInputRef.current?.focus();
       return;
     }
-    if (distance === 'Custom' && !customDistance.trim()) {
-      setFormError('Please enter your custom distance label.');
+    const customKm = distance === 'Custom' ? buildCustomKmDistance(customDistance) : null;
+    if (distance === 'Custom' && !customKm) {
+      setFormError('Please enter a valid kilometer number (for example, 15 or 21.1).');
       customDistanceInputRef.current?.focus();
+      return;
+    }
+
+    if (existingBibOrder) {
+      setFormError(
+        `An engraving order for bib #${normalizedBib} already exists in the queue. View or cancel your existing order first.`,
+      );
+      bibNumberInputRef.current?.focus();
       return;
     }
 
     setSubmitting(true);
     try {
       // Assemble core inputs
-      const finalDistance = distance === 'Custom' ? (customDistance || 'Custom Run') : distance;
-      const formattedTime = `${timeHour.padStart(2, '0')}:${timeMin.padStart(2, '0')}:${timeSec.padStart(2, '0')}${timeFraction.padEnd(5, '0')}`;
+      const finalDistance =
+        distance === 'Custom' ? customKm! : formatEngravingDistance(distance);
+      const formattedTime = buildEngravingTime(timeHour, timeMin, timeSec, timeHundredths);
+      const orderCode = normalizedBib;
 
-      // Determine a unique document ID
-      let orderCode = generateShortCode();
-
-      // Perform a direct collision check when authorized to query collection/orders
-      if (canViewAllOrders && typeof navigator !== 'undefined' && navigator.onLine) {
+      // Perform a direct duplicate check when authorized to read /orders/{orderCode}
+      if (!fixtureOrders && canViewAllOrders && typeof navigator !== 'undefined' && navigator.onLine) {
         try {
-          const checkQuery = query(collection(db, 'orders'), where('__name__', '==', orderCode));
-          const snapshot = await getDocs(checkQuery);
-
-          if (!snapshot.empty) {
-            // Regeneration fallback in case of collision
-            orderCode = generateShortCode();
+          const existingSnap = await getDoc(doc(db, 'orders', orderCode));
+          if (existingSnap.exists()) {
+            const existingData = existingSnap.data() as EngravingOrder;
+            setConflictOrder(existingData);
+            setFormError(
+              `An engraving order for bib #${orderCode} already exists in the queue. View or cancel your existing order first.`,
+            );
+            return;
           }
         } catch (getErr) {
           console.warn("Fast uniqueness check bypassed (offline / no internet WAN):", getErr);
@@ -282,7 +306,7 @@ export default function CustomerForm({
       const newOrder: EngravingOrder = {
         id: orderCode,
         runnerName: runnerName.trim(),
-        bibNumber: bibNumber.trim(),
+        bibNumber: normalizedBib,
         distance: finalDistance,
         finishingTime: formattedTime,
         status: 'queued',
@@ -298,6 +322,14 @@ export default function CustomerForm({
       }
       if (customInscription.trim()) {
         newOrder.customInscription = customInscription.trim();
+      }
+
+      if (fixtureOrders) {
+        setVisibleOrders((prev) => [newOrder, ...prev]);
+        setActiveQueueCount((c) => c + 1);
+        setCreatedOrder(newOrder);
+        setViewState('confirmed');
+        return;
       }
 
       // Write strictly to Firestore in the background (fully non-blocking)
@@ -317,7 +349,14 @@ export default function CustomerForm({
       setViewState('confirmed');
     } catch (err) {
       console.error("Submission failed: ", err);
-      setFormError('Could not submit your medal engraving order. Please try again.');
+      const code = (err as { code?: string })?.code;
+      if (code === 'permission-denied') {
+        setFormError(
+          `An engraving order for bib #${normalizedBib} already exists in the queue. View or cancel your existing order first, or ask the booth operator for help.`,
+        );
+      } else {
+        setFormError('Could not submit your medal engraving order. Please try again.');
+      }
     } finally {
       setSubmitting(false);
     }
@@ -333,17 +372,23 @@ export default function CustomerForm({
     const orderIdToDelete = createdOrder.id;
 
     try {
-      await Promise.allSettled([
-        deleteDoc(doc(db, 'orders', orderIdToDelete)).catch((e) => {
-          console.warn("Cloud Firestore delete offline or deferred:", e);
-        }),
-        authenticatedFetch(`/api/orders/${orderIdToDelete}`, {
-          method: 'DELETE',
-        }).catch((laneErr) => {
-          console.warn("LAN Server sync delete skipped:", laneErr);
-        }),
-      ]);
+      if (fixtureOrders) {
+        setVisibleOrders((prev) => prev.filter((o) => o.id !== orderIdToDelete));
+        setActiveQueueCount((c) => Math.max(0, c - 1));
+      } else {
+        await Promise.allSettled([
+          deleteDoc(doc(db, 'orders', orderIdToDelete)).catch((e) => {
+            console.warn("Cloud Firestore delete offline or deferred:", e);
+          }),
+          authenticatedFetch(`/api/orders/${orderIdToDelete}`, {
+            method: 'DELETE',
+          }).catch((laneErr) => {
+            console.warn("LAN Server sync delete skipped:", laneErr);
+          }),
+        ]);
+      }
     } finally {
+      setConflictOrder(null);
       setViewState('form');
       setCreatedOrder(null);
       setShowCancelConfirm(false);
@@ -550,14 +595,41 @@ export default function CustomerForm({
                         id="bibNumber"
                         type="text"
                         required
+                        maxLength={20}
                         aria-required="true"
-                        aria-invalid={submitAttempted && !bibNumber.trim()}
+                        aria-invalid={submitAttempted && !isValidEngravingRefCode(bibNumber)}
                         placeholder="EX: 8842"
                         value={bibNumber}
-                        onChange={(e) => { hasEditedRef.current = true; setBibNumber(e.target.value.replace(/[^a-zA-Z0-9-]/g, '').toUpperCase()); }}
-                        className="w-full min-h-11 glass-inset pl-10 pr-4 py-3 text-sm font-semibold text-[var(--text-primary)] placeholder-[var(--text-secondary)] focus:outline-none focus:ring-2 focus:ring-red-700/50 dark:focus:ring-red-400/50 focus:border-red-700/60 transition"
+                        onChange={(e) => {
+                          hasEditedRef.current = true;
+                          setFormError('');
+                          setBibNumber(normalizeEngravingBib(e.target.value));
+                        }}
+                        className="w-full min-h-11 glass-inset pl-10 pr-4 py-3 text-sm font-mono font-semibold text-[var(--text-primary)] placeholder-[var(--text-secondary)] focus:outline-none focus:ring-2 focus:ring-red-700/50 dark:focus:ring-red-400/50 focus:border-red-700/60 transition"
                       />
                     </div>
+                    <p className="text-xs text-[var(--text-secondary)] mt-2 pl-1">Used as your engraving reference code.</p>
+                    {existingBibOrder && (
+                      <div
+                        role="status"
+                        className="mt-2 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 flex flex-wrap items-center justify-between gap-2 text-xs"
+                      >
+                        <span className="text-[var(--text-primary)] font-semibold">
+                          Bib #{getOrderRefCode(existingBibOrder)} already has an engraving order ({getStatusDisplayLabel(existingBibOrder.status)}).
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setFormError('');
+                            setCreatedOrder(existingBibOrder);
+                            setViewState('confirmed');
+                          }}
+                          className="min-h-11 lg:min-h-9 px-3 rounded-lg bg-red-700 hover:bg-red-600 text-white font-semibold uppercase tracking-wider text-xs transition"
+                        >
+                          View Existing Ticket
+                        </button>
+                      </div>
+                    )}
                   </div>
                 </div>
 
@@ -571,7 +643,7 @@ export default function CustomerForm({
                   {/* Distance Selector */}
                   <div id="group_distance">
                     <label htmlFor="distance" className="block text-xs font-semibold font-display uppercase tracking-wider text-[var(--text-secondary)] mb-2">
-                      Race Distance <span className="text-red-700 dark:text-red-400">*</span>
+                      Race Distance (KM) <span className="text-red-700 dark:text-red-400">*</span>
                     </label>
                     <Select
                       id="distance"
@@ -581,45 +653,59 @@ export default function CustomerForm({
                       surface="inset"
                       size="md"
                       options={[
-                        { value: 'Marathon', label: '42KM' },
-                        { value: 'Half Marathon', label: '21KM' },
-                        { value: '10K', label: '10KM' },
-                        { value: '5K', label: '5KM' },
-                        { value: 'Custom', label: 'Custom Distance...' },
+                        ...ENGRAVING_DISTANCE_PRESETS.map((km) => ({ value: km, label: km })),
+                        { value: 'Custom', label: 'Custom KM...' },
                       ]}
                     />
                   </div>
 
-                  {/* Custom Distance text box (only if custom is selected) */}
+                  {/* Custom Distance numeric KM input */}
                   {distance === 'Custom' && (
                     <div id="group_custom_distance">
                       <label htmlFor="customDistance" className="block text-xs font-semibold font-display uppercase tracking-wider text-[var(--text-secondary)] mb-2">
-                        Enter Custom Distance Group / Label
+                        Enter Kilometer Number <span className="text-red-700 dark:text-red-400">*</span>
                       </label>
-                      <input
-                        ref={customDistanceInputRef}
-                        id="customDistance"
-                        type="text"
-                        required
-                        aria-required="true"
-                        aria-invalid={submitAttempted && distance === 'Custom' && !customDistance.trim()}
-                        placeholder="EX: 15K TRAIL RUN or ULTRA 50K"
-                        value={customDistance}
-                        onChange={(e) => { hasEditedRef.current = true; setCustomDistance(e.target.value.toUpperCase()); }}
-                        className="w-full min-h-11 glass-inset px-4 py-3 text-sm font-semibold text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-red-700/50 dark:focus:ring-red-400/50 focus:border-red-700/60 transition animate-fadeIn"
-                      />
+                      <div className="relative">
+                        <input
+                          ref={customDistanceInputRef}
+                          id="customDistance"
+                          type="text"
+                          inputMode="decimal"
+                          required
+                          maxLength={7}
+                          aria-required="true"
+                          aria-invalid={submitAttempted && distance === 'Custom' && !buildCustomKmDistance(customDistance)}
+                          placeholder="EX: 15 or 50"
+                          value={customDistance}
+                          onChange={(e) => {
+                            hasEditedRef.current = true;
+                            const raw = e.target.value.replace(/[^0-9.]/g, '');
+                            const dotIndex = raw.indexOf('.');
+                            const sanitized =
+                              dotIndex === -1
+                                ? raw
+                                : `${raw.slice(0, dotIndex + 1)}${raw.slice(dotIndex + 1).replace(/\./g, '').slice(0, 3)}`;
+                            setCustomDistance(sanitized.slice(0, 7));
+                          }}
+                          className="w-full min-h-11 glass-inset pl-4 pr-12 py-3 text-sm font-mono font-semibold text-[var(--text-primary)] placeholder-[var(--text-secondary)] focus:outline-none focus:ring-2 focus:ring-red-700/50 dark:focus:ring-red-400/50 focus:border-red-700/60 transition"
+                        />
+                        <span className="absolute right-3 top-1/2 -translate-y-1/2 text-xs font-mono font-semibold text-[var(--text-secondary)] pointer-events-none">
+                          KM
+                        </span>
+                      </div>
+                      <p className="text-xs text-[var(--text-secondary)] mt-2 pl-1">Enter a kilometer number (saved as e.g. 15KM or 21.1KM).</p>
                     </div>
                   )}
 
-                  {/* Exact Finishing Time Dropdowns - ZERO TYPO DESIGN! */}
+                  {/* Exact Finishing Time Selectors + 2-decimal Hundredths */}
                   <div id="group_finish_time">
                     <label className="block text-xs font-semibold font-display uppercase tracking-wider text-[var(--text-secondary)] mb-2">
-                      Official Finishing Time <span className="text-red-700 dark:text-red-400">*</span>
+                      Official Finishing Time (2 Decimals) <span className="text-red-700 dark:text-red-400">*</span>
                     </label>
 
-                    <div className="flex flex-wrap items-center gap-2 glass-inset p-3">
+                    <div className="grid grid-cols-2 sm:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)_auto_minmax(0,1fr)_auto_minmax(0,0.85fr)] items-end gap-2 glass-inset p-3">
                       {/* Hours */}
-                      <div className="flex-1 min-w-14">
+                      <div className="min-w-0">
                         <label htmlFor="timeHour" className="block text-xs uppercase tracking-wider font-semibold text-[var(--text-secondary)] text-center mb-1">Hours</label>
                         <Select
                           id="timeHour"
@@ -629,14 +715,19 @@ export default function CustomerForm({
                           size="md"
                           align="center"
                           minMenuWidth={92}
-                          options={Array.from({ length: 13 }, (_, i) => String(i).padStart(2, '0')).map((h) => ({ value: h, label: h }))}
+                          options={Array.from(
+                            new Set([
+                              ...Array.from({ length: 25 }, (_, i) => String(i).padStart(2, '0')),
+                              timeHour,
+                            ]),
+                          ).map((h) => ({ value: h, label: h }))}
                         />
                       </div>
 
-                      <span className="text-lg font-semibold text-[var(--text-secondary)] self-end mb-2 shrink-0" aria-hidden="true">:</span>
+                      <span className="hidden sm:block text-lg font-semibold text-[var(--text-secondary)] self-end mb-2 shrink-0" aria-hidden="true">:</span>
 
                       {/* Minutes */}
-                      <div className="flex-1 min-w-14">
+                      <div className="min-w-0">
                         <label htmlFor="timeMin" className="block text-xs uppercase tracking-wider font-semibold text-[var(--text-secondary)] text-center mb-1">Mins</label>
                         <Select
                           id="timeMin"
@@ -650,10 +741,10 @@ export default function CustomerForm({
                         />
                       </div>
 
-                      <span className="text-lg font-semibold text-[var(--text-secondary)] self-end mb-2 shrink-0" aria-hidden="true">:</span>
+                      <span className="hidden sm:block text-lg font-semibold text-[var(--text-secondary)] self-end mb-2 shrink-0" aria-hidden="true">:</span>
 
                       {/* Seconds */}
-                      <div className="flex-1 min-w-14">
+                      <div className="min-w-0">
                         <label htmlFor="timeSec" className="block text-xs uppercase tracking-wider font-semibold text-[var(--text-secondary)] text-center mb-1">Secs</label>
                         <Select
                           id="timeSec"
@@ -666,27 +757,38 @@ export default function CustomerForm({
                           options={Array.from({ length: 60 }, (_, i) => String(i).padStart(2, '0')).map((s) => ({ value: s, label: s }))}
                         />
                       </div>
+
+                      <span className="hidden sm:block text-lg font-semibold text-[var(--text-secondary)] self-end mb-2 shrink-0" aria-hidden="true">.</span>
+
+                      {/* 2-decimal Hundredths */}
+                      <div className="min-w-0">
+                        <label htmlFor="timeHundredths" className="block text-xs uppercase tracking-wider font-semibold text-[var(--text-secondary)] text-center mb-1">
+                          Dec (.00)
+                        </label>
+                        <input
+                          id="timeHundredths"
+                          type="text"
+                          inputMode="numeric"
+                          pattern="[0-9]{1,2}"
+                          maxLength={2}
+                          aria-label="Sub-second hundredths (2 decimal places)"
+                          placeholder="00"
+                          value={timeHundredths}
+                          onChange={(event) => {
+                            hasEditedRef.current = true;
+                            setTimeHundredths(event.target.value.replace(/[^0-9]/g, '').slice(0, 2));
+                          }}
+                          onBlur={() => setTimeHundredths((prev) => prev.padEnd(2, '0').slice(0, 2))}
+                          className="w-full min-h-11 rounded-xl border border-[var(--border-control)] bg-[var(--surface-card)] px-2 py-2 text-center text-sm font-mono font-semibold text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-red-700/50 dark:focus:ring-red-400/50"
+                        />
+                      </div>
                     </div>
                     <p className="text-xs font-mono text-[var(--text-secondary)] mt-2">
-                      Engraved preview: <RaceTimeText value={`${timeHour}:${timeMin}:${timeSec}${timeFraction.padEnd(5, '0')}`} className="font-semibold text-[var(--text-primary)]" />
+                      Engraved preview:{' '}
+                      <span className="font-semibold text-[var(--text-primary)] tabular-nums">
+                        {buildEngravingTime(timeHour, timeMin, timeSec, timeHundredths)}
+                      </span>
                     </p>
-                    <details className="mt-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-inset)]/60 px-3 py-2">
-                      <summary className="text-xs font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer select-none">
-                        Sub-second digits (optional, default .00000)
-                      </summary>
-                      <label htmlFor="timeFraction" className="flex flex-wrap items-center gap-2 text-xs mt-2">
-                        <span className="text-[var(--text-secondary)]">Five fractional digits</span>
-                        <input
-                          id="timeFraction"
-                          inputMode="numeric"
-                          pattern="[0-9]{1,5}"
-                          maxLength={5}
-                          value={timeFraction}
-                          onChange={event => { hasEditedRef.current = true; setTimeFraction(event.target.value.replace(/[^0-9]/g, '').slice(0, 5)); }}
-                          className="w-24 max-w-full min-h-11 glass-inset p-2 font-mono text-[var(--text-primary)]"
-                        />
-                      </label>
-                    </details>
                   </div>
                 </div>
 
@@ -816,11 +918,11 @@ export default function CustomerForm({
           <div className="max-w-md mx-auto glass-inset py-6 px-3 sm:px-4 relative overflow-x-clip">
             <div className="inline-flex sm:absolute sm:top-0 sm:right-0 py-1 px-3 bg-red-700 font-display font-semibold text-xs tracking-widest text-white rounded-full sm:rounded-none sm:rounded-bl-2xl uppercase mb-2 sm:mb-0">ACTIVE TICKET</div>
 
-            <span className="block text-xs font-semibold text-[var(--text-secondary)] uppercase tracking-widest mb-2">Personalization Code</span>
+            <span className="block text-xs font-semibold text-[var(--text-secondary)] uppercase tracking-widest mb-2">Reference Code (Bib #)</span>
 
             {/* Highly readable, separated code display - responsive to never overflow on tiny phones! */}
             <div className="flex flex-wrap items-center justify-center gap-2 my-4">
-              {createdOrder?.id.split('').map((char, idx) => (
+              {(createdOrder ? getOrderRefCode(createdOrder) : '').split('').map((char, idx) => (
                 <span
                   key={idx}
                   className="w-11 sm:w-14 h-14 sm:h-16 rounded-2xl bg-[var(--surface-card)] border border-[var(--border-default)] flex items-center justify-center text-2xl sm:text-3xl font-mono font-semibold text-red-700 dark:text-red-400 shadow-lg"
@@ -831,7 +933,11 @@ export default function CustomerForm({
             </div>
 
             <p className="text-xs text-[var(--text-secondary)] mt-2 font-normal">
-              Operator can pull your data instantly on their laptop typing <span className="font-mono bg-[var(--surface-card)] border border-[var(--border-default)] text-red-700 dark:text-red-400 px-2 py-1 rounded-lg text-sm">{createdOrder?.id}</span>. No typing mistakes.
+              Operator can pull your data instantly using bib reference code{' '}
+              <span className="font-mono bg-[var(--surface-card)] border border-[var(--border-default)] text-red-700 dark:text-red-400 px-2 py-1 rounded-lg text-sm">
+                {createdOrder ? getOrderRefCode(createdOrder) : ''}
+              </span>
+              . No typing mistakes.
             </p>
 
             {/* Offline-resilient Sync QR Code Ticket block */}
@@ -854,16 +960,7 @@ export default function CustomerForm({
                   <span className="bg-black/90 text-white font-mono text-xs py-1 px-2 rounded-lg tracking-wider">TAP TO ZOOM</span>
                 </span>
                 <QRCodeSVG
-                  value={[
-                    "RXPv2",
-                    createdOrder?.id || 'OFF1',
-                    createdOrder?.runnerName || '',
-                    createdOrder?.bibNumber || '',
-                    createdOrder?.distance || '',
-                    formatRaceTime(createdOrder?.finishingTime),
-                    createdOrder?.rank || '',
-                    createdOrder?.customInscription || ''
-                  ].map(val => String(val).replace(/\|/g, " ")).join('|')}
+                  value={createdOrder ? buildEngravingQrPayload(createdOrder) : 'RXPv2'}
                   size={180}
                   level="M"
                 />
@@ -914,24 +1011,17 @@ export default function CustomerForm({
 
                 <div className="bg-white p-4 rounded-2xl border-2 border-red-500/30">
                   <QRCodeSVG
-                    value={[
-                      "RXPv2",
-                      createdOrder?.id || 'OFF1',
-                      createdOrder?.runnerName || '',
-                      createdOrder?.bibNumber || '',
-                      createdOrder?.distance || '',
-                      formatRaceTime(createdOrder?.finishingTime),
-                      createdOrder?.rank || '',
-                      createdOrder?.customInscription || ''
-                    ].map(val => String(val).replace(/\|/g, " ")).join('|')}
+                    value={createdOrder ? buildEngravingQrPayload(createdOrder) : 'RXPv2'}
                     size={240}
                     level="L"
                   />
                 </div>
 
                 <div className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] p-3">
-                  <span className="text-xs font-mono text-[var(--text-secondary)] uppercase block tracking-wider mb-0.5">Engraver Quick Code</span>
-                  <span className="text-xl font-mono font-semibold tabular-nums text-red-700 dark:text-red-400 tracking-widest">{createdOrder?.id}</span>
+                  <span className="text-xs font-mono text-[var(--text-secondary)] uppercase block tracking-wider mb-0.5">Bib Reference Code</span>
+                  <span className="text-xl font-mono font-semibold tabular-nums text-red-700 dark:text-red-400 tracking-widest">
+                    {createdOrder ? getOrderRefCode(createdOrder) : ''}
+                  </span>
                 </div>
 
                 <button
@@ -1024,16 +1114,16 @@ export default function CustomerForm({
                 <span className="font-semibold text-[var(--text-primary)] truncate block">{createdOrder?.runnerName}</span>
               </div>
               <div>
-                <span className="text-[var(--text-secondary)] text-xs uppercase block mb-1">Bib</span>
-                <span className="font-mono font-semibold text-[var(--text-primary)] block">{createdOrder?.bibNumber}</span>
+                <span className="text-[var(--text-secondary)] text-xs uppercase block mb-1">Ref / Bib</span>
+                <span className="font-mono font-semibold text-[var(--text-primary)] block">#{createdOrder ? getOrderRefCode(createdOrder) : ''}</span>
               </div>
               <div>
                 <span className="text-[var(--text-secondary)] text-xs uppercase block mb-1">Distance</span>
-                <span className="font-semibold text-[var(--text-primary)] block">{createdOrder?.distance}</span>
+                <span className="font-mono font-semibold text-[var(--text-primary)] block">{formatEngravingDistance(createdOrder?.distance)}</span>
               </div>
               <div>
                 <span className="text-[var(--text-secondary)] text-xs uppercase block mb-1">Finishing Time</span>
-                <span className="font-mono font-semibold text-[var(--text-primary)] block"><RaceTimeText value={createdOrder?.finishingTime} /></span>
+                <span className="font-mono font-semibold text-[var(--text-primary)] tabular-nums block">{formatEngravingTime(createdOrder?.finishingTime)}</span>
               </div>
               {createdOrder?.rank && (
                 <div className="col-span-2 border-t border-[var(--border-subtle)] pt-3 mt-1">
@@ -1057,6 +1147,9 @@ export default function CustomerForm({
               onClick={() => {
                 setViewState('form');
                 setCreatedOrder(null);
+                setConflictOrder(null);
+                setFormError('');
+                setSubmitAttempted(false);
                 setRunnerName('');
                 setBibNumber('');
                 setRank('');
@@ -1066,13 +1159,19 @@ export default function CustomerForm({
             >
               <Award className="w-4 h-4" aria-hidden="true" /> REGISTER ANOTHER MEDAL
             </button>
-            <button
-              type="button"
-              onClick={triggerCancelConfirm}
-              className="min-h-11 w-full sm:w-auto text-xs font-semibold font-display tracking-widest uppercase text-[var(--text-secondary)] hover:text-red-700 dark:hover:text-red-400 glass-inset hover:bg-[var(--surface-hover)] px-6 py-3 flex items-center justify-center gap-2 transition"
-            >
-              <XCircle className="w-4 h-4" aria-hidden="true" /> CANCEL MEDAL REGISTER
-            </button>
+            {createdOrder?.status === 'queued' ? (
+              <button
+                type="button"
+                onClick={triggerCancelConfirm}
+                className="min-h-11 w-full sm:w-auto text-xs font-semibold font-display tracking-widest uppercase text-[var(--text-secondary)] hover:text-red-700 dark:hover:text-red-400 glass-inset hover:bg-[var(--surface-hover)] px-6 py-3 flex items-center justify-center gap-2 transition"
+              >
+                <XCircle className="w-4 h-4" aria-hidden="true" /> CANCEL MEDAL REGISTER
+              </button>
+            ) : (
+              <p className="text-xs text-[var(--text-secondary)]">
+                Order is already in progress; ask the engraving booth operator for any changes.
+              </p>
+            )}
           </div>
 
         </div>

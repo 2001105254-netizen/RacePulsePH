@@ -3,8 +3,8 @@ import { computeBackoffMs, parseRetryAfterSeconds } from './resilientFetch';
 type FetchLike = (url: string, init?: RequestInit) => Promise<Response>;
 
 const isLikelyCloudOrigin = () => {
-  if (typeof window === 'undefined') return false;
-  const { protocol, hostname } = window.location;
+  if (typeof window === 'undefined' || !window.location) return false;
+  const { protocol = '', hostname = '' } = window.location;
   if (protocol === 'capacitor:' || protocol === 'file:') return true;
   return (
     hostname.endsWith('.web.app') ||
@@ -21,6 +21,7 @@ export interface LanPollControllerOptions {
   idleBackoffMs?: number;
   maxCloudMisses?: number;
   onData: (payload: unknown) => void;
+  onNotModified?: () => void;
   onDisconnected: () => void;
 }
 
@@ -35,12 +36,14 @@ export function startLanJsonPoller({
   idleBackoffMs = 30_000,
   maxCloudMisses = 3,
   onData,
+  onNotModified,
   onDisconnected,
 }: LanPollControllerOptions): () => void {
   let stopped = false;
   let timerId: number | null = null;
   let consecutiveMisses = isLikelyCloudOrigin() ? 1 : 0;
   let inFlight = false;
+  let lastEtag: string | null = null;
   const cloudOrigin = isLikelyCloudOrigin();
 
   const scheduleNext = (delay: number) => {
@@ -76,9 +79,21 @@ export function startLanJsonPoller({
 
     inFlight = true;
     try {
-      const response = await fetcher(endpoint, { cache: 'no-store' });
+      const response = await fetcher(endpoint, {
+        cache: 'no-store',
+        ...(lastEtag ? { headers: { 'If-None-Match': lastEtag } } : {}),
+      });
+      if (response.status === 304) {
+        if (stopped) return;
+        consecutiveMisses = 0;
+        onNotModified?.();
+        const jitteredActive = Math.round(activeIntervalMs * (0.92 + Math.random() * 0.16));
+        scheduleNext(jitteredActive);
+        return;
+      }
       const contentType = response.headers.get('content-type') || '';
       if (!response.ok || !contentType.includes('application/json')) {
+        if (response.status >= 400) lastEtag = null;
         consecutiveMisses += 1;
         onDisconnected();
         if (cloudOrigin && consecutiveMisses >= maxCloudMisses) {
@@ -96,6 +111,8 @@ export function startLanJsonPoller({
         return;
       }
 
+      const nextEtag = response.headers.get('etag');
+      if (nextEtag) lastEtag = nextEtag;
       const payload = await response.json();
       if (stopped) return;
       consecutiveMisses = 0;

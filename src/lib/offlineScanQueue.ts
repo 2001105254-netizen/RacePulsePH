@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { doc, setDoc, writeBatch } from 'firebase/firestore';
 import { auth, db } from '../firebase';
 import { ChipRead } from '../types';
@@ -258,6 +258,8 @@ export function useOfflineScanQueue(raceId: string) {
   const [queueError, setQueueError] = useState('');
   const entriesRef = useRef<QueuedScanEntry[]>([]);
   const flushing = useRef(false);
+  const inFlightLanIdsRef = useRef<Set<string>>(new Set());
+  const verifiedSessionCacheRef = useRef<{ key: string; expiresAt: number } | null>(null);
   const batchCooldownUntilRef = useRef(0);
   const flushDebounceRef = useRef<number | null>(null);
 
@@ -397,37 +399,45 @@ export function useOfflineScanQueue(raceId: string) {
 
   const syncLanSubset = useCallback(
     async (targets: QueuedScanEntry[]): Promise<Set<string>> => {
+      const eligible = targets.filter((t) => !inFlightLanIdsRef.current.has(t.record.id));
       const syncedIds = new Set<string>();
-      for (let i = 0; i < targets.length; i += LAN_BATCH_LIMIT) {
-        const chunk = targets.slice(i, i + LAN_BATCH_LIMIT);
-        try {
-          const res = await authenticatedFetch('/api/chip-reads/batch', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ chipReads: chunk.map((c) => c.record) }),
-          });
-          if (res.ok) {
-            for (const c of chunk) syncedIds.add(c.record.id);
-            continue;
-          }
-          if (res.status === 404) {
-            for (const c of chunk) {
-              try {
-                const single = await authenticatedFetch('/api/chip-reads', {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify(c.record),
-                });
-                if (single.ok) syncedIds.add(c.record.id);
-              } catch {
-                // LAN endpoint unreachable; keep entry for cloud sync / next LAN poll.
+      if (eligible.length === 0) return syncedIds;
+
+      for (const item of eligible) inFlightLanIdsRef.current.add(item.record.id);
+      try {
+        for (let i = 0; i < eligible.length; i += LAN_BATCH_LIMIT) {
+          const chunk = eligible.slice(i, i + LAN_BATCH_LIMIT);
+          try {
+            const res = await authenticatedFetch('/api/chip-reads/batch', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ chipReads: chunk.map((c) => c.record) }),
+            });
+            if (res.ok) {
+              for (const c of chunk) syncedIds.add(c.record.id);
+              continue;
+            }
+            if (res.status === 404) {
+              for (const c of chunk) {
+                try {
+                  const single = await authenticatedFetch('/api/chip-reads', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(c.record),
+                  });
+                  if (single.ok) syncedIds.add(c.record.id);
+                } catch {
+                  // LAN endpoint unreachable; keep entry for cloud sync / next LAN poll.
+                }
               }
             }
+          } catch {
+            // Local timing station unreachable (expected for cloud-only sessions).
+            break;
           }
-        } catch {
-          // Local timing station unreachable (expected for cloud-only sessions).
-          break;
         }
+      } finally {
+        for (const item of eligible) inFlightLanIdsRef.current.delete(item.record.id);
       }
       return syncedIds;
     },
@@ -501,38 +511,51 @@ export function useOfflineScanQueue(raceId: string) {
         );
         if (cloudTargets.length === 0) return;
 
-        const accessBaseUrl = resolveCloudFunctionBaseUrl({
-          configuredUrl: import.meta.env.VITE_ACCESS_API_URL as string | undefined,
-          defaultUrl: 'https://asia-southeast1-racepulseph.cloudfunctions.net/accessApi',
-          functionName: 'accessApi',
-        });
-        const session = await authenticatedFetch(`${accessBaseUrl}/session`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: '{}',
-        });
+        const sessionKey = `${uid}:${raceId}:${version}`;
+        const cachedSession = verifiedSessionCacheRef.current;
+        const sessionValidFromCache =
+          !manualTrigger &&
+          cachedSession !== null &&
+          cachedSession.key === sessionKey &&
+          Date.now() < cachedSession.expiresAt;
 
-        if (!session.ok) {
-          const retryAfter = parseRetryAfterSeconds(session);
-          const backoffMs = computeBackoffMs(1, {
-            baseMs: 15_000,
-            maxMs: 300_000,
-            retryAfterSec: retryAfter,
+        if (!sessionValidFromCache) {
+          const accessBaseUrl = resolveCloudFunctionBaseUrl({
+            configuredUrl: import.meta.env.VITE_ACCESS_API_URL as string | undefined,
+            defaultUrl: 'https://asia-southeast1-racepulseph.cloudfunctions.net/accessApi',
+            functionName: 'accessApi',
           });
-          batchCooldownUntilRef.current = Date.now() + backoffMs;
-          if (session.status === 401 || session.status === 403) {
-            setQueueError('Session expired or permissions changed. Re-authenticate before replaying queued scans.');
-          } else {
-            setQueueError('Authorization is unavailable. Scans remain queued.');
-          }
-          return;
-        }
+          const session = await authenticatedFetch(`${accessBaseUrl}/session`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: '{}',
+          });
 
-        const value = await session.json();
-        if (!value.permissions?.['timing.scan'] || (value.scope !== 'all' && !value.allowedRaceIds?.includes(raceId))) {
-          batchCooldownUntilRef.current = Date.now() + 60_000;
-          setQueueError('Race access changed. Queued scans require review.');
-          return;
+          if (!session.ok) {
+            verifiedSessionCacheRef.current = null;
+            const retryAfter = parseRetryAfterSeconds(session);
+            const backoffMs = computeBackoffMs(1, {
+              baseMs: 15_000,
+              maxMs: 300_000,
+              retryAfterSec: retryAfter,
+            });
+            batchCooldownUntilRef.current = Date.now() + backoffMs;
+            if (session.status === 401 || session.status === 403) {
+              setQueueError('Session expired or permissions changed. Re-authenticate before replaying queued scans.');
+            } else {
+              setQueueError('Authorization is unavailable. Scans remain queued.');
+            }
+            return;
+          }
+
+          const value = await session.json();
+          if (!value.permissions?.['timing.scan'] || (value.scope !== 'all' && !value.allowedRaceIds?.includes(raceId))) {
+            verifiedSessionCacheRef.current = null;
+            batchCooldownUntilRef.current = Date.now() + 60_000;
+            setQueueError('Race access changed. Queued scans require review.');
+            return;
+          }
+          verifiedSessionCacheRef.current = { key: sessionKey, expiresAt: Date.now() + 30_000 };
         }
 
         for (let i = 0; i < cloudTargets.length; i += FIRESTORE_BATCH_LIMIT) {
@@ -685,7 +708,7 @@ export function useOfflineScanQueue(raceId: string) {
   }, [uid, raceId, reloadFromStorage, flush]);
 
   const manualFlush = useCallback(() => flush(true), [flush]);
-  const pendingReads = entries.map((e) => e.record);
+  const pendingReads = useMemo(() => entries.map((e) => e.record), [entries]);
 
   return {
     pendingCount: entries.length,

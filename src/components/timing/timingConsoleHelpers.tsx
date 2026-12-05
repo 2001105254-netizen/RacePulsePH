@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Timer } from 'lucide-react';
 import { buildChipReadId } from '../../lib/chipReadId';
 import { formatClockTime, formatElapsed } from '../../lib/preciseTime';
@@ -54,13 +54,30 @@ export const DQ_PRESET_REASONS = [
   'Bib swap or unofficial runner',
 ];
 
-// Ticks ten times per second so any component reading it re-renders live - backs the
-// gun clock and the wall-clock readout without each caller managing its own timer.
+// Ticks ten times per second while the tab is visible - backs the gun clock
+// and the wall-clock readout without re-rendering hidden tabs.
 export function useNow(intervalMs = 100): number {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
-    const id = setInterval(() => setNow(Date.now()), intervalMs);
-    return () => clearInterval(id);
+    const tick = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      setNow(Date.now());
+    };
+    const id = setInterval(tick, intervalMs);
+    const onVisibility = () => {
+      if (typeof document === 'undefined' || document.visibilityState !== 'hidden') {
+        setNow(Date.now());
+      }
+    };
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibility);
+    }
+    return () => {
+      clearInterval(id);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibility);
+      }
+    };
   }, [intervalMs]);
   return now;
 }
@@ -150,6 +167,14 @@ export function announceSuccessfulScan(): void {
     gain.gain.exponentialRampToValueAtTime(0.0001, audio.currentTime + 0.16);
     tone.connect(gain);
     gain.connect(audio.destination);
+    tone.onended = () => {
+      try {
+        tone.disconnect();
+        gain.disconnect();
+      } catch {
+        // Ignore already-disconnected audio nodes.
+      }
+    };
     tone.start();
     tone.stop(audio.currentTime + 0.17);
   } catch {
@@ -167,16 +192,18 @@ export interface LiveClockProps {
 // official start (race.gunStartTime), independent of any individual chip read.
 export function LiveClock({ gunStartTime, size = 'compact' }: LiveClockProps) {
   const now = useNow(100);
-  const wallClock = trimLiveSubMs(formatClockTime(now));
+  const gunStartMs = useMemo(() => (gunStartTime ? Date.parse(gunStartTime) : Number.NaN), [gunStartTime]);
+  const hasGunStart = Number.isFinite(gunStartMs);
+  const wallClock = hasGunStart ? '' : trimLiveSubMs(formatClockTime(now));
 
   if (size === 'large') {
     return (
       <div className="text-center">
         <p className="text-xs font-semibold uppercase tracking-[0.2em] text-[var(--text-secondary)]">
-          {gunStartTime ? 'Gun Time' : 'Current Time'}
+          {hasGunStart ? 'Gun Time' : 'Current Time'}
         </p>
         <p className="font-mono font-semibold text-[clamp(1.25rem,5vw,3.5rem)] text-[var(--text-primary)] tabular-nums">
-          {gunStartTime ? formatClockElapsed(now - new Date(gunStartTime).getTime()) : wallClock}
+          {hasGunStart ? formatClockElapsed(now - gunStartMs) : wallClock}
         </p>
       </div>
     );
@@ -187,10 +214,10 @@ export function LiveClock({ gunStartTime, size = 'compact' }: LiveClockProps) {
       <div className="inline-flex items-center gap-2 rounded-xl border border-white/15 bg-white/5 px-3 min-h-11 shrink-0">
         <Timer className="w-3.5 h-3.5 text-red-400 shrink-0" aria-hidden="true" />
         <span className="text-xs font-semibold uppercase tracking-wider text-white/75">
-          {gunStartTime ? 'Gun' : 'Clock'}
+          {hasGunStart ? 'Gun' : 'Clock'}
         </span>
         <span className="font-mono font-semibold text-sm sm:text-base text-white tabular-nums">
-          {gunStartTime ? formatClockElapsed(now - new Date(gunStartTime).getTime()) : wallClock}
+          {hasGunStart ? formatClockElapsed(now - gunStartMs) : wallClock}
         </span>
       </div>
     );
@@ -199,9 +226,9 @@ export function LiveClock({ gunStartTime, size = 'compact' }: LiveClockProps) {
   return (
     <div className="flex items-center gap-2 shrink-0">
       <Timer className="w-3.5 h-3.5 text-red-700 dark:text-red-400 shrink-0" aria-hidden="true" />
-      {gunStartTime ? (
+      {hasGunStart ? (
         <span className="font-mono font-semibold text-sm text-[var(--text-primary)] tabular-nums">
-          {formatClockElapsed(now - new Date(gunStartTime).getTime())}
+          {formatClockElapsed(now - gunStartMs)}
         </span>
       ) : (
         <span className="font-mono font-semibold text-sm text-[var(--text-secondary)] tabular-nums">

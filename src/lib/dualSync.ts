@@ -41,6 +41,7 @@ export function useDualSync<T>({
 
   const firestoreItemsRef = useRef<T[]>([]);
   const lanItemsRef = useRef<T[]>([]);
+  const prevItemsRef = useRef<T[]>([]);
   const getIdRef = useRef(getId);
   const getUpdatedAtRef = useRef(getUpdatedAt);
   getIdRef.current = getId;
@@ -66,14 +67,29 @@ export function useDualSync<T>({
     firestoreItemsRef.current.forEach(insertOrResolve);
     lanItemsRef.current.forEach(insertOrResolve);
 
-    setItems(Array.from(combinedMap.values()));
+    const next = Array.from(combinedMap.values());
+    const prev = prevItemsRef.current;
+    const isUnchanged =
+      prev.length === next.length &&
+      next.every((item, idx) => {
+        const prevItem = prev[idx];
+        return (
+          prevItem !== undefined &&
+          getIdRef.current(prevItem) === getIdRef.current(item) &&
+          getUpdatedAtRef.current(prevItem) === getUpdatedAtRef.current(item)
+        );
+      });
+    if (!isUnchanged) {
+      prevItemsRef.current = next;
+      setItems(next);
+    }
     setLoading(false);
   };
 
   // 1. Firestore Cloud Database Listener
   useEffect(() => {
-    if (!enabled) { setItems([]); setLoading(false); return; }
-    firestoreItemsRef.current = []; lanItemsRef.current = []; setItems([]); setLoading(true);
+    if (!enabled) { prevItemsRef.current = []; setItems([]); setLoading(false); return; }
+    firestoreItemsRef.current = []; lanItemsRef.current = []; prevItemsRef.current = []; setItems([]); setLoading(true);
     const unsubscribe = onSnapshot(firestoreQuery, (snapshot) => {
       const list: T[] = [];
       snapshot.forEach((docSnap) => list.push(docSnap.data() as T));
@@ -100,6 +116,7 @@ export function useDualSync<T>({
         lanItemsRef.current = Array.isArray(record[lanResponseKey]) ? (record[lanResponseKey] as T[]) : [];
         mergeAndPublish();
       },
+      onNotModified: () => setLanConnected(true),
       onDisconnected: () => setLanConnected(false),
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps

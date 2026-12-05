@@ -15,6 +15,7 @@ import {
   formatBroadcastClock,
   formatGapToLeader,
   getDistanceLabelsForRace,
+  isWaveLive,
 } from '../lib/liveRankings';
 import { elapsedSeconds, formatClockTime, formatRaceTime } from '../lib/preciseTime';
 import { entryCategoryLabels, runnerDivisionLabel, runnerEntryCategory } from '../lib/raceEntry';
@@ -167,6 +168,13 @@ function scanCategoryBadge(result: RunnerResult): { label: string; styleClass: s
 }
 
 function CourseStatusBadge({ entry }: { entry: ApproachingCourseEntry }) {
+  if (entry.kind === 'checked-in') {
+    return (
+      <span className="inline-flex items-center gap-1 rounded border border-sky-400/40 bg-sky-500/15 px-2 py-0.5 text-xs font-semibold text-sky-300 shrink-0">
+        Checked in
+      </span>
+    );
+  }
   if (entry.kind === 'transition') {
     return (
       <span className="inline-flex items-center gap-1 rounded border border-[#f59e0b]/45 bg-[#1a1408] px-2 py-0.5 text-xs font-semibold text-[#fcd34d] shrink-0">
@@ -251,12 +259,21 @@ export default function LiveRankingsScreen({
   const safeDivisionIndex = divisionViews.length > 0 ? divisionIndex % divisionViews.length : 0;
   const activeDivisionView = divisionViews[safeDivisionIndex];
 
+  const nowMs = Date.parse(nowIso);
+  const liveWaveSignature = [
+    isWaveLive(race.gunStartTime, nowMs) ? '1' : '0',
+    ...Object.entries(race.waveStartTimes ?? {})
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([k, v]) => `${k}=${isWaveLive(v, nowMs) ? '1' : '0'}`),
+  ].join('|');
+
   // Aggregate per-distance views when presenting All Distances so each podium keeps within-distance gaps.
   const allDistanceDecks = useMemo(() => {
+    const evalMs = Date.parse(nowIso);
     return distanceLabels.map((dist) => {
       const views = buildDistanceDivisionViews(race, results, dist);
       const primaryView = views.find((v) => v.results.length > 0) ?? views[0];
-      const feed = buildBroadcastCourseFeed(results, race, dist);
+      const feed = buildBroadcastCourseFeed(results, race, dist, evalMs);
       const waveStart = race.waveStartTimes?.[dist]
         ?? race.waveStartTimes?.[`${dist} Solo`]
         ?? getWaveStartTime(race, dist);
@@ -269,7 +286,7 @@ export default function LiveRankingsScreen({
         km: race.distances.find((d) => d.label === dist)?.km,
       };
     });
-  }, [distanceLabels, race, results]);
+  }, [distanceLabels, race, results, liveWaveSignature]);
 
   const activeDistanceDecks = useMemo(
     () => allDistanceDecks.filter((deck) => deck.runners.length > 0),
@@ -282,8 +299,8 @@ export default function LiveRankingsScreen({
   );
 
   const courseFeed = useMemo(
-    () => buildBroadcastCourseFeed(results, race, selectedDistance),
-    [results, race, selectedDistance],
+    () => buildBroadcastCourseFeed(results, race, selectedDistance, Date.parse(nowIso)),
+    [results, race, selectedDistance, liveWaveSignature],
   );
 
   const scanEntries = useMemo(() => {
@@ -529,7 +546,7 @@ export default function LiveRankingsScreen({
     ? activeDistanceDecks.length > 0
     : singleViewRunners.length > 0;
 
-  // Compute unique started wave list for Mode C pre-finish telemetry.
+  // Compute unique wave list sorted chronologically for Mode C pre-finish telemetry.
   const waveScheduleCards = useMemo(() => {
     const waveMap = race.waveStartTimes ?? {};
     const entries: { key: string; startIso?: string }[] = [];
@@ -552,7 +569,13 @@ export default function LiveRankingsScreen({
       }
     }
 
-    return entries;
+    return entries.sort((a, b) => {
+      const ta = a.startIso ? Date.parse(a.startIso) : Number.POSITIVE_INFINITY;
+      const tb = b.startIso ? Date.parse(b.startIso) : Number.POSITIVE_INFINITY;
+      const safeA = Number.isFinite(ta) ? ta : Number.POSITIVE_INFINITY;
+      const safeB = Number.isFinite(tb) ? tb : Number.POSITIVE_INFINITY;
+      return safeA - safeB || a.key.localeCompare(b.key);
+    });
   }, [race.waveStartTimes, race.gunStartTime, selectedDistance, distanceLabels, activeGun.timestamp]);
 
   const activeCutoffLabels = useMemo(
@@ -605,7 +628,15 @@ export default function LiveRankingsScreen({
           <div className="text-right">
             <div className="flex items-center justify-end gap-1.5 text-xs font-semibold uppercase tracking-wider text-[#a1a1aa]">
               <Clock className="w-3.5 h-3.5 text-[#a1a1aa]" aria-hidden="true" />
-              <span>{activeGun.label}</span>
+              <span>
+                {gunElapsedSeconds !== undefined
+                  ? activeGun.label
+                  : activeGun.timestamp
+                    ? selectedDistance === 'all'
+                      ? 'First gun scheduled'
+                      : `${selectedDistance} gun scheduled`
+                    : activeGun.label}
+              </span>
             </div>
             <div
               className={`mt-0.5 font-mono text-2xl sm:text-3xl lg:text-4xl font-semibold tracking-wider tabular-nums leading-none ${
@@ -615,7 +646,11 @@ export default function LiveRankingsScreen({
               {gunElapsedSeconds !== undefined ? formatBroadcastClock(gunElapsedSeconds) : '00:00:00'}
             </div>
             <div className="mt-1 text-xs font-normal text-[#a1a1aa] tabular-nums">
-              {activeGun.timestamp ? `Gun started ${formatSafeClock(activeGun.timestamp)}` : 'Awaiting gun start'}
+              {gunElapsedSeconds !== undefined && activeGun.timestamp
+                ? `Gun started ${formatSafeClock(activeGun.timestamp)}`
+                : activeGun.timestamp
+                  ? `Scheduled ${formatSafeClock(activeGun.timestamp)}`
+                  : 'Awaiting gun start'}
             </div>
           </div>
         </div>
@@ -674,9 +709,16 @@ export default function LiveRankingsScreen({
                   <span>Registered</span>
                   <Users className="w-3.5 h-3.5" aria-hidden="true" />
                 </div>
-                <p className="mt-1 font-mono text-2xl sm:text-3xl font-semibold text-[#f4f4f5] tabular-nums">
-                  {courseFeed.telemetry.registered}
-                </p>
+                <div className="mt-1 flex items-baseline justify-between gap-2">
+                  <p className="font-mono text-2xl sm:text-3xl font-semibold text-[#f4f4f5] tabular-nums">
+                    {courseFeed.telemetry.registered}
+                  </p>
+                  {courseFeed.telemetry.checkedIn > 0 && (
+                    <span className="text-xs font-mono font-normal text-sky-300 tabular-nums">
+                      {courseFeed.telemetry.checkedIn} checked in
+                    </span>
+                  )}
+                </div>
               </div>
               <div className="rounded-xl border border-white/10 bg-[#111216] p-3">
                 <div className="flex items-center justify-between text-xs font-normal text-[#a1a1aa]">
@@ -734,7 +776,11 @@ export default function LiveRankingsScreen({
                         <div>
                           <div className="text-sm sm:text-base font-semibold text-[#f4f4f5]">{wave.key}</div>
                           <div className="mt-0.5 text-xs font-normal text-[#a1a1aa] tabular-nums">
-                            {wave.startIso ? `Gun ${formatSafeClock(wave.startIso)}` : 'Scheduled'}
+                            {wave.startIso
+                              ? waveSecs !== undefined
+                                ? `Gun started ${formatSafeClock(wave.startIso)}`
+                                : `Scheduled ${formatSafeClock(wave.startIso)}`
+                              : 'Scheduled'}
                           </div>
                         </div>
                         <div className="text-right">
@@ -761,16 +807,26 @@ export default function LiveRankingsScreen({
                 </div>
               </section>
 
-              {/* Right: Active Runners On Course */}
+              {/* Right: Active Runners On Course or Check-In Roll Call */}
               <section className="lg:col-span-5 rounded-xl border border-white/10 bg-[#111216] p-4 flex flex-col min-h-0">
                 <div className="flex items-center justify-between border-b border-white/10 pb-2.5">
                   <h2 className="text-xs font-semibold uppercase tracking-wider text-[#d4d4d8]">
-                    Active field tracker
+                    {courseFeed.activeOnCourse.length > 0
+                      ? 'Active field tracker'
+                      : courseFeed.checkedInEntries.length > 0
+                        ? 'Check-in roll call'
+                        : 'Active field tracker'}
                   </h2>
-                  <span className="text-xs font-normal text-[#a1a1aa]">Awaiting first finisher</span>
+                  <span className="text-xs font-normal text-[#a1a1aa] tabular-nums">
+                    {courseFeed.telemetry.started > 0
+                      ? 'Awaiting first finisher'
+                      : courseFeed.telemetry.checkedIn > 0
+                        ? `${courseFeed.telemetry.checkedIn} checked in`
+                        : 'Awaiting wave start'}
+                  </span>
                 </div>
 
-                {courseFeed.activeOnCourse.length === 0 ? (
+                {courseFeed.activeOnCourse.length === 0 && courseFeed.checkedInEntries.length === 0 ? (
                   <div className="flex-1 flex flex-col items-center justify-center text-center py-6 px-4">
                     <p className="text-sm sm:text-base font-semibold text-[#f4f4f5]">
                       Runners staged for start roll call
@@ -781,7 +837,10 @@ export default function LiveRankingsScreen({
                   </div>
                 ) : (
                   <div className="mt-3 space-y-2 overflow-y-auto pr-1">
-                    {courseFeed.activeOnCourse.slice(0, 7).map((entry) => (
+                    {(courseFeed.activeOnCourse.length > 0
+                      ? courseFeed.activeOnCourse
+                      : courseFeed.checkedInEntries
+                    ).slice(0, 7).map((entry) => (
                       <div
                         key={entry.result.bibNumber}
                         className="rounded-lg border border-white/10 bg-[#09090b] px-3 py-2 flex items-center justify-between gap-3"
@@ -956,7 +1015,11 @@ export default function LiveRankingsScreen({
                             </span>
                           </div>
                           <span className="font-mono text-xs font-normal text-[#a1a1aa] tabular-nums">
-                            {deck.waveStart ? `Gun ${formatSafeClock(deck.waveStart)}` : 'Staged'}
+                            {deck.waveStart
+                              ? isWaveLive(deck.waveStart, nowMs)
+                                ? `Gun ${formatSafeClock(deck.waveStart)}`
+                                : `Scheduled ${formatSafeClock(deck.waveStart)}`
+                              : 'Staged'}
                           </span>
                         </div>
                       ))}

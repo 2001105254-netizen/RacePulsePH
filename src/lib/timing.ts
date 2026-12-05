@@ -238,14 +238,14 @@ export function computeResults(
     }
   }
 
-  const activeDequeueForBib = (bibKey: string): ChipRead | undefined => {
-    const controls = controlByBib.get(bibKey);
-    const dequeueRead = controls?.get('__dequeue__');
-    const restoreRead = controls?.get('__restore__');
-    if (!dequeueRead) return undefined;
-    if (restoreRead && compareReadOrder(dequeueRead, restoreRead) <= 0) return undefined;
-    return dequeueRead;
-  };
+  const activeDequeueByBib = new Map<string, ChipRead>();
+  for (const [bibKey, controls] of controlByBib.entries()) {
+    const dequeueRead = controls.get('__dequeue__');
+    const restoreRead = controls.get('__restore__');
+    if (dequeueRead && (!restoreRead || compareReadOrder(dequeueRead, restoreRead) > 0)) {
+      activeDequeueByBib.set(bibKey, dequeueRead);
+    }
+  }
 
   // bibKey -> checkpointId -> earliest valid scan; start and finish scans are ordered so pre-gun staging reads can be skipped once wave start time is known.
   const readsByBib = new Map<string, Map<string, ChipRead>>();
@@ -255,7 +255,7 @@ export function computeResults(
     if (controlMarkers.has(read.checkpointId) || timestampTicks(read.timestamp) === undefined) continue;
     const bibKey = normalizeBibKey(read.bibNumber);
     if (!bibKey) continue;
-    const activeDequeueRead = activeDequeueForBib(bibKey);
+    const activeDequeueRead = activeDequeueByBib.get(bibKey);
     if (finishCheckpoint && read.checkpointId === finishCheckpoint.id) {
       if (activeDequeueRead && compareReadOrder(read, activeDequeueRead) <= 0) continue;
       const list = finishReadsByBib.get(bibKey) ?? [];
@@ -407,7 +407,7 @@ export function computeResults(
     const controls = controlByBib.get(bibKey);
     const dqRead = controls?.get('__dq__');
     const reinstateRead = controls?.get('__reinstate__');
-    const activeDequeueRead = activeDequeueForBib(bibKey);
+    const activeDequeueRead = activeDequeueByBib.get(bibKey);
     const dqReadActive = !!dqRead
       && (!reinstateRead || compareReadOrder(dqRead, reinstateRead) > 0)
       && (!activeDequeueRead || compareReadOrder(dqRead, activeDequeueRead) > 0);

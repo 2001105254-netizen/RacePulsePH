@@ -690,3 +690,95 @@ test('start-window filtering ignores pre-gun staging reads, accepts 2s horn grac
   assert.equal(byBib(legacy, 'S-101').chipTime, '00:25:3000000');
   assert.equal(byBib(legacy, 'S-101').startStatus, 'scanned');
 });
+
+test('staged future waves and check-in scans do not mark runners started or on course', () => {
+  const React = require('react');
+  const { renderToStaticMarkup } = require('react-dom/server');
+  const Screen = loadTs(path.join(root, 'src/components/LiveRankingsScreen.tsx')).default;
+
+  const baseMs = Date.now();
+  const futureIso = (hours) => new Date(baseMs + hours * 3600_000).toISOString();
+  const trailCheckpoints = [
+    { id: 'checkin', label: 'Check-In', type: 'checkin', order: 0 },
+    { id: 'start', label: 'Start', type: 'start', order: 1 },
+    { id: 'cp1', label: 'Aid Station', type: 'intermediate', order: 2 },
+    { id: 'finish', label: 'Finish', type: 'finish', order: 3 },
+  ];
+  const stagedRace = {
+    id: 'asturias-staged',
+    name: 'ASTURIAS TRAIL QUEST',
+    date: '2026-12-06',
+    checkpoints: trailCheckpoints,
+    distances: [
+      { id: 'd-30k', label: '30K', km: 30, price: 0 },
+      { id: 'd-15k', label: '15K', km: 15, price: 0 },
+      { id: 'd-8k', label: '8K', km: 8, price: 0 },
+    ],
+    gunStartTime: futureIso(3),
+    waveStartTimes: {
+      '30K Solo': futureIso(3),
+      '15K Solo': futureIso(5),
+      '8K Solo': futureIso(6),
+    },
+  };
+  const r30 = runner('30-001', 'solo', { distance: '30K', fullName: 'Thirty Runner' });
+  const r15 = runner('15-001', 'solo', { distance: '15K', fullName: 'Fifteen Runner' });
+  const r8 = runner('8-001', 'solo', { distance: '8K', fullName: 'Maria Ana Ababan' });
+  const stagedReads = [
+    { id: 'chk_1', raceId: stagedRace.id, bibNumber: '8-001', checkpointId: 'checkin', timestamp: new Date(baseMs - 120_000).toISOString(), source: 'manual', recordedBy: 'op', createdAt: new Date(baseMs - 120_000).toISOString() },
+    { id: 'pre_30', raceId: stagedRace.id, bibNumber: '30-001', checkpointId: 'start', timestamp: new Date(baseMs - 60_000).toISOString(), source: 'rfid-bridge', recordedBy: 'op', createdAt: new Date(baseMs - 60_000).toISOString() },
+  ];
+  const results = computeResults(trailCheckpoints, stagedReads, [r30, r15, r8], [], stagedRace);
+
+  // 1. Staged future waves & check-in only
+  const feedPreGun = buildBroadcastCourseFeed(results, stagedRace, 'all', baseMs);
+  assert.equal(feedPreGun.telemetry.registered, 3);
+  assert.equal(feedPreGun.telemetry.checkedIn, 1);
+  assert.equal(feedPreGun.telemetry.started, 0);
+  assert.equal(feedPreGun.telemetry.onCourse, 0);
+  assert.equal(feedPreGun.telemetry.approaching, 0);
+  assert.equal(feedPreGun.activeOnCourse.length, 0);
+  assert.equal(feedPreGun.checkedInEntries.length, 1);
+  assert.equal(feedPreGun.checkedInEntries[0].kind, 'checked-in');
+  assert.equal(feedPreGun.checkedInEntries[0].result.bibNumber, '8-001');
+
+  // 2. Staggered multi-wave transition (after 30K start, before 15K and 8K starts)
+  const midWaveMs = baseMs + 4 * 3600_000;
+  const feedMidAll = buildBroadcastCourseFeed(results, stagedRace, 'all', midWaveMs);
+  assert.equal(feedMidAll.telemetry.started, 1);
+  assert.equal(feedMidAll.telemetry.onCourse, 1);
+  assert.equal(feedMidAll.activeOnCourse[0].result.bibNumber, '30-001');
+
+  const feedMid15 = buildBroadcastCourseFeed(results, stagedRace, '15K', midWaveMs);
+  assert.equal(feedMid15.telemetry.started, 0);
+  assert.equal(feedMid15.telemetry.onCourse, 0);
+
+  const feedMid8 = buildBroadcastCourseFeed(results, stagedRace, '8K', midWaveMs);
+  assert.equal(feedMid8.telemetry.started, 0);
+  assert.equal(feedMid8.telemetry.onCourse, 0);
+  assert.equal(feedMid8.telemetry.checkedIn, 1);
+
+  // 3. Check-in-only race without explicit start checkpoint
+  const checkinOnlyCheckpoints = [
+    { id: 'checkin', label: 'Check-In', type: 'checkin', order: 0 },
+    { id: 'finish', label: 'Finish', type: 'finish', order: 1 },
+  ];
+  const checkinOnlyRace = { ...stagedRace, checkpoints: checkinOnlyCheckpoints, gunStartTime: undefined, waveStartTimes: {} };
+  const checkinOnlyResults = computeResults(checkinOnlyCheckpoints, [stagedReads[0]], [r8], [], checkinOnlyRace);
+  const checkinOnlyFeed = buildBroadcastCourseFeed(checkinOnlyResults, checkinOnlyRace, 'all', baseMs);
+  assert.equal(checkinOnlyFeed.telemetry.checkedIn, 1);
+  assert.equal(checkinOnlyFeed.telemetry.started, 0);
+  assert.equal(checkinOnlyFeed.telemetry.onCourse, 0);
+
+  // 4. LiveRankingsScreen SSR with future scheduled waves
+  const ssrHtml = renderToStaticMarkup(React.createElement(Screen, {
+    race: stagedRace,
+    results,
+    onClose: () => {},
+  }));
+  assert.equal(ssrHtml.includes('—'), false);
+  assert.match(ssrHtml, /Scheduled/);
+  assert.equal(/Gun started/.test(ssrHtml), false);
+  assert.match(ssrHtml, /Checked in/);
+  assert.equal(/Awaiting first finisher/.test(ssrHtml), false);
+});

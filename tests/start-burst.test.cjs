@@ -217,3 +217,62 @@ test('authenticated SSE /api/rfid-events/stream rejects unauthenticated requests
   assert.match(receivedText, /event: rfid/);
   assert.match(receivedText, /ev_sse_live_1/);
 });
+
+test('GET /api/chip-reads returns ETag and 304 Not Modified until mutated, and handles 500-event burst', async () => {
+  const firstRes = await authRequest('chip-reads?raceId=race_a');
+  assert.equal(firstRes.status, 200);
+  const etag = firstRes.headers.get('etag');
+  assert.ok(etag && etag.length > 0, 'GET /api/chip-reads should emit an ETag header');
+
+  const cachedRes = await fetch(`http://127.0.0.1:${port}/api/chip-reads?raceId=race_a`, {
+    headers: {
+      Authorization: 'Bearer operator',
+      'If-None-Match': etag,
+    },
+  });
+  assert.equal(cachedRes.status, 304);
+
+  // Burst 500 RFID events in 5 batches of 100
+  const baseMs = Date.parse('2026-10-28T07:00:00.000Z');
+  for (let b = 0; b < 5; b += 1) {
+    const events = Array.from({ length: 100 }, (_, i) => {
+      const idx = b * 100 + i;
+      return {
+        id: `burst500_${idx}`,
+        epc: `E28011B0A503007BC7AA${String(idx).padStart(4, '0')}`,
+        antenna: (idx % 4) + 1,
+        timestamp: new Date(baseMs + idx * 10).toISOString(),
+        readerSequence: 10_000 + idx,
+      };
+    });
+    assert.equal((await bridgeBatch(events)).status, 201);
+  }
+
+  const headRes = await authRequest('rfid-events?raceId=race_a&headOnly=1');
+  assert.equal(headRes.status, 200);
+  const headData = await headRes.json();
+  assert.ok(headData.latestSeq >= 500);
+
+  // Mutate chipReads and verify ETag invalidates
+  const addReadRes = await authRequest('chip-reads', 'POST', {
+    id: 'cr_etag_invalidate',
+    raceId: 'race_a',
+    bibNumber: '5-888',
+    checkpointId: 'finish',
+    timestamp: new Date(baseMs + 90_000).toISOString(),
+    source: 'rfid-bridge',
+    recordedBy: 'operator',
+    createdAt: new Date().toISOString(),
+  });
+  assert.equal(addReadRes.status, 200);
+
+  const staleEtagRes = await fetch(`http://127.0.0.1:${port}/api/chip-reads?raceId=race_a`, {
+    headers: {
+      Authorization: 'Bearer operator',
+      'If-None-Match': etag,
+    },
+  });
+  assert.equal(staleEtagRes.status, 200);
+  const newEtag = staleEtagRes.headers.get('etag');
+  assert.notEqual(newEtag, etag);
+});

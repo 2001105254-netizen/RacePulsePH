@@ -9,6 +9,7 @@ using System.Net;
 using System.Net.Http;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
@@ -27,7 +28,6 @@ namespace RacePulseTimingStation
         }
 
         private static readonly HttpClient DiagnosticHttp = new HttpClient(new HttpClientHandler { UseProxy = false }) { Timeout = TimeSpan.FromMilliseconds(2000) };
-        private readonly JavaScriptSerializer _json = new JavaScriptSerializer();
         private readonly RfidBridgeService _bridge;
         private readonly Action<BridgeConfig> _applyConfig;
         private BridgeConfig _workingConfig;
@@ -235,7 +235,7 @@ namespace RacePulseTimingStation
             _diagnosticsBox.WordWrap = true;
 
             var ctx = new ContextMenuStrip();
-            ctx.Items.Add("Copy Selected", null, (s, e) => { if (!string.IsNullOrEmpty(_diagnosticsBox.SelectedText)) Clipboard.SetText(_diagnosticsBox.SelectedText); });
+            ctx.Items.Add("Copy Selected", null, (s, e) => { if (!string.IsNullOrEmpty(_diagnosticsBox.SelectedText)) SafeSetClipboardText(_diagnosticsBox.SelectedText); });
             ctx.Items.Add("Copy All", null, (s, e) => CopyDiagnosticsText());
             _diagnosticsBox.ContextMenuStrip = ctx;
 
@@ -309,6 +309,7 @@ namespace RacePulseTimingStation
 
         private void RefreshAdapters()
         {
+            if (IsDisposed || Disposing) return;
             _adapterCombo.Items.Clear();
             try
             {
@@ -359,10 +360,12 @@ namespace RacePulseTimingStation
 
         private async Task ConfigureSelectedAdapterStaticAsync()
         {
+            if (IsDisposed || Disposing) return;
             try
             {
                 var adapterName = ValidateSelectedAdapterName();
                 var exitCode = await RunElevatedNetshAsync("interface ip set address name=\"" + adapterName + "\" static 192.168.0.10 255.255.255.0");
+                if (IsDisposed || Disposing) return;
                 if (exitCode == 0)
                 {
                     AppendDiagLine("[NETWORK] Set '" + adapterName + "' IPv4 to 192.168.0.10 / 255.255.255.0.");
@@ -382,10 +385,12 @@ namespace RacePulseTimingStation
 
         private async Task ConfigureSelectedAdapterDhcpAsync()
         {
+            if (IsDisposed || Disposing) return;
             try
             {
                 var adapterName = ValidateSelectedAdapterName();
                 var exitCode = await RunElevatedNetshAsync("interface ip set address name=\"" + adapterName + "\" dhcp");
+                if (IsDisposed || Disposing) return;
                 if (exitCode == 0)
                 {
                     AppendDiagLine("[NETWORK] Restored DHCP on '" + adapterName + "'.");
@@ -405,9 +410,11 @@ namespace RacePulseTimingStation
 
         private async Task AllowPort3000FirewallAsync()
         {
+            if (IsDisposed || Disposing) return;
             try
             {
                 var exitCode = await RunElevatedNetshAsync("advfirewall firewall add rule name=\"RacePulse Local Hub (TCP 3000)\" dir=in action=allow protocol=TCP localport=3000");
+                if (IsDisposed || Disposing) return;
                 if (exitCode == 0)
                     AppendDiagLine("[FIREWALL] Added Windows Firewall inbound rule for TCP port 3000.");
                 else
@@ -462,7 +469,7 @@ namespace RacePulseTimingStation
                 var exportCopy = CloneConfig(_workingConfig);
                 if (!_includeKeyOnExport.Checked)
                     exportCopy.BridgeKey = "";
-                File.WriteAllText(dialog.FileName, _json.Serialize(exportCopy), Encoding.UTF8);
+                File.WriteAllText(dialog.FileName, new JavaScriptSerializer().Serialize(exportCopy), Encoding.UTF8);
                 AppendDiagLine("[PROFILE] Exported profile to " + dialog.FileName + (_includeKeyOnExport.Checked ? " (with Bridge Key)." : " (Bridge Key omitted)."));
             }
         }
@@ -478,7 +485,7 @@ namespace RacePulseTimingStation
                 if (dialog.ShowDialog(this) != DialogResult.OK) return;
                 try
                 {
-                    var imported = _json.Deserialize<BridgeConfig>(File.ReadAllText(dialog.FileName, Encoding.UTF8));
+                    var imported = new JavaScriptSerializer().Deserialize<BridgeConfig>(File.ReadAllText(dialog.FileName, Encoding.UTF8));
                     if (imported == null)
                         throw new InvalidOperationException("Selected JSON file did not contain a valid station profile.");
                     if (string.IsNullOrWhiteSpace(imported.BridgeKey))
@@ -524,6 +531,7 @@ namespace RacePulseTimingStation
 
         private async Task RunDiagnosticsAsync()
         {
+            if (IsDisposed || Disposing) return;
             _runDiagButton.Enabled = false;
             try
             {
@@ -554,9 +562,11 @@ namespace RacePulseTimingStation
                     sb.AppendLine("[WARN] No active 192.168.0.x adapter found. Use 'Set Ethernet IP (192.168.0.10)' above if wired directly to VF-787P.");
 
                 var healthSummary = await CheckServerHealthSummaryAsync();
+                if (IsDisposed || Disposing) return;
                 sb.AppendLine(healthSummary);
 
                 var readerResult = await Task.Run(() => _bridge.TestConnection(_workingConfig));
+                if (IsDisposed || Disposing) return;
                 sb.AppendLine((readerResult.Success ? "[OK] Reader: " : "[FAIL] Reader: ") + readerResult.Message);
 
                 var spoolPending = _bridge.IsRunning ? _bridge.PendingCount : CountSpoolLinesOnDisk(_workingConfig.SpoolDirectory);
@@ -566,11 +576,13 @@ namespace RacePulseTimingStation
             }
             catch (Exception ex)
             {
-                _diagnosticsBox.Text = "[ERROR] Diagnostics failed: " + ex.Message;
+                if (!IsDisposed && !Disposing)
+                    _diagnosticsBox.Text = "[ERROR] Diagnostics failed: " + ex.Message;
             }
             finally
             {
-                _runDiagButton.Enabled = true;
+                if (!IsDisposed && !Disposing)
+                    _runDiagButton.Enabled = true;
             }
         }
 
@@ -586,7 +598,7 @@ namespace RacePulseTimingStation
                     var body = await resp.Content.ReadAsStringAsync();
                     if (!resp.IsSuccessStatusCode)
                         return "[FAIL] Server health (" + healthUrl + "): HTTP " + (int)resp.StatusCode;
-                    var map = _json.Deserialize<Dictionary<string, object>>(body);
+                    var map = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(body);
                     var keyLoaded = map != null && map.ContainsKey("bridgeKeyLoaded") && Convert.ToBoolean(map["bridgeKeyLoaded"]);
                     var configured = map != null && map.ContainsKey("bridgeConfigured") && Convert.ToBoolean(map["bridgeConfigured"]);
                     var raceId = map != null && map.ContainsKey("bridgeRaceId") && map["bridgeRaceId"] != null ? map["bridgeRaceId"].ToString() : "(unbound)";
@@ -616,11 +628,22 @@ namespace RacePulseTimingStation
             }
         }
 
+        private void SafeSetClipboardText(string text)
+        {
+            if (string.IsNullOrWhiteSpace(text)) return;
+            try
+            {
+                Clipboard.SetText(text);
+            }
+            catch (ExternalException ex)
+            {
+                AppendDiagLine("[WARN] Clipboard busy: " + ex.Message);
+            }
+        }
+
         private void CopyDiagnosticsText()
         {
-            var text = _diagnosticsBox.Text;
-            if (!string.IsNullOrWhiteSpace(text))
-                Clipboard.SetText(text);
+            SafeSetClipboardText(_diagnosticsBox.Text);
         }
 
         private void AppendDiagLine(string line)

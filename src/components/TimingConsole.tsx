@@ -266,6 +266,11 @@ export function TimingConsoleForRace({
   const processedBridgeEventsRef = useRef(new Set<string>());
   const [bridgeEndpointReady, setBridgeEndpointReady] = useState(false);
   const [bridgeConnectionMessage, setBridgeConnectionMessage] = useState('');
+  const [liveResultsLimit, setLiveResultsLimit] = useState(60);
+
+  useEffect(() => {
+    setLiveResultsLimit(60);
+  }, [race.id]);
 
   const [unmatchedEpcs, setUnmatchedEpcs] = useState<UnmatchedRfidEntry[]>(() => {
     if (typeof sessionStorage === 'undefined') return [];
@@ -401,9 +406,13 @@ export function TimingConsoleForRace({
   );
   const finishCheckpoint = getCheckpointByType(orderedCheckpoints, 'finish') || orderedCheckpoints[orderedCheckpoints.length - 1];
 
+  const chipReadsFirestoreQuery = useMemo(
+    () => query(collection(db, 'chipReads'), where('raceId', '==', race.id)),
+    [race.id],
+  );
   const { items: rawChipReads, lanConnected } = useDualSync<ChipRead>({
     enabled: !fixtureChipReads && can('timing.view'),
-    firestoreQuery: query(collection(db, 'chipReads'), where('raceId', '==', race.id)),
+    firestoreQuery: chipReadsFirestoreQuery,
     lanEndpoint: `/api/chip-reads?raceId=${encodeURIComponent(race.id)}`,
     lanResponseKey: 'chipReads',
     queryKey: race.id,
@@ -530,9 +539,16 @@ export function TimingConsoleForRace({
     announceSuccessfulScan();
   };
 
-  const checkpointLabel = (id: string) => orderedCheckpoints.find((c) => c.id === id)?.label || id;
-  const checkInCount = checkInCheckpoint ? new Set(chipReads.filter((read) => read.checkpointId === checkInCheckpoint.id).map((read) => read.bibNumber)).size : 0;
-  const finishedCount = results.filter((result) => !!result.finishTime && !result.disqualified).length;
+  const checkpointLabelMap = useMemo(
+    () => new Map(orderedCheckpoints.map((c) => [c.id, c.label])),
+    [orderedCheckpoints],
+  );
+  const checkpointLabel = (id: string) => checkpointLabelMap.get(id) || id;
+  const checkInCount = checkedInBibSet.size;
+  const finishedCount = useMemo(
+    () => results.reduce((count, result) => count + (result.finishTime && !result.disqualified ? 1 : 0), 0),
+    [results],
+  );
   const isRaceCompleted = !!effectiveRace.completedAt;
   const hasWaveStarted = Object.keys(effectiveRace.waveStartTimes || {}).length > 0 || !!effectiveRace.gunStartTime;
   // Pre-race chip tests must never leak into the public leaderboard. Timing
@@ -540,16 +556,18 @@ export function TimingConsoleForRace({
   // organizer explicitly finishes the race.
   const canPublishResults = isRaceCompleted || hasWaveStarted;
   const publicLeaders = useMemo<PublicLeaderboardEntry[]>(() => {
-    const divisions = [...new Set(results.filter((result) => result.finishTime && result.rank).map((result) => runnerDivisionLabel(result.runnerProfile)))];
-    return divisions.flatMap((division) => results
-      .filter((result) => runnerDivisionLabel(result.runnerProfile) === division && result.finishTime && result.rank)
-      .slice(0, 5)
-      .map((result) => ({
+    const byDivision = new Map<string, PublicLeaderboardEntry[]>();
+    for (const result of results) {
+      if (!result.finishTime || !result.rank) continue;
+      const division = runnerDivisionLabel(result.runnerProfile);
+      const list = byDivision.get(division) ?? [];
+      if (list.length >= 5) continue;
+      list.push({
         bibNumber: result.bibNumber,
         fullName: runnerTimingName(result.runnerProfile, result.bibNumber),
         ...(result.runnerProfile?.isFreeSlot ? { isFreeSlot: true } : {}),
         distance: division,
-        rank: result.rank!,
+        rank: result.rank,
         overallRank: result.overallRank ?? result.rank,
         ...(result.categoryRank ? { categoryRank: result.categoryRank } : {}),
         ...(result.categoryLabel ? { categoryLabel: result.categoryLabel } : {}),
@@ -558,9 +576,12 @@ export function TimingConsoleForRace({
         ...(result.sequenceStartTime ? { sequenceStartTime: result.sequenceStartTime } : {}),
         ...(result.chipTime ? { chipTime: result.chipTime } : {}),
         ...(result.gunTime ? { gunTime: result.gunTime } : {}),
-        finishTime: result.finishTime!,
-          finishReviewRequired: !!result.finishReviewRequired,
-      })));
+        finishTime: result.finishTime,
+        finishReviewRequired: !!result.finishReviewRequired,
+      });
+      byDivision.set(division, list);
+    }
+    return Array.from(byDivision.values()).flat();
   }, [results]);
   const publicOfficialResults = useMemo<PublicLeaderboardEntry[]>(() => results
     .filter((result) => result.finishTime && result.rank)
@@ -1268,8 +1289,17 @@ export function TimingConsoleForRace({
         : events.filter((ev) => !processedBridgeEventsRef.current.has(ev.id));
       if (fresh.length > 0) {
         await submitBridgeBatchRef.current(fresh, undefined, bypassProcessed);
+        const cache = processedBridgeEventsRef.current;
         for (const ev of fresh) {
-          processedBridgeEventsRef.current.add(ev.id);
+          cache.add(ev.id);
+        }
+        if (cache.size > 50_000) {
+          let toEvict = cache.size - 25_000;
+          for (const key of cache) {
+            cache.delete(key);
+            toEvict -= 1;
+            if (toEvict <= 0) break;
+          }
         }
       }
       let maxSeq = afterSeq ?? 0;
@@ -1883,12 +1913,22 @@ export function TimingConsoleForRace({
     });
   };
 
-  const recentReads = useMemo(
-    () => [...chipReads]
-      .filter((r) => !['__dequeue__', '__restore__', '__dq__', '__reinstate__'].includes(r.checkpointId))
-      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
-      .slice(0, 15),
-    [chipReads]
+  const recentReads = useMemo(() => {
+    const withTime: Array<{ read: ChipRead; createdAtMs: number }> = [];
+    for (const r of chipReads) {
+      if (r.checkpointId === '__dequeue__' || r.checkpointId === '__restore__' || r.checkpointId === '__dq__' || r.checkpointId === '__reinstate__') {
+        continue;
+      }
+      const parsed = Date.parse(r.createdAt);
+      withTime.push({ read: r, createdAtMs: Number.isNaN(parsed) ? 0 : parsed });
+    }
+    withTime.sort((a, b) => b.createdAtMs - a.createdAtMs);
+    return withTime.slice(0, 15).map((entry) => entry.read);
+  }, [chipReads]);
+
+  const visibleLiveResults = useMemo(
+    () => results.slice(0, liveResultsLimit),
+    [results, liveResultsLimit],
   );
 
   const [updatingRaceStatus, setUpdatingRaceStatus] = useState(false);
@@ -2501,28 +2541,42 @@ export function TimingConsoleForRace({
                   {recentReads.length === 0 && (
                     <p className="text-xs text-[var(--text-secondary)] py-4">No reads recorded yet.</p>
                   )}
-                  {recentReads.map((r) => (
-                    <div key={r.id} className="flex items-center justify-between gap-2 glass-inset px-3 py-2 text-xs">
-                      <div className="min-w-0 flex-1 space-y-1">
-                        <div className="flex items-center gap-2 min-w-0">
-                          <span className="font-mono font-semibold text-[var(--text-primary)] shrink-0">#{r.bibNumber}</span>
-                          {r.source === 'rfid-bridge' && <Cpu className="w-3.5 h-3.5 text-emerald-700 dark:text-emerald-400 shrink-0" aria-label="RFID scan" />}
-                          <span className="text-[var(--text-secondary)] truncate">{checkpointLabel(r.checkpointId)}</span>
+                  {recentReads.map((r) => {
+                    const matchedRunner = runnerByBibMap.get(normalizeScanValue(r.bibNumber));
+                    const runnerName = matchedRunner ? (matchedRunner.isFreeSlot ? 'Free Slot' : matchedRunner.fullName) : '';
+                    const stationLabel = checkpointLabel(r.checkpointId);
+                    return (
+                      <div key={r.id} className="flex items-center justify-between gap-2 glass-inset px-3 py-2 text-xs">
+                        <div className="min-w-0 flex-1 space-y-1">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span className="font-mono font-semibold text-[var(--text-primary)] shrink-0">#{r.bibNumber}</span>
+                            {r.source === 'rfid-bridge' && <Cpu className="w-3.5 h-3.5 text-emerald-700 dark:text-emerald-400 shrink-0" aria-label="RFID scan" />}
+                            {runnerName ? (
+                              <span className="font-semibold text-[var(--text-primary)] truncate">{runnerName}</span>
+                            ) : (
+                              <span className="text-[var(--text-secondary)] truncate">{stationLabel}</span>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-2 min-w-0">
+                            {runnerName && (
+                              <span className="text-[var(--text-secondary)] truncate">{stationLabel}</span>
+                            )}
+                            <span className="font-mono text-[var(--text-secondary)] tabular-nums truncate">{formatClockTime(r.timestamp)}</span>
+                          </div>
                         </div>
-                        <p className="font-mono text-[var(--text-secondary)] tabular-nums truncate">{formatClockTime(r.timestamp)}</p>
+                        {(authority || can('timing.correct')) && (
+                          <button
+                            type="button"
+                            onClick={() => { void undoTimingRead(r); }}
+                            className="shrink-0 min-h-11 rounded-xl border border-amber-700/35 bg-amber-500/10 px-3 text-xs font-semibold uppercase tracking-wider text-amber-800 dark:text-amber-300 transition hover:bg-amber-500 hover:text-black focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500 flex items-center gap-1"
+                            title={`Undo ${stationLabel} timing read for Bib #${r.bibNumber}`}
+                          >
+                            <Undo2 className="h-3.5 w-3.5" aria-hidden="true" /> Undo
+                          </button>
+                        )}
                       </div>
-                      {(authority || can('timing.correct')) && (
-                        <button
-                          type="button"
-                          onClick={() => { void undoTimingRead(r); }}
-                          className="shrink-0 min-h-11 rounded-xl border border-amber-700/35 bg-amber-500/10 px-3 text-xs font-semibold uppercase tracking-wider text-amber-800 dark:text-amber-300 transition hover:bg-amber-500 hover:text-black focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500 flex items-center gap-1"
-                          title={`Undo ${checkpointLabel(r.checkpointId)} timing read for Bib #${r.bibNumber}`}
-                        >
-                          <Undo2 className="h-3.5 w-3.5" aria-hidden="true" /> Undo
-                        </button>
-                      )}
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               </div>
 
@@ -2538,9 +2592,10 @@ export function TimingConsoleForRace({
                   {results.length === 0 && (
                     <p className="text-xs text-[var(--text-secondary)] py-4">No results yet.</p>
                   )}
-                  {results.map((r) => {
+                  {visibleLiveResults.map((r) => {
+                    const splitIds = new Set(r.splits.map((split) => split.checkpointId));
                     const missingCheckpoints = orderedCheckpoints
-                      .filter((checkpoint) => !r.splits.some((split) => split.checkpointId === checkpoint.id))
+                      .filter((checkpoint) => !splitIds.has(checkpoint.id))
                       .map((checkpoint) => checkpointLabel(checkpoint.id));
                     const anomalies = !r.disqualified ? finisherAnomalyLabels(r) : [];
                     const busy = busyFinisherBib === r.bibNumber;
@@ -2603,6 +2658,15 @@ export function TimingConsoleForRace({
                       </div>
                     );
                   })}
+                  {results.length > liveResultsLimit && (
+                    <button
+                      type="button"
+                      onClick={() => setLiveResultsLimit((prev) => prev + 60)}
+                      className="w-full min-h-11 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] px-3 py-2 text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors"
+                    >
+                      Show 60 more ({results.length - liveResultsLimit} remaining)
+                    </button>
+                  )}
                 </div>
               </div>
             </div>

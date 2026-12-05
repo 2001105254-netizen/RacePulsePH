@@ -55,7 +55,7 @@ test('actual local HTTP routes enforce record owner, scope and status authority'
  const read={id:'scan',raceId:'race_b',recordedBy:'operator',bibNumber:'5-001',checkpointId:'start',timestamp:new Date().toISOString()};
  assert.equal((await request('chip-reads','POST','operator',read)).status,403);
  assert.equal((await request('chip-reads','POST','operator',{...read,raceId:'race_a'})).status,200);
- const records=await(await request('orders','GET','runner')).json();assert.equal(records.orders.length,1);assert.equal(records.orders[0].ownerUid,'runner');assert.equal(records.orders[0].finishingTime,'00:20:0000000');
+ const records=await(await request('orders','GET','runner')).json();assert.equal(records.orders.length,1);assert.equal(records.orders[0].ownerUid,'runner');assert.equal(records.orders[0].finishingTime,'00:20:00.00');assert.equal(records.orders[0].distance,'5KM');
 });
 
 test('bridge replay retains original receipt time, metadata and all burst events',async()=>{

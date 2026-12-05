@@ -1,11 +1,11 @@
 export type EngravingStatus = 'queued' | 'inprogress' | 'ready' | 'completed';
 
 export interface EngravingOrder {
-  id: string; // The unique short alphanumeric code (e.g. M4A9)
+  id: string; // Normalized race bib number used as the reference code (legacy orders may retain an earlier short code)
   runnerName: string;
   bibNumber: string;
-  distance: string; // e.g. "5K", "10K", "Half Marathon", "Full Marathon", "Custom"
-  finishingTime: string; // format "HH:MM:SSfffff"
+  distance: string; // Specific kilometer label e.g. "3KM", "5KM", "10KM", "16KM", "21KM", "42KM", or custom numeric KM such as "50KM"
+  finishingTime: string; // format "HH:MM:SS.cc" (2 decimal places, e.g. "02:45:10.00")
   status: EngravingStatus;
   createdAt: string; // RFC3339
   updatedAt: string; // RFC3339

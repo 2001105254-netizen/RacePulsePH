@@ -124,7 +124,6 @@ export async function consumeAuthenticatedRfidStream({
 
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
-  const pendingCallbacks: Promise<void>[] = [];
   let processingChain: Promise<void> = Promise.resolve();
 
   const parser = createSseFrameParser((eventName, data) => {
@@ -142,8 +141,11 @@ export async function consumeAuthenticatedRfidStream({
     if (eventName === 'rfid' && Array.isArray(parsed.events) && parsed.events.length > 0) {
       const batch = parsed.events;
       const latestSeq = typeof parsed.latestSeq === 'number' ? parsed.latestSeq : undefined;
-      processingChain = processingChain.then(() => Promise.resolve(onEvents(batch, latestSeq)));
-      pendingCallbacks.push(processingChain);
+      processingChain = processingChain
+        .then(() => Promise.resolve(onEvents(batch, latestSeq)))
+        .catch((err) => {
+          console.warn('[rfidStream] batch callback failed:', err);
+        });
     }
   });
 
@@ -157,7 +159,7 @@ export async function consumeAuthenticatedRfidStream({
     }
     parser.push(decoder.decode());
     parser.flush();
-    await Promise.all(pendingCallbacks);
+    await processingChain;
   } finally {
     try {
       await reader.cancel();

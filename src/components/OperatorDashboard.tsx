@@ -48,9 +48,21 @@ import {
 } from 'firebase/firestore';
 import { db } from '../firebase';
 import { authenticatedFetch, useAccess, useScopedRaces } from '../lib/access';
-import { MAX_BACKUP_JSON_BYTES, assertSafeImportFile, randomShortCode, sanitizeCsvCell, stripUnsafeKeys } from '../lib/security';
+import { MAX_BACKUP_JSON_BYTES, assertSafeImportFile, stripUnsafeKeys } from '../lib/security';
 import { startLanJsonPoller } from '../lib/lanBridge';
-import { formatDateTime, formatRaceTime } from '../lib/preciseTime';
+import {
+  buildEngravingCsv,
+  buildEngravingTsvRow,
+  findDuplicateBibOrder,
+  findOrderByRefCode,
+  formatEngravingDistance,
+  formatEngravingTime,
+  getOrderRefCode,
+  isValidEngravingRefCode,
+  normalizeEngravingBib,
+  parseEngravingQrPayload,
+} from '../lib/engraving';
+import { formatDateTime } from '../lib/preciseTime';
 import { useWorkspaceHeader } from '../lib/workspaceHeader';
 import { EngravingOrder, EngravingStats, EngravingStatus, RunnerProfile } from '../types';
 import QrScannerModal from './QrScannerModal';
@@ -133,17 +145,18 @@ export interface EngravingLaunchRequest {
 
 interface OperatorDashboardProps {
   launchRequest?: EngravingLaunchRequest | null;
+  fixtureOrders?: EngravingOrder[];
 }
 
-export default function OperatorDashboard({ launchRequest }: OperatorDashboardProps = {}) {
+export default function OperatorDashboard({ launchRequest, fixtureOrders }: OperatorDashboardProps = {}) {
   const { can, authority } = useAccess();
-  const races = useScopedRaces();
-  const { confirm, notify } = useFeedback();
+  const races = useScopedRaces(!fixtureOrders);
+  const { notify } = useFeedback();
   const headerCtx = useWorkspaceHeader();
   const isDesktop = useIsDesktop();
 
-  const [orders, setOrders] = useState<EngravingOrder[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [orders, setOrders] = useState<EngravingOrder[]>(() => fixtureOrders || []);
+  const [loading, setLoading] = useState(() => !fixtureOrders);
   const [ordersError, setOrdersError] = useState<string | null>(null);
   const [selectedRaceId, setSelectedRaceId] = useState(
     () => launchRequest?.raceId || localStorage.getItem('racepulse_engraving_race') || '',
@@ -305,7 +318,7 @@ export default function OperatorDashboard({ launchRequest }: OperatorDashboardPr
     if (mergedList.length > prevCountRef.current && prevCountRef.current > 0) {
       const newlyAdded = mergedList.find((o) => !ordersRef.current.some((exist) => exist.id === o.id));
       if (newlyAdded) {
-        setNewOrderAlert(`New order queued: ${newlyAdded.runnerName} (Code ${newlyAdded.id})`);
+        setNewOrderAlert(`New order queued: ${newlyAdded.runnerName} (Bib #${getOrderRefCode(newlyAdded)})`);
         window.setTimeout(() => setNewOrderAlert(null), 5000);
         if (soundEnabledRef.current) triggerBeepSound();
       }
@@ -316,8 +329,17 @@ export default function OperatorDashboard({ launchRequest }: OperatorDashboardPr
     setLoading(false);
   };
 
+  // Fixture sync for visual/interactive testing
+  useEffect(() => {
+    if (!fixtureOrders) return;
+    setOrders(fixtureOrders);
+    setLoading(false);
+    setOrdersError(null);
+  }, [fixtureOrders]);
+
   // 1. Firestore Cloud Database Listener
   useEffect(() => {
+    if (fixtureOrders) return;
     const q = query(collection(db, 'orders'));
     const unsubscribe = onSnapshot(
       q,
@@ -339,12 +361,12 @@ export default function OperatorDashboard({ launchRequest }: OperatorDashboardPr
       },
     );
     return () => unsubscribe();
-  }, []);
+  }, [fixtureOrders]);
 
   // Event-scoped registration roster listener
   useEffect(() => {
     localStorage.setItem('racepulse_engraving_race', selectedRaceId);
-    if (!selectedRaceId) {
+    if (fixtureOrders || !selectedRaceId) {
       setEventRunners([]);
       setEventRunnersLoading(false);
       setEventRunnersError(null);
@@ -369,10 +391,11 @@ export default function OperatorDashboard({ launchRequest }: OperatorDashboardPr
       },
     );
     return () => unsubscribe();
-  }, [selectedRaceId]);
+  }, [fixtureOrders, selectedRaceId]);
 
   // 2. Local Express LAN Server Sync
   useEffect(() => {
+    if (fixtureOrders) return;
     return startLanJsonPoller({
       endpoint: '/api/orders',
       fetcher: authenticatedFetch,
@@ -386,7 +409,7 @@ export default function OperatorDashboard({ launchRequest }: OperatorDashboardPr
       },
       onDisconnected: () => setLanConnected(false),
     });
-  }, []);
+  }, [fixtureOrders]);
 
   // Stats calculation
   const stats: EngravingStats = useMemo(
@@ -395,7 +418,7 @@ export default function OperatorDashboard({ launchRequest }: OperatorDashboardPr
         (acc, order) => {
           acc.total += 1;
           acc[order.status] += 1;
-          const dist = order.distance || 'Other';
+          const dist = formatEngravingDistance(order.distance, 'Other');
           acc.byDistance[dist] = (acc.byDistance[dist] || 0) + 1;
           return acc;
         },
@@ -414,6 +437,13 @@ export default function OperatorDashboard({ launchRequest }: OperatorDashboardPr
   // Action: Update Order Status
   const handleUpdateStatus = async (orderId: string, nextStatus: EngravingStatus) => {
     const timestamp = new Date().toISOString();
+
+    if (fixtureOrders) {
+      setOrders((prev) =>
+        prev.map((o) => (o.id === orderId ? { ...o, status: nextStatus, updatedAt: timestamp } : o)),
+      );
+      return;
+    }
 
     try {
       await updateDoc(doc(db, 'orders', orderId), {
@@ -448,9 +478,9 @@ export default function OperatorDashboard({ launchRequest }: OperatorDashboardPr
       setDeleteConfirmOrder({
         id: orderId,
         runnerName: runner,
-        bibNumber: 'N/A',
-        distance: 'Unknown',
-        finishingTime: '00:00:0000000',
+        bibNumber: orderId,
+        distance: '42KM',
+        finishingTime: '00:00:00.00',
         status: 'queued',
         createdAt: now,
         updatedAt: now,
@@ -461,10 +491,18 @@ export default function OperatorDashboard({ launchRequest }: OperatorDashboardPr
   // Action: Perform Single Order Deletion
   const handleExecuteDeleteOrder = async () => {
     if (!deleteConfirmOrder) return;
-    const { id: orderId } = deleteConfirmOrder;
+    const { id: orderId, bibNumber } = deleteConfirmOrder;
     setDeleteConfirmOrder(null);
-    if (doubleCheckCode.toUpperCase() === orderId.toUpperCase()) {
+    if (
+      doubleCheckCode.toUpperCase() === orderId.toUpperCase() ||
+      normalizeEngravingBib(doubleCheckCode) === normalizeEngravingBib(bibNumber)
+    ) {
       setDoubleCheckCode('');
+    }
+
+    if (fixtureOrders) {
+      setOrders((prev) => prev.filter((o) => o.id !== orderId));
+      return;
     }
 
     try {
@@ -488,6 +526,10 @@ export default function OperatorDashboard({ launchRequest }: OperatorDashboardPr
   const handleExecutePurgeDatabase = async () => {
     setShowPurgeConfirm(false);
     setDoubleCheckCode('');
+    if (fixtureOrders) {
+      setOrders([]);
+      return;
+    }
     try {
       setLoading(true);
       const snapshot = await getDocs(query(collection(db, 'orders')));
@@ -517,41 +559,7 @@ export default function OperatorDashboard({ launchRequest }: OperatorDashboardPr
       return;
     }
 
-    const orderPriority: Record<EngravingStatus, number> = {
-      queued: 0,
-      inprogress: 1,
-      ready: 2,
-      completed: 3,
-    };
-    const sortedOrders = [...orders].sort(
-      (a, b) => orderPriority[a.status] - orderPriority[b.status],
-    );
-
-    const headers = [
-      'Index',
-      'RefCode',
-      'RunnerName',
-      'BibNumber',
-      'FinishingTime',
-      'Distance',
-      'Rank',
-      'CustomInscription',
-      'Status',
-    ];
-
-    const rows = sortedOrders.map((order, idx) => [
-      idx + 1,
-      sanitizeCsvCell(order.id),
-      sanitizeCsvCell(order.runnerName),
-      sanitizeCsvCell(order.bibNumber),
-      sanitizeCsvCell(formatRaceTime(order.finishingTime)),
-      sanitizeCsvCell(order.distance),
-      sanitizeCsvCell(order.rank || ''),
-      sanitizeCsvCell(order.customInscription || ''),
-      sanitizeCsvCell(order.status),
-    ]);
-
-    const csvContent = [headers.join(','), ...rows.map((e) => e.join(','))].join('\n');
+    const csvContent = buildEngravingCsv(orders);
     const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
@@ -564,7 +572,7 @@ export default function OperatorDashboard({ launchRequest }: OperatorDashboardPr
     notify({
       tone: 'success',
       title: 'CSV exported',
-      message: `Saved ${sortedOrders.length} orders to racepulse_lightburn_sync.csv.`,
+      message: `Saved ${orders.length} orders to racepulse_lightburn_sync.csv.`,
     });
   };
 
@@ -606,10 +614,10 @@ export default function OperatorDashboard({ launchRequest }: OperatorDashboardPr
 
     const tableRows = ordersToExport.map((o, index) => [
       index + 1,
-      o.bibNumber,
+      getOrderRefCode(o),
       o.runnerName,
-      o.distance,
-      formatRaceTime(o.finishingTime),
+      formatEngravingDistance(o.distance),
+      formatEngravingTime(o.finishingTime),
       o.rank || '-',
       o.customInscription || '-',
       o.status.toUpperCase(),
@@ -617,7 +625,7 @@ export default function OperatorDashboard({ launchRequest }: OperatorDashboardPr
 
     autoTable(pdfDoc, {
       startY: 36,
-      head: [['#', 'Bib', 'Athlete Name', 'Distance', 'Time', 'Rank', 'Inscription', 'Status']],
+      head: [['#', 'Ref / Bib', 'Athlete Name', 'Distance', 'Time', 'Rank', 'Inscription', 'Status']],
       body: tableRows,
       styles: { fontSize: 9, cellPadding: 3, textColor: [40, 40, 40] },
       headStyles: { fillColor: [30, 30, 35], textColor: [255, 255, 255], fontStyle: 'bold' },
@@ -667,93 +675,55 @@ export default function OperatorDashboard({ launchRequest }: OperatorDashboardPr
   };
 
   const handleCopyTSVRow = (order: EngravingOrder) => {
-    const row = [
-      order.runnerName,
-      order.bibNumber,
-      order.distance,
-      formatRaceTime(order.finishingTime),
-      order.rank || '',
-      order.customInscription || '',
-    ].join('\t');
-    handleCopyText(`${order.id}_tsv_all`, row);
+    handleCopyText(`${order.id}_tsv_all`, buildEngravingTsvRow(order));
   };
 
   const handleRegisterScannedOrder = async (qrDataText: string) => {
     setQrScanError('');
     setQrScanSuccessMessage('');
     try {
-      let parsedOrder: Partial<EngravingOrder> = {};
-
-      if (qrDataText.startsWith('RXPv2|') || qrDataText.includes('|')) {
-        const parts = qrDataText.split('|');
-        if (parts.length >= 4) {
-          parsedOrder = {
-            id: parts[1],
-            runnerName: parts[2],
-            bibNumber: parts[3],
-            distance: parts[4] || 'Marathon',
-            finishingTime: formatRaceTime(parts[5] || '00:00:0000000'),
-            rank: parts[6] || '',
-            customInscription: parts[7] || '',
-            status: 'queued',
-          };
-        } else {
-          throw new Error('Invalid or abbreviated pipe QR Sync format.');
-        }
-      } else {
-        const data = JSON.parse(qrDataText);
-        if (!data.id || !data.rn || !data.bn) {
-          throw new Error('Invalid or incompatible QR Sync Ticket format.');
-        }
-        parsedOrder = {
-          id: data.id,
-          runnerName: data.rn,
-          bibNumber: data.bn,
-          distance: data.ds || 'Marathon',
-          finishingTime: formatRaceTime(data.ft || '00:00:0000000'),
-          rank: data.rk || '',
-          customInscription: data.ci || '',
-          status: data.st || 'queued',
-        };
-      }
-
-      if (!parsedOrder.id || !parsedOrder.runnerName || !parsedOrder.bibNumber) {
-        throw new Error('Missing critical runner details in QR code.');
+      const parsed = parseEngravingQrPayload(qrDataText);
+      const existing = findDuplicateBibOrder(orders, parsed.bibNumber);
+      if (existing) {
+        triggerBeepSound();
+        setDoubleCheckCode(existing.id);
+        setQrScanSuccessMessage(
+          `Bib #${getOrderRefCode(existing)} is already in the queue (${STATUS_META[existing.status].label}). Opened in Double-Check Terminal.`,
+        );
+        return true;
       }
 
       const timestamp = new Date().toISOString();
       const scannedOrder: EngravingOrder = {
-        id: parsedOrder.id,
-        runnerName: parsedOrder.runnerName,
-        bibNumber: parsedOrder.bibNumber,
-        distance: parsedOrder.distance || 'Marathon',
-        finishingTime: formatRaceTime(parsedOrder.finishingTime || '00:00:0000000'),
-        rank: parsedOrder.rank || '',
-        customInscription: parsedOrder.customInscription || '',
-        status: parsedOrder.status || 'queued',
+        id: parsed.id,
+        runnerName: parsed.runnerName,
+        bibNumber: parsed.bibNumber,
+        distance: parsed.distance,
+        finishingTime: parsed.finishingTime,
+        rank: parsed.rank,
+        customInscription: parsed.customInscription,
+        status: parsed.status,
         createdAt: timestamp,
         updatedAt: timestamp,
       };
 
-      const exists = orders.some((o) => o.id === scannedOrder.id);
-      let targetId = scannedOrder.id;
-      if (exists) {
-        const confirmOverwrite = await confirm({
-          title: `Duplicate code ${targetId}`,
-          message: `Order "${targetId}" (${scannedOrder.runnerName}) is already in the queue. Overwrite the existing record, or add it as a separate suffixed entry?`,
-          confirmLabel: 'Overwrite existing',
-          cancelLabel: 'Add separate entry',
+      if (fixtureOrders) {
+        setOrders((prev) => [scannedOrder, ...prev]);
+      } else {
+        await setDoc(doc(db, 'orders', scannedOrder.id), scannedOrder);
+        void authenticatedFetch('/api/orders', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(scannedOrder),
+        }).catch((laneErr) => {
+          console.warn('LAN QR order sync skipped:', laneErr);
         });
-        if (!confirmOverwrite) {
-          targetId = `${scannedOrder.id}-${randomShortCode(3, '0123456789')}`;
-          scannedOrder.id = targetId;
-        }
       }
-
-      await setDoc(doc(db, 'orders', targetId), scannedOrder);
       triggerBeepSound();
-      setDoubleCheckCode(targetId);
-      setQrScanSuccessMessage(`Loaded ticket #${targetId} for "${scannedOrder.runnerName}" into queue.`);
+      setDoubleCheckCode(scannedOrder.id);
+      setQrScanSuccessMessage(
+        `Loaded ticket #${getOrderRefCode(scannedOrder)} for "${scannedOrder.runnerName}" into queue.`,
+      );
       return true;
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Failed to parse coupon details.';
@@ -799,35 +769,65 @@ export default function OperatorDashboard({ launchRequest }: OperatorDashboardPr
 
       const VALID_IMPORT_STATUSES = new Set(['queued', 'inprogress', 'ready', 'completed']);
       let count = 0;
+      let skipped = 0;
+      const seenBibs = new Set<string>(orders.map((o) => normalizeEngravingBib(o.bibNumber)));
+      const importedFixtureOrders: EngravingOrder[] = [];
+
       for (const rawItem of parsed) {
         if (!rawItem || typeof rawItem !== 'object') continue;
         const item = rawItem as Record<string, unknown>;
-        const id = typeof item.id === 'string' ? item.id.trim() : '';
         const runnerName = typeof item.runnerName === 'string' ? item.runnerName.trim() : '';
-        const bibNumber = typeof item.bibNumber === 'string' ? item.bibNumber.trim() : '';
-        if (!/^[a-zA-Z0-9_-]{1,64}$/.test(id) || !runnerName || !bibNumber) continue;
+        const rawBib = typeof item.bibNumber === 'string' ? item.bibNumber : '';
+        const bibNumber = normalizeEngravingBib(rawBib);
+        if (!isValidEngravingRefCode(bibNumber) || !runnerName) continue;
+        if (seenBibs.has(bibNumber)) {
+          skipped++;
+          continue;
+        }
+        seenBibs.add(bibNumber);
 
-        const status = typeof item.status === 'string' && VALID_IMPORT_STATUSES.has(item.status)
-          ? item.status
-          : 'queued';
-        await setDoc(doc(db, 'orders', id), {
-          id,
+        const status = (
+          typeof item.status === 'string' && VALID_IMPORT_STATUSES.has(item.status)
+            ? item.status
+            : 'queued'
+        ) as EngravingStatus;
+        const importedOrder: EngravingOrder = {
+          id: bibNumber,
           runnerName: runnerName.slice(0, 100),
-          bibNumber: bibNumber.slice(0, 20),
-          distance: typeof item.distance === 'string' && item.distance.trim() ? item.distance.trim().slice(0, 50) : 'Marathon',
-          finishingTime: typeof item.finishingTime === 'string' ? item.finishingTime.slice(0, 32) : '00:00:0000000',
+          bibNumber,
+          distance: formatEngravingDistance(typeof item.distance === 'string' ? item.distance.slice(0, 50) : undefined),
+          finishingTime: formatEngravingTime(
+            typeof item.finishingTime === 'string' ? item.finishingTime.slice(0, 32) : undefined,
+            '00:00:00.00',
+          ),
           ...(typeof item.rank === 'string' && item.rank.trim() ? { rank: item.rank.trim().slice(0, 50) } : {}),
-          ...(typeof item.customInscription === 'string' && item.customInscription.trim() ? { customInscription: item.customInscription.trim().slice(0, 150) } : {}),
-          ...(typeof item.ownerUid === 'string' && item.ownerUid.trim() ? { ownerUid: item.ownerUid.trim().slice(0, 128) } : {}),
+          ...(typeof item.customInscription === 'string' && item.customInscription.trim()
+            ? { customInscription: item.customInscription.trim().slice(0, 150) }
+            : {}),
+          ...(typeof item.ownerUid === 'string' && item.ownerUid.trim()
+            ? { ownerUid: item.ownerUid.trim().slice(0, 128) }
+            : {}),
           status,
           createdAt: typeof item.createdAt === 'string' ? item.createdAt.slice(0, 64) : new Date().toISOString(),
           updatedAt: typeof item.updatedAt === 'string' ? item.updatedAt.slice(0, 64) : new Date().toISOString(),
-        });
+        };
+
+        if (fixtureOrders) {
+          importedFixtureOrders.push(importedOrder);
+        } else {
+          await setDoc(doc(db, 'orders', bibNumber), importedOrder);
+        }
         count++;
       }
 
+      if (fixtureOrders && importedFixtureOrders.length > 0) {
+        setOrders((prev) => [...importedFixtureOrders, ...prev]);
+      }
+
       triggerBeepSound();
-      setBackupSuccessMessage(`Imported and synchronized ${count} orders from JSON.`);
+      setBackupSuccessMessage(
+        `Imported and synchronized ${count} orders from JSON.${skipped > 0 ? ` (${skipped} duplicate bib(s) skipped.)` : ''}`,
+      );
     } catch (err: unknown) {
       setBackupErrorMessage(err instanceof Error ? err.message : 'Failed to load backup file.');
     }
@@ -837,10 +837,14 @@ export default function OperatorDashboard({ launchRequest }: OperatorDashboardPr
     () =>
       orders.filter((o) => {
         const needle = searchTerm.toLowerCase();
+        const refCode = getOrderRefCode(o).toLowerCase();
+        const distKm = formatEngravingDistance(o.distance).toLowerCase();
         const matchSearch =
           o.id.toLowerCase().includes(needle) ||
           o.runnerName.toLowerCase().includes(needle) ||
-          o.bibNumber.toLowerCase().includes(needle);
+          o.bibNumber.toLowerCase().includes(needle) ||
+          refCode.includes(needle) ||
+          distKm.includes(needle);
         const matchStatus = statusFilter === 'all' ? true : o.status === statusFilter;
         return matchSearch && matchStatus;
       }),
@@ -868,7 +872,7 @@ export default function OperatorDashboard({ launchRequest }: OperatorDashboardPr
   );
 
   const foundDoubleCheckOrder = doubleCheckCode.trim()
-    ? orders.find((o) => o.id.toUpperCase() === doubleCheckCode.trim().toUpperCase())
+    ? findOrderByRefCode(orders, doubleCheckCode)
     : null;
 
   const activeOrderIndex = foundDoubleCheckOrder
@@ -1251,7 +1255,7 @@ export default function OperatorDashboard({ launchRequest }: OperatorDashboardPr
   const renderPrimaryStatusButton = (order: EngravingOrder, compact = false) => {
     if (!can('engraving.status')) return null;
     const baseClass = compact
-      ? 'min-h-11 lg:min-h-8 px-3 rounded-lg text-xs font-semibold inline-flex items-center gap-1 transition-colors whitespace-nowrap'
+      ? 'min-h-11 lg:min-h-8 px-2.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1 transition-colors whitespace-nowrap'
       : 'flex-1 min-h-11 px-4 rounded-xl text-xs font-semibold uppercase tracking-wider inline-flex items-center justify-center gap-2 transition-colors whitespace-nowrap';
 
     if (order.status === 'queued') {
@@ -1581,8 +1585,8 @@ export default function OperatorDashboard({ launchRequest }: OperatorDashboardPr
         )}
       </section>
 
-      {/* Master-Detail Split-Screen Workspace (65% Queue Table Left / 35% Double-Check Detail Dock Right) */}
-      <div className="flex-1 min-h-0 flex flex-col lg:grid lg:grid-cols-[minmax(0,65fr)_minmax(0,35fr)] gap-4 lg:gap-0">
+      {/* Master-Detail Split-Screen Workspace (68% Queue Table Left / 32% Double-Check Detail Dock Right) */}
+      <div className="flex-1 min-h-0 flex flex-col lg:grid lg:grid-cols-[minmax(0,68fr)_minmax(0,32fr)] gap-4 lg:gap-0">
         {/* LEFT MASTER PANE (65% Width): Search, Status Filters & Full-Height Scrollable Queue Table */}
         <section
           aria-label="Order queue and event roster"
@@ -1719,7 +1723,7 @@ export default function OperatorDashboard({ launchRequest }: OperatorDashboardPr
           </div>
 
           {/* Scrollable Queue or Roster Content */}
-          <div className="flex-1 min-h-0 overflow-y-auto">
+          <div className="flex-1 min-h-0 overflow-y-auto overflow-x-auto">
             {masterView === 'roster' ? (
               !selectedRaceId ? (
                 <div className="flex flex-col items-center justify-center py-16 px-4 text-center">
@@ -1791,8 +1795,8 @@ export default function OperatorDashboard({ launchRequest }: OperatorDashboardPr
                           <td className="py-3 px-4 font-semibold text-[var(--text-primary)]">
                             {runner.fullName || 'Free runner slot'}
                           </td>
-                          <td className="py-3 px-4 text-xs font-semibold text-[var(--text-secondary)] whitespace-nowrap">
-                            {runner.distance}
+                          <td className="py-3 px-4 text-xs font-mono font-semibold text-[var(--text-secondary)] whitespace-nowrap">
+                            {formatEngravingDistance(runner.distance)}
                           </td>
                           <td className="py-3 px-4 text-xs text-[var(--text-secondary)] uppercase">
                             {runner.entryCategory || 'solo'}
@@ -1803,7 +1807,7 @@ export default function OperatorDashboard({ launchRequest }: OperatorDashboardPr
                               onClick={() =>
                                 handleCopyText(
                                   `runner_${runner.uid}`,
-                                  `${runner.fullName}\t${runner.bibNumber}\t${runner.distance}`,
+                                  `${runner.fullName}\t${runner.bibNumber}\t${formatEngravingDistance(runner.distance)}`,
                                 )
                               }
                               aria-label={`Copy ${runner.fullName} details`}
@@ -1893,7 +1897,7 @@ export default function OperatorDashboard({ launchRequest }: OperatorDashboardPr
                           onClick={() => setDoubleCheckCode(order.id)}
                           className="min-h-11 font-mono text-sm font-semibold px-3 py-2 rounded-lg border border-[var(--border-default)] bg-[var(--surface-inset)] text-red-700 dark:text-red-400"
                         >
-                          {order.id}
+                          #{getOrderRefCode(order)}
                         </button>
                         <span
                           className={`inline-flex items-center gap-1 px-3 py-1 rounded-full border text-xs font-semibold ${meta.badgeClass}`}
@@ -1911,8 +1915,8 @@ export default function OperatorDashboard({ launchRequest }: OperatorDashboardPr
                         >
                           {order.runnerName}
                         </button>
-                        <p className="text-xs text-[var(--text-secondary)] mt-1 font-mono">
-                          Bib #{order.bibNumber} · {order.distance} · {formatRaceTime(order.finishingTime)}
+                        <p className="text-xs text-[var(--text-secondary)] mt-1 font-mono tabular-nums">
+                          {formatEngravingDistance(order.distance)} · {formatEngravingTime(order.finishingTime)}
                         </p>
                         {order.customInscription && (
                           <p className="text-xs text-[var(--text-secondary)] mt-1 italic">
@@ -1957,12 +1961,12 @@ export default function OperatorDashboard({ launchRequest }: OperatorDashboardPr
               <table id="orders_cards_list" className="w-full text-left border-collapse">
                 <thead className="sticky top-0 z-10 bg-[var(--surface-inset)] border-b border-[var(--border-default)] text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
                   <tr>
-                    <th className="py-3 pl-4 pr-2 w-24">Code</th>
-                    <th className="py-3 px-3">Runner &amp; Inscription</th>
-                    <th className="py-3 px-3 w-36">Bib / Dist</th>
-                    <th className="py-3 px-3 w-40">Finish Time</th>
-                    <th className="py-3 px-3 w-32">Status</th>
-                    <th className="py-3 pl-3 pr-4 text-right w-56">Actions</th>
+                    <th className="py-3 pl-3 pr-2 whitespace-nowrap">Ref / Bib</th>
+                    <th className="py-3 px-2">Runner &amp; Inscription</th>
+                    <th className="py-3 px-2 whitespace-nowrap">Dist</th>
+                    <th className="py-3 px-2 whitespace-nowrap">Finish Time</th>
+                    <th className="py-3 px-2 whitespace-nowrap">Status</th>
+                    <th className="py-3 pl-2 pr-3 text-right whitespace-nowrap">Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[var(--border-subtle)] text-sm">
@@ -1971,6 +1975,9 @@ export default function OperatorDashboard({ launchRequest }: OperatorDashboardPr
                     const isSelected = foundDoubleCheckOrder?.id === order.id;
                     const isTsvCopied = copiedStates[`${order.id}_tsv_all`];
                     const isTimeCopied = copiedStates[`${order.id}_time`];
+                    const refCode = getOrderRefCode(order);
+                    const formattedDist = formatEngravingDistance(order.distance);
+                    const formattedTime = formatEngravingTime(order.finishingTime);
 
                     return (
                       <tr
@@ -1984,25 +1991,25 @@ export default function OperatorDashboard({ launchRequest }: OperatorDashboardPr
                               }`
                         }`}
                       >
-                        <td className="py-3 pl-3 pr-2 align-middle">
+                        <td className="py-3 pl-2.5 pr-2 align-middle whitespace-nowrap">
                           <button
                             type="button"
                             onClick={(e) => {
                               e.stopPropagation();
                               setDoubleCheckCode(order.id);
                             }}
-                            aria-label={`Inspect order ${order.id} for ${order.runnerName}`}
+                            aria-label={`Inspect order #${refCode} for ${order.runnerName}`}
                             className={`min-h-8 px-2 py-1 rounded-md font-mono text-xs font-semibold border transition-colors ${
                               isSelected
                                 ? 'bg-red-700 text-white border-red-700'
                                 : 'bg-[var(--surface-card)] text-red-700 dark:text-red-400 border-[var(--border-default)] hover:border-red-600'
                             }`}
                           >
-                            {order.id}
+                            #{refCode}
                           </button>
                         </td>
 
-                        <td className="py-3 px-3 align-middle max-w-[260px]">
+                        <td className="py-3 px-2 align-middle min-w-[110px] max-w-[165px] 2xl:max-w-[240px]">
                           <div className="font-display font-semibold text-[var(--text-primary)] truncate">
                             {order.runnerName}
                           </div>
@@ -2015,29 +2022,26 @@ export default function OperatorDashboard({ launchRequest }: OperatorDashboardPr
                           )}
                         </td>
 
-                        <td className="py-3 px-3 align-middle whitespace-nowrap">
-                          <span className="font-mono font-semibold text-[var(--text-primary)]">
-                            #{order.bibNumber}
-                          </span>
-                          <span className="text-xs text-[var(--text-secondary)] ml-2">
-                            {order.distance}
+                        <td className="py-3 px-2 align-middle whitespace-nowrap">
+                          <span className="font-mono text-xs font-semibold text-[var(--text-primary)]">
+                            {formattedDist}
                           </span>
                         </td>
 
-                        <td className="py-3 px-3 align-middle whitespace-nowrap">
-                          <div className="inline-flex items-center gap-2">
-                            <span className="font-mono text-xs font-semibold text-[var(--text-primary)]">
-                              {formatRaceTime(order.finishingTime)}
+                        <td className="py-3 px-2 align-middle whitespace-nowrap">
+                          <div className="inline-flex items-center gap-1">
+                            <span className="font-mono text-xs font-semibold text-[var(--text-primary)] tabular-nums">
+                              {formattedTime}
                             </span>
                             <button
                               type="button"
                               onClick={(e) => {
                                 e.stopPropagation();
-                                handleCopyText(`${order.id}_time`, formatRaceTime(order.finishingTime));
+                                handleCopyText(`${order.id}_time`, formattedTime);
                               }}
                               aria-label={`Copy finish time for ${order.runnerName}`}
                               title="Copy finish time"
-                              className="w-8 h-8 flex items-center justify-center rounded border border-transparent hover:border-[var(--border-default)] hover:bg-[var(--surface-card)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                              className="w-7 h-7 flex items-center justify-center rounded border border-transparent hover:border-[var(--border-default)] hover:bg-[var(--surface-card)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                             >
                               {isTimeCopied ? (
                                 <Check className="w-3.5 h-3.5 text-emerald-700 dark:text-emerald-400" aria-hidden="true" />
@@ -2048,7 +2052,7 @@ export default function OperatorDashboard({ launchRequest }: OperatorDashboardPr
                           </div>
                         </td>
 
-                        <td className="py-3 px-3 align-middle whitespace-nowrap">
+                        <td className="py-3 px-2 align-middle whitespace-nowrap">
                           <span
                             className={`inline-flex items-center gap-1 px-2 py-1 rounded-full border text-xs font-semibold ${meta.badgeClass}`}
                           >
@@ -2057,8 +2061,8 @@ export default function OperatorDashboard({ launchRequest }: OperatorDashboardPr
                           </span>
                         </td>
 
-                        <td className="py-3 pl-3 pr-4 align-middle text-right whitespace-nowrap">
-                          <div className="inline-flex items-center justify-end gap-2">
+                        <td className="py-3 pl-2 pr-3 align-middle text-right whitespace-nowrap">
+                          <div className="inline-flex items-center justify-end gap-1">
                             {renderPrimaryStatusButton(order, true)}
 
                             <button
@@ -2080,7 +2084,7 @@ export default function OperatorDashboard({ launchRequest }: OperatorDashboardPr
                               ) : (
                                 <Copy className="w-3.5 h-3.5" aria-hidden="true" />
                               )}
-                              <span>TSV</span>
+                              <span className="hidden 2xl:inline">{isTsvCopied ? 'Copied' : 'TSV'}</span>
                             </button>
 
                             <button
@@ -2121,7 +2125,7 @@ export default function OperatorDashboard({ launchRequest }: OperatorDashboardPr
                   Double-Check Terminal
                 </h2>
                 <p className="text-xs text-[var(--text-secondary)]">
-                  Click any queue row or enter ref code (D)
+                  Click any queue row or enter bib / ref code (D)
                 </p>
               </div>
 
@@ -2151,17 +2155,17 @@ export default function OperatorDashboard({ launchRequest }: OperatorDashboardPr
 
             <div className="relative">
               <label htmlFor="double_check_code_input" className="sr-only">
-                Ref code verification input
+                Bib reference code verification input
               </label>
               <input
                 ref={doubleCheckInputRef}
                 id="double_check_code_input"
                 type="text"
-                placeholder="ENTER REF CODE (E.G. A29B)"
-                maxLength={16}
+                placeholder="BIB / REF CODE (E.G. 8842)"
+                maxLength={20}
                 value={doubleCheckCode}
                 onChange={(e) => setDoubleCheckCode(e.target.value.toUpperCase())}
-                className="w-full min-h-11 lg:min-h-10 lg:h-10 rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] px-4 pr-11 text-sm font-mono font-semibold tracking-widest text-[var(--text-primary)] placeholder-[var(--text-secondary)] focus:outline-none focus:ring-2 focus:ring-red-600 dark:focus:ring-red-400"
+                className="w-full min-h-11 lg:min-h-10 lg:h-10 rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] px-4 pr-11 text-sm font-mono font-semibold tracking-wider text-[var(--text-primary)] placeholder-[var(--text-secondary)] focus:outline-none focus:ring-2 focus:ring-red-600 dark:focus:ring-red-400"
               />
               {doubleCheckCode && (
                 <button
@@ -2182,16 +2186,36 @@ export default function OperatorDashboard({ launchRequest }: OperatorDashboardPr
               <>
                 {/* Matched Code + Status Banner */}
                 <div className="rounded-xl border border-red-600/30 bg-red-500/[0.06] px-4 py-3 flex items-center justify-between gap-3">
-                  <div>
-                    <span className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
-                      Matched Ref Code
-                    </span>
-                    <span className="text-3xl font-mono font-semibold text-red-700 dark:text-red-400 leading-tight">
-                      {foundDoubleCheckOrder.id}
-                    </span>
+                  <div className="min-w-0 flex items-center gap-2">
+                    <div className="min-w-0">
+                      <span className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
+                        Ref Code (Bib #)
+                      </span>
+                      <span className="text-2xl xl:text-3xl font-mono font-semibold text-red-700 dark:text-red-400 leading-tight break-all">
+                        #{getOrderRefCode(foundDoubleCheckOrder)}
+                      </span>
+                      {foundDoubleCheckOrder.id !== getOrderRefCode(foundDoubleCheckOrder) && (
+                        <span className="block text-xs font-mono text-[var(--text-secondary)] mt-0.5">
+                          Legacy ID: {foundDoubleCheckOrder.id}
+                        </span>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleCopyText('lookup_bib', getOrderRefCode(foundDoubleCheckOrder))}
+                      aria-label="Copy bib reference code"
+                      title="Copy Bib"
+                      className="shrink-0 w-11 h-11 lg:w-9 lg:h-9 rounded-lg border border-[var(--border-default)] bg-[var(--surface-card)] hover:bg-[var(--surface-hover)] text-[var(--text-primary)] flex items-center justify-center"
+                    >
+                      {copiedStates['lookup_bib'] ? (
+                        <Check className="w-3.5 h-3.5 text-emerald-700 dark:text-emerald-400" aria-hidden="true" />
+                      ) : (
+                        <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                      )}
+                    </button>
                   </div>
                   <span
-                    className={`inline-flex items-center gap-2 px-3 py-1 rounded-full border text-xs font-semibold ${
+                    className={`inline-flex items-center gap-2 px-3 py-1 rounded-full border text-xs font-semibold shrink-0 ${
                       STATUS_META[foundDoubleCheckOrder.status].badgeClass
                     }`}
                   >
@@ -2234,7 +2258,7 @@ export default function OperatorDashboard({ launchRequest }: OperatorDashboardPr
                         2. Finishing Time
                       </span>
                       <p className="text-xl xl:text-2xl font-mono font-semibold text-red-700 dark:text-red-400 mt-1 tabular-nums">
-                        {formatRaceTime(foundDoubleCheckOrder.finishingTime)}
+                        {formatEngravingTime(foundDoubleCheckOrder.finishingTime)}
                       </p>
                     </div>
                     <button
@@ -2242,7 +2266,7 @@ export default function OperatorDashboard({ launchRequest }: OperatorDashboardPr
                       onClick={() =>
                         handleCopyText(
                           'lookup_time',
-                          formatRaceTime(foundDoubleCheckOrder.finishingTime),
+                          formatEngravingTime(foundDoubleCheckOrder.finishingTime),
                         )
                       }
                       aria-label="Copy finishing time"
@@ -2257,44 +2281,25 @@ export default function OperatorDashboard({ launchRequest }: OperatorDashboardPr
                     </button>
                   </div>
 
-                  {/* 3. Bib Number & Distance */}
+                  {/* 3. Distance & 4. Official Rank */}
                   <div className="grid grid-cols-2 gap-3">
                     <div className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] p-3 flex items-center justify-between gap-2">
                       <div className="min-w-0">
                         <span className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
-                          3. Bib
+                          3. Distance
                         </span>
                         <p className="text-lg font-mono font-semibold text-[var(--text-primary)] truncate mt-1">
-                          #{foundDoubleCheckOrder.bibNumber}
+                          {formatEngravingDistance(foundDoubleCheckOrder.distance)}
                         </p>
                       </div>
                       <button
                         type="button"
-                        onClick={() => handleCopyText('lookup_bib', foundDoubleCheckOrder.bibNumber)}
-                        aria-label="Copy bib number"
-                        title="Copy Bib"
-                        className="shrink-0 w-11 h-11 lg:w-9 lg:h-9 rounded-lg border border-[var(--border-default)] bg-[var(--surface-card)] hover:bg-[var(--surface-hover)] text-[var(--text-primary)] flex items-center justify-center"
-                      >
-                        {copiedStates['lookup_bib'] ? (
-                          <Check className="w-3.5 h-3.5 text-emerald-700 dark:text-emerald-400" aria-hidden="true" />
-                        ) : (
-                          <Copy className="w-3.5 h-3.5" aria-hidden="true" />
-                        )}
-                      </button>
-                    </div>
-
-                    <div className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] p-3 flex items-center justify-between gap-2">
-                      <div className="min-w-0">
-                        <span className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
-                          Distance
-                        </span>
-                        <p className="text-lg font-display font-semibold text-[var(--text-primary)] truncate mt-1">
-                          {foundDoubleCheckOrder.distance}
-                        </p>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => handleCopyText('lookup_dist', foundDoubleCheckOrder.distance)}
+                        onClick={() =>
+                          handleCopyText(
+                            'lookup_dist',
+                            formatEngravingDistance(foundDoubleCheckOrder.distance),
+                          )
+                        }
                         aria-label="Copy distance"
                         title="Copy Distance"
                         className="shrink-0 w-11 h-11 lg:w-9 lg:h-9 rounded-lg border border-[var(--border-default)] bg-[var(--surface-card)] hover:bg-[var(--surface-hover)] text-[var(--text-primary)] flex items-center justify-center"
@@ -2306,33 +2311,32 @@ export default function OperatorDashboard({ launchRequest }: OperatorDashboardPr
                         )}
                       </button>
                     </div>
-                  </div>
 
-                  {/* 4. Official Rank */}
-                  <div className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] p-3 flex items-center justify-between gap-3">
-                    <div className="min-w-0">
-                      <span className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
-                        4. Official Rank
-                      </span>
-                      <p className="text-base font-semibold text-[var(--text-primary)] mt-1">
-                        {foundDoubleCheckOrder.rank || 'Not ranked'}
-                      </p>
+                    <div className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] p-3 flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <span className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
+                          4. Official Rank
+                        </span>
+                        <p className="text-base font-semibold text-[var(--text-primary)] truncate mt-1">
+                          {foundDoubleCheckOrder.rank || 'Not ranked'}
+                        </p>
+                      </div>
+                      {foundDoubleCheckOrder.rank && (
+                        <button
+                          type="button"
+                          onClick={() => handleCopyText('lookup_rank', foundDoubleCheckOrder.rank!)}
+                          aria-label="Copy official rank"
+                          title="Copy Rank"
+                          className="shrink-0 w-11 h-11 lg:w-9 lg:h-9 rounded-lg border border-[var(--border-default)] bg-[var(--surface-card)] hover:bg-[var(--surface-hover)] text-[var(--text-primary)] flex items-center justify-center"
+                        >
+                          {copiedStates['lookup_rank'] ? (
+                            <Check className="w-3.5 h-3.5 text-emerald-700 dark:text-emerald-400" aria-hidden="true" />
+                          ) : (
+                            <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                          )}
+                        </button>
+                      )}
                     </div>
-                    {foundDoubleCheckOrder.rank && (
-                      <button
-                        type="button"
-                        onClick={() => handleCopyText('lookup_rank', foundDoubleCheckOrder.rank!)}
-                        aria-label="Copy official rank"
-                        title="Copy Rank"
-                        className="shrink-0 w-11 h-11 lg:w-10 lg:h-10 rounded-lg border border-[var(--border-default)] bg-[var(--surface-card)] hover:bg-[var(--surface-hover)] text-[var(--text-primary)] flex items-center justify-center"
-                      >
-                        {copiedStates['lookup_rank'] ? (
-                          <Check className="w-4 h-4 text-emerald-700 dark:text-emerald-400" aria-hidden="true" />
-                        ) : (
-                          <Copy className="w-4 h-4" aria-hidden="true" />
-                        )}
-                      </button>
-                    )}
                   </div>
 
                   {/* 5. Custom Inscription */}
@@ -2378,7 +2382,7 @@ export default function OperatorDashboard({ launchRequest }: OperatorDashboardPr
                     No active order matches "{doubleCheckCode.toUpperCase()}"
                   </h3>
                   <p className="text-xs text-[var(--text-secondary)] mt-1">
-                    Check the 4-character ticket code or click a runner row in the queue.
+                    Check the bib reference code or click a runner row in the queue.
                   </p>
                 </div>
                 <button
@@ -2397,7 +2401,7 @@ export default function OperatorDashboard({ launchRequest }: OperatorDashboardPr
                     Ready for Laser Verification
                   </h3>
                   <p className="text-xs text-[var(--text-secondary)] mt-1 leading-relaxed">
-                    Select any runner from the queue on the left or enter their passcode above to
+                    Select any runner from the queue on the left or enter their bib reference code above to
                     inspect spelling and copy fields into LightBurn.
                   </p>
                 </div>
@@ -2407,7 +2411,7 @@ export default function OperatorDashboard({ launchRequest }: OperatorDashboardPr
                     onClick={() => setDoubleCheckCode(filteredOrders[0].id)}
                     className="min-h-11 px-4 rounded-xl bg-red-700 hover:bg-red-600 text-white text-xs font-semibold uppercase tracking-wider transition-colors"
                   >
-                    Load Next Order ({filteredOrders[0].id})
+                    Load Next Order (#{getOrderRefCode(filteredOrders[0])})
                   </button>
                 )}
               </div>
@@ -2533,21 +2537,24 @@ export default function OperatorDashboard({ launchRequest }: OperatorDashboardPr
                   </p>
                   <div className="grid grid-cols-2 gap-2 mt-2 font-mono text-xs">
                     <div className="bg-[var(--surface-inset)] p-2 rounded border border-[var(--border-subtle)]">
+                      <span className="text-red-700 dark:text-red-400 font-semibold">%1</span> Ref Code (Bib #)
+                    </div>
+                    <div className="bg-[var(--surface-inset)] p-2 rounded border border-[var(--border-subtle)]">
                       <span className="text-red-700 dark:text-red-400 font-semibold">%2</span> Runner Name
                     </div>
                     <div className="bg-[var(--surface-inset)] p-2 rounded border border-[var(--border-subtle)]">
                       <span className="text-red-700 dark:text-red-400 font-semibold">%3</span> Bib Number
                     </div>
                     <div className="bg-[var(--surface-inset)] p-2 rounded border border-[var(--border-subtle)]">
-                      <span className="text-red-700 dark:text-red-400 font-semibold">%4</span> Finishing Time
+                      <span className="text-red-700 dark:text-red-400 font-semibold">%4</span> Finishing Time (HH:MM:SS.cc)
                     </div>
                     <div className="bg-[var(--surface-inset)] p-2 rounded border border-[var(--border-subtle)]">
-                      <span className="text-red-700 dark:text-red-400 font-semibold">%5</span> Race Distance
+                      <span className="text-red-700 dark:text-red-400 font-semibold">%5</span> Race Distance (KM)
                     </div>
                     <div className="bg-[var(--surface-inset)] p-2 rounded border border-[var(--border-subtle)]">
                       <span className="text-red-700 dark:text-red-400 font-semibold">%6</span> Official Rank
                     </div>
-                    <div className="bg-[var(--surface-inset)] p-2 rounded border border-[var(--border-subtle)]">
+                    <div className="bg-[var(--surface-inset)] p-2 rounded border border-[var(--border-subtle)] col-span-2">
                       <span className="text-red-700 dark:text-red-400 font-semibold">%7</span> Custom Inscription
                     </div>
                   </div>
@@ -2821,10 +2828,10 @@ export default function OperatorDashboard({ launchRequest }: OperatorDashboardPr
           </div>
           <h2 id="delete_order_title">Delete engraving order?</h2>
           <p id="delete_order_desc">
-            Removing order <strong>{deleteConfirmOrder.id}</strong> for{' '}
-            <strong>{deleteConfirmOrder.runnerName}</strong> (Bib #{deleteConfirmOrder.bibNumber},{' '}
-            {deleteConfirmOrder.distance}, {formatRaceTime(deleteConfirmOrder.finishingTime)})
-            cannot be undone.
+            Removing order <strong>#{getOrderRefCode(deleteConfirmOrder)}</strong> for{' '}
+            <strong>{deleteConfirmOrder.runnerName}</strong> (
+            {formatEngravingDistance(deleteConfirmOrder.distance)},{' '}
+            {formatEngravingTime(deleteConfirmOrder.finishingTime)}) cannot be undone.
           </p>
           <div className="rp-confirm-actions">
             <button

@@ -1,4 +1,4 @@
-import { formatRaceTime } from './src/lib/preciseTime';
+import { formatEngravingDistance, formatEngravingTime, normalizeEngravingBib } from './src/lib/engraving';
 import { DEV_FUNCTIONS_PROXY_PREFIX, resolveDevProxyUpstreamUrl } from './src/lib/devFunctionsProxyCore';
 import express from "express";
 import path from "path";
@@ -326,9 +326,12 @@ if (fs.existsSync(CHIP_READS_WAL_FILE)) {
   }
 }
 
+let chipReadCount = Object.keys(chipReads).length;
+let chipReadsVersion = 1;
 const persistChipReads = createSerializedStorePersister(CHIP_READS_DB_FILE, () => chipReads, false);
 let chipReadWalUncompactedCount = 0;
 let chipReadCompactTimer: NodeJS.Timeout | null = null;
+let chipReadCompactionInFlight = false;
 
 function saveChipReadsDBNowSync(): void {
   if (chipReadCompactTimer) {
@@ -347,14 +350,19 @@ function saveChipReadsDBNowSync(): void {
 }
 
 async function compactChipReadsStore(): Promise<void> {
+  if (chipReadCompactionInFlight) return;
+  chipReadCompactionInFlight = true;
   try {
     await withChipReadsLock(async () => {
+      if (chipReadWalUncompactedCount === 0) return;
       await persistChipReads();
       await fs.promises.writeFile(CHIP_READS_WAL_FILE, '', 'utf8');
       chipReadWalUncompactedCount = 0;
     });
   } catch (err) {
     console.error("[Local Server DB] Chip reads compaction failed:", err);
+  } finally {
+    chipReadCompactionInFlight = false;
   }
 }
 
@@ -373,7 +381,7 @@ async function appendChipReadsWalLocked(entries: ChipReadWalEntry[]): Promise<vo
   const payload = entries.map((entry) => JSON.stringify(entry)).join('\n') + '\n';
   await fs.promises.appendFile(CHIP_READS_WAL_FILE, payload, 'utf8');
   chipReadWalUncompactedCount += entries.length;
-  if (chipReadWalUncompactedCount >= 250) {
+  if (chipReadWalUncompactedCount >= 1000) {
     void compactChipReadsStore();
   } else if (!chipReadCompactTimer) {
     chipReadCompactTimer = setTimeout(() => {
@@ -437,6 +445,24 @@ function eventReceivedMs(event: RfidBridgeEvent): number {
   return Number.isNaN(parsed) ? 0 : parsed;
 }
 
+let rfidEventsOrdered: RfidBridgeEvent[] = Object.values(rfidEvents)
+  .sort((a, b) => (a.serverSeq ?? 0) - (b.serverSeq ?? 0) || eventReceivedMs(a) - eventReceivedMs(b) || a.id.localeCompare(b.id));
+let rfidEventCount = rfidEventsOrdered.length;
+
+function lowerBoundRfidAfterSeq(ordered: RfidBridgeEvent[], afterSeq: number): number {
+  let lo = 0;
+  let hi = ordered.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if ((ordered[mid].serverSeq ?? 0) <= afterSeq) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo;
+}
+
 const RFID_PRUNE_INTERVAL_MS = 30_000;
 let lastRfidPruneAtMs = 0;
 
@@ -447,17 +473,24 @@ function pruneRfidEvents(force = false): void {
   }
   lastRfidPruneAtMs = now;
   const oldestAllowed = now - 12 * 60 * 60 * 1000;
+  let prunedAny = false;
   for (const [id, event] of Object.entries(rfidEvents)) {
     const ms = eventReceivedMs(event);
     if (ms <= 0 || ms < oldestAllowed) {
       delete rfidEvents[id];
+      prunedAny = true;
     }
+  }
+  if (prunedAny) {
+    rfidEventsOrdered = rfidEventsOrdered.filter((ev) => Object.hasOwn(rfidEvents, ev.id));
+    rfidEventCount = rfidEventsOrdered.length;
   }
 }
 
 const persistRfidEvents = createSerializedStorePersister(RFID_EVENTS_DB_FILE, () => rfidEvents, false);
 let rfidWalUncompactedCount = 0;
 let rfidCompactTimer: NodeJS.Timeout | null = null;
+let rfidCompactionInFlight = false;
 
 function saveRfidEventsDBNowSync(): void {
   if (rfidCompactTimer) {
@@ -481,7 +514,7 @@ function appendRfidEventsWalLocked(newEvents: RfidBridgeEvent[]): Promise<void> 
   const payload = newEvents.map((ev) => JSON.stringify(ev)).join('\n') + '\n';
   return fs.promises.appendFile(RFID_EVENTS_WAL_FILE, payload, 'utf8').then(() => {
     rfidWalUncompactedCount += newEvents.length;
-    if (rfidWalUncompactedCount >= 250) {
+    if (rfidWalUncompactedCount >= 1000) {
       void compactRfidEventsStore();
     } else if (!rfidCompactTimer) {
       rfidCompactTimer = setTimeout(() => {
@@ -494,8 +527,11 @@ function appendRfidEventsWalLocked(newEvents: RfidBridgeEvent[]): Promise<void> 
 }
 
 async function compactRfidEventsStore(): Promise<void> {
+  if (rfidCompactionInFlight) return;
+  rfidCompactionInFlight = true;
   try {
     await withRfidEventsLock(async () => {
+      if (rfidWalUncompactedCount === 0) return;
       pruneRfidEvents(true);
       await persistRfidEvents();
       await fs.promises.writeFile(RFID_EVENTS_WAL_FILE, '', 'utf8');
@@ -503,6 +539,8 @@ async function compactRfidEventsStore(): Promise<void> {
     });
   } catch (err) {
     console.error("[RFID Bridge] Event queue compaction failed:", err);
+  } finally {
+    rfidCompactionInFlight = false;
   }
 }
 
@@ -749,6 +787,7 @@ async function startServer() {
       res.setHeader("Pragma", "no-cache");
       res.setHeader("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'");
       res.on('finish', () => {
+        if (req.path === '/api/health' && res.statusCode < 400) return;
         console.log(JSON.stringify({
           ts: new Date().toISOString(),
           level: res.statusCode >= 500 ? 'error' : 'info',
@@ -1206,12 +1245,17 @@ async function startServer() {
       }
       const timestamp = new Date().toISOString();
 
+      const normalizedBib = normalizeEngravingBib(orderData.bibNumber!) || orderData.bibNumber!.trim();
       const merged: EngravingOrder = {
         id: orderId,
         runnerName: orderData.runnerName!.trim(),
-        bibNumber: orderData.bibNumber!.trim(),
-        distance: orderData.distance?.trim() || (existing ? existing.distance : "Marathon"),
-        finishingTime: formatRaceTime(orderData.finishingTime || (existing ? existing.finishingTime : "00:00:0000000")),
+        bibNumber: existing ? existing.bibNumber : normalizedBib,
+        distance: existing
+          ? existing.distance
+          : formatEngravingDistance(orderData.distance, "42KM"),
+        finishingTime: existing
+          ? existing.finishingTime
+          : formatEngravingTime(orderData.finishingTime || "00:00:00.00", "00:00:00.00"),
         status: orderData.status || (existing ? existing.status : "queued"),
         createdAt: existing ? existing.createdAt : (orderData.createdAt || timestamp),
         updatedAt: timestamp,
@@ -1288,9 +1332,26 @@ async function startServer() {
     const raceFilter = typeof req.query.raceId === 'string' ? req.query.raceId.trim() : '';
     const limitRaw = typeof req.query.limit === 'string' ? Number.parseInt(req.query.limit, 10) : 0;
     const maxLimit = Number.isInteger(limitRaw) && limitRaw > 0 ? Math.min(limitRaw, MAX_LOCAL_CHIP_READS) : MAX_LOCAL_CHIP_READS;
-    const filtered = Object.values(chipReads)
-      .filter((record) => (!raceFilter || record.raceId === raceFilter) && lanPolicy.visible(res.locals.accessSession, 'chipReads', record))
-      .slice(0, maxLimit);
+    const session = res.locals.accessSession as { uid?: unknown; scope?: unknown; authority?: unknown; allowedRaceIds?: unknown } | undefined;
+    const scopeUid = typeof session?.uid === 'string' ? session.uid : 'anon';
+    const scopeKind = session?.authority === true ? 'auth' : (typeof session?.scope === 'string' ? session.scope : 'none');
+    const allowedKey = Array.isArray(session?.allowedRaceIds) ? session.allowedRaceIds.join(',') : '';
+    const scopeHash = crypto.createHash('sha1').update(`${scopeUid}|${scopeKind}|${allowedKey}`).digest('hex').slice(0, 12);
+    const etag = `W/"cr-${chipReadsVersion}-${raceFilter}-${maxLimit}-${scopeHash}"`;
+    const ifNoneMatch = req.get('If-None-Match');
+    if (ifNoneMatch && ifNoneMatch.split(',').some((tag) => tag.trim() === etag)) {
+      res.status(304).end();
+      return;
+    }
+    res.setHeader('ETag', etag);
+
+    const filtered: ChipRead[] = [];
+    for (const record of Object.values(chipReads)) {
+      if ((!raceFilter || record.raceId === raceFilter) && lanPolicy.visible(res.locals.accessSession, 'chipReads', record)) {
+        filtered.push(record);
+        if (filtered.length >= maxLimit) break;
+      }
+    }
     res.json({ chipReads: filtered });
   });
 
@@ -1337,7 +1398,7 @@ async function startServer() {
 
     const outcome = await withChipReadsLock(async () => {
       const previous = ownRecord(chipReads, readData.id);
-      if (!previous && Object.keys(chipReads).length >= MAX_LOCAL_CHIP_READS) {
+      if (!previous && chipReadCount >= MAX_LOCAL_CHIP_READS) {
         return { ok: false as const, status: 507, error: "Local chip-reads capacity reached." };
       }
 
@@ -1345,13 +1406,18 @@ async function startServer() {
       const record = buildChipReadRecord(readData, timestamp);
 
       chipReads[record.id] = record;
+      if (!previous) chipReadCount += 1;
       try {
         await appendChipReadsWalLocked([{ op: 'upsert', record }]);
       } catch {
         if (previous) chipReads[record.id] = previous;
-        else delete chipReads[record.id];
+        else {
+          delete chipReads[record.id];
+          chipReadCount = Math.max(0, chipReadCount - 1);
+        }
         return { ok: false as const, status: 503, error: "Failed to persist chip read locally." };
       }
+      chipReadsVersion += 1;
       return { ok: true as const, chipRead: record };
     });
 
@@ -1389,7 +1455,7 @@ async function startServer() {
         if (!prev) newCount += 1;
         snapshots.push({ id, prev });
       }
-      if (Object.keys(chipReads).length + newCount > MAX_LOCAL_CHIP_READS) {
+      if (chipReadCount + newCount > MAX_LOCAL_CHIP_READS) {
         return { ok: false as const, status: 507, error: "Local chip-reads capacity reached." };
       }
       const walEntries: ChipReadWalEntry[] = [];
@@ -1399,6 +1465,7 @@ async function startServer() {
         saved.push(record);
         walEntries.push({ op: 'upsert', record });
       }
+      chipReadCount += newCount;
       try {
         await appendChipReadsWalLocked(walEntries);
       } catch {
@@ -1406,8 +1473,10 @@ async function startServer() {
           if (snap.prev) chipReads[snap.id] = snap.prev;
           else delete chipReads[snap.id];
         }
+        chipReadCount = Math.max(0, chipReadCount - newCount);
         return { ok: false as const, status: 503, error: "Failed to persist chip reads batch locally." };
       }
+      chipReadsVersion += 1;
       return { ok: true as const, chipReads: saved };
     });
 
@@ -1491,12 +1560,15 @@ async function startServer() {
         return { status: 200 as const, body: { success: true, alreadyAbsent: true, message: `Chip read ${readId} already absent locally.` } };
       }
       delete chipReads[readId];
+      chipReadCount = Math.max(0, chipReadCount - 1);
       try {
         await appendChipReadsWalLocked([{ op: 'delete', id: readId }]);
       } catch {
         chipReads[readId] = existing;
+        chipReadCount += 1;
         return { status: 503 as const, body: { error: "Failed to persist chip read deletion locally." } };
       }
+      chipReadsVersion += 1;
       return { status: 200 as const, body: { success: true, message: `Chip read ${readId} deleted.` } };
     });
     res.status(outcome.status).json(outcome.body);
@@ -1506,13 +1578,17 @@ async function startServer() {
   app.post("/api/chip-reads/reset", async (_req, res) => {
     const outcome = await withChipReadsLock(async () => {
       const prevReads = chipReads;
+      const prevCount = chipReadCount;
       chipReads = {};
+      chipReadCount = 0;
       try {
         await appendChipReadsWalLocked([{ op: 'reset' }]);
       } catch {
         chipReads = prevReads;
+        chipReadCount = prevCount;
         return { status: 503 as const, body: { error: "Failed to persist chip reads reset locally." } };
       }
+      chipReadsVersion += 1;
       return { status: 200 as const, body: { success: true, message: "Local chip reads completely cleared." } };
     });
     res.status(outcome.status).json(outcome.body);
@@ -1530,7 +1606,7 @@ async function startServer() {
     if (events.length === 0 || rfidStreamClients.size === 0) return;
     const nowMs = Date.now();
     for (const client of rfidStreamClients) {
-      if (nowMs >= client.expiresAt || isUidRevoked(client.uid)) {
+      if (nowMs >= client.expiresAt || isUidRevoked(client.uid) || client.res.writableEnded || client.res.destroyed) {
         client.cleanup();
         try { client.res.end(); } catch {}
         continue;
@@ -1598,20 +1674,25 @@ async function startServer() {
     const hasBeforeTs = !Number.isNaN(beforeTsMs);
     const afterRaw = typeof req.query.after === 'string' ? req.query.after : '';
     const after = Date.parse(afterRaw);
-    const events = Object.values(rfidEvents)
-      .filter((event) => {
-        if (event.raceId !== raceId) return false;
-        if (hasAfterTs || hasBeforeTs) {
-          const eventTsMs = Date.parse(event.timestamp);
-          if (Number.isNaN(eventTsMs)) return false;
-          if (hasAfterTs && eventTsMs < afterTsMs) return false;
-          if (hasBeforeTs && eventTsMs > beforeTsMs) return false;
-          return true;
-        }
-        if (hasAfterSeq) return (event.serverSeq ?? 0) > afterSeqRaw;
-        return Number.isNaN(after) || eventReceivedMs(event) >= after;
-      })
-      .sort((a, b) => (a.serverSeq ?? 0) - (b.serverSeq ?? 0) || eventReceivedMs(a) - eventReceivedMs(b) || a.id.localeCompare(b.id));
+    const startIdx = (hasAfterSeq && !hasAfterTs && !hasBeforeTs)
+      ? lowerBoundRfidAfterSeq(rfidEventsOrdered, afterSeqRaw)
+      : 0;
+    const events: RfidBridgeEvent[] = [];
+    for (let i = startIdx; i < rfidEventsOrdered.length; i += 1) {
+      const event = rfidEventsOrdered[i];
+      if (event.raceId !== raceId) continue;
+      if (hasAfterTs || hasBeforeTs) {
+        const eventTsMs = Date.parse(event.timestamp);
+        if (Number.isNaN(eventTsMs)) continue;
+        if (hasAfterTs && eventTsMs < afterTsMs) continue;
+        if (hasBeforeTs && eventTsMs > beforeTsMs) continue;
+        events.push(event);
+      } else if (hasAfterSeq) {
+        if ((event.serverSeq ?? 0) > afterSeqRaw) events.push(event);
+      } else if (Number.isNaN(after) || eventReceivedMs(event) >= after) {
+        events.push(event);
+      }
+    }
     res.json({ events, latestSeq, serverNow });
   });
 
@@ -1628,16 +1709,27 @@ async function startServer() {
     const afterSeqRaw = typeof req.query.afterSeq === 'string' ? Number.parseInt(req.query.afterSeq, 10) : 0;
     const afterSeq = Number.isInteger(afterSeqRaw) && afterSeqRaw >= 0 ? afterSeqRaw : 0;
 
+    req.socket?.setTimeout(0);
+    req.socket?.setNoDelay(true);
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('Connection', 'keep-alive');
     res.flushHeaders?.();
 
-    const backlog = Object.values(rfidEvents)
-      .filter((event) => event.raceId === raceId && (event.serverSeq ?? 0) > afterSeq)
-      .sort((a, b) => (a.serverSeq ?? 0) - (b.serverSeq ?? 0));
+    const startIdx = lowerBoundRfidAfterSeq(rfidEventsOrdered, afterSeq);
+    const backlog: RfidBridgeEvent[] = [];
+    for (let i = startIdx; i < rfidEventsOrdered.length; i += 1) {
+      const event = rfidEventsOrdered[i];
+      if (event.raceId === raceId && (event.serverSeq ?? 0) > afterSeq) {
+        backlog.push(event);
+      }
+    }
     if (backlog.length > 0) {
-      res.write(`event: rfid\ndata: ${JSON.stringify({ events: backlog, latestSeq: nextRfidServerSeq - 1 })}\n\n`);
+      const latestSeq = nextRfidServerSeq - 1;
+      for (let i = 0; i < backlog.length; i += 250) {
+        const chunk = backlog.slice(i, i + 250);
+        res.write(`event: rfid\ndata: ${JSON.stringify({ events: chunk, latestSeq })}\n\n`);
+      }
     } else {
       res.write(`event: ready\ndata: ${JSON.stringify({ latestSeq: nextRfidServerSeq - 1 })}\n\n`);
     }
@@ -1681,7 +1773,7 @@ async function startServer() {
         return { ok: true as const, status: 200, event: existingEvent, isNew: false };
       }
       pruneRfidEvents();
-      if (Object.keys(rfidEvents).length >= MAX_RFID_EVENTS) {
+      if (rfidEventCount >= MAX_RFID_EVENTS) {
         return { ok: false as const, status: 507, error: 'RFID event queue capacity reached.' };
       }
       const receivedAtMs = Date.now();
@@ -1702,10 +1794,14 @@ async function startServer() {
         serverSeq,
       };
       rfidEvents[data.id] = event;
+      rfidEventsOrdered.push(event);
+      rfidEventCount += 1;
       try {
         await appendRfidEventsWalLocked([event]);
       } catch {
         delete rfidEvents[data.id];
+        rfidEventsOrdered.pop();
+        rfidEventCount = Math.max(0, rfidEventCount - 1);
         return { ok: false as const, status: 503, error: 'Failed to persist RFID event locally.' };
       }
       return { ok: true as const, status: 201, event, isNew: true };
@@ -1748,8 +1844,9 @@ async function startServer() {
           results.push(existing);
           continue;
         }
-        if (Object.keys(rfidEvents).length + newlyAdded.length >= MAX_RFID_EVENTS) {
+        if (rfidEventCount + newlyAdded.length >= MAX_RFID_EVENTS) {
           for (const ev of newlyAdded) delete rfidEvents[ev.id];
+          if (newlyAdded.length > 0) rfidEventsOrdered.length -= newlyAdded.length;
           return { ok: false as const, status: 507, error: 'RFID event queue capacity reached.' };
         }
         const serverSeq = nextRfidServerSeq;
@@ -1769,14 +1866,18 @@ async function startServer() {
           serverSeq,
         };
         rfidEvents[data.id] = event;
+        rfidEventsOrdered.push(event);
         newlyAdded.push(event);
         results.push(event);
       }
 
+      rfidEventCount += newlyAdded.length;
       try {
         await appendRfidEventsWalLocked(newlyAdded);
       } catch {
         for (const ev of newlyAdded) delete rfidEvents[ev.id];
+        if (newlyAdded.length > 0) rfidEventsOrdered.length -= newlyAdded.length;
+        rfidEventCount = Math.max(0, rfidEventCount - newlyAdded.length);
         return { ok: false as const, status: 503, error: 'Failed to persist RFID event batch locally.' };
       }
       return { ok: true as const, newlyAdded, results };
@@ -1876,6 +1977,10 @@ async function startServer() {
     console.log(`======================================================\n`);
   });
 
+  server.on('error', (err) => {
+    console.error('[Local Server] HTTP server error:', err);
+  });
+
   // Mitigate Slowloris / slow-client socket exhaustion
   server.headersTimeout = 15_000;
   server.requestTimeout = 30_000;
@@ -1900,5 +2005,12 @@ async function startServer() {
   process.once('SIGTERM', shutdownGracefully);
   process.stdin?.once('end', shutdownGracefully);
 }
+
+process.on('uncaughtException', (err) => {
+  console.error('[Local Server] Uncaught exception:', err);
+});
+process.on('unhandledRejection', (reason) => {
+  console.error('[Local Server] Unhandled rejection:', reason);
+});
 
 startServer();
