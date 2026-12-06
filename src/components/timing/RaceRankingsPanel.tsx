@@ -13,28 +13,41 @@ import {
   ChevronRight,
   AlertTriangle,
   Ban,
+  Pencil,
 } from 'lucide-react';
 import { db } from '../../firebase';
 import { useAccess } from '../../lib/access';
+import { evaluateCertificateEligibility } from '../../lib/finisherCertificate';
 import { buildBroadcastShortcutGuide, getDistanceLabelsForRace } from '../../lib/liveRankings';
 import { formatClockTime, formatRaceTime } from '../../lib/preciseTime';
 import { runnerDivisionLabel } from '../../lib/raceEntry';
 import { groupRankingFolders } from '../../lib/rankingFolders';
 import { generateRankingsReportPdf } from '../../lib/rankingsReport';
-import { Race, RunnerProfile, RunnerResult } from '../../types';
+import type { RunnerEditPersistPayload } from '../../lib/runnerEdit';
+import { ChipRead, Race, RunnerProfile, RunnerResult } from '../../types';
 import LiveRankingsScreen from '../LiveRankingsScreen';
 import DialogSurface from '../ui/DialogSurface';
 import { useFeedback } from '../ui/FeedbackProvider';
+import { QuickEditRunnerForm } from './QuickEditRunnerForm';
 import {
   DQ_PRESET_REASONS,
   type DequeuedFinisherRecord,
   finisherAnomalyLabels,
+  normalizeScanValue,
   runnerTimingName,
 } from './timingConsoleHelpers';
+
+function runnerBasicMetaLabel(profile?: RunnerProfile): string | null {
+  if (!profile || profile.isFreeSlot) return null;
+  if (profile.ageNotProvided) return 'Age --';
+  return `${profile.gender === 'female' ? 'F' : 'M'} • ${profile.age}`;
+}
 
 interface RaceRankingsPanelProps {
   race: Race;
   results: RunnerResult[];
+  runnerProfiles?: RunnerProfile[];
+  chipReads?: ChipRead[];
   recentlyDequeued?: DequeuedFinisherRecord[];
   busyFinisherBib?: string | null;
   onDequeueFinisher?: (result: RunnerResult) => Promise<void>;
@@ -42,11 +55,14 @@ interface RaceRankingsPanelProps {
   onReinstateFinisher?: (result: RunnerResult) => Promise<void>;
   onRestoreDequeued?: (entry: DequeuedFinisherRecord) => Promise<void>;
   onDismissDequeued?: (bibNumber: string) => void;
+  onPersistRunnerEdit?: (payload: RunnerEditPersistPayload) => Promise<void>;
 }
 
 export function RaceRankingsPanel({
   race,
   results,
+  runnerProfiles = [],
+  chipReads = [],
   recentlyDequeued = [],
   busyFinisherBib = null,
   onDequeueFinisher,
@@ -54,6 +70,7 @@ export function RaceRankingsPanel({
   onReinstateFinisher,
   onRestoreDequeued,
   onDismissDequeued,
+  onPersistRunnerEdit,
 }: RaceRankingsPanelProps) {
   const { can, authority } = useAccess();
   const { notify } = useFeedback();
@@ -62,8 +79,10 @@ export function RaceRankingsPanel({
   const [reviewError, setReviewError] = useState('');
   const [savingReview, setSavingReview] = useState(false);
   const [rankingSearch, setRankingSearch] = useState('');
-  const [rankingFilter, setRankingFilter] = useState<'all' | 'flagged' | 'invalidated'>('all');
+  const [rankingFilter, setRankingFilter] = useState<'all' | 'flagged' | 'dnf' | 'invalidated'>('all');
+  const [downloadingCertBib, setDownloadingCertBib] = useState<string | null>(null);
   const [managingFinisher, setManagingFinisher] = useState<RunnerResult | null>(null);
+  const [editingRunner, setEditingRunner] = useState<RunnerProfile | null>(null);
   const [dqReasonInput, setDqReasonInput] = useState(DQ_PRESET_REASONS[0]);
   const [dqReasonError, setDqReasonError] = useState('');
   const cancelManageRef = useRef<HTMLButtonElement>(null);
@@ -73,6 +92,7 @@ export function RaceRankingsPanel({
     setRankingSearch('');
     setRankingFilter('all');
     setManagingFinisher(null);
+    setEditingRunner(null);
     setDqReasonError('');
   }, [race.id]);
 
@@ -89,6 +109,46 @@ export function RaceRankingsPanel({
     (onDequeueFinisher || onDisqualifyFinisher || onReinstateFinisher)
     && (authority || can('timing.correct') || (can('timing.scan') && !race.completedAt)),
   );
+  const canEditRunners = can('roster.edit');
+
+  const effectiveRunnerProfiles = useMemo(() => {
+    if (runnerProfiles.length > 0) return runnerProfiles;
+    const seen = new Map<string, RunnerProfile>();
+    for (const item of results) {
+      if (item.runnerProfile && !seen.has(item.runnerProfile.uid)) {
+        seen.set(item.runnerProfile.uid, item.runnerProfile);
+      }
+    }
+    return [...seen.values()];
+  }, [runnerProfiles, results]);
+
+  const editingRunnerHasReads = useMemo(() => {
+    if (!editingRunner) return false;
+    const bibKey = normalizeScanValue(editingRunner.bibNumber);
+    if (chipReads.some((read) => normalizeScanValue(read.bibNumber) === bibKey)) {
+      return true;
+    }
+    return results.some(
+      (item) => normalizeScanValue(item.bibNumber) === bibKey && (item.splits.length > 0 || Boolean(item.finishTime)),
+    );
+  }, [editingRunner, chipReads, results]);
+
+  const renderEditRunnerButton = (result: RunnerResult, disabled = false) => {
+    const profile = result.runnerProfile;
+    if (!canEditRunners || !profile || profile.isFreeSlot) return null;
+    return (
+      <button
+        type="button"
+        disabled={disabled}
+        onClick={() => setEditingRunner(profile)}
+        aria-label={`Edit details for ${runnerTimingName(profile, result.bibNumber)} (Bib #${result.bibNumber})`}
+        className="min-h-11 px-3 rounded-xl border border-[var(--border-default)] text-xs font-semibold text-[var(--text-primary)] hover:border-red-600 hover:text-red-700 dark:hover:text-red-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 disabled:opacity-50 transition-colors inline-flex items-center gap-1.5"
+      >
+        <Pencil className="w-3.5 h-3.5" aria-hidden="true" />
+        <span>Edit</span>
+      </button>
+    );
+  };
 
   const rankingFolders = useMemo(() => groupRankingFolders(results), [results]);
   const flaggedResults = useMemo(
@@ -98,6 +158,16 @@ export function RaceRankingsPanel({
   const disqualifiedResults = useMemo(
     () => results.filter((result) => result.disqualified),
     [results],
+  );
+  const dnfResults = useMemo(
+    () =>
+      results
+        .map((result) => ({
+          result,
+          eval: evaluateCertificateEligibility(race, result.runnerProfile, result),
+        }))
+        .filter((item) => item.eval.eligible && item.eval.isDnf && !item.result.disqualified),
+    [race, results],
   );
 
   const searchTerm = rankingSearch.trim().toLowerCase().replace(/^#/, '');
@@ -117,6 +187,10 @@ export function RaceRankingsPanel({
   const filteredDisqualified = useMemo(
     () => disqualifiedResults.filter((result) => matchesFinisherSearch(result.bibNumber, result.runnerProfile)),
     [disqualifiedResults, searchTerm],
+  );
+  const filteredDnf = useMemo(
+    () => dnfResults.filter(({ result }) => matchesFinisherSearch(result.bibNumber, result.runnerProfile)),
+    [dnfResults, searchTerm],
   );
   const filteredDequeued = useMemo(
     () => recentlyDequeued.filter((entry) => matchesFinisherSearch(entry.bibNumber, undefined, entry.runnerName)),
@@ -159,11 +233,33 @@ export function RaceRankingsPanel({
     await onDisqualifyFinisher(target, cleaned);
   };
 
+  const handleDownloadCertificate = async (result: RunnerResult, forceDnf = false) => {
+    setDownloadingCertBib(result.bibNumber);
+    try {
+      const { downloadFinisherCertificate } = await import('../../lib/finisherCertificate');
+      const runner = result.runnerProfile ?? {
+        fullName: runnerTimingName(result.runnerProfile, result.bibNumber),
+        bibNumber: result.bibNumber,
+        distance: '',
+      };
+      await downloadFinisherCertificate(race, runner, result, forceDnf ? { forceDnf: true } : undefined);
+    } catch {
+      notify({
+        title: 'Certificate unavailable',
+        tone: 'error',
+        message: `Could not prepare the certificate for Bib #${result.bibNumber}.`,
+      });
+    } finally {
+      setDownloadingCertBib((curr) => (curr === result.bibNumber ? null : curr));
+    }
+  };
+
   if (presenting) {
     return <LiveRankingsScreen race={race} results={results} onClose={() => setPresenting(false)} />;
   }
 
-  const showRankedFolders = rankingFilter !== 'invalidated';
+  const showRankedFolders = rankingFilter === 'all' || rankingFilter === 'flagged';
+  const showDnfTray = rankingFilter === 'dnf';
   const showInvalidatedTray = rankingFilter === 'invalidated'
     || (rankingFilter === 'all' && (isSearching ? (filteredDisqualified.length > 0 || filteredDequeued.length > 0) : invalidatedCount > 0));
 
@@ -171,10 +267,10 @@ export function RaceRankingsPanel({
     <div className="flex flex-col lg:flex-1 lg:min-h-0 lg:grid lg:grid-cols-[minmax(0,64fr)_minmax(0,36fr)] gap-3 lg:gap-4 lg:overflow-hidden">
       {/* Left 64% Desktop / Bottom Mobile: Ranked Folders & Results */}
       <section className="order-2 lg:order-1 flex flex-col glass-panel p-4 gap-3 lg:min-h-0 lg:flex-1">
-        {(rankingFolders.length > 0 || invalidatedCount > 0) ? (
+        {(rankingFolders.length > 0 || dnfResults.length > 0 || invalidatedCount > 0) ? (
           <>
-            <div className="flex flex-col sm:flex-row sm:items-center gap-2 shrink-0">
-              <div className="relative flex-1 min-w-0">
+            <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center gap-2 shrink-0">
+              <div className="relative flex-1 min-w-[200px]">
                 <label htmlFor="ranking-search" className="sr-only">Search rankings by name or bib number</label>
                 <Search aria-hidden="true" className="pointer-events-none absolute left-3 top-1/2 w-4 h-4 -translate-y-1/2 text-[var(--text-secondary)]" />
                 <input
@@ -212,6 +308,14 @@ export function RaceRankingsPanel({
                   className={`min-h-11 px-3 rounded-xl text-xs font-semibold border transition-colors flex items-center gap-2 ${rankingFilter === 'flagged' ? 'border-amber-500 bg-amber-500 text-black' : flaggedCount > 0 ? 'border-amber-700/35 bg-amber-500/10 text-amber-800 dark:text-amber-300' : 'glass-inset border-[var(--border-default)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'}`}
                 >
                   <AlertTriangle className="w-3.5 h-3.5" aria-hidden="true" /> Flagged ({flaggedCount})
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={rankingFilter === 'dnf'}
+                  onClick={() => setRankingFilter('dnf')}
+                  className={`min-h-11 px-3 rounded-xl text-xs font-semibold border transition-colors flex items-center gap-2 ${rankingFilter === 'dnf' ? 'border-red-700 bg-red-700 text-white' : dnfResults.length > 0 ? 'border-red-700/35 bg-red-500/10 text-red-700 dark:text-red-400' : 'glass-inset border-[var(--border-default)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'}`}
+                >
+                  DNF ({dnfResults.length})
                 </button>
                 <button
                   type="button"
@@ -285,7 +389,10 @@ export function RaceRankingsPanel({
                                       <span className={`font-mono font-semibold w-9 shrink-0 tabular-nums ${rank === 1 ? 'text-amber-700 dark:text-amber-400' : rank === 2 ? 'text-[var(--text-secondary)]' : rank === 3 ? 'text-orange-700 dark:text-orange-400' : 'text-red-700 dark:text-red-400'}`}>#{rank}</span>
                                       <div className="min-w-0 flex-1" title={runnerTimingName(r.runnerProfile, r.bibNumber)}>
                                         <span className="block truncate font-semibold text-[var(--text-primary)]">{runnerTimingName(r.runnerProfile, r.bibNumber)}</span>
-                                        <span className="text-[var(--text-secondary)] font-mono">Bib #{r.bibNumber}</span>
+                                        <span className="block text-[var(--text-secondary)] font-mono tabular-nums">
+                                          Bib #{r.bibNumber}
+                                          {runnerBasicMetaLabel(r.runnerProfile) ? ` • ${runnerBasicMetaLabel(r.runnerProfile)}` : ''}
+                                        </span>
                                         {anomalies.length > 0 && (
                                           <div className="flex flex-wrap gap-2 mt-2">
                                             {anomalies.map((label) => (
@@ -299,6 +406,17 @@ export function RaceRankingsPanel({
                                     </div>
                                     <div className="flex flex-wrap items-center justify-between sm:justify-end gap-2 shrink-0 pl-0">
                                       <span className="font-mono font-semibold text-[var(--text-primary)] tabular-nums">{formatRaceTime(r.finishTime)}</span>
+                                      {renderEditRunnerButton(r, isBusy)}
+                                      <button
+                                        type="button"
+                                        disabled={downloadingCertBib === r.bibNumber}
+                                        onClick={() => { void handleDownloadCertificate(r); }}
+                                        aria-label={`Download certificate for Bib #${r.bibNumber}`}
+                                        className="min-h-11 px-3 rounded-xl border border-[var(--border-default)] text-xs font-semibold text-[var(--text-primary)] hover:border-red-600 hover:text-red-700 dark:hover:text-red-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 disabled:opacity-50 transition-colors inline-flex items-center gap-1.5"
+                                      >
+                                        <FileDown className="w-3.5 h-3.5" aria-hidden="true" />
+                                        <span>{downloadingCertBib === r.bibNumber ? 'Preparing...' : 'Certificate'}</span>
+                                      </button>
                                       {canManageFinishers && (
                                         <button
                                           type="button"
@@ -320,6 +438,51 @@ export function RaceRankingsPanel({
                       </div>
                     </details>
                   ))}
+                </div>
+              )}
+
+              {showDnfTray && (
+                <div className="space-y-3 pt-1">
+                  <p role="status" className="text-xs text-[var(--text-secondary)]">
+                    {dnfResults.length === 0
+                      ? 'No Did Not Finish (DNF) runners right now. Runners appear here if they miss an intermediate checkpoint cutoff or do not finish before race completion.'
+                      : `${filteredDnf.length} DNF runner${filteredDnf.length === 1 ? '' : 's'}${isSearching ? ' matching search' : ''}. Official certificates include a crimson DNF stamp.`}
+                  </p>
+                  {filteredDnf.length > 0 && (
+                    <div className="space-y-2">
+                      {filteredDnf.map(({ result: r, eval: certEval }) => (
+                        <div key={r.bibNumber} className="glass-inset p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 border border-red-700/25">
+                          <div className="min-w-0 flex-1 space-y-1">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="font-mono text-xs font-semibold uppercase tracking-wider text-red-700 dark:text-red-400 px-2 py-1 rounded bg-red-500/10">DNF</span>
+                              <span className="font-semibold text-xs text-[var(--text-primary)] truncate">{runnerTimingName(r.runnerProfile, r.bibNumber)}</span>
+                              <span className="font-mono text-xs text-[var(--text-secondary)] tabular-nums">
+                                Bib #{r.bibNumber} &bull; {runnerDivisionLabel(r.runnerProfile)}
+                                {runnerBasicMetaLabel(r.runnerProfile) ? ` • ${runnerBasicMetaLabel(r.runnerProfile)}` : ''}
+                              </span>
+                            </div>
+                            <p className="text-xs text-[var(--text-secondary)] tabular-nums">
+                              {certEval.reason || 'Did Not Finish'}
+                              {certEval.totalCheckpoints > 0 ? ` · ${certEval.checkpointsCompleted}/${certEval.totalCheckpoints} checkpoints` : ''}
+                              {certEval.lastCheckpointLabel ? ` · Last: ${certEval.lastCheckpointLabel}` : ''}
+                            </p>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-2 shrink-0">
+                            {renderEditRunnerButton(r)}
+                            <button
+                              type="button"
+                              disabled={downloadingCertBib === r.bibNumber}
+                              onClick={() => { void handleDownloadCertificate(r, true); }}
+                              className="min-h-11 px-3 rounded-xl bg-red-700 hover:bg-red-600 text-white text-xs font-semibold disabled:opacity-50 transition-colors inline-flex items-center gap-1.5"
+                            >
+                              <FileDown className="w-3.5 h-3.5" aria-hidden="true" />
+                              <span>{downloadingCertBib === r.bibNumber ? 'Preparing...' : 'DNF Certificate'}</span>
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -345,37 +508,48 @@ export function RaceRankingsPanel({
                                     <div className="flex flex-wrap items-center gap-2">
                                       <span className="font-mono text-xs font-semibold uppercase tracking-wider text-rose-700 dark:text-rose-400 px-2 py-1 rounded bg-rose-500/10">DQ</span>
                                       <span className="font-semibold text-xs text-[var(--text-primary)] truncate">{runnerTimingName(r.runnerProfile, r.bibNumber)}</span>
-                                      <span className="font-mono text-xs text-[var(--text-secondary)]">Bib #{r.bibNumber} &bull; {runnerDivisionLabel(r.runnerProfile)}</span>
+                                      <span className="font-mono text-xs text-[var(--text-secondary)] tabular-nums">
+                                        Bib #{r.bibNumber} &bull; {runnerDivisionLabel(r.runnerProfile)}
+                                        {runnerBasicMetaLabel(r.runnerProfile) ? ` • ${runnerBasicMetaLabel(r.runnerProfile)}` : ''}
+                                      </span>
                                     </div>
                                     <p className="text-xs text-[var(--text-secondary)]">
                                       Reason: <span className="font-semibold text-[var(--text-primary)]">{r.dqReason || 'Invalidated by race official'}</span>
                                       {r.finishTime ? <span className="font-mono text-[var(--text-secondary)] tabular-nums"> (Recorded scan: {formatRaceTime(r.finishTime)})</span> : null}
                                     </p>
                                   </div>
-                                  {canManageFinishers && (
-                                    <div className="flex flex-wrap items-center gap-2 shrink-0">
-                                      {r.finishTime && onDequeueFinisher && (
-                                        <button
-                                          type="button"
-                                          disabled={isBusy}
-                                          onClick={() => { void onDequeueFinisher(r); }}
-                                          className="min-h-11 px-3 rounded-xl border border-amber-700/35 bg-amber-500/10 text-xs font-semibold text-amber-800 dark:text-amber-300 hover:bg-amber-500 hover:text-black disabled:opacity-50 transition-colors"
-                                        >
-                                          Dequeue Scan
-                                        </button>
-                                      )}
-                                      {onReinstateFinisher && (
-                                        <button
-                                          type="button"
-                                          disabled={isBusy}
-                                          onClick={() => { void onReinstateFinisher(r); }}
-                                          className="min-h-11 px-3 rounded-xl border border-emerald-700/35 bg-emerald-500/10 text-xs font-semibold text-emerald-700 dark:text-emerald-400 hover:bg-emerald-700 hover:text-white disabled:opacity-50 transition-colors"
-                                        >
-                                          {isBusy ? 'Updating...' : 'Reinstate'}
-                                        </button>
-                                      )}
-                                    </div>
-                                  )}
+                                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                                    {renderEditRunnerButton(r, isBusy)}
+                                    <button
+                                      type="button"
+                                      disabled={downloadingCertBib === r.bibNumber}
+                                      onClick={() => { void handleDownloadCertificate(r, true); }}
+                                      className="min-h-11 px-3 rounded-xl border border-red-700/35 bg-red-500/10 text-xs font-semibold text-red-700 dark:text-red-400 hover:bg-red-700 hover:text-white disabled:opacity-50 transition-colors inline-flex items-center gap-1.5"
+                                    >
+                                      <FileDown className="w-3.5 h-3.5" aria-hidden="true" />
+                                      <span>{downloadingCertBib === r.bibNumber ? 'Preparing...' : 'DNF Certificate'}</span>
+                                    </button>
+                                    {canManageFinishers && r.finishTime && onDequeueFinisher && (
+                                      <button
+                                        type="button"
+                                        disabled={isBusy}
+                                        onClick={() => { void onDequeueFinisher(r); }}
+                                        className="min-h-11 px-3 rounded-xl border border-amber-700/35 bg-amber-500/10 text-xs font-semibold text-amber-800 dark:text-amber-300 hover:bg-amber-500 hover:text-black disabled:opacity-50 transition-colors"
+                                      >
+                                        Dequeue Scan
+                                      </button>
+                                    )}
+                                    {canManageFinishers && onReinstateFinisher && (
+                                      <button
+                                        type="button"
+                                        disabled={isBusy}
+                                        onClick={() => { void onReinstateFinisher(r); }}
+                                        className="min-h-11 px-3 rounded-xl border border-emerald-700/35 bg-emerald-500/10 text-xs font-semibold text-emerald-700 dark:text-emerald-400 hover:bg-emerald-700 hover:text-white disabled:opacity-50 transition-colors"
+                                      >
+                                        {isBusy ? 'Updating...' : 'Reinstate'}
+                                      </button>
+                                    )}
+                                  </div>
                                 </div>
                               );
                             })}
@@ -499,7 +673,7 @@ export function RaceRankingsPanel({
             <span>Broadcast keyboard shortcuts</span>
           </div>
           <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
-            On-screen buttons stay hidden while presenting. Switch views on any keyboard (or exit with Android Back on touch screens):
+            On desktop, on-screen buttons stay hidden while presenting (use keyboard shortcuts below). On mobile and iPad, a dedicated touch control bar appears automatically.
           </p>
           {(() => {
             const guide = buildBroadcastShortcutGuide(getDistanceLabelsForRace(race, results));
@@ -679,6 +853,42 @@ export function RaceRankingsPanel({
               </button>
             </div>
           </div>
+        </DialogSurface>
+      )}
+
+      {editingRunner && (
+        <DialogSurface
+          variant="sheet"
+          maxWidthCss="38rem"
+          bodyClassName="p-5 sm:p-6"
+          titleId="edit-ranking-runner-title"
+          descriptionId="edit-ranking-runner-desc"
+          onRequestClose={() => setEditingRunner(null)}
+        >
+          <QuickEditRunnerForm
+            key={editingRunner.uid}
+            race={race}
+            runner={editingRunner}
+            runnerProfiles={effectiveRunnerProfiles}
+            hasTimingReads={editingRunnerHasReads}
+            canEditProfile={can('roster.edit')}
+            canEditBib={can('roster.bibs')}
+            canAdvanceBibCounter={can('roster.add') || can('roster.slots')}
+            titleId="edit-ranking-runner-title"
+            descriptionId="edit-ranking-runner-desc"
+            onPersistUpdate={onPersistRunnerEdit}
+            onSaved={({ summary }) => {
+              setEditingRunner(null);
+              notify({
+                tone: 'success',
+                title: 'Runner details updated',
+                message: race.completedAt
+                  ? `${summary} Rankings updated. Use Republish Results if you want to update the public page.`
+                  : `${summary} Rankings and age categories updated automatically.`,
+              });
+            }}
+            onCancel={() => setEditingRunner(null)}
+          />
         </DialogSurface>
       )}
     </div>

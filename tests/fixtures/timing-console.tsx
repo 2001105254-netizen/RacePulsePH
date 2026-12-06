@@ -29,6 +29,7 @@ const params = new URLSearchParams(window.location.search);
 const initialTheme = params.get('theme') === 'light' ? 'light' : 'dark';
 const requestedMode = params.get('mode') as TimingMode | null;
 const initialMode: TimingMode = requestedMode && VALID_MODES.includes(requestedMode) ? requestedMode : 'record';
+const isLiveFixture = params.get('live') === '1';
 
 const syntheticProfile: UserProfile = {
   uid: 'fixture-superadmin',
@@ -167,6 +168,9 @@ const syntheticChipReads: ChipRead[] = syntheticRunners.slice(0, 20).flatMap((ru
 
 function TimingFixtureShell() {
   const [dark, setDark] = useState(initialTheme === 'dark');
+  const [fixtureRunners, setFixtureRunners] = useState<RunnerProfile[]>(syntheticRunners);
+  const [fixtureReads, setFixtureReads] = useState<ChipRead[]>(syntheticChipReads);
+  const activeRace: Race = isLiveFixture ? { ...syntheticRace, completedAt: undefined } : syntheticRace;
   const modeNonce = 1;
   const headerCtx = useWorkspaceHeader();
 
@@ -276,14 +280,16 @@ function TimingFixtureShell() {
             </div>
 
             <TimingConsoleForRace
-              race={syntheticRace}
-              races={[syntheticRace]}
+              race={activeRace}
+              races={[activeRace]}
               onSelectRace={() => {}}
               uid={syntheticProfile.uid}
               initialMode={initialMode}
               initialModeNonce={modeNonce}
-              fixtureRunners={syntheticRunners}
-              fixtureChipReads={syntheticChipReads}
+              fixtureRunners={fixtureRunners}
+              fixtureChipReads={fixtureReads}
+              onFixtureRunnersChange={setFixtureRunners}
+              onFixtureChipReadsChange={isLiveFixture ? setFixtureReads : undefined}
             />
           </AnimatedTabView>
         </WorkspaceShell>

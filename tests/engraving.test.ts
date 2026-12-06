@@ -2,8 +2,10 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   ENGRAVING_DISTANCE_PRESETS,
+  LIGHTBURN_CSV_FIELDS,
   buildCustomKmDistance,
   buildEngravingCsv,
+  buildEngravingCsvRow,
   buildEngravingQrPayload,
   buildEngravingTime,
   buildEngravingTsvRow,
@@ -17,6 +19,7 @@ import {
   parseEngravingQrPayload,
   parseEngravingTimeParts,
   resolveEngravingDistanceOption,
+  selectOrdersForLightBurnCsv,
 } from '../src/lib/engraving';
 import type { EngravingOrder } from '../src/types';
 
@@ -163,6 +166,28 @@ test('buildEngravingCsv and buildEngravingTsvRow format columns, sort status, an
 
   const tsv = buildEngravingTsvRow(orders[1]);
   assert.equal(tsv, 'MARIA SANTOS\t8842\t42KM\t03:12:09.12\t\t');
+
+  // Headerless CSV for LightBurn Start = 0 & single-row copy alignment
+  const headlessLines = buildEngravingCsv(orders, { includeHeader: false }).split('\n');
+  assert.equal(headlessLines.length, 2);
+  assert.equal(headlessLines[0], buildEngravingCsvRow(orders[1], 1));
+
+  // Scope selection (active = queued + inprogress, filtered, all)
+  const readyOrder = makeOrder({ id: '9001', bibNumber: '9001', status: 'ready' });
+  const pool = [...orders, readyOrder];
+  assert.deepEqual(
+    selectOrdersForLightBurnCsv(pool, 'active').map((o) => o.id),
+    ['A7K9M2P4'],
+  );
+  assert.deepEqual(
+    selectOrdersForLightBurnCsv(pool, 'filtered', [readyOrder]).map((o) => o.id),
+    ['9001'],
+  );
+  assert.equal(selectOrdersForLightBurnCsv(pool, 'all').length, 3);
+  assert.deepEqual(
+    LIGHTBURN_CSV_FIELDS.map((f) => f.header),
+    lines[0].split(','),
+  );
 });
 
 test('QR payload round-trip and legacy pipe/JSON parsing normalize id, km, and 2-decimal time', () => {

@@ -391,3 +391,38 @@ export function getDistanceLabelsForRace(race: Pick<Race, 'distances'>, results:
 export function primaryWaveLabelForResult(result: RunnerResult): string {
   return runnerDivisionLabel(result.runnerProfile);
 }
+
+export interface TouchPresentationEnv {
+  matchMedia?: (query: string) => { matches: boolean };
+  maxTouchPoints?: number;
+  innerWidth?: number;
+  userAgent?: string;
+}
+
+export function isTouchPresentationDevice(env?: TouchPresentationEnv): boolean {
+  const hasWindow = typeof window !== 'undefined';
+  const hasNavigator = typeof navigator !== 'undefined';
+  const matchMediaFn =
+    env?.matchMedia ??
+    (hasWindow && typeof window.matchMedia === 'function' ? window.matchMedia.bind(window) : undefined);
+
+  if (matchMediaFn) {
+    try {
+      if (matchMediaFn('(pointer: coarse)').matches || matchMediaFn('(hover: none)').matches) {
+        return true;
+      }
+    } catch {
+      // Ignore partial matchMedia implementations cleanly.
+    }
+  }
+
+  const ua = env?.userAgent ?? (hasNavigator ? navigator.userAgent : '');
+  const touchPoints = env?.maxTouchPoints ?? (hasNavigator ? navigator.maxTouchPoints : 0);
+  if (/iPad|iPhone|iPod|Android/i.test(ua)) return true;
+  if (/Macintosh/i.test(ua) && touchPoints > 1) return true;
+
+  const width = env?.innerWidth ?? (hasWindow ? window.innerWidth : undefined);
+  if (typeof width === 'number' && width > 0 && width < 1024) return true;
+
+  return false;
+}

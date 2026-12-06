@@ -189,8 +189,63 @@ export function findDuplicateBibOrder(
   );
 }
 
-/** Export orders to LightBurn Variable-Text CSV keeping %1..%8 column positions intact. */
-export function buildEngravingCsv(orders: EngravingOrder[]): string {
+export type LightBurnCsvScope = 'active' | 'filtered' | 'all';
+
+export interface LightBurnCsvField {
+  token: string;
+  header: string;
+  label: string;
+  example: string;
+}
+
+export const LIGHTBURN_CSV_FIELDS: readonly LightBurnCsvField[] = [
+  { token: '%0', header: 'Index', label: 'Row Index', example: '1' },
+  { token: '%1', header: 'RefCode', label: 'Ref Code (Bib #)', example: '8842' },
+  { token: '%2', header: 'RunnerName', label: 'Runner Name', example: 'MARIA SANTOS' },
+  { token: '%3', header: 'BibNumber', label: 'Bib Number', example: '8842' },
+  { token: '%4', header: 'FinishingTime', label: 'Finishing Time', example: '02:45:10.00' },
+  { token: '%5', header: 'Distance', label: 'Race Distance (KM)', example: '42KM' },
+  { token: '%6', header: 'Rank', label: 'Official Rank', example: '3rd Age Group' },
+  { token: '%7', header: 'CustomInscription', label: 'Custom Inscription', example: 'SUB 3 GOAL' },
+  { token: '%8', header: 'Status', label: 'Queue Status', example: 'queued' },
+] as const;
+
+export function selectOrdersForLightBurnCsv(
+  orders: EngravingOrder[],
+  scope: LightBurnCsvScope,
+  filteredOrders: EngravingOrder[] = orders,
+): EngravingOrder[] {
+  if (scope === 'active') {
+    return orders.filter((order) => order.status === 'queued' || order.status === 'inprogress');
+  }
+  if (scope === 'filtered') {
+    return filteredOrders;
+  }
+  return orders;
+}
+
+/** Build a single 9-column LightBurn CSV row aligned with LIGHTBURN_CSV_FIELDS (%0..%8). */
+export function buildEngravingCsvRow(order: EngravingOrder, index = 1): string {
+  const refCode = getOrderRefCode(order);
+  return [
+    index,
+    sanitizeCsvCell(refCode),
+    sanitizeCsvCell(order.runnerName),
+    sanitizeCsvCell(refCode),
+    sanitizeCsvCell(formatEngravingTime(order.finishingTime)),
+    sanitizeCsvCell(formatEngravingDistance(order.distance)),
+    sanitizeCsvCell(order.rank || ''),
+    sanitizeCsvCell(order.customInscription || ''),
+    sanitizeCsvCell(order.status),
+  ].join(',');
+}
+
+/** Export orders to LightBurn Variable-Text CSV keeping %0..%8 column positions intact. */
+export function buildEngravingCsv(
+  orders: EngravingOrder[],
+  options?: { includeHeader?: boolean },
+): string {
+  const includeHeader = options?.includeHeader ?? true;
   const orderPriority: Record<EngravingStatus, number> = {
     queued: 0,
     inprogress: 1,
@@ -201,34 +256,10 @@ export function buildEngravingCsv(orders: EngravingOrder[]): string {
     (a, b) => orderPriority[a.status] - orderPriority[b.status],
   );
 
-  const headers = [
-    'Index',
-    'RefCode',
-    'RunnerName',
-    'BibNumber',
-    'FinishingTime',
-    'Distance',
-    'Rank',
-    'CustomInscription',
-    'Status',
-  ];
+  const headers = LIGHTBURN_CSV_FIELDS.map((field) => field.header);
+  const rows = sortedOrders.map((order, idx) => buildEngravingCsvRow(order, idx + 1));
 
-  const rows = sortedOrders.map((order, idx) => {
-    const refCode = getOrderRefCode(order);
-    return [
-      idx + 1,
-      sanitizeCsvCell(refCode),
-      sanitizeCsvCell(order.runnerName),
-      sanitizeCsvCell(refCode),
-      sanitizeCsvCell(formatEngravingTime(order.finishingTime)),
-      sanitizeCsvCell(formatEngravingDistance(order.distance)),
-      sanitizeCsvCell(order.rank || ''),
-      sanitizeCsvCell(order.customInscription || ''),
-      sanitizeCsvCell(order.status),
-    ].join(',');
-  });
-
-  return [headers.join(','), ...rows].join('\n');
+  return includeHeader ? [headers.join(','), ...rows].join('\n') : rows.join('\n');
 }
 
 /** Build a single tab-separated row for quick clipboard paste into LightBurn or Excel. */

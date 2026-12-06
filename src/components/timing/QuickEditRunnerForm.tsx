@@ -9,6 +9,7 @@ import {
   getRunnerBibLockReason,
   resizeTeamMembersForCategory,
   type RunnerEditDraft,
+  type RunnerEditPersistPayload,
 } from '../../lib/runnerEdit';
 import type { Race, RaceEntryCategory, RunnerProfile } from '../../types';
 import { Select } from '../ui/Select';
@@ -21,6 +22,9 @@ interface QuickEditRunnerFormProps {
   canEditProfile: boolean;
   canEditBib: boolean;
   canAdvanceBibCounter: boolean;
+  titleId?: string;
+  descriptionId?: string;
+  onPersistUpdate?: (payload: RunnerEditPersistPayload) => Promise<void>;
   onSaved: (result: { nextBib: string; summary: string }) => void;
   onCancel: () => void;
 }
@@ -36,6 +40,9 @@ export function QuickEditRunnerForm({
   canEditProfile,
   canEditBib,
   canAdvanceBibCounter,
+  titleId,
+  descriptionId,
+  onPersistUpdate,
   onSaved,
   onCancel,
 }: QuickEditRunnerFormProps) {
@@ -150,25 +157,37 @@ export function QuickEditRunnerForm({
     setSaving(true);
     setError('');
     try {
-      const payload: UpdateData<DocumentData> = { ...built.setFields };
-      for (const field of built.clearFields) {
-        payload[field] = deleteField();
-      }
-      const runnerRef = doc(db, 'runners', `${runner.uid}_${race.id}`);
-
-      if (built.bibChanged && built.bibCounterBump && canAdvanceBibCounter) {
-        const { counterId, sequence } = built.bibCounterBump;
-        const counterRef = doc(db, 'bibCounters', counterId);
-        await runTransaction(db, async (transaction) => {
-          const counterSnap = await transaction.get(counterRef);
-          const currentCount = counterSnap.exists() ? Number(counterSnap.data().count || 0) : 0;
-          transaction.update(runnerRef, payload);
-          if (sequence > currentCount && sequence <= currentCount + 5000) {
-            transaction.set(counterRef, { raceId: race.id, count: sequence }, { merge: true });
-          }
+      if (onPersistUpdate) {
+        await onPersistUpdate({
+          runner,
+          setFields: built.setFields,
+          clearFields: built.clearFields,
+          nextBib: built.nextBib,
+          bibChanged: built.bibChanged,
+          bibCounterBump: built.bibCounterBump,
+          summary: built.summary,
         });
       } else {
-        await updateDoc(runnerRef, payload);
+        const payload: UpdateData<DocumentData> = { ...built.setFields };
+        for (const field of built.clearFields) {
+          payload[field] = deleteField();
+        }
+        const runnerRef = doc(db, 'runners', `${runner.uid}_${race.id}`);
+
+        if (built.bibChanged && built.bibCounterBump && canAdvanceBibCounter) {
+          const { counterId, sequence } = built.bibCounterBump;
+          const counterRef = doc(db, 'bibCounters', counterId);
+          await runTransaction(db, async (transaction) => {
+            const counterSnap = await transaction.get(counterRef);
+            const currentCount = counterSnap.exists() ? Number(counterSnap.data().count || 0) : 0;
+            transaction.update(runnerRef, payload);
+            if (sequence > currentCount && sequence <= currentCount + 5000) {
+              transaction.set(counterRef, { raceId: race.id, count: sequence }, { merge: true });
+            }
+          });
+        } else {
+          await updateDoc(runnerRef, payload);
+        }
       }
 
       onSaved({ nextBib: built.nextBib, summary: built.summary });
@@ -191,11 +210,21 @@ export function QuickEditRunnerForm({
     >
       <div className="flex items-start justify-between gap-2">
         <div className="min-w-0">
-          <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-primary)] flex items-center gap-2">
-            <Pencil className="w-4 h-4 text-red-700 dark:text-red-400 shrink-0" aria-hidden="true" />
-            <span>{canEditProfile ? 'Edit Runner' : 'Edit Race Bib'}</span>
-          </h3>
-          <p className="text-xs text-[var(--text-secondary)] mt-1 leading-relaxed">
+          {titleId ? (
+            <h2
+              id={titleId}
+              className="text-xs font-semibold uppercase tracking-wider text-[var(--text-primary)] flex items-center gap-2"
+            >
+              <Pencil className="w-4 h-4 text-red-700 dark:text-red-400 shrink-0" aria-hidden="true" />
+              <span>{canEditProfile ? 'Edit Runner' : 'Edit Race Bib'}</span>
+            </h2>
+          ) : (
+            <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-primary)] flex items-center gap-2">
+              <Pencil className="w-4 h-4 text-red-700 dark:text-red-400 shrink-0" aria-hidden="true" />
+              <span>{canEditProfile ? 'Edit Runner' : 'Edit Race Bib'}</span>
+            </h3>
+          )}
+          <p id={descriptionId} className="text-xs text-[var(--text-secondary)] mt-1 leading-relaxed">
             #{runner.bibNumber} &bull; {runner.distance}. Chip, kit, and payment records stay intact.
           </p>
         </div>
@@ -223,6 +252,7 @@ export function QuickEditRunnerForm({
                 </label>
                 <input
                   id="quick-edit-runner-name"
+                  name="fullName"
                   ref={primaryInputRef}
                   type="text"
                   value={draft.fullName}
@@ -244,6 +274,7 @@ export function QuickEditRunnerForm({
                 </label>
                 <input
                   id="quick-edit-team-name"
+                  name="teamName"
                   ref={primaryInputRef}
                   type="text"
                   value={draft.teamName}
@@ -266,6 +297,7 @@ export function QuickEditRunnerForm({
               </label>
               <input
                 id="quick-edit-bib"
+                name="bibNumber"
                 type="text"
                 value={draft.bibNumber}
                 disabled={Boolean(bibLockReason) || saving}
@@ -361,7 +393,9 @@ export function QuickEditRunnerForm({
               </label>
               <input
                 id="quick-edit-age"
+                name="age"
                 type="number"
+                inputMode="numeric"
                 min="1"
                 max="120"
                 value={draft.age}
@@ -384,6 +418,7 @@ export function QuickEditRunnerForm({
               </label>
               <input
                 id="quick-edit-shirt"
+                name="shirtSize"
                 type="text"
                 value={draft.shirtSize}
                 disabled={saving}
@@ -405,6 +440,7 @@ export function QuickEditRunnerForm({
               </label>
               <input
                 id="quick-edit-ec-name"
+                name="emergencyContactName"
                 type="text"
                 value={draft.emergencyContactName}
                 disabled={saving}
@@ -429,6 +465,7 @@ export function QuickEditRunnerForm({
               </label>
               <input
                 id="quick-edit-ec-phone"
+                name="emergencyContactPhone"
                 type="tel"
                 value={draft.emergencyContactPhone}
                 disabled={saving}
@@ -509,6 +546,7 @@ export function QuickEditRunnerForm({
               </label>
               <input
                 id="quick-edit-bib"
+                name="bibNumber"
                 ref={primaryInputRef}
                 type="text"
                 value={draft.bibNumber}
@@ -531,7 +569,7 @@ export function QuickEditRunnerForm({
         )}
 
         {error && (
-          <p role="alert" className="text-xs font-semibold text-red-700 dark:text-red-400">
+          <p id="quick-edit-runner-error" role="alert" className="text-xs font-semibold text-red-700 dark:text-red-400">
             {error}
           </p>
         )}

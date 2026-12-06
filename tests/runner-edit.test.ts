@@ -1,11 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import type { Race, RunnerProfile } from '../src/types.ts';
+import type { ChipRead, Race, RunnerProfile } from '../src/types.ts';
 import {
+  applyRunnerEditToProfile,
   buildRunnerEditDraft,
   buildRunnerEditUpdate,
   getRunnerBibLockReason,
 } from '../src/lib/runnerEdit.ts';
+import { groupRankingFolders } from '../src/lib/rankingFolders.ts';
+import { computeResults } from '../src/lib/timing.ts';
 
 const baseRace: Race = {
   id: 'race-1',
@@ -430,4 +433,195 @@ test('buildRunnerEditUpdate rejects invalid age, shirtSize, and emergency phone 
     draft: { ...baseDraft, shirtSize: 'S'.repeat(21) },
   });
   assert.equal(longShirt.ok, false);
+});
+
+test('applyRunnerEditToProfile updates edited fields and deletes cleared fields', () => {
+  const runner = makeRunner({
+    age: 99,
+    ageNotProvided: true,
+    shirtSize: 'M',
+    emergencyContactName: 'MARIA DELA CRUZ',
+  });
+  const updated = applyRunnerEditToProfile(
+    runner,
+    {
+      fullName: 'ELENA REYES',
+      gender: 'female',
+      age: 34,
+      distance: '10K',
+      emergencyContactPhone: '09171234567',
+    },
+    ['ageNotProvided', 'shirtSize', 'emergencyContactName'],
+  );
+
+  assert.equal(updated.fullName, 'ELENA REYES');
+  assert.equal(updated.gender, 'female');
+  assert.equal(updated.age, 34);
+  assert.equal(updated.distance, '10K');
+  assert.equal(updated.emergencyContactPhone, '09171234567');
+  assert.equal('ageNotProvided' in updated, false);
+  assert.equal('shirtSize' in updated, false);
+  assert.equal('emergencyContactName' in updated, false);
+  assert.equal(updated.bibNumber, '5-101');
+});
+
+test('editing runner gender and age in rankings moves them into the updated ranking folder', () => {
+  const raceWithCategories: Race = {
+    ...baseRace,
+    checkpoints: [
+      { id: 'cp-start', label: 'Start', order: 0, type: 'start' },
+      { id: 'cp-finish', label: 'Finish', order: 1, type: 'finish' },
+    ],
+    ageCategories: [
+      { id: 'm-18', label: 'Male 18-29', gender: 'male', minAge: 18, maxAge: 29 },
+      { id: 'f-30', label: 'Female 30-39', gender: 'female', minAge: 30, maxAge: 39 },
+    ],
+  };
+
+  const fastFinishers = [1, 2, 3].map((num) =>
+    makeRunner({
+      uid: `fast-${num}`,
+      bibNumber: `5-00${num}`,
+      fullName: `OVERALL LEADER ${num}`,
+      gender: 'male',
+      age: 26,
+    }),
+  );
+  const editedTarget = makeRunner({
+    uid: 'runner-1',
+    bibNumber: '5-101',
+    fullName: 'JUAN DELA CRUZ',
+    gender: 'male',
+    age: 22,
+  });
+  const malePeer = makeRunner({
+    uid: 'runner-2',
+    bibNumber: '5-102',
+    fullName: 'CARLO MENDOZA',
+    gender: 'male',
+    age: 25,
+  });
+  const femalePeer = makeRunner({
+    uid: 'runner-3',
+    bibNumber: '5-103',
+    fullName: 'SOFIA SANTOS',
+    gender: 'female',
+    age: 32,
+  });
+
+  const makePairReads = (bib: string, finishSecond: number): ChipRead[] => [
+    {
+      id: `s-${bib}`,
+      raceId: raceWithCategories.id,
+      bibNumber: bib,
+      checkpointId: 'cp-start',
+      timestamp: '2026-12-10T06:00:00.000Z',
+      source: 'rfid-bridge',
+      recordedBy: 'system',
+      createdAt: '2026-12-10T06:00:00.000Z',
+    },
+    {
+      id: `f-${bib}`,
+      raceId: raceWithCategories.id,
+      bibNumber: bib,
+      checkpointId: 'cp-finish',
+      timestamp: `2026-12-10T06:${String(finishSecond).padStart(2, '0')}:00.000Z`,
+      source: 'rfid-bridge',
+      recordedBy: 'system',
+      createdAt: `2026-12-10T06:${String(finishSecond).padStart(2, '0')}:00.000Z`,
+    },
+  ];
+
+  // Top 3 overall finishers take the overall podium; bibs 5-101..5-103 compete in age brackets.
+  const reads: ChipRead[] = [
+    ...makePairReads('5-001', 15),
+    ...makePairReads('5-002', 16),
+    ...makePairReads('5-003', 17),
+    ...makePairReads('5-101', 22),
+    ...makePairReads('5-102', 24),
+    ...makePairReads('5-103', 26),
+  ];
+
+  const initialProfiles = [...fastFinishers, editedTarget, malePeer, femalePeer];
+  const initialFolders = groupRankingFolders(
+    computeResults(raceWithCategories.checkpoints, reads, initialProfiles, raceWithCategories.ageCategories, raceWithCategories),
+  );
+  const initialMaleSubcat = initialFolders[0].subcategories.find((s) => s.label === 'Solo · Male 18-29');
+  assert.ok(initialMaleSubcat);
+  assert.equal(initialMaleSubcat.results[0].bibNumber, '5-101');
+
+  const draft = {
+    ...buildRunnerEditDraft(editedTarget, raceWithCategories),
+    fullName: 'CARLOS REYES',
+    age: '34',
+  };
+  const built = buildRunnerEditUpdate({
+    runner: editedTarget,
+    race: raceWithCategories,
+    runnerProfiles: initialProfiles,
+    hasTimingReads: true,
+    canEditProfile: true,
+    canEditBib: true,
+    draft,
+  });
+  assert.equal(built.ok, true);
+  if (!built.ok || !built.hasChanges) return;
+
+  const updatedRunner = applyRunnerEditToProfile(editedTarget, built.setFields, built.clearFields);
+  const updatedGenderDraft = {
+    ...buildRunnerEditDraft(updatedRunner, raceWithCategories),
+    fullName: 'ELENA REYES',
+    gender: 'female' as const,
+    age: '34',
+  };
+  const builtFemale = buildRunnerEditUpdate({
+    runner: updatedRunner,
+    race: raceWithCategories,
+    runnerProfiles: [...fastFinishers, updatedRunner, malePeer, femalePeer],
+    hasTimingReads: true,
+    canEditProfile: true,
+    canEditBib: true,
+    draft: updatedGenderDraft,
+  });
+  assert.equal(builtFemale.ok, true);
+  if (!builtFemale.ok || !builtFemale.hasChanges) return;
+
+  const finalRunner = applyRunnerEditToProfile(updatedRunner, builtFemale.setFields, builtFemale.clearFields);
+  // Add 3 fast female peers ahead of 5-101 so 5-101 competes in Female 30-39 rather than Female Overall top-3.
+  const femalePodium = [1, 2, 3].map((num) =>
+    makeRunner({
+      uid: `fp-${num}`,
+      bibNumber: `5-01${num}`,
+      fullName: `FAST FEMALE ${num}`,
+      gender: 'female',
+      age: 26,
+    }),
+  );
+  const allReads = [
+    ...reads,
+    ...makePairReads('5-011', 18),
+    ...makePairReads('5-012', 19),
+    ...makePairReads('5-013', 20),
+  ];
+  const updatedFolders = groupRankingFolders(
+    computeResults(
+      raceWithCategories.checkpoints,
+      allReads,
+      [...fastFinishers, ...femalePodium, finalRunner, malePeer, femalePeer],
+      raceWithCategories.ageCategories,
+      raceWithCategories,
+    ),
+  );
+
+  const femaleSubcat = updatedFolders[0].subcategories.find((s) => s.label === 'Solo · Female 30-39');
+  assert.ok(femaleSubcat);
+  assert.equal(femaleSubcat.results[0].bibNumber, '5-101');
+  assert.equal(femaleSubcat.results[0].categoryRank, 1);
+  assert.equal(femaleSubcat.results[0].runnerProfile?.fullName, 'ELENA REYES');
+  assert.equal(femaleSubcat.results[1].bibNumber, '5-103');
+  assert.equal(femaleSubcat.results[1].categoryRank, 2);
+
+  const maleSubcatAfter = updatedFolders[0].subcategories.find((s) => s.label === 'Solo · Male 18-29');
+  assert.ok(maleSubcatAfter);
+  assert.deepEqual(maleSubcatAfter.results.map((r) => r.bibNumber), ['5-102']);
 });

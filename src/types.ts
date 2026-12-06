@@ -419,6 +419,21 @@ export interface PublicRaceStats {
   }>;
 }
 
+export interface PublicDnfEntry {
+  bibNumber: string;
+  fullName: string;
+  isFreeSlot?: boolean;
+  distance: string;
+  entryCategory?: RaceEntryCategory;
+  status: 'dnf' | 'disqualified';
+  reason: string;
+  lastCheckpointLabel?: string;
+  lastCheckpointTime?: string;
+  checkpointsCompleted?: number;
+  totalCheckpoints?: number;
+  startedAt?: string;
+}
+
 // Deliberately contains only publishable result data. Raw chip reads remain
 // private to operators and each individual runner under Firestore rules.
 export interface PublicLiveResults {
@@ -434,6 +449,9 @@ export interface PublicLiveResults {
   // the public result feed; checkpoint scans remain private.
   officialResults: PublicLeaderboardEntry[];
   officialResultsTruncated?: boolean;
+  // Published non-finishers (DNF or disqualified) on completed events so
+  // participants can download an official DNF Certificate with stamp.
+  dnfResults?: PublicDnfEntry[];
   // Optional non-financial, non-PII aggregate telemetry snapshot.
   publicStats?: PublicRaceStats;
 }

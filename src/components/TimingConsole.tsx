@@ -8,17 +8,26 @@ import { collection, query, where, doc, setDoc, updateDoc, deleteDoc, onSnapshot
 import { db } from '../firebase';
 import { useDualSync } from '../lib/dualSync';
 import { checkpointType, computeResults, DEFAULT_PRE_GUN_START_GRACE_MS, getCheckpointByType, getCheckpointsByType, getWaveStartTime } from '../lib/timing';
+import { evaluateCertificateEligibility } from '../lib/finisherCertificate';
+import {
+  applyChipReadSwapToList,
+  buildSwappedChipReads,
+  findSwapCandidatesForRead,
+  normalizeBib,
+  resolveFinishReadForResult,
+} from '../lib/splitTimeSwap';
 import { useOfflineScanQueue } from '../lib/offlineScanQueue';
 import { buildChipReadId } from '../lib/chipReadId';
 import { computeBackoffMs, parseRetryAfterSeconds } from '../lib/resilientFetch';
 import { consumeAuthenticatedRfidStream } from '../lib/rfidStream';
-import { Checkpoint, Race, ChipRead, PublicLeaderboardEntry, PublicLiveResults, RunnerProfile, RunnerResult } from '../types';
+import { Checkpoint, Race, ChipRead, PublicDnfEntry, PublicLeaderboardEntry, PublicLiveResults, RunnerProfile, RunnerResult } from '../types';
 import { entryCategoryLabels, runnerDivisionLabel, runnerEntryCategory, runnerWaveLabel } from '../lib/raceEntry';
-import { Radio, ScanLine, Trophy, Clock, Wifi, WifiOff, QrCode, RefreshCw, ArrowLeft, Cpu, Users2, ListChecks, CheckCircle2, Keyboard, Smartphone, Search, Undo2 } from 'lucide-react';
+import { Radio, ScanLine, Trophy, Clock, Wifi, WifiOff, QrCode, RefreshCw, ArrowLeft, ArrowLeftRight, Cpu, Users2, ListChecks, CheckCircle2, Keyboard, Smartphone, Search, Undo2, X } from 'lucide-react';
 import QrScannerModal from './QrScannerModal';
 import RaceList from './RaceList';
 import UnmatchedChipsPanel, { type UnmatchedRfidEntry } from './timing/UnmatchedChipsPanel';
 import { buildPublicRaceStats } from '../lib/publicLandingStats';
+import { applyRunnerEditToProfile, type RunnerEditPersistPayload } from '../lib/runnerEdit';
 import EntrySequencePanel from './EntrySequencePanel';
 import { useFeedback } from './ui/FeedbackProvider';
 import { Select } from './ui/Select';
@@ -193,6 +202,8 @@ interface TimingConsoleForRaceProps {
   initialModeNonce?: number;
   fixtureRunners?: RunnerProfile[];
   fixtureChipReads?: ChipRead[];
+  onFixtureRunnersChange?: (next: RunnerProfile[]) => void;
+  onFixtureChipReadsChange?: (next: ChipRead[]) => void;
 }
 
 export function TimingConsoleForRace({
@@ -204,6 +215,8 @@ export function TimingConsoleForRace({
   initialModeNonce = 0,
   fixtureRunners,
   fixtureChipReads,
+  onFixtureRunnersChange,
+  onFixtureChipReadsChange,
 }: TimingConsoleForRaceProps) {
   const { can, authority } = useAccess();
   const { confirm, notify } = useFeedback();
@@ -605,6 +618,64 @@ export function TimingConsoleForRace({
     }))
     .sort((a, b) => a.distance.localeCompare(b.distance) || a.rank - b.rank), [results]);
 
+  const buildPublicDnfEntries = (targetRace: Race, sourceResults: RunnerResult[]): PublicDnfEntry[] =>
+    sourceResults
+      .map((result): PublicDnfEntry | null => {
+        const evalResult = evaluateCertificateEligibility(targetRace, result.runnerProfile, result);
+        if (!evalResult.eligible || !evalResult.isDnf) return null;
+        return {
+          bibNumber: result.bibNumber,
+          fullName: runnerTimingName(result.runnerProfile, result.bibNumber),
+          ...(result.runnerProfile?.isFreeSlot ? { isFreeSlot: true } : {}),
+          distance: runnerDivisionLabel(result.runnerProfile),
+          ...(result.runnerProfile ? { entryCategory: runnerEntryCategory(result.runnerProfile) } : {}),
+          status: evalResult.status === 'disqualified' ? 'disqualified' as const : 'dnf' as const,
+          reason: evalResult.reason || 'Did Not Finish',
+          ...(evalResult.lastCheckpointLabel ? { lastCheckpointLabel: evalResult.lastCheckpointLabel } : {}),
+          ...(evalResult.lastCheckpointTime ? { lastCheckpointTime: evalResult.lastCheckpointTime } : {}),
+          checkpointsCompleted: evalResult.checkpointsCompleted,
+          totalCheckpoints: evalResult.totalCheckpoints,
+          ...(evalResult.startedAt ? { startedAt: evalResult.startedAt } : {}),
+        };
+      })
+      .filter((entry): entry is PublicDnfEntry => entry !== null)
+      .sort((a, b) => a.distance.localeCompare(b.distance) || a.bibNumber.localeCompare(b.bibNumber));
+
+  const fitLiveResultsPayload = (initial: PublicLiveResults): PublicLiveResults => {
+    const encoder = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
+    const measureBytes = (obj: PublicLiveResults) => {
+      const json = JSON.stringify(obj);
+      return encoder ? encoder.encode(json).length : json.length;
+    };
+    let next: PublicLiveResults = {
+      ...initial,
+      officialResults: [...initial.officialResults],
+      ...(initial.dnfResults ? { dnfResults: [...initial.dnfResults] } : {}),
+    };
+    while (measureBytes(next) > 850_000 && next.dnfResults && next.dnfResults.length > 0) {
+      const nextLen = Math.max(0, Math.floor(next.dnfResults.length * 0.8) - 1);
+      const trimmedDnf = next.dnfResults.slice(0, nextLen);
+      next = {
+        ...next,
+        dnfResults: trimmedDnf.length > 0 ? trimmedDnf : undefined,
+      };
+    }
+    while (measureBytes(next) > 850_000 && next.officialResults.length > 0) {
+      const nextLen = Math.max(0, Math.floor(next.officialResults.length * 0.85) - 1);
+      next = {
+        ...next,
+        officialResults: next.officialResults.slice(0, nextLen),
+        officialResultsTruncated: true,
+      };
+    }
+    return next;
+  };
+
+  const publicDnfResults = useMemo<PublicDnfEntry[]>(
+    () => (effectiveRace && isRaceCompleted ? buildPublicDnfEntries(effectiveRace, results) : []),
+    [effectiveRace, isRaceCompleted, results],
+  );
+
   // The operator normally stays on this screen during the race. Publish this
   // compact, public-safe official result record after each scan, even when a
   // livestream is disabled. Runner status and certificates rely on it; raw
@@ -625,8 +696,8 @@ export function TimingConsoleForRace({
         canPublishTiming: canPublishResults,
       });
       const leaders = canPublishResults ? publicLeaders : [];
-      let officialResults = canPublishResults ? [...publicOfficialResults] : [];
-      let officialResultsTruncated = false;
+      const officialResults = canPublishResults ? [...publicOfficialResults] : [];
+      const dnfResults = canPublishResults && isRaceCompleted ? [...publicDnfResults] : [];
 
       const buildPayload = (updatedAt: string): PublicLiveResults => ({
         raceId: effectiveRace.id,
@@ -642,24 +713,13 @@ export function TimingConsoleForRace({
         totalFinished: finishedCount,
         leaders,
         officialResults,
-        ...(officialResultsTruncated ? { officialResultsTruncated: true } : {}),
+        ...(dnfResults.length > 0 ? { dnfResults } : {}),
         publicStats,
       });
 
-      const encoder = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
-      const measureBytes = (obj: PublicLiveResults) => {
-        const json = JSON.stringify(obj);
-        return encoder ? encoder.encode(json).length : json.length;
-      };
-      let summary = buildPayload(new Date().toISOString());
-      while (measureBytes(summary) > 850_000 && officialResults.length > 0) {
-        const nextLen = Math.max(0, Math.floor(officialResults.length * 0.85) - 1);
-        officialResults = officialResults.slice(0, nextLen);
-        officialResultsTruncated = true;
-        summary = buildPayload(summary.updatedAt);
-      }
+      const summary = fitLiveResultsPayload(buildPayload(new Date().toISOString()));
 
-      const digest = JSON.stringify(buildPayload('stable'));
+      const digest = JSON.stringify(fitLiveResultsPayload(buildPayload('stable')));
       if (digest === lastPublishedDigestRef.current) return;
       lastPublishedDigestRef.current = digest;
 
@@ -668,7 +728,7 @@ export function TimingConsoleForRace({
       });
     }, 1500);
     return () => window.clearTimeout(timeout);
-  }, [canPublishResults, chipReads, finishedCount, hasWaveStarted, isRaceCompleted, publicLeaders, publicOfficialResults, effectiveRace, runnerProfiles, runnerProfiles.length, startCheckpoint?.id]);
+  }, [canPublishResults, chipReads, finishedCount, hasWaveStarted, isRaceCompleted, publicDnfResults, publicLeaders, publicOfficialResults, effectiveRace, runnerProfiles, runnerProfiles.length, startCheckpoint?.id]);
 
   const actionLabel = selectedCheckpointType === 'checkin'
     ? 'Check In Runner'
@@ -1614,6 +1674,136 @@ export function TimingConsoleForRace({
 
   const [recentlyDequeued, setRecentlyDequeued] = useState<DequeuedFinisherRecord[]>([]);
   const [busyFinisherBib, setBusyFinisherBib] = useState<string | null>(null);
+  const [swapSourceRead, setSwapSourceRead] = useState<ChipRead | null>(null);
+  const [swappingTimes, setSwappingTimes] = useState(false);
+  const [swapQuickPickId, setSwapQuickPickId] = useState('');
+
+  const canSwitchReadTimes = (authority || can('timing.correct')) && can('timing.scan');
+  const swapCandidates = useMemo(
+    () => (swapSourceRead ? findSwapCandidatesForRead(swapSourceRead, chipReads) : []),
+    [swapSourceRead, chipReads],
+  );
+
+  useEffect(() => {
+    if (isRaceCompleted || mode !== 'record') {
+      setSwapSourceRead(null);
+      setSwapQuickPickId('');
+      return;
+    }
+    if (swapSourceRead && !chipReads.some((read) => read.id === swapSourceRead.id)) {
+      setSwapSourceRead(null);
+      setSwapQuickPickId('');
+    }
+  }, [chipReads, isRaceCompleted, mode, race.id, swapSourceRead]);
+
+  const startSwitchRead = (read: ChipRead) => {
+    if (!canSwitchReadTimes || swappingTimes) return;
+    if (isRaceCompleted) {
+      notify({
+        tone: 'info',
+        title: 'Timing is locked',
+        message: 'Reopen race timing first to switch runner times.',
+      });
+      return;
+    }
+    if (swapSourceRead?.id === read.id) {
+      setSwapSourceRead(null);
+      setSwapQuickPickId('');
+      return;
+    }
+    setSwapSourceRead(read);
+    setSwapQuickPickId('');
+  };
+
+  const executeTimeSwap = async (readA: ChipRead, readB: ChipRead) => {
+    if (!canSwitchReadTimes || swappingTimes || isRaceCompleted) return;
+    if (readA.checkpointId !== readB.checkpointId) {
+      notify({
+        tone: 'error',
+        title: 'Checkpoint mismatch',
+        message: 'Both runners must belong to the same checkpoint to switch times.',
+      });
+      return;
+    }
+    if (normalizeBib(readA.bibNumber) === normalizeBib(readB.bibNumber)) return;
+
+    const stationLabel = checkpointLabel(readA.checkpointId);
+    const runnerA = runnerByBibMap.get(normalizeBib(readA.bibNumber));
+    const runnerB = runnerByBibMap.get(normalizeBib(readB.bibNumber));
+    const nameA = runnerTimingName(runnerA, readA.bibNumber);
+    const nameB = runnerTimingName(runnerB, readB.bibNumber);
+    const timeA = formatClockTime(readA.timestamp);
+    const timeB = formatClockTime(readB.timestamp);
+
+    const approved = await confirm({
+      title: `Switch ${stationLabel} times: Bib #${readA.bibNumber} & Bib #${readB.bibNumber}?`,
+      message: `#${readA.bibNumber} (${nameA}): ${timeA} -> ${timeB} | #${readB.bibNumber} (${nameB}): ${timeB} -> ${timeA}.`,
+      confirmLabel: 'Switch times',
+      cancelLabel: 'Cancel',
+    });
+    if (!approved) return;
+
+    setSwappingTimes(true);
+    try {
+      const swapPlan = buildSwappedChipReads({
+        readA,
+        readB,
+        recordedBy: uid,
+        runnerAChipId: runnerA?.chipId,
+        runnerBChipId: runnerB?.chipId,
+      });
+
+      if (fixtureChipReads && onFixtureChipReadsChange) {
+        onFixtureChipReadsChange(applyChipReadSwapToList(chipReads, swapPlan));
+      } else {
+        const batch = writeBatch(db);
+        batch.delete(doc(db, 'chipReads', readA.id));
+        batch.delete(doc(db, 'chipReads', readB.id));
+        batch.set(doc(db, 'chipReads', swapPlan.nextReadA.id), swapPlan.nextReadA);
+        batch.set(doc(db, 'chipReads', swapPlan.nextReadB.id), swapPlan.nextReadB);
+        await batch.commit();
+
+        discardQueuedScan(readA.id);
+        discardQueuedScan(readB.id);
+        void authenticatedFetch(`/api/chip-reads/${encodeURIComponent(readA.id)}?raceId=${encodeURIComponent(race.id)}`, { method: 'DELETE' }).catch(() => undefined);
+        void authenticatedFetch(`/api/chip-reads/${encodeURIComponent(readB.id)}?raceId=${encodeURIComponent(race.id)}`, { method: 'DELETE' }).catch(() => undefined);
+        void authenticatedFetch('/api/chip-reads/batch', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ chipReads: [swapPlan.nextReadA, swapPlan.nextReadB] }),
+        }).catch(() => undefined);
+      }
+
+      const scanKeyA = `${normalizeScanValue(readA.bibNumber)}|${readA.checkpointId}`;
+      const scanKeyB = `${normalizeScanValue(readB.bibNumber)}|${readB.checkpointId}`;
+      inSessionRecordedKeysRef.current.delete(scanKeyA);
+      inSessionRecordedKeysRef.current.delete(scanKeyB);
+      lastRecordedByKeyRef.current.delete(scanKeyA);
+      lastRecordedByKeyRef.current.delete(scanKeyB);
+
+      setSwapSourceRead(null);
+      setSwapQuickPickId('');
+      setFeedback({
+        type: 'success',
+        text: `Switched ${stationLabel} times between Bib #${readA.bibNumber} (${nameA}) and Bib #${readB.bibNumber} (${nameB}).`,
+      });
+      notify({
+        tone: 'success',
+        title: `Switched ${stationLabel} times`,
+        message: `Bib #${readA.bibNumber} (${timeB}) and Bib #${readB.bibNumber} (${timeA}) updated.`,
+      });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : 'Could not switch runner times right now.';
+      setFeedback({ type: 'error', text: msg });
+      notify({
+        tone: 'error',
+        title: 'Switch times failed',
+        message: msg,
+      });
+    } finally {
+      setSwappingTimes(false);
+    }
+  };
 
   const deleteChipReadEverywhere = async (readId: string) => {
     discardQueuedScan(readId);
@@ -2095,9 +2285,10 @@ export function TimingConsoleForRace({
         completed: true,
         canPublishTiming: true,
       });
+      const finishedDnfResults = buildPublicDnfEntries({ ...race, completedAt }, results);
       const batch = writeBatch(db);
       batch.update(doc(db, 'races', race.id), { completedAt, registrationOpen: false });
-      batch.set(doc(db, 'liveResults', race.id), {
+      batch.set(doc(db, 'liveResults', race.id), fitLiveResultsPayload({
         raceId: race.id,
         raceName: race.name,
         updatedAt: completedAt,
@@ -2111,8 +2302,9 @@ export function TimingConsoleForRace({
         totalFinished: finishedCount,
         leaders: publicLeaders,
         officialResults: publicOfficialResults,
+        ...(finishedDnfResults.length > 0 ? { dnfResults: finishedDnfResults } : {}),
         publicStats: finishedPublicStats,
-      } satisfies PublicLiveResults);
+      }));
       await batch.commit();
       setFeedback({ type: 'success', text: `Race finished. ${finishedCount} official finisher${finishedCount === 1 ? '' : 's'} are now published in Done Races.` });
     } catch (error: any) {
@@ -2127,7 +2319,7 @@ export function TimingConsoleForRace({
     setUpdatingRaceStatus(true);
     try {
       const updatedAt = new Date().toISOString();
-      await setDoc(doc(db, 'liveResults', race.id), {
+      await setDoc(doc(db, 'liveResults', race.id), fitLiveResultsPayload({
         raceId: race.id,
         raceName: race.name,
         updatedAt,
@@ -2141,6 +2333,7 @@ export function TimingConsoleForRace({
         totalFinished: finishedCount,
         leaders: publicLeaders,
         officialResults: publicOfficialResults,
+        ...(publicDnfResults.length > 0 ? { dnfResults: publicDnfResults } : {}),
         publicStats: buildPublicRaceStats({
           race,
           raceRunners: runnerProfiles,
@@ -2148,7 +2341,7 @@ export function TimingConsoleForRace({
           completed: true,
           canPublishTiming: true,
         }),
-      } satisfies PublicLiveResults);
+      }));
       setFeedback({ type: 'success', text: `Published ${finishedCount} official finisher${finishedCount === 1 ? '' : 's'} to the public results page.` });
     } catch (error: any) {
       setFeedback({ type: 'error', text: error.message || 'Could not republish results. Please try again.' });
@@ -2187,6 +2380,18 @@ export function TimingConsoleForRace({
     { key: 'rankings' as const, label: 'Rankings', shortLabel: 'Rankings', Icon: Trophy },
     { key: 'rollcall' as const, label: 'Start Roll Call', shortLabel: 'Roll Call', Icon: ListChecks },
   ];
+
+  const persistFixtureRunnerEdit = fixtureRunners
+    ? async ({ runner, setFields, clearFields }: RunnerEditPersistPayload) => {
+        const nextProfiles = runnerProfiles.map((candidate) =>
+          candidate.uid === runner.uid
+            ? applyRunnerEditToProfile(candidate, setFields, clearFields)
+            : candidate,
+        );
+        setRunnerProfiles(nextProfiles);
+        onFixtureRunnersChange?.(nextProfiles);
+      }
+    : undefined;
 
   return (
     <div className="w-full flex flex-col gap-3 px-3 sm:px-4 py-2 pb-6 lg:flex-1 lg:min-h-0 lg:p-0 lg:gap-0 lg:overflow-hidden">
@@ -2491,6 +2696,8 @@ export function TimingConsoleForRace({
           <RaceRankingsPanel
             race={race}
             results={results}
+            runnerProfiles={runnerProfiles}
+            chipReads={chipReads}
             recentlyDequeued={recentlyDequeued}
             busyFinisherBib={busyFinisherBib}
             onDequeueFinisher={dequeueFinisher}
@@ -2498,6 +2705,7 @@ export function TimingConsoleForRace({
             onReinstateFinisher={reinstateFinisher}
             onRestoreDequeued={restoreDequeuedFinisher}
             onDismissDequeued={(bibNumber) => setRecentlyDequeued((current) => current.filter((item) => item.bibNumber !== bibNumber))}
+            onPersistRunnerEdit={persistFixtureRunnerEdit}
           />
         </div>
       )}
@@ -2643,6 +2851,82 @@ export function TimingConsoleForRace({
 
           {/* Left 64% Desktop / Flow Below Capture Terminal on Mobile: Live Reads + Live Results */}
           <section className="order-3 lg:order-none lg:col-start-1 lg:row-start-1 lg:row-span-2 flex flex-col gap-3 lg:min-h-0 lg:flex-1">
+            {swapSourceRead && (() => {
+              const sourceRunner = runnerByBibMap.get(normalizeBib(swapSourceRead.bibNumber));
+              const sourceName = runnerTimingName(sourceRunner, swapSourceRead.bibNumber);
+              const sourceStation = checkpointLabel(swapSourceRead.checkpointId);
+              const pickedTarget = swapCandidates.find((candidate) => candidate.id === swapQuickPickId);
+              return (
+                <div
+                  role="region"
+                  aria-label="Active runner time switch"
+                  className="glass-panel border border-red-700/40 bg-red-500/5 p-3 flex flex-col gap-2 shrink-0"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="min-w-0 flex items-center gap-2">
+                      <span className="w-8 h-8 rounded-lg bg-red-700 text-white flex items-center justify-center shrink-0">
+                        <ArrowLeftRight className="w-4 h-4" aria-hidden="true" />
+                      </span>
+                      <div className="min-w-0">
+                        <p className="text-xs font-semibold text-[var(--text-primary)] truncate">
+                          Switching {sourceStation} time from #{swapSourceRead.bibNumber} ({sourceName})
+                        </p>
+                        <p className="text-xs font-mono text-[var(--text-secondary)] tabular-nums truncate">
+                          Selected time: {formatClockTime(swapSourceRead.timestamp)} · Click Swap here on another {sourceStation} runner
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={swappingTimes}
+                      onClick={() => {
+                        setSwapSourceRead(null);
+                        setSwapQuickPickId('');
+                      }}
+                      className="min-h-11 px-3 rounded-xl border border-[var(--border-default)] text-xs font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center gap-1 shrink-0"
+                    >
+                      <X className="w-3.5 h-3.5" aria-hidden="true" /> Cancel
+                    </button>
+                  </div>
+                  {swapCandidates.length > 0 ? (
+                    <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+                      <select
+                        aria-label={`Choose ${sourceStation} runner to switch time with`}
+                        value={swapQuickPickId}
+                        disabled={swappingTimes}
+                        onChange={(e) => setSwapQuickPickId(e.target.value)}
+                        className="min-h-11 flex-1 min-w-0 glass-inset px-3 py-2 text-xs text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-red-600/50"
+                      >
+                        <option value="">Or pick any {sourceStation} runner to swap with...</option>
+                        {swapCandidates.map((candidate) => {
+                          const candidateRunner = runnerByBibMap.get(normalizeBib(candidate.bibNumber));
+                          const candidateName = runnerTimingName(candidateRunner, candidate.bibNumber);
+                          return (
+                            <option key={candidate.id} value={candidate.id}>
+                              #{candidate.bibNumber} · {candidateName} ({formatClockTime(candidate.timestamp)})
+                            </option>
+                          );
+                        })}
+                      </select>
+                      <button
+                        type="button"
+                        disabled={!pickedTarget || swappingTimes}
+                        onClick={() => {
+                          if (pickedTarget) void executeTimeSwap(swapSourceRead, pickedTarget);
+                        }}
+                        className="min-h-11 px-4 rounded-xl bg-emerald-700 hover:bg-emerald-600 text-white text-xs font-semibold uppercase tracking-wider disabled:opacity-50 shrink-0"
+                      >
+                        {swappingTimes ? 'Switching...' : 'Swap Selected'}
+                      </button>
+                    </div>
+                  ) : (
+                    <p className="text-xs text-[var(--text-secondary)]">
+                      No other {sourceStation} runner has a scan yet to swap with.
+                    </p>
+                  )}
+                </div>
+              );
+            })()}
             <div className="flex xl:hidden items-center gap-2 shrink-0" role="tablist" aria-label="Live timing streams">
               <button
                 type="button"
@@ -2689,8 +2973,21 @@ export function TimingConsoleForRace({
                     const matchedRunner = runnerByBibMap.get(normalizeScanValue(r.bibNumber));
                     const runnerName = matchedRunner ? (matchedRunner.isFreeSlot ? 'Free Slot' : matchedRunner.fullName) : '';
                     const stationLabel = checkpointLabel(r.checkpointId);
+                    const isSwapSource = swapSourceRead?.id === r.id;
+                    const isSwapTarget = Boolean(
+                      swapSourceRead &&
+                      !isSwapSource &&
+                      swapSourceRead.checkpointId === r.checkpointId &&
+                      normalizeBib(swapSourceRead.bibNumber) !== normalizeBib(r.bibNumber),
+                    );
+                    const isSwapIncompatible = Boolean(swapSourceRead && !isSwapSource && !isSwapTarget);
                     return (
-                      <div key={r.id} className="flex items-center justify-between gap-2 glass-inset px-3 py-2 text-xs">
+                      <div
+                        key={r.id}
+                        className={`flex flex-col 2xl:flex-row 2xl:items-center justify-between gap-2 glass-inset px-3 py-2 text-xs ${
+                          isSwapSource ? 'border border-red-700 bg-red-500/10' : isSwapTarget ? 'border border-emerald-700/45' : ''
+                        }`}
+                      >
                         <div className="min-w-0 flex-1 space-y-1">
                           <div className="flex items-center gap-2 min-w-0">
                             <span className="font-mono font-semibold text-[var(--text-primary)] shrink-0">#{r.bibNumber}</span>
@@ -2708,15 +3005,61 @@ export function TimingConsoleForRace({
                             <span className="font-mono text-[var(--text-secondary)] tabular-nums truncate">{formatClockTime(r.timestamp)}</span>
                           </div>
                         </div>
-                        {(authority || can('timing.correct')) && (
-                          <button
-                            type="button"
-                            onClick={() => { void undoTimingRead(r); }}
-                            className="shrink-0 min-h-11 rounded-xl border border-amber-700/35 bg-amber-500/10 px-3 text-xs font-semibold uppercase tracking-wider text-amber-800 dark:text-amber-300 transition hover:bg-amber-500 hover:text-black focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500 flex items-center gap-1"
-                            title={`Undo ${stationLabel} timing read for Bib #${r.bibNumber}`}
-                          >
-                            <Undo2 className="h-3.5 w-3.5" aria-hidden="true" /> Undo
-                          </button>
+                        {(canSwitchReadTimes || authority || can('timing.correct')) && (
+                          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                            {canSwitchReadTimes && (
+                              <button
+                                type="button"
+                                disabled={isRaceCompleted || swappingTimes || isSwapIncompatible}
+                                aria-pressed={isSwapSource}
+                                onClick={() => {
+                                  if (isSwapTarget && swapSourceRead) {
+                                    void executeTimeSwap(swapSourceRead, r);
+                                  } else {
+                                    startSwitchRead(r);
+                                  }
+                                }}
+                                title={
+                                  isRaceCompleted
+                                    ? 'Reopen timing to switch times'
+                                    : isSwapSource
+                                      ? `Cancel switching Bib #${r.bibNumber}`
+                                      : isSwapTarget && swapSourceRead
+                                        ? `Swap ${stationLabel} time between Bib #${swapSourceRead.bibNumber} and Bib #${r.bibNumber}`
+                                        : isSwapIncompatible
+                                          ? 'Select a runner from the same checkpoint'
+                                          : `Switch ${stationLabel} time for Bib #${r.bibNumber} with another runner`
+                                }
+                                aria-label={
+                                  isSwapTarget && swapSourceRead
+                                    ? `Swap ${stationLabel} time for Bib #${r.bibNumber} with Bib #${swapSourceRead.bibNumber}`
+                                    : isSwapSource
+                                      ? `Cancel time switch for Bib #${r.bibNumber}`
+                                      : `Switch ${stationLabel} time for Bib #${r.bibNumber}`
+                                }
+                                className={`min-h-11 rounded-xl border px-3 text-xs font-semibold uppercase tracking-wider transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 disabled:opacity-45 flex items-center gap-1 ${
+                                  isSwapSource
+                                    ? 'border-red-700 bg-red-700 text-white hover:bg-red-600'
+                                    : isSwapTarget
+                                      ? 'border-emerald-700 bg-emerald-700 text-white hover:bg-emerald-600'
+                                      : 'border-[var(--border-default)] text-[var(--text-primary)] hover:border-red-600 hover:text-red-700 dark:hover:text-red-400'
+                                }`}
+                              >
+                                <ArrowLeftRight className="h-3.5 w-3.5" aria-hidden="true" />
+                                <span>{isSwapSource ? 'Selected' : isSwapTarget ? 'Swap here' : 'Switch'}</span>
+                              </button>
+                            )}
+                            {(authority || can('timing.correct')) && (
+                              <button
+                                type="button"
+                                onClick={() => { void undoTimingRead(r); }}
+                                className="min-h-11 rounded-xl border border-amber-700/35 bg-amber-500/10 px-3 text-xs font-semibold uppercase tracking-wider text-amber-800 dark:text-amber-300 transition hover:bg-amber-500 hover:text-black focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500 flex items-center gap-1"
+                                title={`Undo ${stationLabel} timing read for Bib #${r.bibNumber}`}
+                              >
+                                <Undo2 className="h-3.5 w-3.5" aria-hidden="true" /> Undo
+                              </button>
+                            )}
+                          </div>
                         )}
                       </div>
                     );
@@ -2743,8 +3086,26 @@ export function TimingConsoleForRace({
                       .map((checkpoint) => checkpointLabel(checkpoint.id));
                     const anomalies = !r.disqualified ? finisherAnomalyLabels(r) : [];
                     const busy = busyFinisherBib === r.bibNumber;
+                    const finishRead =
+                      !r.disqualified && r.finishTime && finishCheckpoint
+                        ? resolveFinishReadForResult(r, chipReads, finishCheckpoint.id)
+                        : undefined;
+                    const isResultSwapSource = Boolean(finishRead && swapSourceRead?.id === finishRead.id);
+                    const isResultSwapTarget = Boolean(
+                      finishRead &&
+                      swapSourceRead &&
+                      !isResultSwapSource &&
+                      swapSourceRead.checkpointId === finishRead.checkpointId &&
+                      normalizeBib(swapSourceRead.bibNumber) !== normalizeBib(finishRead.bibNumber),
+                    );
+                    const isResultSwapIncompatible = Boolean(finishRead && swapSourceRead && !isResultSwapSource && !isResultSwapTarget);
                     return (
-                      <div key={r.bibNumber} className="flex items-center justify-between glass-inset px-3 py-2 text-xs gap-2">
+                      <div
+                        key={r.bibNumber}
+                        className={`flex flex-col 2xl:flex-row 2xl:items-center justify-between glass-inset px-3 py-2 text-xs gap-2 ${
+                          isResultSwapSource ? 'border border-red-700 bg-red-500/10' : isResultSwapTarget ? 'border border-emerald-700/45' : ''
+                        }`}
+                      >
                         <div className="min-w-0 flex-1 space-y-1">
                           <div className="flex items-baseline gap-2 min-w-0">
                             <span className={`font-mono font-semibold shrink-0 tabular-nums ${r.disqualified ? 'text-rose-700 dark:text-rose-400' : 'text-red-700 dark:text-red-400'}`}>
@@ -2769,35 +3130,81 @@ export function TimingConsoleForRace({
                             )}
                           </div>
                         </div>
-                        {canManageFinishers && r.disqualified && (
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={() => { void reinstateFinisher(r); }}
-                            className="shrink-0 min-h-11 rounded-xl border border-emerald-700/35 bg-emerald-500/10 px-3 text-xs font-semibold uppercase tracking-wider text-emerald-700 dark:text-emerald-400 transition hover:bg-emerald-700 hover:text-white disabled:opacity-50"
-                          >
-                            Reinstate
-                          </button>
-                        )}
-                        {canManageFinishers && !r.disqualified && r.finishTime && finishCheckpoint && (
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={async () => {
-                              const approved = await confirm({
-                                title: `Dequeue finish scan for Bib #${r.bibNumber}?`,
-                                message: `Removes ${runnerTimingName(r.runnerProfile, r.bibNumber)} from finishers and lets them re-scan at the finish line. Use Rankings -> Dequeue / DQ if you want to mark a rule DQ instead.`,
-                                confirmLabel: 'Dequeue finish',
-                                cancelLabel: 'Cancel',
-                                destructive: true,
-                              });
-                              if (approved) await dequeueFinisher(r);
-                            }}
-                            className="shrink-0 min-h-11 rounded-xl border border-amber-700/35 bg-amber-500/10 px-3 text-xs font-semibold uppercase tracking-wider text-amber-800 dark:text-amber-300 transition hover:bg-amber-500 hover:text-black disabled:opacity-50"
-                            title={`Dequeue finish scan for Bib #${r.bibNumber}`}
-                          >
-                            Dequeue
-                          </button>
+                        {(canSwitchReadTimes || canManageFinishers) && (
+                          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                            {canSwitchReadTimes && finishRead && (
+                              <button
+                                type="button"
+                                disabled={isRaceCompleted || swappingTimes || busy || isResultSwapIncompatible}
+                                aria-pressed={isResultSwapSource}
+                                onClick={() => {
+                                  if (isResultSwapTarget && swapSourceRead) {
+                                    void executeTimeSwap(swapSourceRead, finishRead);
+                                  } else {
+                                    startSwitchRead(finishRead);
+                                  }
+                                }}
+                                title={
+                                  isRaceCompleted
+                                    ? 'Reopen timing to switch times'
+                                    : isResultSwapSource
+                                      ? `Cancel switching Bib #${r.bibNumber}`
+                                      : isResultSwapTarget && swapSourceRead
+                                        ? `Swap Finish time between Bib #${swapSourceRead.bibNumber} and Bib #${r.bibNumber}`
+                                        : isResultSwapIncompatible
+                                          ? 'Select a Finish read to swap Finish times'
+                                          : `Switch Finish time for Bib #${r.bibNumber} with another runner`
+                                }
+                                aria-label={
+                                  isResultSwapTarget && swapSourceRead
+                                    ? `Swap Finish time for Bib #${r.bibNumber} with Bib #${swapSourceRead.bibNumber}`
+                                    : isResultSwapSource
+                                      ? `Cancel Finish time switch for Bib #${r.bibNumber}`
+                                      : `Switch Finish time for Bib #${r.bibNumber}`
+                                }
+                                className={`min-h-11 rounded-xl border px-3 text-xs font-semibold uppercase tracking-wider transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 disabled:opacity-45 flex items-center gap-1 ${
+                                  isResultSwapSource
+                                    ? 'border-red-700 bg-red-700 text-white hover:bg-red-600'
+                                    : isResultSwapTarget
+                                      ? 'border-emerald-700 bg-emerald-700 text-white hover:bg-emerald-600'
+                                      : 'border-[var(--border-default)] text-[var(--text-primary)] hover:border-red-600 hover:text-red-700 dark:hover:text-red-400'
+                                }`}
+                              >
+                                <ArrowLeftRight className="h-3.5 w-3.5" aria-hidden="true" />
+                                <span>{isResultSwapSource ? 'Selected' : isResultSwapTarget ? 'Swap here' : 'Switch'}</span>
+                              </button>
+                            )}
+                            {canManageFinishers && r.disqualified && (
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => { void reinstateFinisher(r); }}
+                                className="min-h-11 rounded-xl border border-emerald-700/35 bg-emerald-500/10 px-3 text-xs font-semibold uppercase tracking-wider text-emerald-700 dark:text-emerald-400 transition hover:bg-emerald-700 hover:text-white disabled:opacity-50"
+                              >
+                                Reinstate
+                              </button>
+                            )}
+                            {canManageFinishers && !r.disqualified && r.finishTime && finishCheckpoint && (
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={async () => {
+                                  const approved = await confirm({
+                                    title: `Dequeue finish scan for Bib #${r.bibNumber}?`,
+                                    message: `Removes ${runnerTimingName(r.runnerProfile, r.bibNumber)} from finishers and lets them re-scan at the finish line. Use Rankings -> Dequeue / DQ if you want to mark a rule DQ instead.`,
+                                    confirmLabel: 'Dequeue finish',
+                                    cancelLabel: 'Cancel',
+                                    destructive: true,
+                                  });
+                                  if (approved) await dequeueFinisher(r);
+                                }}
+                                className="min-h-11 rounded-xl border border-amber-700/35 bg-amber-500/10 px-3 text-xs font-semibold uppercase tracking-wider text-amber-800 dark:text-amber-300 transition hover:bg-amber-500 hover:text-black disabled:opacity-50"
+                                title={`Dequeue finish scan for Bib #${r.bibNumber}`}
+                              >
+                                Dequeue
+                              </button>
+                            )}
+                          </div>
                         )}
                       </div>
                     );

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   AlertTriangle,
@@ -20,6 +20,7 @@ import {
   Flag,
   HelpCircle,
   ListOrdered,
+  PenTool,
   Play,
   Printer,
   QrCode,
@@ -51,7 +52,11 @@ import { authenticatedFetch, useAccess, useScopedRaces } from '../lib/access';
 import { MAX_BACKUP_JSON_BYTES, assertSafeImportFile, stripUnsafeKeys } from '../lib/security';
 import { startLanJsonPoller } from '../lib/lanBridge';
 import {
+  DEFAULT_ENGRAVING_TIME,
+  LIGHTBURN_CSV_FIELDS,
+  type LightBurnCsvScope,
   buildEngravingCsv,
+  buildEngravingCsvRow,
   buildEngravingTsvRow,
   findDuplicateBibOrder,
   findOrderByRefCode,
@@ -61,17 +66,30 @@ import {
   isValidEngravingRefCode,
   normalizeEngravingBib,
   parseEngravingQrPayload,
+  selectOrdersForLightBurnCsv,
 } from '../lib/engraving';
+import { cleanEngravingText } from '../lib/engravingLayout';
+import { subscribeLiveResultByRace } from '../lib/liveResultsStore';
 import { formatDateTime } from '../lib/preciseTime';
 import { useWorkspaceHeader } from '../lib/workspaceHeader';
-import { EngravingOrder, EngravingStats, EngravingStatus, RunnerProfile } from '../types';
+import { EngravingOrder, EngravingStats, EngravingStatus, PublicLeaderboardEntry, RunnerProfile } from '../types';
 import QrScannerModal from './QrScannerModal';
 import DialogSurface from './ui/DialogSurface';
 import { useFeedback } from './ui/FeedbackProvider';
 import { AnimatedMetricValue, ValueSkeleton } from './ui/MotionPrimitives';
 import { Select } from './ui/Select';
 
+const EngravingLayoutStudio = lazy(() => import('./engraving/EngravingLayoutStudio'));
+
 type MasterView = 'queue' | 'roster';
+
+/** Rank text stored on an order, e.g. "#12 (M 30-39 #3)" (max 50 chars per Firestore rules). */
+function buildFinisherRankText(entry: PublicLeaderboardEntry): string {
+  const overall = entry.overallRank ?? entry.rank;
+  if (!overall) return '';
+  const category = entry.categoryRank ? ` (${entry.categoryLabel || 'Cat'} #${entry.categoryRank})` : '';
+  return `#${overall}${category}`.slice(0, 50);
+}
 
 const DESKTOP_QUERY = '(min-width: 1024px)';
 
@@ -172,6 +190,11 @@ export default function OperatorDashboard({ launchRequest, fixtureOrders }: Oper
   const [eventRunnersError, setEventRunnersError] = useState<string | null>(null);
   const [runnerSearch, setRunnerSearch] = useState('');
   const [masterView, setMasterView] = useState<MasterView>('queue');
+  const [showLayoutStudio, setShowLayoutStudio] = useState(false);
+  const [finishersOnly, setFinishersOnly] = useState(false);
+  const [liveResultsByBib, setLiveResultsByBib] = useState<Map<string, PublicLeaderboardEntry>>(() => new Map());
+  const [liveResultsFinal, setLiveResultsFinal] = useState(false);
+  const [queueingBib, setQueueingBib] = useState<string | null>(null);
 
   // Filtering and Searching State
   const [searchTerm, setSearchTerm] = useState('');
@@ -188,6 +211,8 @@ export default function OperatorDashboard({ launchRequest, fixtureOrders }: Oper
   const [newOrderAlert, setNewOrderAlert] = useState<string | null>(null);
   const [showConfigPopover, setShowConfigPopover] = useState(false);
   const [showLightBurnModal, setShowLightBurnModal] = useState(false);
+  const [csvScope, setCsvScope] = useState<LightBurnCsvScope>('active');
+  const [csvIncludeHeader, setCsvIncludeHeader] = useState(true);
 
   // Offline & QR Sync States
   const [showQrScanModal, setShowQrScanModal] = useState(false);
@@ -393,6 +418,25 @@ export default function OperatorDashboard({ launchRequest, fixtureOrders }: Oper
     return () => unsubscribe();
   }, [fixtureOrders, selectedRaceId]);
 
+  // Published results for the selected race. Timing publishes each finisher as
+  // soon as they cross, so medals can be engraved before the last runner is in.
+  useEffect(() => {
+    if (fixtureOrders || !selectedRaceId) {
+      setLiveResultsByBib(new Map());
+      setLiveResultsFinal(false);
+      return;
+    }
+    return subscribeLiveResultByRace(selectedRaceId, (summary) => {
+      const next = new Map<string, PublicLeaderboardEntry>();
+      for (const entry of summary?.officialResults || []) {
+        const bib = normalizeEngravingBib(entry.bibNumber);
+        if (bib && entry.finishTime) next.set(bib, entry);
+      }
+      setLiveResultsByBib(next);
+      setLiveResultsFinal(summary?.status === 'completed');
+    });
+  }, [fixtureOrders, selectedRaceId]);
+
   // 2. Local Express LAN Server Sync
   useEffect(() => {
     if (fixtureOrders) return;
@@ -549,22 +593,26 @@ export default function OperatorDashboard({ launchRequest, fixtureOrders }: Oper
     }
   };
 
-  const handleDownloadCSV = () => {
-    if (orders.length === 0) {
+  const handleDownloadCSV = (
+    targetOrders: EngravingOrder[] = lightBurnCsvOrders,
+    includeHeader = csvIncludeHeader,
+    filename = 'racepulse_lightburn_sync.csv',
+  ) => {
+    if (targetOrders.length === 0) {
       notify({
         tone: 'info',
-        title: 'No active orders to export',
-        message: 'Scan a runner ticket or wait for queue submissions before exporting a LightBurn CSV.',
+        title: 'No matching orders to export',
+        message: 'Scan a runner ticket or choose another scope before downloading a LightBurn CSV.',
       });
       return;
     }
 
-    const csvContent = buildEngravingCsv(orders);
+    const csvContent = buildEngravingCsv(targetOrders, { includeHeader });
     const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.setAttribute('href', url);
-    link.setAttribute('download', 'racepulse_lightburn_sync.csv');
+    link.setAttribute('download', filename);
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
@@ -572,7 +620,7 @@ export default function OperatorDashboard({ launchRequest, fixtureOrders }: Oper
     notify({
       tone: 'success',
       title: 'CSV exported',
-      message: `Saved ${orders.length} orders to racepulse_lightburn_sync.csv.`,
+      message: `Saved ${targetOrders.length} order${targetOrders.length === 1 ? '' : 's'} to ${filename}.`,
     });
   };
 
@@ -667,11 +715,28 @@ export default function OperatorDashboard({ launchRequest, fixtureOrders }: Oper
   };
 
   const handleCopyText = (key: string, value: string) => {
-    navigator.clipboard.writeText(value);
+    void navigator.clipboard?.writeText(value)?.catch(() => undefined);
     setCopiedStates((prev) => ({ ...prev, [key]: true }));
     window.setTimeout(() => {
       setCopiedStates((prev) => ({ ...prev, [key]: false }));
     }, 1500);
+  };
+
+  const handleCopyLightBurnCsv = (content: string, count: number, key = 'lightburn_csv_all') => {
+    if (!content) {
+      notify({
+        tone: 'info',
+        title: 'Nothing to copy',
+        message: 'Select a scope with at least one engraving order.',
+      });
+      return;
+    }
+    handleCopyText(key, content);
+    notify({
+      tone: 'success',
+      title: 'CSV copied for LightBurn',
+      message: `Copied ${count} row${count === 1 ? '' : 's'} to your clipboard.`,
+    });
   };
 
   const handleCopyTSVRow = (order: EngravingOrder) => {
@@ -729,6 +794,66 @@ export default function OperatorDashboard({ launchRequest, fixtureOrders }: Oper
       const msg = err instanceof Error ? err.message : 'Failed to parse coupon details.';
       setQrScanError(msg);
       return false;
+    }
+  };
+
+  // Queue a runner who already crossed the finish, using their published result.
+  const handleQueueFinisher = async (runner: RunnerProfile, entry: PublicLeaderboardEntry) => {
+    const bibNumber = normalizeEngravingBib(runner.bibNumber);
+    const runnerName = cleanEngravingText(runner.fullName || entry.fullName).slice(0, 100);
+    if (!isValidEngravingRefCode(bibNumber) || !runnerName) {
+      notify({ tone: 'error', title: 'Cannot queue this runner', message: 'The bib or runner name is missing.' });
+      return;
+    }
+    const existing = findDuplicateBibOrder(orders, bibNumber);
+    if (existing) {
+      setDoubleCheckCode(existing.id);
+      notify({
+        tone: 'info',
+        title: `Bib #${bibNumber} is already queued`,
+        message: `Status: ${STATUS_META[existing.status].label}. Opened it in the Double-Check Terminal.`,
+      });
+      return;
+    }
+    const timestamp = new Date().toISOString();
+    const rank = buildFinisherRankText(entry);
+    const finisherOrder: EngravingOrder = {
+      id: bibNumber,
+      runnerName,
+      bibNumber,
+      distance: formatEngravingDistance(runner.distance || entry.distance).slice(0, 50),
+      finishingTime: formatEngravingTime(entry.finishTime, DEFAULT_ENGRAVING_TIME),
+      ...(rank ? { rank } : {}),
+      status: 'queued',
+      createdAt: timestamp,
+      updatedAt: timestamp,
+    };
+    setQueueingBib(bibNumber);
+    try {
+      if (fixtureOrders) {
+        setOrders((prev) => [finisherOrder, ...prev]);
+      } else {
+        await setDoc(doc(db, 'orders', finisherOrder.id), finisherOrder);
+        void authenticatedFetch('/api/orders', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(finisherOrder),
+        }).catch((laneErr) => console.warn('LAN finisher order sync skipped:', laneErr));
+      }
+      setDoubleCheckCode(finisherOrder.id);
+      notify({
+        tone: 'success',
+        title: `Queued ${runnerName}`,
+        message: `Bib #${bibNumber} · ${finisherOrder.distance} · ${finisherOrder.finishingTime}`,
+      });
+    } catch (err) {
+      notify({
+        tone: 'error',
+        title: 'Could not queue finisher',
+        message: err instanceof Error ? err.message : 'Check the connection and try again.',
+      });
+    } finally {
+      setQueueingBib(null);
     }
   };
 
@@ -851,10 +976,45 @@ export default function OperatorDashboard({ launchRequest, fixtureOrders }: Oper
     [orders, searchTerm, statusFilter],
   );
 
+  const activeQueueCount = useMemo(
+    () => orders.filter((order) => order.status === 'queued' || order.status === 'inprogress').length,
+    [orders],
+  );
+  const lightBurnCsvOrders = useMemo(
+    () => selectOrdersForLightBurnCsv(orders, csvScope, filteredOrders),
+    [orders, csvScope, filteredOrders],
+  );
+  const lightBurnCsvContent = useMemo(
+    () => (lightBurnCsvOrders.length > 0 ? buildEngravingCsv(lightBurnCsvOrders, { includeHeader: csvIncludeHeader }) : ''),
+    [lightBurnCsvOrders, csvIncludeHeader],
+  );
+  const openLightBurnModal = () => {
+    setCsvScope(activeQueueCount > 0 ? 'active' : 'all');
+    setShowLightBurnModal(true);
+  };
+
   const selectedRace = races.find((race) => race.id === selectedRaceId);
+  const queuedBibs = useMemo(() => new Set(orders.map((o) => normalizeEngravingBib(o.bibNumber))), [orders]);
+  const rosterByBib = useMemo(
+    () => new Map(eventRunners.map((runner) => [normalizeEngravingBib(runner.bibNumber), runner])),
+    [eventRunners],
+  );
+  const finisherCount = useMemo(
+    () => eventRunners.filter((runner) => liveResultsByBib.has(normalizeEngravingBib(runner.bibNumber))).length,
+    [eventRunners, liveResultsByBib],
+  );
+  const finishersNotQueued = useMemo(
+    () =>
+      eventRunners.filter((runner) => {
+        const bib = normalizeEngravingBib(runner.bibNumber);
+        return liveResultsByBib.has(bib) && !queuedBibs.has(bib);
+      }).length,
+    [eventRunners, liveResultsByBib, queuedBibs],
+  );
   const filteredEventRunners = useMemo(
     () =>
       eventRunners.filter((runner) => {
+        if (finishersOnly && !liveResultsByBib.has(normalizeEngravingBib(runner.bibNumber))) return false;
         const needle = runnerSearch.trim().toLowerCase();
         if (!needle) return true;
         return (
@@ -863,7 +1023,7 @@ export default function OperatorDashboard({ launchRequest, fixtureOrders }: Oper
           runner.distance.toLowerCase().includes(needle)
         );
       }),
-    [eventRunners, runnerSearch],
+    [eventRunners, runnerSearch, finishersOnly, liveResultsByBib],
   );
 
   const sortedRaces = useMemo(
@@ -913,6 +1073,16 @@ export default function OperatorDashboard({ launchRequest, fixtureOrders }: Oper
     triggerBeepSound();
   };
 
+  const openLayoutStudio = () => {
+    if (!foundDoubleCheckOrder) {
+      const first = filteredOrders[0] || orders[0];
+      if (first) setDoubleCheckCode(first.id);
+    }
+    setShowLayoutStudio(true);
+  };
+  const studioOrders = filteredOrders.length > 0 ? filteredOrders : orders;
+  const handleStudioActiveOrderChange = useCallback((orderId: string) => setDoubleCheckCode(orderId), []);
+
   // Single-key desktop command shortcuts (active only when not typing in a field or modal)
   useEffect(() => {
     const anyModalOpen =
@@ -920,6 +1090,7 @@ export default function OperatorDashboard({ launchRequest, fixtureOrders }: Oper
       showPdfModal ||
       showBackupModal ||
       showLightBurnModal ||
+      showLayoutStudio ||
       Boolean(deleteConfirmOrder) ||
       showPurgeConfirm;
 
@@ -942,7 +1113,10 @@ export default function OperatorDashboard({ launchRequest, fixtureOrders }: Oper
         openQrModal();
       } else if (key === 'e' && can('engraving.export')) {
         event.preventDefault();
-        handleDownloadCSV();
+        openLightBurnModal();
+      } else if (key === 'l') {
+        event.preventDefault();
+        openLayoutStudio();
       } else if (key === 'p' && can('engraving.export')) {
         event.preventDefault();
         openPdfModal();
@@ -1054,9 +1228,22 @@ export default function OperatorDashboard({ launchRequest, fixtureOrders }: Oper
 
       <button
         type="button"
+        onClick={openLayoutStudio}
+        title="Open the engraving layout editor (Shortcut: L)"
+        className="min-h-11 px-3 rounded-lg border border-white/15 bg-white/10 hover:bg-white/15 text-white text-xs font-semibold flex items-center gap-2 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-400 whitespace-nowrap"
+      >
+        <PenTool className="w-3.5 h-3.5 text-red-300 shrink-0" aria-hidden="true" />
+        <span>Layout</span>
+        <kbd className="hidden xl:inline-flex items-center justify-center px-2 h-5 text-xs font-mono bg-black/30 rounded border border-white/15 text-zinc-200">
+          L
+        </kbd>
+      </button>
+
+      <button
+        type="button"
         hidden={!can('engraving.export')}
-        onClick={handleDownloadCSV}
-        title="Export LightBurn Variable-Text CSV (Shortcut: E)"
+        onClick={openLightBurnModal}
+        title="Copy or export LightBurn CSV (Shortcut: E)"
         className="min-h-11 px-3 rounded-lg border border-white/15 bg-white/10 hover:bg-white/15 text-white text-xs font-semibold flex items-center gap-2 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-400 whitespace-nowrap"
       >
         <FileDown className="w-3.5 h-3.5 text-zinc-200 shrink-0" aria-hidden="true" />
@@ -1213,7 +1400,7 @@ export default function OperatorDashboard({ launchRequest, fixtureOrders }: Oper
                 hidden={!can('engraving.export')}
                 onClick={() => {
                   setShowConfigPopover(false);
-                  setShowLightBurnModal(true);
+                  openLightBurnModal();
                 }}
                 className="w-full min-h-11 px-3 rounded-lg border border-[var(--border-control)] bg-[var(--surface-inset)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-primary)] flex items-center justify-between"
               >
@@ -1241,7 +1428,7 @@ export default function OperatorDashboard({ launchRequest, fixtureOrders }: Oper
       <button
         type="button"
         hidden={!can('engraving.export')}
-        onClick={() => setShowLightBurnModal(true)}
+        onClick={openLightBurnModal}
         aria-label="Open LightBurn Variable-Text guide"
         title="LightBurn Variable-Text integration guide"
         className="h-9 w-9 rounded-lg border border-white/15 bg-white/10 hover:bg-white/15 text-zinc-200 hover:text-white flex items-center justify-center transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-400 shrink-0"
@@ -1420,11 +1607,18 @@ export default function OperatorDashboard({ launchRequest, fixtureOrders }: Oper
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                hidden={!can('engraving.export')}
-                onClick={handleDownloadCSV}
+                onClick={openLayoutStudio}
                 className="min-h-11 px-3 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] text-xs font-semibold text-[var(--text-primary)] flex items-center gap-2"
               >
-                <FileDown className="w-3.5 h-3.5" aria-hidden="true" /> Export CSV
+                <PenTool className="w-3.5 h-3.5 text-red-700 dark:text-red-400" aria-hidden="true" /> Layout
+              </button>
+              <button
+                type="button"
+                hidden={!can('engraving.export')}
+                onClick={openLightBurnModal}
+                className="min-h-11 px-3 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] text-xs font-semibold text-[var(--text-primary)] flex items-center gap-2"
+              >
+                <FileDown className="w-3.5 h-3.5" aria-hidden="true" /> LightBurn CSV
               </button>
               <button
                 type="button"
@@ -1720,6 +1914,30 @@ export default function OperatorDashboard({ launchRequest, fixtureOrders }: Oper
                 })}
               </div>
             )}
+            {/* Finisher filter (Roster Mode): engrave runners as soon as they cross */}
+            {masterView === 'roster' && selectedRaceId && (
+              <div className="flex flex-wrap items-center gap-2 py-1" role="group" aria-label="Filter roster by finish">
+                <button
+                  type="button"
+                  onClick={() => setFinishersOnly((prev) => !prev)}
+                  aria-pressed={finishersOnly}
+                  className={`min-h-11 lg:min-h-8 lg:h-8 px-3 rounded-lg border text-xs font-semibold inline-flex items-center gap-2 whitespace-nowrap transition-colors ${
+                    finishersOnly
+                      ? 'bg-red-700 border-red-700 text-white'
+                      : 'bg-[var(--surface-inset)] border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)]'
+                  }`}
+                >
+                  <Flag className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Finished only</span>
+                  <span className="font-mono">{finisherCount}</span>
+                </button>
+                <span className="text-xs text-[var(--text-secondary)]">
+                  {finisherCount === 0
+                    ? 'Finishers appear here the moment timing records them.'
+                    : `${finishersNotQueued} finisher${finishersNotQueued === 1 ? '' : 's'} not in the engraving queue yet.`}
+                </span>
+              </div>
+            )}
           </div>
 
           {/* Scrollable Queue or Roster Content */}
@@ -1760,7 +1978,9 @@ export default function OperatorDashboard({ launchRequest, fixtureOrders }: Oper
                   </h2>
                   <p className="text-xs text-[var(--text-secondary)] mt-1 max-w-sm">
                     {eventRunners.length
-                      ? `No runners in ${selectedRace?.name || 'this event'} match "${runnerSearch}".`
+                      ? finishersOnly && !runnerSearch
+                        ? 'No runner has finished yet. Turn off "Finished only" to see the full roster.'
+                        : `No runners in ${selectedRace?.name || 'this event'} match "${runnerSearch}".`
                       : 'Runners registered for this race will appear here automatically.'}
                   </p>
                   {runnerSearch && (
@@ -1780,13 +2000,25 @@ export default function OperatorDashboard({ launchRequest, fixtureOrders }: Oper
                       <th className="py-3 px-4">Bib #</th>
                       <th className="py-3 px-4">Runner Name</th>
                       <th className="py-3 px-4">Distance</th>
-                      <th className="py-3 px-4">Category</th>
-                      <th className="py-3 px-4 text-right">Copy</th>
+                      <th className="py-3 px-4">Finish</th>
+                      <th className="py-3 px-4 text-right">Actions</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[var(--border-subtle)] text-sm">
                     {filteredEventRunners.map((runner) => {
                       const isCopied = copiedStates[`runner_${runner.uid}`];
+                      const runnerBib = normalizeEngravingBib(runner.bibNumber);
+                      const finishEntry = liveResultsByBib.get(runnerBib);
+                      const alreadyQueued = queuedBibs.has(runnerBib);
+                      const blockedReason = !finishEntry
+                        ? ''
+                        : finishEntry.disqualified
+                          ? 'Disqualified'
+                          : finishEntry.finishReviewRequired
+                            ? 'Finish under timing review'
+                            : !runner.fullName
+                              ? 'Runner name missing'
+                              : '';
                       return (
                         <tr key={runner.uid} className="hover:bg-[var(--surface-hover)]/60">
                           <td className="py-3 px-4 font-mono font-semibold text-red-700 dark:text-red-400 whitespace-nowrap">
@@ -1794,14 +2026,55 @@ export default function OperatorDashboard({ launchRequest, fixtureOrders }: Oper
                           </td>
                           <td className="py-3 px-4 font-semibold text-[var(--text-primary)]">
                             {runner.fullName || 'Free runner slot'}
+                            <span className="block text-xs font-normal text-[var(--text-secondary)] uppercase">
+                              {runner.entryCategory || 'solo'}
+                            </span>
                           </td>
                           <td className="py-3 px-4 text-xs font-mono font-semibold text-[var(--text-secondary)] whitespace-nowrap">
                             {formatEngravingDistance(runner.distance)}
                           </td>
-                          <td className="py-3 px-4 text-xs text-[var(--text-secondary)] uppercase">
-                            {runner.entryCategory || 'solo'}
+                          <td className="py-3 px-4 text-xs whitespace-nowrap">
+                            {finishEntry ? (
+                              <>
+                                <span className="font-mono font-semibold tabular-nums text-[var(--text-primary)]">
+                                  {formatEngravingTime(finishEntry.finishTime)}
+                                </span>
+                                <span className="block text-[var(--text-secondary)]">
+                                  {blockedReason || (liveResultsFinal ? 'Official' : 'Finished, rank provisional')}
+                                </span>
+                              </>
+                            ) : (
+                              <span className="text-[var(--text-secondary)]">Not finished yet</span>
+                            )}
                           </td>
-                          <td className="py-3 px-4 text-right">
+                          <td className="py-3 px-4 text-right whitespace-nowrap">
+                            <div className="inline-flex items-center justify-end gap-1">
+                            {finishEntry && can('engraving.create') && (
+                              alreadyQueued ? (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setDoubleCheckCode(runnerBib);
+                                    setMasterView('queue');
+                                  }}
+                                  className="min-h-11 lg:min-h-8 px-3 rounded-lg border border-[var(--border-default)] bg-[var(--surface-card)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-secondary)] inline-flex items-center gap-1"
+                                >
+                                  <CheckSquare className="w-3.5 h-3.5" aria-hidden="true" />
+                                  <span>In queue</span>
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  disabled={Boolean(blockedReason) || queueingBib === runnerBib}
+                                  title={blockedReason || `Add ${runner.fullName} to the engraving queue with their finish time`}
+                                  onClick={() => void handleQueueFinisher(runner, finishEntry)}
+                                  className="min-h-11 lg:min-h-8 px-3 rounded-lg bg-red-700 hover:bg-red-600 text-white text-xs font-semibold inline-flex items-center gap-1 disabled:opacity-40 disabled:hover:bg-red-700"
+                                >
+                                  <ListOrdered className="w-3.5 h-3.5" aria-hidden="true" />
+                                  <span>{queueingBib === runnerBib ? 'Queueing...' : 'Queue'}</span>
+                                </button>
+                              )
+                            )}
                             <button
                               type="button"
                               onClick={() =>
@@ -1825,6 +2098,7 @@ export default function OperatorDashboard({ launchRequest, fixtureOrders }: Oper
                                 </>
                               )}
                             </button>
+                            </div>
                           </td>
                         </tr>
                       );
@@ -2372,6 +2646,55 @@ export default function OperatorDashboard({ launchRequest, fixtureOrders }: Oper
                       </button>
                     )}
                   </div>
+
+                  {/* Quick LightBurn Single-Runner CSV Row Actions */}
+                  <button
+                    type="button"
+                    onClick={() => setShowLayoutStudio(true)}
+                    className="w-full min-h-11 px-3 rounded-xl bg-red-700 hover:bg-red-600 text-white text-xs font-semibold inline-flex items-center justify-center gap-2 transition-colors"
+                  >
+                    <PenTool className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Open engraving layout (L)</span>
+                  </button>
+                  <div className="pt-2 border-t border-[var(--border-subtle)] flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleCopyLightBurnCsv(
+                          buildEngravingCsvRow(foundDoubleCheckOrder, 1),
+                          1,
+                          `lookup_csv_row_${foundDoubleCheckOrder.id}`,
+                        )
+                      }
+                      className="min-h-11 flex-1 px-3 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-primary)] inline-flex items-center justify-center gap-1.5 transition-colors"
+                    >
+                      {copiedStates[`lookup_csv_row_${foundDoubleCheckOrder.id}`] ? (
+                        <Check className="w-3.5 h-3.5 text-emerald-700 dark:text-emerald-400" aria-hidden="true" />
+                      ) : (
+                        <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                      )}
+                      <span>
+                        {copiedStates[`lookup_csv_row_${foundDoubleCheckOrder.id}`]
+                          ? 'Copied CSV Row'
+                          : 'Copy CSV Row'}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      hidden={!can('engraving.export')}
+                      onClick={() =>
+                        handleDownloadCSV(
+                          [foundDoubleCheckOrder],
+                          true,
+                          `racepulse_${getOrderRefCode(foundDoubleCheckOrder)}_lightburn.csv`,
+                        )
+                      }
+                      className="min-h-11 flex-1 px-3 rounded-xl border border-red-700/35 bg-red-500/10 hover:bg-red-700 hover:text-white text-xs font-semibold text-red-700 dark:text-red-400 inline-flex items-center justify-center gap-1.5 transition-colors"
+                    >
+                      <FileDown className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Download Runner .csv</span>
+                    </button>
+                  </div>
                 </div>
               </>
             ) : doubleCheckCode.trim() ? (
@@ -2460,133 +2783,179 @@ export default function OperatorDashboard({ launchRequest, fixtureOrders }: Oper
         </aside>
       </div>
 
-      {/* LightBurn Integration Guide Modal */}
+      {/* LightBurn CSV Export & Integration Modal */}
       {showLightBurnModal && (
         <DialogSurface
           titleId="lightburn_guide_title"
           onRequestClose={() => setShowLightBurnModal(false)}
-          className="fixed inset-0 m-auto h-fit rounded-2xl w-[calc(100%-2rem)] max-w-2xl max-h-[90dvh] flex flex-col overflow-hidden shadow-2xl"
+          className="fixed inset-0 m-auto h-fit rounded-2xl w-[calc(100%-2rem)] max-w-3xl max-h-[90dvh] flex flex-col overflow-hidden shadow-2xl"
         >
-          <div className="p-5 border-b border-[var(--border-default)] flex items-center justify-between bg-[var(--surface-inset)]">
-            <div className="flex items-center gap-3">
-              <Cpu className="w-5 h-5 text-red-700 dark:text-red-400" aria-hidden="true" />
-              <div>
+          <div className="p-4 sm:p-5 border-b border-[var(--border-default)] flex items-center justify-between gap-3 bg-[var(--surface-inset)]">
+            <div className="flex items-center gap-3 min-w-0">
+              <Cpu className="w-5 h-5 text-red-700 dark:text-red-400 shrink-0" aria-hidden="true" />
+              <div className="min-w-0">
                 <h2
                   id="lightburn_guide_title"
-                  className="text-base font-display font-semibold uppercase tracking-tight text-[var(--text-primary)]"
+                  className="text-base font-display font-semibold uppercase tracking-tight text-[var(--text-primary)] truncate"
                 >
-                  LightBurn Variable-Text Integration
+                  LightBurn Variable-Text CSV
                 </h2>
-                <p className="text-xs text-[var(--text-secondary)] font-mono">
-                  Automated medal engraving pipeline
+                <p className="text-xs text-[var(--text-secondary)] font-mono truncate">
+                  Copy CSV data directly or download .csv for LightBurn
                 </p>
               </div>
             </div>
             <button
               type="button"
               onClick={() => setShowLightBurnModal(false)}
-              className="min-h-11 px-3 rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-primary)] flex items-center gap-1"
+              className="min-h-11 px-3 rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-primary)] flex items-center gap-1 shrink-0"
             >
               <X className="w-3.5 h-3.5" aria-hidden="true" /> Close
             </button>
           </div>
 
-          <div className="p-6 overflow-y-auto space-y-5 text-sm leading-relaxed">
-            <div className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] p-4">
-              <h3 className="text-xs font-semibold uppercase tracking-wider text-red-700 dark:text-red-400 mb-1">
-                Variable Text CSV Sync
-              </h3>
-              <p className="text-xs text-[var(--text-secondary)]">
-                Link LightBurn Variable Text directly to the exported CSV spreadsheet so runner names
-                and times load without manual retyping.
-              </p>
+          <div className="p-4 sm:p-6 overflow-y-auto space-y-5 text-sm leading-relaxed">
+            {/* Scope + Header Controls */}
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2" role="group" aria-label="LightBurn CSV scope">
+                  {(
+                    [
+                      { key: 'active', label: `Active queue (${activeQueueCount})` },
+                      { key: 'filtered', label: `Current filter (${filteredOrders.length})` },
+                      { key: 'all', label: `All orders (${orders.length})` },
+                    ] as const
+                  ).map((item) => (
+                    <button
+                      key={item.key}
+                      type="button"
+                      aria-pressed={csvScope === item.key}
+                      onClick={() => setCsvScope(item.key)}
+                      className={`min-h-11 px-3.5 rounded-xl border text-xs font-semibold tabular-nums transition-colors ${
+                        csvScope === item.key
+                          ? 'border-red-700 bg-red-700 text-white'
+                          : 'border-[var(--border-default)] bg-[var(--surface-inset)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                      }`}
+                    >
+                      {item.label}
+                    </button>
+                  ))}
+                </div>
+
+                <label className="min-h-11 inline-flex items-center gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] px-3 text-xs font-semibold text-[var(--text-primary)] cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={csvIncludeHeader}
+                    onChange={(e) => setCsvIncludeHeader(e.target.checked)}
+                    className="h-4 w-4 accent-red-700"
+                  />
+                  <span>Include header row</span>
+                </label>
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--text-secondary)]">
+                  <span>
+                    {lightBurnCsvOrders.length} order{lightBurnCsvOrders.length === 1 ? '' : 's'} ready
+                  </span>
+                  <span className="font-mono">
+                    In LightBurn Variable Text: set Start = {csvIncludeHeader ? '1' : '0'}
+                  </span>
+                </div>
+                <textarea
+                  readOnly
+                  aria-label="LightBurn CSV preview"
+                  rows={6}
+                  value={lightBurnCsvContent || 'No matching engraving orders for the selected scope.'}
+                  onFocus={(e) => e.currentTarget.select()}
+                  className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] p-3 font-mono text-xs text-[var(--text-primary)] whitespace-pre overflow-x-auto focus:outline-none focus:ring-2 focus:ring-red-600/50"
+                />
+              </div>
             </div>
 
-            <div className="space-y-4">
-              <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-primary)] border-b border-[var(--border-subtle)] pb-2">
-                Connection Steps
-              </h3>
-
-              <div className="flex gap-3">
-                <span className="w-6 h-6 rounded-full bg-[var(--surface-inset)] border border-[var(--border-default)] text-xs font-mono font-semibold text-red-700 dark:text-red-400 flex items-center justify-center shrink-0">
-                  1
-                </span>
-                <div>
-                  <h4 className="text-xs font-semibold uppercase text-[var(--text-primary)]">
-                    Export the Data Feed
-                  </h4>
-                  <p className="text-xs text-[var(--text-secondary)] mt-1">
-                    Click <strong className="text-[var(--text-primary)]">CSV (E)</strong> in the top
-                    header and save <code className="font-mono">racepulse_lightburn_sync.csv</code> on
-                    your laser workstation.
-                  </p>
-                </div>
+            {/* Copyable LightBurn %-Index Tokens */}
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-2">
+                <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-primary)]">
+                  Variable-Text Tokens (Click to Copy)
+                </h3>
+                <span className="text-xs text-[var(--text-secondary)]">0-indexed CSV columns</span>
               </div>
-
-              <div className="flex gap-3">
-                <span className="w-6 h-6 rounded-full bg-[var(--surface-inset)] border border-[var(--border-default)] text-xs font-mono font-semibold text-red-700 dark:text-red-400 flex items-center justify-center shrink-0">
-                  2
-                </span>
-                <div>
-                  <h4 className="text-xs font-semibold uppercase text-[var(--text-primary)]">
-                    Bind %-Index Fields in LightBurn
-                  </h4>
-                  <p className="text-xs text-[var(--text-secondary)] mt-1">
-                    Set text objects on your medal template to Merge/CSV Variable Text using these
-                    column offsets:
-                  </p>
-                  <div className="grid grid-cols-2 gap-2 mt-2 font-mono text-xs">
-                    <div className="bg-[var(--surface-inset)] p-2 rounded border border-[var(--border-subtle)]">
-                      <span className="text-red-700 dark:text-red-400 font-semibold">%1</span> Ref Code (Bib #)
-                    </div>
-                    <div className="bg-[var(--surface-inset)] p-2 rounded border border-[var(--border-subtle)]">
-                      <span className="text-red-700 dark:text-red-400 font-semibold">%2</span> Runner Name
-                    </div>
-                    <div className="bg-[var(--surface-inset)] p-2 rounded border border-[var(--border-subtle)]">
-                      <span className="text-red-700 dark:text-red-400 font-semibold">%3</span> Bib Number
-                    </div>
-                    <div className="bg-[var(--surface-inset)] p-2 rounded border border-[var(--border-subtle)]">
-                      <span className="text-red-700 dark:text-red-400 font-semibold">%4</span> Finishing Time (HH:MM:SS.cc)
-                    </div>
-                    <div className="bg-[var(--surface-inset)] p-2 rounded border border-[var(--border-subtle)]">
-                      <span className="text-red-700 dark:text-red-400 font-semibold">%5</span> Race Distance (KM)
-                    </div>
-                    <div className="bg-[var(--surface-inset)] p-2 rounded border border-[var(--border-subtle)]">
-                      <span className="text-red-700 dark:text-red-400 font-semibold">%6</span> Official Rank
-                    </div>
-                    <div className="bg-[var(--surface-inset)] p-2 rounded border border-[var(--border-subtle)] col-span-2">
-                      <span className="text-red-700 dark:text-red-400 font-semibold">%7</span> Custom Inscription
-                    </div>
-                  </div>
-                </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 font-mono text-xs">
+                {LIGHTBURN_CSV_FIELDS.map((field) => {
+                  const tokenKey = `lb_token_${field.token}`;
+                  const isCopied = Boolean(copiedStates[tokenKey]);
+                  return (
+                    <button
+                      key={field.token}
+                      type="button"
+                      onClick={() => handleCopyText(tokenKey, field.token)}
+                      className={`min-h-11 px-3 py-2 rounded-xl border text-left flex items-center justify-between gap-2 transition-colors ${
+                        isCopied
+                          ? 'border-emerald-600 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
+                          : 'border-[var(--border-subtle)] bg-[var(--surface-inset)] hover:bg-[var(--surface-hover)] text-[var(--text-primary)]'
+                      }`}
+                    >
+                      <span className="min-w-0 truncate">
+                        <span className="text-red-700 dark:text-red-400 font-semibold">{field.token}</span>{' '}
+                        <span className="font-sans font-normal text-[var(--text-secondary)]">{field.label}</span>
+                      </span>
+                      {isCopied ? (
+                        <Check className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                      ) : (
+                        <Copy className="w-3.5 h-3.5 text-[var(--text-secondary)] shrink-0" aria-hidden="true" />
+                      )}
+                    </button>
+                  );
+                })}
               </div>
+            </div>
 
-              <div className="flex gap-3">
-                <span className="w-6 h-6 rounded-full bg-[var(--surface-inset)] border border-[var(--border-default)] text-xs font-mono font-semibold text-red-700 dark:text-red-400 flex items-center justify-center shrink-0">
-                  3
-                </span>
-                <div>
-                  <h4 className="text-xs font-semibold uppercase text-[var(--text-primary)]">
-                    Open Variable Text &amp; Link CSV
-                  </h4>
-                  <p className="text-xs text-[var(--text-secondary)] mt-1">
-                    Open <code className="font-mono">Window &rarr; Variable Text</code> in LightBurn,
-                    browse to the exported CSV, and step rows with Previous/Next or reload after new
-                    queue submissions.
-                  </p>
-                </div>
-              </div>
+            {/* Quick LightBurn Setup Steps */}
+            <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-inset)] p-4 space-y-2 text-xs text-[var(--text-secondary)]">
+              <p className="font-semibold uppercase tracking-wider text-[var(--text-primary)]">
+                Quick Setup in LightBurn
+              </p>
+              <p>
+                1. Click <strong className="text-[var(--text-primary)]">Download .csv</strong> to save{' '}
+                <code className="font-mono text-[var(--text-primary)]">racepulse_lightburn_sync.csv</code> (or click{' '}
+                <strong className="text-[var(--text-primary)]">Copy CSV</strong> to paste into a .csv file on your laser PC).
+              </p>
+              <p>
+                2. Place text objects like <code className="font-mono text-[var(--text-primary)]">%2</code> (Runner Name),{' '}
+                <code className="font-mono text-[var(--text-primary)]">%4</code> (Time), and{' '}
+                <code className="font-mono text-[var(--text-primary)]">%5</code> (Distance) with mode set to{' '}
+                <strong className="text-[var(--text-primary)]">Merge/CSV</strong>.
+              </p>
+              <p>
+                3. Open <code className="font-mono text-[var(--text-primary)]">Window &rarr; Variable Text</code>, browse to the CSV file, and set Current Row to{' '}
+                <code className="font-mono text-[var(--text-primary)]">{csvIncludeHeader ? '1' : '0'}</code>.
+              </p>
             </div>
           </div>
 
-          <div className="p-4 border-t border-[var(--border-default)] bg-[var(--surface-inset)] flex justify-end gap-2">
+          <div className="p-4 border-t border-[var(--border-default)] bg-[var(--surface-inset)] flex flex-wrap items-center justify-end gap-2">
+            <button
+              type="button"
+              disabled={lightBurnCsvOrders.length === 0}
+              onClick={() => handleCopyLightBurnCsv(lightBurnCsvContent, lightBurnCsvOrders.length)}
+              className="min-h-11 px-4 rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] hover:bg-[var(--surface-hover)] text-xs font-semibold uppercase tracking-wider text-[var(--text-primary)] inline-flex items-center gap-2 disabled:opacity-50"
+            >
+              {copiedStates['lightburn_csv_all'] ? (
+                <Check className="w-4 h-4 text-emerald-700 dark:text-emerald-400" aria-hidden="true" />
+              ) : (
+                <Copy className="w-4 h-4" aria-hidden="true" />
+              )}
+              <span>{copiedStates['lightburn_csv_all'] ? 'Copied CSV' : 'Copy CSV'}</span>
+            </button>
             <button
               type="button"
               hidden={!can('engraving.export')}
-              onClick={handleDownloadCSV}
-              className="min-h-11 px-4 rounded-xl bg-red-700 hover:bg-red-600 text-white text-xs font-semibold uppercase tracking-wider inline-flex items-center gap-2"
+              disabled={lightBurnCsvOrders.length === 0}
+              onClick={() => handleDownloadCSV()}
+              className="min-h-11 px-4 rounded-xl bg-red-700 hover:bg-red-600 text-white text-xs font-semibold uppercase tracking-wider inline-flex items-center gap-2 disabled:opacity-50"
             >
-              <FileDown className="w-4 h-4" aria-hidden="true" /> Download Active CSV
+              <FileDown className="w-4 h-4" aria-hidden="true" /> Download .csv
             </button>
           </div>
         </DialogSurface>
@@ -2889,6 +3258,26 @@ export default function OperatorDashboard({ launchRequest, fixtureOrders }: Oper
             </button>
           </div>
         </DialogSurface>
+      )}
+
+      {/* ENGRAVING LAYOUT STUDIO (LightBurn-style editor) */}
+      {showLayoutStudio && (
+        <Suspense fallback={null}>
+          <EngravingLayoutStudio
+            raceId={selectedRaceId}
+            race={selectedRace || null}
+            orders={studioOrders}
+            activeOrderId={foundDoubleCheckOrder?.id || null}
+            onActiveOrderChange={handleStudioActiveOrderChange}
+            rosterByBib={rosterByBib}
+            resultsByBib={liveResultsByBib}
+            resultsFinal={liveResultsFinal}
+            canExport={can('engraving.export')}
+            canUpdateStatus={can('engraving.status')}
+            onUpdateStatus={handleUpdateStatus}
+            onClose={() => setShowLayoutStudio(false)}
+          />
+        </Suspense>
       )}
     </div>
   );

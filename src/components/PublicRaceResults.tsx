@@ -7,7 +7,7 @@ import { Select } from './ui/Select';
 import { subscribeLiveResultByRace } from '../lib/liveResultsStore';
 import { downloadFinisherCertificate } from '../lib/finisherCertificate';
 import { isRaceRegistrationOpen } from '../lib/raceRegistration';
-import { PublicLeaderboardEntry, PublicLiveResults, Race, RunnerResult } from '../types';
+import { PublicDnfEntry, PublicLeaderboardEntry, PublicLiveResults, Race, RunnerResult } from '../types';
 import EventCourseRunnerPanel from './routes/EventCourseRunnerPanel';
 
 interface PublicRaceResultsProps {
@@ -50,6 +50,7 @@ export default function PublicRaceResults({
   const [search, setSearch] = useState('');
   const [distance, setDistance] = useState('all');
   const [categoryFilter, setCategoryFilter] = useState('all');
+  const [resultsView, setResultsView] = useState<'finishers' | 'dnf'>('finishers');
   const [downloadingKey, setDownloadingKey] = useState<string | null>(null);
   const [certError, setCertError] = useState('');
 
@@ -58,6 +59,7 @@ export default function PublicRaceResults({
     setSearch('');
     setDistance('all');
     setCategoryFilter('all');
+    setResultsView('finishers');
     setDownloadingKey(null);
     setCertError('');
     return subscribeLiveResultByRace(race.id, setSummary);
@@ -77,6 +79,27 @@ export default function PublicRaceResults({
     }
   };
 
+  const handleDownloadDnfCertificate = async (entry: PublicDnfEntry) => {
+    const entryKey = `dnf_${entry.distance}_${entry.bibNumber}`;
+    setDownloadingKey(entryKey);
+    setCertError('');
+    try {
+      await downloadFinisherCertificate(race, entry, null, {
+        forceDnf: true,
+        dnfReason: entry.reason,
+        lastCheckpointLabel: entry.lastCheckpointLabel,
+        lastCheckpointTime: entry.lastCheckpointTime,
+        checkpointsCompleted: entry.checkpointsCompleted,
+        totalCheckpoints: entry.totalCheckpoints,
+      });
+    } catch {
+      const who = entry.isFreeSlot ? `Bib #${entry.bibNumber}` : entry.fullName;
+      setCertError(`Could not prepare the DNF certificate for ${who}. Please try again.`);
+    } finally {
+      setDownloadingKey((curr) => (curr === entryKey ? null : curr));
+    }
+  };
+
   // Do not trust an old/stale leaderboard document on its own: the actual
   // race settings decide when results may become public. This hides any
   // pre-race scanner test records until an organizer starts a wave.
@@ -85,7 +108,22 @@ export default function PublicRaceResults({
   const officialResults = resultsArePublic
     ? (summary?.officialResults || []).filter((entry) => entry.distance !== 'Unknown')
     : [];
-  const distances = useMemo(() => [...new Set(officialResults.map((entry) => entry.distance))], [officialResults]);
+  const dnfResults = useMemo(
+    () => (resultsArePublic ? (summary?.dnfResults || []).filter((entry) => entry.distance !== 'Unknown') : []),
+    [resultsArePublic, summary?.dnfResults],
+  );
+  const distances = useMemo(
+    () => [...new Set([...officialResults.map((entry) => entry.distance), ...dnfResults.map((entry) => entry.distance)])],
+    [dnfResults, officialResults],
+  );
+
+  useEffect(() => {
+    if (resultsView === 'dnf' && dnfResults.length === 0) {
+      setResultsView('finishers');
+    } else if (officialResults.length === 0 && dnfResults.length > 0) {
+      setResultsView('dnf');
+    }
+  }, [dnfResults.length, officialResults.length, resultsView]);
 
   const categories = useMemo(() => {
     const counts = new Map<string, { label: string; count: number; fastestSecs: number | null; fastestRaw: string }>();
@@ -147,6 +185,14 @@ export default function PublicRaceResults({
       return matchesDistance && matchesCategory && matchesSearch;
     });
   }, [categoryFilter, distance, officialResults, search]);
+  const filteredDnfResults = useMemo(() => {
+    const term = search.trim().toLowerCase();
+    return dnfResults.filter((entry) => {
+      const matchesDistance = distance === 'all' || entry.distance === distance;
+      const matchesSearch = !term || entry.fullName.toLowerCase().includes(term) || entry.bibNumber.toLowerCase().includes(term);
+      return matchesDistance && matchesSearch;
+    });
+  }, [distance, dnfResults, search]);
   const registrationOpen = isRaceRegistrationOpen(race);
 
   return (
@@ -191,7 +237,7 @@ export default function PublicRaceResults({
         )}
         {summary === undefined ? (
           <ResultsSkeletonList rows={5} />
-        ) : summary === null || officialResults.length === 0 ? (
+        ) : summary === null || (officialResults.length === 0 && dnfResults.length === 0) ? (
           <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-inset)] px-4 py-6 text-center space-y-1.5">
             <Medal className="w-7 h-7 mx-auto text-[var(--text-secondary)]" aria-hidden="true" />
             <p className="text-sm font-semibold text-[var(--text-primary)]">Official results are not published yet</p>
@@ -201,13 +247,45 @@ export default function PublicRaceResults({
           <>
             <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-2">
               <div>
-                <h3 className="text-sm font-semibold text-[var(--text-primary)]">Official ranking</h3>
+                <h3 className="text-sm font-semibold text-[var(--text-primary)]">
+                  {resultsView === 'dnf' ? 'Did Not Finish (DNF) records' : 'Official ranking'}
+                </h3>
                 <p className="mt-0.5 text-xs tabular-nums text-[var(--text-secondary)]">
-                  {officialResults.length} official finishers · Search name or bib to download certificate
+                  {resultsView === 'dnf'
+                    ? `${dnfResults.length} DNF participant${dnfResults.length === 1 ? '' : 's'} · Search name or bib to download stamped DNF certificate`
+                    : `${officialResults.length} official finishers · Search name or bib to download certificate`}
                 </p>
               </div>
               {summary.updatedAt && <span className="text-xs tabular-nums text-[var(--text-secondary)]">Updated {formatDateTime(summary.updatedAt)}</span>}
             </div>
+            {dnfResults.length > 0 && (
+              <div className="flex flex-wrap items-center gap-2" role="group" aria-label="Result view">
+                <button
+                  type="button"
+                  aria-pressed={resultsView === 'finishers'}
+                  onClick={() => setResultsView('finishers')}
+                  className={`min-h-11 px-3.5 rounded-xl border text-xs font-semibold tabular-nums transition-colors ${
+                    resultsView === 'finishers'
+                      ? 'border-red-700 bg-red-700 text-white'
+                      : 'border-[var(--border-default)] bg-[var(--surface-inset)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  Official finishers ({officialResults.length})
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={resultsView === 'dnf'}
+                  onClick={() => setResultsView('dnf')}
+                  className={`min-h-11 px-3.5 rounded-xl border text-xs font-semibold tabular-nums transition-colors ${
+                    resultsView === 'dnf'
+                      ? 'border-red-700 bg-red-700 text-white'
+                      : 'border-red-700/30 bg-red-500/10 text-red-700 dark:text-red-400 hover:bg-red-700 hover:text-white'
+                  }`}
+                >
+                  Did Not Finish ({dnfResults.length})
+                </button>
+              </div>
+            )}
 
             {raceStats && (
               <div className="overflow-x-auto racepulse-horizontal-scroll rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)]">
@@ -274,7 +352,7 @@ export default function PublicRaceResults({
               )}
             </div>
 
-            {categories.length > 0 && (
+            {resultsView === 'finishers' && categories.length > 0 && (
               <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Filter results by age division">
                 <button
                   type="button"
@@ -327,7 +405,50 @@ export default function PublicRaceResults({
               </div>
             )}
 
-            {filteredResults.length === 0 ? (
+            {resultsView === 'dnf' ? (
+              filteredDnfResults.length === 0 ? (
+                <p className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-inset)] px-4 py-6 text-center text-xs text-[var(--text-secondary)]">
+                  {search.trim() ? `No DNF record matches "${search}".` : 'No Did Not Finish records for the selected distance.'}
+                </p>
+              ) : (
+                <div className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] divide-y divide-[var(--border-subtle)] max-h-[38rem] overflow-y-auto">
+                  {filteredDnfResults.map((entry) => {
+                    const entryKey = `dnf_${entry.distance}_${entry.bibNumber}`;
+                    const isDownloading = downloadingKey === entryKey;
+                    const participantLabel = entry.isFreeSlot ? `Bib ${entry.bibNumber}` : entry.fullName;
+                    return (
+                      <div key={entryKey} className="px-3 py-2.5 flex items-center gap-2.5">
+                        <span className="px-2 py-1 rounded bg-red-500/10 font-mono text-xs font-semibold tabular-nums text-red-700 dark:text-red-400 shrink-0">
+                          {entry.status === 'disqualified' ? 'DQ' : 'DNF'}
+                        </span>
+                        <span className="min-w-0 flex-1">
+                          <span className="block truncate text-sm font-semibold text-[var(--text-primary)]">{participantLabel}</span>
+                          <span className="block truncate text-xs tabular-nums text-[var(--text-secondary)]">
+                            Bib {entry.bibNumber} · {entry.distance}
+                            {entry.reason ? ` · ${entry.reason}` : ''}
+                            {entry.totalCheckpoints && entry.totalCheckpoints > 0
+                              ? ` · ${entry.checkpointsCompleted ?? 0}/${entry.totalCheckpoints} CPs`
+                              : ''}
+                            {entry.lastCheckpointLabel ? ` · Last: ${entry.lastCheckpointLabel}` : ''}
+                          </span>
+                        </span>
+                        <button
+                          type="button"
+                          disabled={isDownloading}
+                          onClick={() => handleDownloadDnfCertificate(entry)}
+                          className="shrink-0 min-h-11 px-3 rounded-full border border-red-700/30 bg-red-500/10 text-xs font-semibold text-red-700 dark:text-red-400 hover:bg-red-700 hover:text-white disabled:opacity-60 transition-colors inline-flex items-center gap-1.5"
+                          title={`Download ${participantLabel}'s DNF certificate`}
+                          aria-label={`Download DNF certificate for ${participantLabel}`}
+                        >
+                          {isDownloading ? <RefreshCw className="w-4 h-4 motion-safe:animate-spin" aria-hidden="true" /> : <FileDown className="w-4 h-4" aria-hidden="true" />}
+                          <span>DNF Certificate</span>
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )
+            ) : filteredResults.length === 0 ? (
               <p className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-inset)] px-4 py-6 text-center text-xs text-[var(--text-secondary)]">
                 No official result matches &ldquo;{search}&rdquo;.
               </p>

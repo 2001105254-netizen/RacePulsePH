@@ -24,6 +24,28 @@ export interface RunnerBibCounterBump {
 
 export type RunnerEditFieldValue = string | number | boolean | string[];
 
+export interface RunnerEditPersistPayload {
+  runner: RunnerProfile;
+  setFields: Record<string, RunnerEditFieldValue>;
+  clearFields: string[];
+  nextBib: string;
+  bibChanged: boolean;
+  bibCounterBump: RunnerBibCounterBump | null;
+  summary: string;
+}
+
+export function applyRunnerEditToProfile(
+  runner: RunnerProfile,
+  setFields: Record<string, RunnerEditFieldValue>,
+  clearFields: string[],
+): RunnerProfile {
+  const updated: Record<string, unknown> = { ...runner, ...setFields };
+  for (const key of clearFields) {
+    delete updated[key];
+  }
+  return updated as unknown as RunnerProfile;
+}
+
 export type RunnerEditBuildResult =
   | { ok: false; error: string }
   | { ok: true; hasChanges: false }

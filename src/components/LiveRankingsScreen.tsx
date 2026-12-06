@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Activity, Clock, Flag, Keyboard, Radio, Trophy, Users } from 'lucide-react';
 import DialogSurface from './ui/DialogSurface';
+import LiveRankingsTouchControls from './LiveRankingsTouchControls';
 import { useAndroidBackHandler } from '../lib/capacitorAndroid';
 import {
   ApproachingCourseEntry,
@@ -15,6 +16,7 @@ import {
   formatBroadcastClock,
   formatGapToLeader,
   getDistanceLabelsForRace,
+  isTouchPresentationDevice,
   isWaveLive,
 } from '../lib/liveRankings';
 import { elapsedSeconds, formatClockTime, formatRaceTime } from '../lib/preciseTime';
@@ -201,10 +203,12 @@ export default function LiveRankingsScreen({
   race,
   results,
   onClose,
+  forceTouchControls,
 }: {
   race: Race;
   results: RunnerResult[];
   onClose: () => void;
+  forceTouchControls?: boolean;
 }) {
   const distanceLabels = useMemo(() => getDistanceLabelsForRace(race, results), [race, results]);
 
@@ -215,6 +219,10 @@ export default function LiveRankingsScreen({
   const [autoRotatePaused, setAutoRotatePaused] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
   const [reducedMotion, setReducedMotion] = useState(false);
+  const [isTouchDevice, setIsTouchDevice] = useState<boolean>(() => Boolean(forceTouchControls));
+  const [touchControlsCollapsed, setTouchControlsCollapsed] = useState(false);
+  const [supportsFullscreen, setSupportsFullscreen] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
   const [nowIso, setNowIso] = useState(() => new Date().toISOString());
   const [podiumAlert, setPodiumAlert] = useState<PodiumArrivalAlert | null>(null);
 
@@ -415,7 +423,88 @@ export default function LiveRankingsScreen({
     }
   }, [helpOpen]);
 
-  // Global keyboard-only broadcast navigation (no clickable UI controls needed).
+  // Show touch controls automatically on mobile/iPad while preserving a button-free desktop stage.
+  useEffect(() => {
+    if (forceTouchControls !== undefined) {
+      setIsTouchDevice(forceTouchControls);
+      return;
+    }
+    if (typeof window === 'undefined') return;
+    const sync = () => setIsTouchDevice(isTouchPresentationDevice());
+    sync();
+    window.addEventListener('resize', sync);
+    const coarseMq = typeof window.matchMedia === 'function' ? window.matchMedia('(pointer: coarse)') : null;
+    const hoverMq = typeof window.matchMedia === 'function' ? window.matchMedia('(hover: none)') : null;
+    coarseMq?.addEventListener('change', sync);
+    hoverMq?.addEventListener('change', sync);
+    return () => {
+      window.removeEventListener('resize', sync);
+      coarseMq?.removeEventListener('change', sync);
+      hoverMq?.removeEventListener('change', sync);
+    };
+  }, [forceTouchControls]);
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const target = stageRef.current ?? document.documentElement;
+    setSupportsFullscreen(Boolean(document.fullscreenEnabled && typeof target?.requestFullscreen === 'function'));
+    const onFullscreenChange = () => setIsFullscreen(Boolean(document.fullscreenElement));
+    onFullscreenChange();
+    document.addEventListener('fullscreenchange', onFullscreenChange);
+    return () => document.removeEventListener('fullscreenchange', onFullscreenChange);
+  }, []);
+
+  const selectAllDistances = () => {
+    setSelectedDistance('all');
+    setDivisionIndex(0);
+    setHelpOpen(false);
+  };
+
+  const selectDistance = (distanceLabel: string) => {
+    setSelectedDistance(distanceLabel);
+    setDivisionIndex(0);
+    setHelpOpen(false);
+  };
+
+  const stepDivision = (delta: 1 | -1) => {
+    if (selectedDistance === 'all' && distanceLabels.length > 0) {
+      setSelectedDistance(distanceLabels[0]);
+      setDivisionIndex(0);
+      return;
+    }
+    if (divisionViews.length > 1) {
+      setDivisionIndex((prev) => (prev + delta + divisionViews.length) % divisionViews.length);
+    }
+  };
+
+  const advancePage = () => {
+    if (selectedDistance === 'all') {
+      if (allDistancesTotalPages > 1) {
+        setAllDistancesPage((prev) => (prev + 1) % allDistancesTotalPages);
+      }
+      return;
+    }
+    if (chaserTotalPages > 1) {
+      setChaserPage((prev) => (prev + 1) % chaserTotalPages);
+    }
+  };
+
+  const toggleAutoRotatePaused = () => setAutoRotatePaused((prev) => !prev);
+
+  const toggleFullscreen = () => {
+    try {
+      if (document.fullscreenElement) {
+        void document.exitFullscreen?.();
+      } else {
+        const target = stageRef.current ?? document.documentElement;
+        void target.requestFullscreen?.();
+      }
+    } catch {
+      // Ignore browser fullscreen permission restrictions cleanly.
+    }
+  };
+
+  // Global keyboard broadcast navigation (shared with touch controls on mobile/iPad).
   useEffect(() => {
     const distanceCycle = ['all', ...distanceLabels];
 
@@ -441,9 +530,7 @@ export default function LiveRankingsScreen({
 
       if (key === '0' || key.toLowerCase() === 'a') {
         event.preventDefault();
-        setSelectedDistance('all');
-        setDivisionIndex(0);
-        setHelpOpen(false);
+        selectAllDistances();
         return;
       }
 
@@ -451,9 +538,7 @@ export default function LiveRankingsScreen({
         const idx = Number(key) - 1;
         if (idx < distanceLabels.length) {
           event.preventDefault();
-          setSelectedDistance(distanceLabels[idx]);
-          setDivisionIndex(0);
-          setHelpOpen(false);
+          selectDistance(distanceLabels[idx]);
         }
         return;
       }
@@ -478,48 +563,25 @@ export default function LiveRankingsScreen({
 
       if (key === 'ArrowUp') {
         event.preventDefault();
-        if (selectedDistance === 'all' && distanceLabels.length > 0) {
-          setSelectedDistance(distanceLabels[0]);
-          setDivisionIndex(0);
-          return;
-        }
-        if (divisionViews.length > 1) {
-          setDivisionIndex((prev) => (prev - 1 + divisionViews.length) % divisionViews.length);
-        }
+        stepDivision(-1);
         return;
       }
 
       if (key === 'ArrowDown' || key.toLowerCase() === 'c') {
         event.preventDefault();
-        if (selectedDistance === 'all' && distanceLabels.length > 0) {
-          setSelectedDistance(distanceLabels[0]);
-          setDivisionIndex(0);
-          return;
-        }
-        if (divisionViews.length > 1) {
-          setDivisionIndex((prev) => (prev + 1) % divisionViews.length);
-        }
+        stepDivision(1);
         return;
       }
 
       if (key === ' ' || key === 'Spacebar' || key.toLowerCase() === 'p') {
         event.preventDefault();
-        setAutoRotatePaused((prev) => !prev);
+        toggleAutoRotatePaused();
         return;
       }
 
       if (key.toLowerCase() === 'f') {
         event.preventDefault();
-        try {
-          if (document.fullscreenElement) {
-            void document.exitFullscreen?.();
-          } else {
-            const target = stageRef.current ?? document.documentElement;
-            void target.requestFullscreen?.();
-          }
-        } catch {
-          // Ignore browser fullscreen permission restrictions cleanly.
-        }
+        toggleFullscreen();
       }
     };
 
@@ -585,15 +647,24 @@ export default function LiveRankingsScreen({
     [race.checkpoints],
   );
 
+  const canPageNext = selectedDistance === 'all' ? allDistancesTotalPages > 1 : chaserTotalPages > 1;
+  const touchPageLabel = canPageNext
+    ? (selectedDistance === 'all'
+        ? `${safeAllDistancesPage + 1}/${allDistancesTotalPages}`
+        : `${safeChaserPage + 1}/${chaserTotalPages}`)
+    : undefined;
+
   const stageMarkup = (
     <div
       ref={stageRef}
       tabIndex={-1}
       role="region"
       aria-label="Live ranking views"
-      className="fixed inset-0 z-[120] bg-[#09090b] text-[#f4f4f5] overflow-y-auto overflow-x-hidden lg:overflow-hidden outline-none select-none"
+      className={`fixed inset-0 z-[120] bg-[#09090b] text-[#f4f4f5] overflow-y-auto overflow-x-hidden ${
+        isTouchDevice ? '' : 'lg:overflow-hidden'
+      } outline-none select-none`}
     >
-      <div className="min-h-full lg:h-full flex flex-col px-4 py-3 lg:px-6 lg:py-4">
+      <div className={`min-h-full ${isTouchDevice ? '' : 'lg:h-full '}flex flex-col px-4 py-3 lg:px-6 lg:py-4`}>
       {/* 1. TOP BROADCAST HEADER (Non-interactive display chrome on desktop + enlarged gun clock) */}
       <header className="shrink-0 flex flex-wrap items-center justify-between gap-3 border-b border-white/10 pb-3">
         <div className="min-w-0 flex-1">
@@ -1255,51 +1326,76 @@ export default function LiveRankingsScreen({
         )}
       </main>
 
-      {/* PASSIVE KEYBOARD SHORTCUT HINT STRIP (Zero buttons, non-interactive legend) */}
-      <footer className="shrink-0 mt-3 border-t border-white/10 pt-2.5 flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5 text-xs font-normal text-[#a1a1aa]">
-        <div className="flex flex-wrap items-center gap-2">
-          <Keyboard className="w-3.5 h-3.5 text-[#a1a1aa] shrink-0" aria-hidden="true" />
-          <span
-            className={`rounded border px-2 py-0.5 ${
-              selectedDistance === 'all'
-                ? 'border-[#dc2626] bg-[#dc2626]/20 text-[#f4f4f5] font-semibold'
-                : 'border-white/15 bg-[#111216] text-[#d4d4d8]'
-            }`}
-          >
-            <kbd className="font-mono">0</kbd> / <kbd className="font-mono">A</kbd> All
-          </span>
-          {distanceLabels.slice(0, 9).map((label, idx) => (
+      {/* FOOTER: Dedicated Touch Controls on Mobile/iPad OR Passive Keyboard Hint Strip on Desktop */}
+      {isTouchDevice ? (
+        <LiveRankingsTouchControls
+          distanceLabels={distanceLabels}
+          selectedDistance={selectedDistance}
+          activeDivisionLabel={activeDivisionView?.label}
+          divisionIndex={safeDivisionIndex}
+          divisionCount={divisionViews.length}
+          autoRotatePaused={autoRotatePaused}
+          canPageNext={canPageNext}
+          pageLabel={touchPageLabel}
+          supportsFullscreen={supportsFullscreen}
+          isFullscreen={isFullscreen}
+          collapsed={touchControlsCollapsed}
+          onSelectAll={selectAllDistances}
+          onSelectDistance={selectDistance}
+          onPrevDivision={() => stepDivision(-1)}
+          onNextDivision={() => stepDivision(1)}
+          onNextPage={advancePage}
+          onTogglePause={toggleAutoRotatePaused}
+          onToggleFullscreen={toggleFullscreen}
+          onToggleCollapsed={() => setTouchControlsCollapsed((prev) => !prev)}
+          onExit={onClose}
+        />
+      ) : (
+        <footer className="shrink-0 mt-3 border-t border-white/10 pt-2.5 flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5 text-xs font-normal text-[#a1a1aa]">
+          <div className="flex flex-wrap items-center gap-2">
+            <Keyboard className="w-3.5 h-3.5 text-[#a1a1aa] shrink-0" aria-hidden="true" />
             <span
-              key={label}
               className={`rounded border px-2 py-0.5 ${
-                selectedDistance === label
+                selectedDistance === 'all'
                   ? 'border-[#dc2626] bg-[#dc2626]/20 text-[#f4f4f5] font-semibold'
                   : 'border-white/15 bg-[#111216] text-[#d4d4d8]'
               }`}
             >
-              <kbd className="font-mono">{idx + 1}</kbd> {label}
+              <kbd className="font-mono">0</kbd> / <kbd className="font-mono">A</kbd> All
             </span>
-          ))}
-        </div>
+            {distanceLabels.slice(0, 9).map((label, idx) => (
+              <span
+                key={label}
+                className={`rounded border px-2 py-0.5 ${
+                  selectedDistance === label
+                    ? 'border-[#dc2626] bg-[#dc2626]/20 text-[#f4f4f5] font-semibold'
+                    : 'border-white/15 bg-[#111216] text-[#d4d4d8]'
+                }`}
+              >
+                <kbd className="font-mono">{idx + 1}</kbd> {label}
+              </span>
+            ))}
+          </div>
 
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-          <span>
-            <kbd className="font-mono text-[#e4e4e7]">Left/Right</kbd> Distance
-          </span>
-          <span>
-            <kbd className="font-mono text-[#e4e4e7]">Up/Down/C</kbd> Category
-          </span>
-          <span>
-            <kbd className="font-mono text-[#e4e4e7]">Space</kbd> {autoRotatePaused ? 'Resume' : 'Pause'}
-          </span>
-          <span>
-            <kbd className="font-mono text-[#e4e4e7]">H</kbd> Guide
-          </span>
-          <span>
-            <kbd className="font-mono text-[#e4e4e7]">Esc</kbd> Exit
-          </span>
-        </div>
-      </footer>
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+            <span>
+              <kbd className="font-mono text-[#e4e4e7]">Left/Right</kbd> Distance
+            </span>
+            <span>
+              <kbd className="font-mono text-[#e4e4e7]">Up/Down/C</kbd> Category
+            </span>
+            <span>
+              <kbd className="font-mono text-[#e4e4e7]">Space</kbd> {autoRotatePaused ? 'Resume' : 'Pause'}
+            </span>
+            <span>
+              <kbd className="font-mono text-[#e4e4e7]">H</kbd> Guide
+            </span>
+            <span>
+              <kbd className="font-mono text-[#e4e4e7]">Esc</kbd> Exit
+            </span>
+          </div>
+        </footer>
+      )}
 
       {/* ON-DEMAND KEYBOARD SHORTCUT GUIDE MODAL (Opened via H or ?) */}
       {helpOpen && (
@@ -1316,7 +1412,7 @@ export default function LiveRankingsScreen({
                 Live Rankings Keyboard Guide
               </h2>
               <p className="mt-1 text-xs font-normal text-[#a1a1aa]">
-                On-screen controls are hidden during broadcast. Use keyboard keys to switch views or press Esc to close.
+                On desktop, on-screen buttons stay hidden during broadcast (use keyboard keys below). On mobile and iPad, touch controls appear at the bottom.
               </p>
             </div>
             <button

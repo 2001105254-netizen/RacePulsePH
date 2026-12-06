@@ -21,6 +21,7 @@ import { QRCodeSVG } from 'qrcode.react';
 import { db } from '../../firebase';
 import { useAccess } from '../../lib/access';
 import { useAndroidBackHandler } from '../../lib/capacitorAndroid';
+import { evaluateCertificateEligibility } from '../../lib/finisherCertificate';
 import { formatClockTime, formatRaceTime } from '../../lib/preciseTime';
 import { raceBibNameLines, resolveRaceBibTemplate } from '../../lib/raceBib';
 import { ensureRaceBibCustomFont, raceBibFontFamily } from '../../lib/raceBibFont';
@@ -96,7 +97,8 @@ function buildProgressSteps(
   const checkinSplit = splitFor(checkin?.id);
   const startSplit = splitFor(start?.id);
   const finishSplit = splitFor(finish?.id);
-  const hasOfficialResult = !!result?.finishTime && !!result.rank;
+  const certEval = evaluateCertificateEligibility(race, runnerProfile, result);
+  const hasOfficialResult = !certEval.isDnf && !!result?.finishTime && !!result.rank;
 
   return [
     { id: 'registered', label: 'Registered', detail: 'Slot confirmed', completed: true, timestamp: runnerProfile.createdAt },
@@ -130,11 +132,15 @@ function buildProgressSteps(
           },
         ]
       : []),
-    ...(finish ? [{ id: 'finish', label: 'Finished', detail: finish.label, completed: !!finishSplit, timestamp: finishSplit?.timestamp }] : []),
+    ...(finish ? [{ id: 'finish', label: 'Finished', detail: finish.label, completed: !!finishSplit && !certEval.isDnf, timestamp: finishSplit?.timestamp }] : []),
     {
       id: 'result',
-      label: 'Official result',
-      detail: hasOfficialResult ? `Rank #${result!.rank} · ${formatRaceTime(result!.finishTime)}` : 'Pending finish',
+      label: certEval.isDnf ? 'Did Not Finish (DNF)' : 'Official result',
+      detail: hasOfficialResult
+        ? `Rank #${result!.rank} · ${formatRaceTime(result!.finishTime)}`
+        : certEval.isDnf
+          ? `Did Not Finish (DNF)${certEval.reason ? ` · ${certEval.reason}` : ''}`
+          : 'Pending finish',
       completed: hasOfficialResult,
       timestamp: hasOfficialResult ? finishSplit?.timestamp : undefined,
     },
@@ -527,9 +533,13 @@ function ActiveRunMobileView({
 
   const completedCount = steps.filter((s) => s.completed).length;
   const currentStep = [...steps].reverse().find((step) => step.completed) || steps[0];
+  const certEval = useMemo(
+    () => (activeRace ? evaluateCertificateEligibility(activeRace, runnerProfile, result) : null),
+    [activeRace, result, runnerProfile],
+  );
 
   const handleDownloadCertificate = async () => {
-    if (!activeRace || !result) return;
+    if (!activeRace || !certEval?.eligible) return;
     setDownloadingCert(true);
     setCertError('');
     try {
@@ -588,9 +598,14 @@ function ActiveRunMobileView({
             { key: 'dist', label: 'Distance', value: runnerProfile.distance },
             {
               key: 'step',
-              label: result?.finishTime ? 'Finish' : 'Progress',
-              value: result?.finishTime ? formatRaceTime(result.finishTime) : `${completedCount}/${steps.length || 1}`,
-              accent: result?.finishTime ? 'emerald' : 'default',
+              label: result?.finishTime && !certEval?.isDnf ? 'Finish' : certEval?.isDnf ? 'Status' : 'Progress',
+              value:
+                result?.finishTime && !certEval?.isDnf
+                  ? formatRaceTime(result.finishTime)
+                  : certEval?.isDnf
+                    ? (certEval.status === 'disqualified' ? 'DQ' : 'DNF')
+                    : `${completedCount}/${steps.length || 1}`,
+              accent: result?.finishTime && !certEval?.isDnf ? 'emerald' : certEval?.isDnf ? 'red' : 'default',
             },
           ]}
         />
@@ -630,10 +645,15 @@ function ActiveRunMobileView({
         peekSummary={
           <div className="min-w-0">
             <p className="text-xs font-semibold text-[var(--text-primary)] truncate">
-              {result?.finishTime ? (
+              {result?.finishTime && !certEval?.isDnf ? (
                 <>
                   Finish <span className="font-mono tabular-nums text-emerald-700 dark:text-emerald-400">{formatRaceTime(result.finishTime)}</span>
                   {result.overallRank ? ` · Rank #${result.overallRank}` : ''}
+                </>
+              ) : certEval?.isDnf ? (
+                <>
+                  Status <span className="font-mono tabular-nums text-red-700 dark:text-red-400">Did Not Finish (DNF)</span>
+                  {certEval.lastCheckpointLabel ? ` · Last: ${certEval.lastCheckpointLabel}` : ''}
                 </>
               ) : (
                 <>
@@ -648,7 +668,7 @@ function ActiveRunMobileView({
         }
         primaryAction={
           <div className="flex items-center gap-2">
-            {result?.finishTime && activeRace && can('personal.certificates') ? (
+            {certEval?.eligible && activeRace && can('personal.certificates') ? (
               <button
                 type="button"
                 disabled={downloadingCert}
@@ -656,7 +676,13 @@ function ActiveRunMobileView({
                 className="min-h-11 flex-1 px-4 rounded-xl bg-red-700 hover:bg-red-600 text-white text-xs font-semibold inline-flex items-center justify-center gap-2 disabled:opacity-60"
               >
                 {downloadingCert ? <RefreshCw className="w-4 h-4 motion-safe:animate-spin" aria-hidden="true" /> : <FileDown className="w-4 h-4" aria-hidden="true" />}
-                <span>{downloadingCert ? 'Preparing Certificate...' : 'Download E-Certificate'}</span>
+                <span>
+                  {downloadingCert
+                    ? 'Preparing Certificate...'
+                    : certEval.isDnf
+                      ? 'Download DNF Certificate'
+                      : 'Download E-Certificate'}
+                </span>
               </button>
             ) : (
               <button
@@ -730,7 +756,22 @@ function ActiveRunMobileView({
           orderedCheckpoints={orderedCheckpoints}
         />
 
-        {result?.finishTime && (
+        {certEval?.isDnf && (
+          <div className="border-t border-[var(--border-subtle)] pt-3 space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold uppercase tracking-wider text-red-700 dark:text-red-400">
+                Did Not Finish (DNF)
+              </span>
+              <span className="font-mono text-sm font-semibold tabular-nums text-red-700 dark:text-red-400">
+                {certEval.status === 'disqualified' ? 'DQ' : 'DNF'}
+              </span>
+            </div>
+            {certEval.reason && (
+              <p className="text-xs text-[var(--text-secondary)]">{certEval.reason}</p>
+            )}
+          </div>
+        )}
+        {result?.finishTime && !certEval?.isDnf && (
           <div className="border-t border-[var(--border-subtle)] pt-3 space-y-2">
             <div className="flex items-center justify-between gap-2">
               <span className="text-xs font-semibold uppercase tracking-wider text-emerald-700 dark:text-emerald-400">
@@ -767,9 +808,13 @@ function RunnerPassInspector({
   const { activeRace, result, orderedCheckpoints, steps } = useLivePassTelemetry(runnerProfile, race);
   const [downloadingCert, setDownloadingCert] = useState(false);
   const [certError, setCertError] = useState('');
+  const certEval = useMemo(
+    () => (activeRace ? evaluateCertificateEligibility(activeRace, runnerProfile, result) : null),
+    [activeRace, result, runnerProfile],
+  );
 
   const handleDownloadCertificate = async () => {
-    if (!activeRace || !result) return;
+    if (!activeRace || !certEval?.eligible) return;
     setDownloadingCert(true);
     setCertError('');
     try {
@@ -804,8 +849,13 @@ function RunnerPassInspector({
           {
             key: 'time',
             label: 'Official',
-            value: result?.finishTime ? formatRaceTime(result.finishTime) : 'Pending',
-            accent: result?.finishTime ? 'emerald' : 'default',
+            value:
+              result?.finishTime && !certEval?.isDnf
+                ? formatRaceTime(result.finishTime)
+                : certEval?.isDnf
+                  ? (certEval.status === 'disqualified' ? 'DQ' : 'DNF')
+                  : 'Pending',
+            accent: result?.finishTime && !certEval?.isDnf ? 'emerald' : certEval?.isDnf ? 'red' : 'default',
           },
         ]}
       />
@@ -846,20 +896,37 @@ function RunnerPassInspector({
               orderedCheckpoints={orderedCheckpoints}
             />
 
-            {result?.finishTime && (
+            {certEval?.eligible && (
               <div className="border-t border-[var(--border-subtle)] pt-3 flex flex-wrap items-center justify-between gap-3">
                 <div>
-                  <p className="text-xs font-semibold uppercase tracking-wider text-emerald-700 dark:text-emerald-400">
-                    Finish Time
-                  </p>
-                  <p className="text-xl font-mono font-semibold tabular-nums text-emerald-800 dark:text-emerald-300">
-                    <RaceTimeText value={result.finishTime} />
-                  </p>
-                  {result.overallRank && (
-                    <p className="text-xs text-[var(--text-secondary)] tabular-nums">
-                      Overall #{result.overallRank} in {runnerDivisionLabel(runnerProfile)}
-                      {result.categoryRank ? ` · ${result.categoryLabel || 'Category'} #${result.categoryRank}` : ''}
-                    </p>
+                  {certEval.isDnf ? (
+                    <>
+                      <p className="text-xs font-semibold uppercase tracking-wider text-red-700 dark:text-red-400">
+                        Did Not Finish (DNF)
+                      </p>
+                      <p className="text-xl font-mono font-semibold tabular-nums text-red-700 dark:text-red-400">
+                        {certEval.status === 'disqualified' ? 'DQ' : 'DNF'}
+                      </p>
+                      <p className="text-xs text-[var(--text-secondary)] tabular-nums">
+                        {certEval.reason || 'Did not complete full course'}
+                        {certEval.lastCheckpointLabel ? ` · Last: ${certEval.lastCheckpointLabel}` : ''}
+                      </p>
+                    </>
+                  ) : (
+                    <>
+                      <p className="text-xs font-semibold uppercase tracking-wider text-emerald-700 dark:text-emerald-400">
+                        Finish Time
+                      </p>
+                      <p className="text-xl font-mono font-semibold tabular-nums text-emerald-800 dark:text-emerald-300">
+                        <RaceTimeText value={result!.finishTime} />
+                      </p>
+                      {result?.overallRank && (
+                        <p className="text-xs text-[var(--text-secondary)] tabular-nums">
+                          Overall #{result.overallRank} in {runnerDivisionLabel(runnerProfile)}
+                          {result.categoryRank ? ` · ${result.categoryLabel || 'Category'} #${result.categoryRank}` : ''}
+                        </p>
+                      )}
+                    </>
                   )}
                 </div>
                 {activeRace && (
@@ -875,7 +942,13 @@ function RunnerPassInspector({
                     ) : (
                       <FileDown className="w-4 h-4" aria-hidden="true" />
                     )}
-                    <span>{downloadingCert ? 'Preparing...' : 'Download E-Certificate'}</span>
+                    <span>
+                      {downloadingCert
+                        ? 'Preparing...'
+                        : certEval.isDnf
+                          ? 'Download DNF Certificate'
+                          : 'Download E-Certificate'}
+                    </span>
                   </button>
                 )}
               </div>
