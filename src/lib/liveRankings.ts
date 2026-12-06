@@ -1,6 +1,6 @@
 import { timestampTicks } from './preciseTime';
 import { Race, RunnerResult } from '../types';
-import { checkpointType, getCheckpointByType, getCheckpointsByType, getWaveStartTime, orderFemaleOverallResults } from './timing';
+import { checkpointType, getCheckpointByType, getCheckpointsByType, getWaveStartTime } from './timing';
 import { groupRankingFolders } from './rankingFolders';
 import { entryCategoryLabels, runnerDivisionLabel, runnerEntryCategory } from './raceEntry';
 
@@ -286,7 +286,7 @@ export function buildDistanceDivisionViews(
 ): BroadcastDivisionView[] {
   if (distanceLabel === 'all') return [];
   const distanceResults = results.filter((result) => result.runnerProfile?.distance === distanceLabel);
-  const folders = groupRankingFolders(distanceResults);
+  const folders = groupRankingFolders(distanceResults, '', race);
   const folder = folders.find((item) => item.distance === distanceLabel);
 
   const views: BroadcastDivisionView[] = [];
@@ -300,6 +300,28 @@ export function buildDistanceDivisionViews(
       const divLabel = firstRunner
         ? `${distanceLabel} ${entryCategoryLabels[runnerEntryCategory(firstRunner)]}`
         : distanceLabel;
+      if (sub.ranking === 'male-overall') {
+        views.push({
+          id: 'solo-male-overall',
+          label: 'Solo Male Overall',
+          ranking: 'overall',
+          divisionLabel: `${distanceLabel} Solo`,
+          results: sub.results,
+          waveKeys: [`${distanceLabel} Solo`, distanceLabel],
+        });
+        continue;
+      }
+      if (sub.ranking === 'female-overall') {
+        views.push({
+          id: 'solo-female-overall',
+          label: 'Solo Female Overall',
+          ranking: 'female-overall',
+          divisionLabel: `${distanceLabel} Solo`,
+          results: sub.results,
+          waveKeys: [`${distanceLabel} Solo`, distanceLabel],
+        });
+        continue;
+      }
       views.push({
         id: sub.id,
         label: sub.label.replace(/\s+rankings$/i, ' Overall'),
@@ -308,30 +330,6 @@ export function buildDistanceDivisionViews(
         results: sub.results,
         waveKeys: [divLabel, distanceLabel],
       });
-
-      // Add Solo Male Overall & Solo Female Overall views when Solo finishers include female/male cohorts.
-      if (sub.id === 'solo' && sub.ranking === 'overall') {
-        const maleSolo = sub.results.filter((r) => !r.runnerProfile?.isFreeSlot && r.runnerProfile?.gender === 'male');
-        const femaleSolo = orderFemaleOverallResults(sub.results, `${distanceLabel} Solo`, race);
-        if (maleSolo.length > 0 && femaleSolo.length > 0) {
-          views.push({
-            id: 'solo-male-overall',
-            label: 'Solo Male Overall',
-            ranking: 'overall',
-            divisionLabel: `${distanceLabel} Solo`,
-            results: maleSolo,
-            waveKeys: [`${distanceLabel} Solo`, distanceLabel],
-          });
-          views.push({
-            id: 'solo-female-overall',
-            label: 'Solo Female Overall',
-            ranking: 'female-overall',
-            divisionLabel: `${distanceLabel} Solo`,
-            results: femaleSolo,
-            waveKeys: [`${distanceLabel} Solo`, distanceLabel],
-          });
-        }
-      }
     }
   }
 

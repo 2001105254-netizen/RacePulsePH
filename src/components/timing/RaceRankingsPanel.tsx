@@ -150,7 +150,7 @@ export function RaceRankingsPanel({
     );
   };
 
-  const rankingFolders = useMemo(() => groupRankingFolders(results), [results]);
+  const rankingFolders = useMemo(() => groupRankingFolders(results, '', race), [results, race]);
   const flaggedResults = useMemo(
     () => results.filter((result) => result.rank !== undefined && finisherAnomalyLabels(result).length > 0),
     [results],
@@ -199,8 +199,8 @@ export function RaceRankingsPanel({
 
   const folderSourceResults = rankingFilter === 'flagged' ? flaggedResults : results;
   const visibleFolders = useMemo(
-    () => groupRankingFolders(folderSourceResults, rankingSearch),
-    [folderSourceResults, rankingSearch],
+    () => groupRankingFolders(folderSourceResults, rankingSearch, race),
+    [folderSourceResults, rankingSearch, race],
   );
 
   const matchCount = visibleFolders.reduce((sum, folder) => sum + folder.finisherCount, 0);
@@ -380,7 +380,8 @@ export function RaceRankingsPanel({
                             </summary>
                             <ol aria-label={`${folder.distance} ${category.label}`} className="space-y-2 pb-3">
                               {category.results.map((r) => {
-                                const rank = category.ranking === 'age' ? r.categoryRank! : category.ranking === 'special' ? 1 : (r.overallRank ?? r.rank!);
+                                const rank = category.ranks?.[r.bibNumber]
+                                  ?? (category.ranking === 'age' ? r.categoryRank! : category.ranking === 'special' ? 1 : (r.overallRank ?? r.rank!));
                                 const anomalies = finisherAnomalyLabels(r);
                                 const isBusy = busyFinisherBib === r.bibNumber;
                                 return (

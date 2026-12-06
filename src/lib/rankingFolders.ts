@@ -1,11 +1,13 @@
-import { RunnerResult } from '../types';
+import { Race, RunnerResult } from '../types';
 import { entryCategoryLabels, runnerEntryCategory } from './raceEntry';
+import { orderFemaleOverallResults } from './timing';
 
 export interface RankingSubcategory {
   id: string;
   label: string;
-  ranking: 'overall' | 'age' | 'special';
+  ranking: 'overall' | 'male-overall' | 'female-overall' | 'age' | 'special';
   results: RunnerResult[];
+  ranks?: Record<string, number>;
 }
 
 export interface RankingFolder {
@@ -14,8 +16,64 @@ export interface RankingFolder {
   subcategories: RankingSubcategory[];
 }
 
-export function groupRankingFolders(results: RunnerResult[], search = ''): RankingFolder[] {
+function buildRankedBibMap(
+  ordered: RunnerResult[],
+  preserveTie: (prev: RunnerResult, curr: RunnerResult) => boolean,
+): Record<string, number> {
+  const ranks: Record<string, number> = {};
+  let currentRank = 0;
+  ordered.forEach((result, index) => {
+    const prev = ordered[index - 1];
+    currentRank = prev && preserveTie(prev, result) ? currentRank : index + 1;
+    ranks[result.bibNumber] = currentRank;
+  });
+  return ranks;
+}
+
+export function groupRankingFolders(
+  results: RunnerResult[],
+  search = '',
+  race?: Pick<Race, 'femaleOverallRankOverrides'>,
+): RankingFolder[] {
   const term = search.trim().toLowerCase().replace(/^#/, '');
+
+  // Pre-compute 1-based Male Overall and Female Overall ranks per distance before applying search,
+  // so filtering by name/bib preserves each runner's true gender-overall position.
+  const soloByDistance = new Map<string, RunnerResult[]>();
+  for (const result of results) {
+    if (result.rank === undefined) continue;
+    const runner = result.runnerProfile;
+    if (!runner || runner.isFreeSlot || runnerEntryCategory(runner) !== 'solo') continue;
+    const distance = runner.distance || 'Unknown';
+    const list = soloByDistance.get(distance) ?? [];
+    list.push(result);
+    soloByDistance.set(distance, list);
+  }
+
+  const maleRanksByDistance = new Map<string, Record<string, number>>();
+  const femaleRanksByDistance = new Map<string, Record<string, number>>();
+  const rankValue = (r: RunnerResult) => r.overallRank ?? r.rank!;
+  const sameRank = (prev: RunnerResult, curr: RunnerResult) => rankValue(prev) === rankValue(curr);
+
+  for (const [distance, soloList] of soloByDistance.entries()) {
+    const maleOrdered = soloList
+      .filter((r) => r.runnerProfile?.gender === 'male')
+      .sort((a, b) => rankValue(a) - rankValue(b) || a.bibNumber.localeCompare(b.bibNumber));
+    if (maleOrdered.length > 0) {
+      maleRanksByDistance.set(distance, buildRankedBibMap(maleOrdered, sameRank));
+    }
+
+    const division = `${distance} Solo`;
+    const hasFemaleOverrides = Boolean(race?.femaleOverallRankOverrides?.[division]?.length);
+    const femaleOrdered = orderFemaleOverallResults(soloList, division, race);
+    if (femaleOrdered.length > 0) {
+      femaleRanksByDistance.set(
+        distance,
+        buildRankedBibMap(femaleOrdered, (prev, curr) => !hasFemaleOverrides && sameRank(prev, curr)),
+      );
+    }
+  }
+
   const folders = new Map<string, RankingFolder>();
   for (const result of results) {
     if (result.rank === undefined) continue;
@@ -38,15 +96,37 @@ export function groupRankingFolders(results: RunnerResult[], search = ''): Ranki
     }
     folder.finisherCount += 1;
 
-    const addResult = (id: string, label: string, ranking: RankingSubcategory['ranking']) => {
+    const addResult = (
+      id: string,
+      label: string,
+      ranking: RankingSubcategory['ranking'],
+      ranks?: Record<string, number>,
+    ) => {
       let category = folder.subcategories.find((item) => item.id === id);
       if (!category) {
-        category = { id, label, ranking, results: [] };
+        category = { id, label, ranking, results: [], ...(ranks ? { ranks } : {}) };
         folder.subcategories.push(category);
       }
       category.results.push(result);
     };
     addResult(divisionId, `${divisionLabel} rankings`, 'overall');
+    if (entry === 'solo' && !runner?.isFreeSlot) {
+      if (runner?.gender === 'male') {
+        addResult(
+          'solo-male-overall',
+          `${divisionLabel} · Overall Male`,
+          'male-overall',
+          maleRanksByDistance.get(distance),
+        );
+      } else if (runner?.gender === 'female') {
+        addResult(
+          'solo-female-overall',
+          `${divisionLabel} · Overall Female`,
+          'female-overall',
+          femaleRanksByDistance.get(distance),
+        );
+      }
+    }
     // Only use official age places; team captains and anonymous slots do not
     // qualify for the Solo age-category rankings.
     if (entry === 'solo' && !runner?.isFreeSlot && result.categoryRank !== undefined && result.categoryLabel) {
@@ -62,14 +142,33 @@ export function groupRankingFolders(results: RunnerResult[], search = ''): Ranki
   for (const folder of folders.values()) {
     folder.subcategories.sort((a, b) => {
       if (a.ranking !== b.ranking) {
-        const order = { overall: 0, age: 1, special: 2 };
+        const order: Record<RankingSubcategory['ranking'], number> = {
+          overall: 0,
+          'male-overall': 1,
+          'female-overall': 2,
+          age: 3,
+          special: 4,
+        };
         return order[a.ranking] - order[b.ranking];
       }
       return a.label.localeCompare(b.label, undefined, { numeric: true });
     });
     for (const category of folder.subcategories) {
-      const rank = (result: RunnerResult) => category.ranking === 'age'
-        ? result.categoryRank! : category.ranking === 'special' ? 1 : (result.overallRank ?? result.rank!);
+      if (category.ranking === 'female-overall') {
+        const ordered = orderFemaleOverallResults(category.results, `${folder.distance} Solo`, race);
+        if (ordered.length === category.results.length) {
+          category.results = ordered;
+          continue;
+        }
+      }
+      const rank = (result: RunnerResult) => {
+        if (category.ranks?.[result.bibNumber] !== undefined) return category.ranks[result.bibNumber];
+        return category.ranking === 'age'
+          ? result.categoryRank!
+          : category.ranking === 'special'
+            ? 1
+            : (result.overallRank ?? result.rank!);
+      };
       category.results.sort((a, b) => rank(a) - rank(b) || a.bibNumber.localeCompare(b.bibNumber));
     }
   }

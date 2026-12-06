@@ -8,6 +8,7 @@ import {
   getRunnerBibLockReason,
 } from '../src/lib/runnerEdit.ts';
 import { groupRankingFolders } from '../src/lib/rankingFolders.ts';
+import { buildDistanceDivisionViews } from '../src/lib/liveRankings.ts';
 import { computeResults } from '../src/lib/timing.ts';
 
 const baseRace: Race = {
@@ -624,4 +625,96 @@ test('editing runner gender and age in rankings moves them into the updated rank
   const maleSubcatAfter = updatedFolders[0].subcategories.find((s) => s.label === 'Solo · Male 18-29');
   assert.ok(maleSubcatAfter);
   assert.deepEqual(maleSubcatAfter.results.map((r) => r.bibNumber), ['5-102']);
+});
+
+test('groupRankingFolders and buildDistanceDivisionViews include Overall Male & Overall Female for 30K even without age categories', () => {
+  const race30k: Race = {
+    ...baseRace,
+    distances: [{ id: 'd30', km: 30, label: '30K', price: 1500 }],
+    checkpoints: [
+      { id: 'cp-start', label: 'Start', type: 'start', order: 0 },
+      { id: 'cp-finish', label: 'Finish', type: 'finish', order: 1 },
+    ],
+    ageCategories: [],
+  };
+  const runners30k: RunnerProfile[] = [
+    makeRunner({ uid: 'm1', bibNumber: '30-001', fullName: 'MARCO SANTOS', distance: '30K', gender: 'male', age: 29 }),
+    makeRunner({ uid: 'f1', bibNumber: '30-081', fullName: 'ANGELICA MONSALUD', distance: '30K', gender: 'female', age: 26 }),
+    makeRunner({ uid: 'm2', bibNumber: '30-002', fullName: 'PAOLO REYES', distance: '30K', gender: 'male', age: 31 }),
+    makeRunner({ uid: 'f2', bibNumber: '30-082', fullName: 'CLAIRE TAN', distance: '30K', gender: 'female', age: 28 }),
+  ];
+  const makeReads = (bib: string, minute: number): ChipRead[] => [
+    {
+      id: `s-${bib}`,
+      raceId: race30k.id,
+      bibNumber: bib,
+      checkpointId: 'cp-start',
+      timestamp: '2026-12-10T05:00:00.000Z',
+      source: 'rfid-bridge',
+      recordedBy: 'system',
+      createdAt: '2026-12-10T05:00:00.000Z',
+    },
+    {
+      id: `f-${bib}`,
+      raceId: race30k.id,
+      bibNumber: bib,
+      checkpointId: 'cp-finish',
+      timestamp: `2026-12-10T07:${String(minute).padStart(2, '0')}:00.000Z`,
+      source: 'rfid-bridge',
+      recordedBy: 'system',
+      createdAt: `2026-12-10T07:${String(minute).padStart(2, '0')}:00.000Z`,
+    },
+  ];
+  const reads = [
+    ...makeReads('30-001', 10),
+    ...makeReads('30-081', 12),
+    ...makeReads('30-002', 14),
+    ...makeReads('30-082', 16),
+  ];
+
+  const results = computeResults(race30k.checkpoints, reads, runners30k, race30k.ageCategories, race30k);
+  const folders = groupRankingFolders(results, '', race30k);
+  assert.equal(folders.length, 1);
+  assert.equal(folders[0].distance, '30K');
+  assert.deepEqual(
+    folders[0].subcategories.map((s) => s.label),
+    ['Solo rankings', 'Solo · Overall Male', 'Solo · Overall Female'],
+  );
+
+  const maleFolder = folders[0].subcategories.find((s) => s.id === 'solo-male-overall')!;
+  assert.deepEqual(maleFolder.results.map((r) => r.bibNumber), ['30-001', '30-002']);
+  assert.deepEqual(maleFolder.ranks, { '30-001': 1, '30-002': 2 });
+
+  const femaleFolder = folders[0].subcategories.find((s) => s.id === 'solo-female-overall')!;
+  assert.deepEqual(femaleFolder.results.map((r) => r.bibNumber), ['30-081', '30-082']);
+  assert.deepEqual(femaleFolder.ranks, { '30-081': 1, '30-082': 2 });
+
+  // Searching preserves true 1-based gender-overall rank.
+  const filteredFolders = groupRankingFolders(results, 'CLAIRE', race30k);
+  const filteredFemale = filteredFolders[0].subcategories.find((s) => s.id === 'solo-female-overall')!;
+  assert.deepEqual(filteredFemale.results.map((r) => r.bibNumber), ['30-082']);
+  assert.equal(filteredFemale.ranks?.['30-082'], 2);
+
+  // Female overall overrides reorder Solo · Overall Female and update ranks.
+  const raceWithOverride: Race = {
+    ...race30k,
+    femaleOverallRankOverrides: { '30K Solo': ['30-082', '30-081'] },
+  };
+  const overrideFolders = groupRankingFolders(results, '', raceWithOverride);
+  const overrideFemale = overrideFolders[0].subcategories.find((s) => s.id === 'solo-female-overall')!;
+  assert.deepEqual(overrideFemale.results.map((r) => r.bibNumber), ['30-082', '30-081']);
+  assert.deepEqual(overrideFemale.ranks, { '30-082': 1, '30-081': 2 });
+
+  // buildDistanceDivisionViews maps them cleanly without duplicates.
+  const views = buildDistanceDivisionViews(raceWithOverride, results, '30K');
+  assert.deepEqual(
+    views.map((v) => v.id),
+    ['solo', 'solo-male-overall', 'solo-female-overall'],
+  );
+  assert.deepEqual(views[2].results.map((r) => r.bibNumber), ['30-082', '30-081']);
+
+  // Works even when only one female has finished (<= 3 finishers).
+  const singleFemaleOnly = results.filter((r) => r.bibNumber === '30-081');
+  const singleFemaleViews = buildDistanceDivisionViews(race30k, singleFemaleOnly, '30K');
+  assert.deepEqual(singleFemaleViews.map((v) => v.id), ['solo', 'solo-female-overall']);
 });
