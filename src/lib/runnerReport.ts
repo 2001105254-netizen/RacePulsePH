@@ -28,7 +28,7 @@ export function groupRunnersForReport(runners: RunnerProfile[], ageCategories: A
 
   for (const runner of runners) {
     const isSolo = runnerEntryCategory(runner) === 'solo';
-    const category = isSolo && !runner.isFreeSlot ? findRunnerAgeCategory(ageCategories, runner) : undefined;
+    const category = isSolo ? findRunnerAgeCategory(ageCategories, runner) : undefined;
     const categoryLabel = isSolo ? (category?.label || 'Unclassified') : 'Team division (no age category)';
     const key = `${runnerDivisionLabel(runner)}|||${categoryLabel}`;
     const list = groups.get(key) ?? [];

@@ -3,6 +3,7 @@ import { deleteDoc, deleteField, doc, updateDoc, writeBatch } from 'firebase/fir
 import { QrCode, RefreshCw, Cpu, Keyboard, Search, Pencil } from 'lucide-react';
 import { db } from '../../firebase';
 import { useAccess } from '../../lib/access';
+import type { RunnerEditPersistPayload } from '../../lib/runnerEdit';
 import { ChipRead, Race, RunnerProfile } from '../../types';
 import QrScannerModal from '../QrScannerModal';
 import { useFeedback } from '../ui/FeedbackProvider';
@@ -15,9 +16,19 @@ interface ChipAssignmentPanelProps {
   race: Race;
   runnerProfiles: RunnerProfile[];
   chipReads: ChipRead[];
+  onPersistRunnerEdit?: (payload: RunnerEditPersistPayload) => Promise<void>;
+  onRunnerEditSaved?: (
+    payload: RunnerEditPersistPayload,
+  ) => Promise<'live' | 'republished' | 'needs-republish'>;
 }
 
-export function ChipAssignmentPanel({ race, runnerProfiles, chipReads }: ChipAssignmentPanelProps) {
+export function ChipAssignmentPanel({
+  race,
+  runnerProfiles,
+  chipReads,
+  onPersistRunnerEdit,
+  onRunnerEditSaved,
+}: ChipAssignmentPanelProps) {
   const { can } = useAccess();
   const { confirm } = useFeedback();
   const [rightTab, setRightTab] = useState<'assign' | 'add' | 'import'>('assign');
@@ -435,10 +446,21 @@ export function ChipAssignmentPanel({ race, runnerProfiles, chipReads }: ChipAss
               canEditProfile={can('roster.edit')}
               canEditBib={can('roster.bibs')}
               canAdvanceBibCounter={can('roster.add') || can('roster.slots')}
-              onSaved={({ nextBib, summary }) => {
+              onPersistUpdate={onPersistRunnerEdit}
+              onSaved={async ({ nextBib, summary, payload }) => {
+                const syncStatus = payload && onRunnerEditSaved
+                  ? await onRunnerEditSaved(payload)
+                  : race.completedAt
+                    ? 'needs-republish'
+                    : 'live';
+                const statusSuffix = syncStatus === 'republished'
+                  ? ' Public final results updated.'
+                  : syncStatus === 'needs-republish'
+                    ? ' Click Republish in the header to update the public final results.'
+                    : '';
                 setBibInput(nextBib);
                 setEditingRunner(false);
-                setFeedback({ type: 'success', text: summary });
+                setFeedback({ type: 'success', text: `${summary}${statusSuffix}` });
                 if (!foundRunner.chipId) {
                   requestAnimationFrame(() => chipInputRef.current?.focus());
                 }

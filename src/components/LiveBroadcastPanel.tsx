@@ -24,7 +24,8 @@ import { useAccess, useScopedRacesState } from '../lib/access';
 import { embeddableMapUrl, safeExternalUrl, youtubeEmbedUrl } from '../lib/liveBroadcast';
 import { formatClockTime, formatDateTime, formatRaceTime } from '../lib/preciseTime';
 import { SAFE_IFRAME_SANDBOX } from '../lib/security';
-import { runnerDivisionLabel } from '../lib/raceEntry';
+import { isUnnamedFreeSlot, runnerDivisionLabel } from '../lib/raceEntry';
+import { buildPublicLeaderboardEntry } from '../lib/liveResultsPayload';
 import { buildPublicRaceStats } from '../lib/publicLandingStats';
 import { hasAnyLiveWave } from '../lib/liveRankings';
 import { computeResults } from '../lib/timing';
@@ -93,28 +94,12 @@ function formatDisplayTimestamp(value?: string): string {
 }
 
 function runnerPublicName(profile?: RunnerProfile, bibNumber = ''): string {
-  if (profile?.isFreeSlot) return `Bib ${bibNumber}`;
+  if (isUnnamedFreeSlot(profile)) return `Bib ${bibNumber}`;
   return profile?.fullName || `Bib ${bibNumber}`;
 }
 
 function buildPublicEntry(result: RunnerResult, divisionOverride?: string): PublicLeaderboardEntry {
-  return {
-    bibNumber: result.bibNumber,
-    fullName: runnerPublicName(result.runnerProfile, result.bibNumber),
-    ...(result.runnerProfile?.isFreeSlot ? { isFreeSlot: true } : {}),
-    distance: divisionOverride ?? runnerDivisionLabel(result.runnerProfile),
-    rank: result.rank!,
-    overallRank: result.overallRank ?? result.rank,
-    ...(result.categoryRank ? { categoryRank: result.categoryRank } : {}),
-    ...(result.categoryLabel ? { categoryLabel: result.categoryLabel } : {}),
-    ...(result.specialAgeAwards?.length ? { specialAgeAwards: result.specialAgeAwards } : {}),
-    ...(result.timingMethod ? { timingMethod: result.timingMethod } : {}),
-    ...(result.sequenceStartTime ? { sequenceStartTime: result.sequenceStartTime } : {}),
-    ...(result.chipTime ? { chipTime: result.chipTime } : {}),
-    ...(result.gunTime ? { gunTime: result.gunTime } : {}),
-    finishTime: result.finishTime!,
-    finishReviewRequired: !!result.finishReviewRequired,
-  };
+  return buildPublicLeaderboardEntry(result, divisionOverride);
 }
 
 function timingMethodLabel(method?: 'chip' | 'gun' | 'transition'): string {

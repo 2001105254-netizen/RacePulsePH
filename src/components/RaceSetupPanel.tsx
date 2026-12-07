@@ -2391,7 +2391,7 @@ function FreeSlotsDialog({ race, onClose }: FreeSlotsDialogProps) {
         <div>
           <h3 id="free-slots-title" className="text-lg font-display font-semibold text-[var(--text-primary)]">Free Slots</h3>
           <p className="mt-1 text-xs font-semibold uppercase tracking-widest text-cyan-800 dark:text-cyan-300">Race-day roster</p>
-          <p className="mt-1 text-xs leading-relaxed text-[var(--text-secondary)]">Create empty Solo, Duo, Trio, or Group bib slots for late/on-site runners. They show as bib-only in timing and never join age categories.</p>
+          <p className="mt-1 text-xs leading-relaxed text-[var(--text-secondary)]">Create empty Solo, Duo, Trio, or Group bib slots for late/on-site runners. They rank in their division's overall standings, and once edited with a runner's name, gender, and age, their details appear in results and age categories.</p>
         </div>
         <button type="button" onClick={onClose} disabled={creating} className="min-h-11 min-w-11 flex items-center justify-center rounded-lg p-2 text-[var(--text-secondary)] hover:text-red-700 dark:hover:text-red-400 disabled:opacity-40" aria-label="Close Free Slots"><X className="w-5 h-5" aria-hidden="true" /></button>
       </div>

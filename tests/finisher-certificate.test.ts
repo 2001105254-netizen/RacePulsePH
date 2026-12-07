@@ -254,4 +254,47 @@ test('createFinisherCertificate renders finisher and DNF stamp PDFs without em d
   const longText = Buffer.from(longNameDnfPdf.output('arraybuffer')).toString('latin1');
   assert.match(longText, /DISQUALIFIED - DNF/);
   assert.ok(!longText.includes('\u2014'));
+
+  // Edited Free Slot with real runner name prints that name and regular division, not Bib placeholder.
+  const namedFreeSlotPdf = await createFinisherCertificate(
+    race,
+    makeRunner({
+      bibNumber: '15-155',
+      fullName: 'JUNE L. BASTIDA',
+      distance: '15K Solo',
+      isFreeSlot: true,
+    }),
+    makeResult({
+      bibNumber: '15-155',
+      overallRank: 2,
+      rank: 2,
+      finishTime: '01:12:00',
+    }),
+  );
+  assert.ok(namedFreeSlotPdf);
+  const namedFreeSlotText = Buffer.from(namedFreeSlotPdf.output('arraybuffer')).toString('latin1');
+  assert.match(namedFreeSlotText, /JUNE L\. BASTIDA/);
+  assert.doesNotMatch(namedFreeSlotText, /BIB #15-155 FINISHER/);
+  assert.doesNotMatch(namedFreeSlotText, /Free Slot Entry/i);
+
+  // Published unnamed Free Slot entry ("Bib 15-156", isFreeSlot: true) still renders as Bib Finisher.
+  const publishedUnnamedFreeSlotPdf = await createFinisherCertificate(
+    race,
+    makeRunner({
+      bibNumber: '15-156',
+      fullName: 'Bib 15-156',
+      distance: '15K Solo',
+      isFreeSlot: true,
+    }),
+    makeResult({
+      bibNumber: '15-156',
+      overallRank: 3,
+      rank: 3,
+      finishTime: '01:14:00',
+    }),
+  );
+  assert.ok(publishedUnnamedFreeSlotPdf);
+  const publishedUnnamedText = Buffer.from(publishedUnnamedFreeSlotPdf.output('arraybuffer')).toString('latin1');
+  assert.match(publishedUnnamedText, /BIB #15-156 FINISHER/);
+  assert.match(publishedUnnamedText, /Free Slot Entry/);
 });

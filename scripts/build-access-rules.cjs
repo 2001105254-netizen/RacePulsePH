@@ -266,11 +266,57 @@ block('match /chipReads/{readId}',`match /chipReads/{readId} {
       allow update: if request.resource.data == resource.data && racePermission('timing.scan', resource.data.raceId);
       allow delete: if (isSuperAdmin() && raceScope(resource.data.raceId)) || racePermission('timing.correct', resource.data.raceId);
     }`);
-block('match /liveResults/{raceId}',`match /liveResults/{raceId} {
+block('match /liveResults/{raceId}',`function isRaceCompletedSnap(raceSnap) {
+      return raceSnap != null
+        && ('completedAt' in raceSnap.data)
+        && raceSnap.data.completedAt != null
+        && raceSnap.data.completedAt != '';
+    }
+
+    function liveResultsWriteAllowed(raceId) {
+      let callerSnap = request.auth != null ? get(/databases/$(database)/documents/users/$(request.auth.uid)) : null;
+      return isValidId(raceId)
+        && isValidLiveResults(request.resource.data, raceId)
+        && callerSnap != null
+        && liveResultsWriteAllowedWithCaller(raceId, callerSnap.data);
+    }
+
+    function liveResultsWriteAllowedWithCaller(raceId, caller) {
+      let acc = accessForCaller(caller);
+      let role = caller.role;
+      let approved = caller.get('approved', false) == true;
+      let p = acc.get('permissions', {});
+      let o = acc.get('overrides', {});
+      let raceAfterSnap = getAfter(/databases/$(database)/documents/races/$(raceId));
+      let raceBeforeSnap = get(/databases/$(database)/documents/races/$(raceId));
+      return acc.status == 'active'
+        && caller.get('accessRemoved', false) != true
+        && permBase('results.publish', role, approved, p, o)
+        && raceAfterSnap != null
+        && raceScopeForCaller(raceId, caller, acc)
+        && (
+          // Live or upcoming race (not completed after this write/batch).
+          !isRaceCompletedSnap(raceAfterSnap)
+          // Atomic Finish Race completion batch: race transitions from open to completed
+          // with liveResults.updatedAt matching races.completedAt.
+          || (!isRaceCompletedSnap(raceBeforeSnap)
+            && permBase('timing.finish', role, approved, p, o)
+            && request.resource.data.updatedAt == raceAfterSnap.data.completedAt
+            && (!('status' in request.resource.data) || request.resource.data.status == 'completed'))
+          // Explicit post-completion republish or post-edit sync on an already-completed race:
+          // must explicitly carry status == 'completed' so stale pre-completion tabs (status 'live'/'upcoming')
+          // can never overwrite the finalized leaderboard.
+          || (isRaceCompletedSnap(raceBeforeSnap)
+            && request.resource.data.get('status', '') == 'completed'
+            && (permBase('timing.finish', role, approved, p, o)
+              || permBase('timing.correct', role, approved, p, o)
+              || permBase('roster.edit', role, approved, p, o)))
+        );
+    }
+
+    match /liveResults/{raceId} {
       allow read: if true;
-      allow create, update: if request.resource.data.raceId == raceId && racePermission('results.publish', raceId)
-        && (!('completedAt' in getAfter(/databases/$(database)/documents/races/$(raceId)).data)
-          || (permission('timing.finish') && !('completedAt' in get(/databases/$(database)/documents/races/$(raceId)).data) && request.resource.data.updatedAt == getAfter(/databases/$(database)/documents/races/$(raceId)).data.completedAt));
+      allow create, update: if liveResultsWriteAllowed(raceId);
       allow delete: if isSuperAdmin() && raceScope(raceId);
     }`);
 block('match /orders/{orderId}',`match /orders/{orderId} {

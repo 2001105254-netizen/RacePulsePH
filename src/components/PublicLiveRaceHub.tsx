@@ -3,6 +3,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { CirclePlay, ExternalLink, MapPinned, Radio, RefreshCw, Search, Trophy, Users2 } from 'lucide-react';
 import { subscribeLiveResultByRace } from '../lib/liveResultsStore';
 import { embeddableMapUrl, safeExternalUrl, youtubeEmbedUrl } from '../lib/liveBroadcast';
+import { isUnnamedFreeSlot } from '../lib/raceEntry';
 import { SAFE_IFRAME_SANDBOX } from '../lib/security';
 import { PublicLiveResults, Race } from '../types';
 import { Select } from './ui/Select';
@@ -164,7 +165,7 @@ export default function PublicLiveRaceHub({ races }: PublicLiveRaceHubProps) {
                   {summary.leaders.map((leader) => (
                     <div key={`${leader.distance}_${leader.rank}_${leader.bibNumber}`} className="glass-inset px-4 py-3 flex items-center gap-3">
                       <span className="w-7 h-7 rounded-full bg-red-700/10 text-red-700 dark:bg-red-500/15 dark:text-red-400 flex items-center justify-center text-xs font-mono font-semibold shrink-0">{leader.rank}</span>
-                      <span className="min-w-0 flex-1"><span className="block text-sm font-semibold text-[var(--text-primary)] truncate">{(leader as { isFreeSlot?: boolean }).isFreeSlot ? `Bib ${leader.bibNumber}` : leader.fullName}</span><span className="block text-xs text-[var(--text-secondary)]">{leader.distance} · #{leader.bibNumber}</span></span>
+                      <span className="min-w-0 flex-1"><span className="block text-sm font-semibold text-[var(--text-primary)] truncate">{isUnnamedFreeSlot(leader) ? `Bib ${leader.bibNumber}` : leader.fullName}</span><span className="block text-xs text-[var(--text-secondary)]">{leader.distance} · #{leader.bibNumber}</span></span>
                       <span className="font-mono font-semibold text-sm text-emerald-700 dark:text-emerald-400 shrink-0">{formatRaceTime(leader.finishTime)}{leader.finishReviewRequired && " · Provisional"}</span>
                     </div>
                   ))}
@@ -189,7 +190,7 @@ export default function PublicLiveRaceHub({ races }: PublicLiveRaceHubProps) {
                     {filteredOfficialResults.map((result) => (
                       <div key={`${result.distance}_${result.rank}_${result.bibNumber}`} className="glass-inset px-4 py-3 flex items-center gap-3">
                         <span className="w-7 text-center font-mono font-semibold text-red-700 dark:text-red-400 shrink-0">#{result.rank}</span>
-                        <span className="min-w-0 flex-1"><span className="block text-sm font-semibold text-[var(--text-primary)] truncate">{(result as { isFreeSlot?: boolean }).isFreeSlot ? `Bib ${result.bibNumber}` : result.fullName}</span><span className="block text-xs text-[var(--text-secondary)]">{result.distance} · Bib #{result.bibNumber}</span></span>
+                        <span className="min-w-0 flex-1"><span className="block text-sm font-semibold text-[var(--text-primary)] truncate">{isUnnamedFreeSlot(result) ? `Bib ${result.bibNumber}` : result.fullName}</span><span className="block text-xs text-[var(--text-secondary)]">{result.distance} · Bib #{result.bibNumber}</span></span>
                         <span className="font-mono font-semibold text-sm text-emerald-700 dark:text-emerald-400 shrink-0">{formatRaceTime(result.finishTime)}{result.finishReviewRequired && " · Provisional"}</span>
                       </div>
                     ))}

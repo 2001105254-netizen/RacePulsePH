@@ -9,7 +9,7 @@ import {
   type CheckInStatusFilter,
 } from '../../lib/mobileCheckIn';
 import { formatClockTime } from '../../lib/preciseTime';
-import { entryCategoryLabels, runnerEntryCategory } from '../../lib/raceEntry';
+import { entryCategoryLabels, isUnnamedFreeSlot, runnerEntryCategory } from '../../lib/raceEntry';
 import QrScannerModal from '../QrScannerModal';
 import DialogSurface from '../ui/DialogSurface';
 import { ChipRead, Race, RunnerProfile } from '../../types';
@@ -117,7 +117,7 @@ export function MobileCheckInPanel({
     if (!normalizedSearch) return [];
     return runners
       .filter((runner) => {
-        if (runner.isFreeSlot) return normalizeScanValue(runner.bibNumber).includes(normalizedSearch);
+        if (isUnnamedFreeSlot(runner)) return normalizeScanValue(runner.bibNumber).includes(normalizedSearch);
         const memberNames = (runner.teamMembers || []).join(' ');
         return normalizeScanValue(runner.bibNumber).includes(normalizedSearch)
           || normalizeScanValue(`${runner.fullName} ${memberNames}`).includes(normalizedSearch);
@@ -236,7 +236,7 @@ export function MobileCheckInPanel({
                       <div className="min-w-0 flex-1">
                         <p className="font-semibold text-sm text-[var(--text-primary)] truncate">{runnerTimingName(runner)}</p>
                         <p className="text-xs text-[var(--text-secondary)] truncate">
-                          {runner.distance}{runner.isFreeSlot ? ' · Free Slot' : runner.entryCategory ? ` · ${entryCategoryLabels[runner.entryCategory] || runner.entryCategory}` : ''}
+                          {runner.distance}{isUnnamedFreeSlot(runner) ? ' · Free Slot' : runner.entryCategory ? ` · ${entryCategoryLabels[runner.entryCategory] || runner.entryCategory}` : ''}
                         </p>
                       </div>
                       {alreadyCheckedIn ? (
@@ -392,7 +392,7 @@ export function MobileCheckInPanel({
                   {group.entries.map((entry) => {
                     const { runner, checkedIn, checkInRead } = entry;
                     const entryCategory = runnerEntryCategory(runner);
-                    const detailLabel = runner.isFreeSlot
+                    const detailLabel = isUnnamedFreeSlot(runner)
                       ? 'Free Slot'
                       : entryCategory !== 'solo'
                         ? entryCategoryLabels[entryCategory] || entryCategory
@@ -540,7 +540,7 @@ export function MobileCheckInPanel({
               <dl className="grid grid-cols-2 gap-x-4 gap-y-3 text-xs">
                 <div><dt className="font-semibold uppercase tracking-wider text-[var(--text-secondary)]">Race bib</dt><dd className="mt-1 font-mono font-semibold text-[var(--text-primary)]">#{pendingQrRunner.bibNumber}</dd></div>
                 <div><dt className="font-semibold uppercase tracking-wider text-[var(--text-secondary)]">Category</dt><dd className="mt-1 font-semibold text-[var(--text-primary)]">{entryCategoryLabels[entry]}</dd></div>
-                {!pendingQrRunner.isFreeSlot && (
+                {!isUnnamedFreeSlot(pendingQrRunner) && (
                   <>
                     <div><dt className="font-semibold uppercase tracking-wider text-[var(--text-secondary)]">Gender</dt><dd className="mt-1 font-semibold capitalize text-[var(--text-primary)]">{pendingQrRunner.gender}</dd></div>
                     <div><dt className="font-semibold uppercase tracking-wider text-[var(--text-secondary)]">Age</dt><dd className="mt-1 font-semibold text-[var(--text-primary)]">{pendingQrRunner.ageNotProvided ? 'Not provided' : pendingQrRunner.age}</dd></div>

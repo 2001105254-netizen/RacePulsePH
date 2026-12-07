@@ -8,7 +8,6 @@ import { collection, query, where, doc, setDoc, updateDoc, deleteDoc, onSnapshot
 import { db } from '../firebase';
 import { useDualSync } from '../lib/dualSync';
 import { checkpointType, computeResults, DEFAULT_PRE_GUN_START_GRACE_MS, getCheckpointByType, getCheckpointsByType, getWaveStartTime } from '../lib/timing';
-import { evaluateCertificateEligibility } from '../lib/finisherCertificate';
 import {
   applyChipReadSwapToList,
   buildSwappedChipReads,
@@ -20,13 +19,18 @@ import { useOfflineScanQueue } from '../lib/offlineScanQueue';
 import { buildChipReadId } from '../lib/chipReadId';
 import { computeBackoffMs, parseRetryAfterSeconds } from '../lib/resilientFetch';
 import { consumeAuthenticatedRfidStream } from '../lib/rfidStream';
-import { Checkpoint, Race, ChipRead, PublicDnfEntry, PublicLeaderboardEntry, PublicLiveResults, RunnerProfile, RunnerResult } from '../types';
-import { entryCategoryLabels, runnerDivisionLabel, runnerEntryCategory, runnerWaveLabel } from '../lib/raceEntry';
+import { Checkpoint, Race, ChipRead, PublicDnfEntry, PublicLeaderboardEntry, RunnerProfile, RunnerResult } from '../types';
+import { entryCategoryLabels, isUnnamedFreeSlot, runnerDivisionLabel, runnerEntryCategory, runnerWaveLabel } from '../lib/raceEntry';
 import { Radio, ScanLine, Trophy, Clock, Wifi, WifiOff, QrCode, RefreshCw, ArrowLeft, ArrowLeftRight, Cpu, Users2, ListChecks, CheckCircle2, Keyboard, Smartphone, Search, Undo2, X } from 'lucide-react';
 import QrScannerModal from './QrScannerModal';
 import RaceList from './RaceList';
 import UnmatchedChipsPanel, { type UnmatchedRfidEntry } from './timing/UnmatchedChipsPanel';
-import { buildPublicRaceStats } from '../lib/publicLandingStats';
+import {
+  buildPublicDnfEntries,
+  buildPublicLeaders,
+  buildPublicLiveResultsSnapshot,
+  buildPublicOfficialResults,
+} from '../lib/liveResultsPayload';
 import { applyRunnerEditToProfile, type RunnerEditPersistPayload } from '../lib/runnerEdit';
 import EntrySequencePanel from './EntrySequencePanel';
 import { useFeedback } from './ui/FeedbackProvider';
@@ -424,7 +428,7 @@ export function TimingConsoleForRace({
     () => query(collection(db, 'chipReads'), where('raceId', '==', race.id)),
     [race.id],
   );
-  const { items: rawChipReads, lanConnected } = useDualSync<ChipRead>({
+  const { items: rawChipReads, loading: chipReadsLoading, lanConnected } = useDualSync<ChipRead>({
     enabled: !fixtureChipReads && can('timing.view'),
     firestoreQuery: chipReadsFirestoreQuery,
     lanEndpoint: `/api/chip-reads?raceId=${encodeURIComponent(race.id)}`,
@@ -569,107 +573,14 @@ export function TimingConsoleForRace({
   // becomes publishable only after an official wave start, or after the
   // organizer explicitly finishes the race.
   const canPublishResults = isRaceCompleted || hasWaveStarted;
-  const publicLeaders = useMemo<PublicLeaderboardEntry[]>(() => {
-    const byDivision = new Map<string, PublicLeaderboardEntry[]>();
-    for (const result of results) {
-      if (!result.finishTime || !result.rank) continue;
-      const division = runnerDivisionLabel(result.runnerProfile);
-      const list = byDivision.get(division) ?? [];
-      if (list.length >= 5) continue;
-      list.push({
-        bibNumber: result.bibNumber,
-        fullName: runnerTimingName(result.runnerProfile, result.bibNumber),
-        ...(result.runnerProfile?.isFreeSlot ? { isFreeSlot: true } : {}),
-        distance: division,
-        rank: result.rank,
-        overallRank: result.overallRank ?? result.rank,
-        ...(result.categoryRank ? { categoryRank: result.categoryRank } : {}),
-        ...(result.categoryLabel ? { categoryLabel: result.categoryLabel } : {}),
-        ...(result.specialAgeAwards?.length ? { specialAgeAwards: result.specialAgeAwards } : {}),
-        ...(result.timingMethod ? { timingMethod: result.timingMethod } : {}),
-        ...(result.sequenceStartTime ? { sequenceStartTime: result.sequenceStartTime } : {}),
-        ...(result.chipTime ? { chipTime: result.chipTime } : {}),
-        ...(result.gunTime ? { gunTime: result.gunTime } : {}),
-        finishTime: result.finishTime,
-        finishReviewRequired: !!result.finishReviewRequired,
-      });
-      byDivision.set(division, list);
-    }
-    return Array.from(byDivision.values()).flat();
-  }, [results]);
-  const publicOfficialResults = useMemo<PublicLeaderboardEntry[]>(() => results
-    .filter((result) => result.finishTime && result.rank)
-    .map((result) => ({
-      bibNumber: result.bibNumber,
-      fullName: runnerTimingName(result.runnerProfile, result.bibNumber),
-      ...(result.runnerProfile?.isFreeSlot ? { isFreeSlot: true } : {}),
-        distance: runnerDivisionLabel(result.runnerProfile),
-        rank: result.rank!,
-        overallRank: result.overallRank ?? result.rank,
-        ...(result.categoryRank ? { categoryRank: result.categoryRank } : {}),
-        ...(result.categoryLabel ? { categoryLabel: result.categoryLabel } : {}),
-        ...(result.specialAgeAwards?.length ? { specialAgeAwards: result.specialAgeAwards } : {}),
-        ...(result.timingMethod ? { timingMethod: result.timingMethod } : {}),
-        ...(result.sequenceStartTime ? { sequenceStartTime: result.sequenceStartTime } : {}),
-        ...(result.chipTime ? { chipTime: result.chipTime } : {}),
-        ...(result.gunTime ? { gunTime: result.gunTime } : {}),
-        finishTime: result.finishTime!,
-          finishReviewRequired: !!result.finishReviewRequired,
-    }))
-    .sort((a, b) => a.distance.localeCompare(b.distance) || a.rank - b.rank), [results]);
-
-  const buildPublicDnfEntries = (targetRace: Race, sourceResults: RunnerResult[]): PublicDnfEntry[] =>
-    sourceResults
-      .map((result): PublicDnfEntry | null => {
-        const evalResult = evaluateCertificateEligibility(targetRace, result.runnerProfile, result);
-        if (!evalResult.eligible || !evalResult.isDnf) return null;
-        return {
-          bibNumber: result.bibNumber,
-          fullName: runnerTimingName(result.runnerProfile, result.bibNumber),
-          ...(result.runnerProfile?.isFreeSlot ? { isFreeSlot: true } : {}),
-          distance: runnerDivisionLabel(result.runnerProfile),
-          ...(result.runnerProfile ? { entryCategory: runnerEntryCategory(result.runnerProfile) } : {}),
-          status: evalResult.status === 'disqualified' ? 'disqualified' as const : 'dnf' as const,
-          reason: evalResult.reason || 'Did Not Finish',
-          ...(evalResult.lastCheckpointLabel ? { lastCheckpointLabel: evalResult.lastCheckpointLabel } : {}),
-          ...(evalResult.lastCheckpointTime ? { lastCheckpointTime: evalResult.lastCheckpointTime } : {}),
-          checkpointsCompleted: evalResult.checkpointsCompleted,
-          totalCheckpoints: evalResult.totalCheckpoints,
-          ...(evalResult.startedAt ? { startedAt: evalResult.startedAt } : {}),
-        };
-      })
-      .filter((entry): entry is PublicDnfEntry => entry !== null)
-      .sort((a, b) => a.distance.localeCompare(b.distance) || a.bibNumber.localeCompare(b.bibNumber));
-
-  const fitLiveResultsPayload = (initial: PublicLiveResults): PublicLiveResults => {
-    const encoder = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
-    const measureBytes = (obj: PublicLiveResults) => {
-      const json = JSON.stringify(obj);
-      return encoder ? encoder.encode(json).length : json.length;
-    };
-    let next: PublicLiveResults = {
-      ...initial,
-      officialResults: [...initial.officialResults],
-      ...(initial.dnfResults ? { dnfResults: [...initial.dnfResults] } : {}),
-    };
-    while (measureBytes(next) > 850_000 && next.dnfResults && next.dnfResults.length > 0) {
-      const nextLen = Math.max(0, Math.floor(next.dnfResults.length * 0.8) - 1);
-      const trimmedDnf = next.dnfResults.slice(0, nextLen);
-      next = {
-        ...next,
-        dnfResults: trimmedDnf.length > 0 ? trimmedDnf : undefined,
-      };
-    }
-    while (measureBytes(next) > 850_000 && next.officialResults.length > 0) {
-      const nextLen = Math.max(0, Math.floor(next.officialResults.length * 0.85) - 1);
-      next = {
-        ...next,
-        officialResults: next.officialResults.slice(0, nextLen),
-        officialResultsTruncated: true,
-      };
-    }
-    return next;
-  };
+  const publicLeaders = useMemo<PublicLeaderboardEntry[]>(
+    () => buildPublicLeaders(results),
+    [results],
+  );
+  const publicOfficialResults = useMemo<PublicLeaderboardEntry[]>(
+    () => buildPublicOfficialResults(results),
+    [results],
+  );
 
   const publicDnfResults = useMemo<PublicDnfEntry[]>(
     () => (effectiveRace && isRaceCompleted ? buildPublicDnfEntries(effectiveRace, results) : []),
@@ -688,38 +599,25 @@ export function TimingConsoleForRace({
     if (isRaceCompleted || !can('results.publish')) return;
 
     const timeout = window.setTimeout(() => {
-      const publicStats = buildPublicRaceStats({
-        race: effectiveRace,
-        raceRunners: runnerProfiles,
-        chipReads,
-        completed: isRaceCompleted,
-        canPublishTiming: canPublishResults,
-      });
-      const leaders = canPublishResults ? publicLeaders : [];
-      const officialResults = canPublishResults ? [...publicOfficialResults] : [];
-      const dnfResults = canPublishResults && isRaceCompleted ? [...publicDnfResults] : [];
+      const buildPayload = (updatedAt: string) =>
+        buildPublicLiveResultsSnapshot({
+          race: effectiveRace,
+          runnerProfiles,
+          chipReads,
+          results,
+          updatedAt,
+          completed: isRaceCompleted,
+          canPublishTiming: canPublishResults,
+          hasWaveStarted,
+          startCheckpointIds,
+          leaders: publicLeaders,
+          officialResults: publicOfficialResults,
+          dnfResults: publicDnfResults,
+        });
 
-      const buildPayload = (updatedAt: string): PublicLiveResults => ({
-        raceId: effectiveRace.id,
-        raceName: effectiveRace.name,
-        updatedAt,
-        status: isRaceCompleted ? 'completed' : hasWaveStarted ? 'live' : 'upcoming',
-        totalRegistered: runnerProfiles.length,
-        totalStarted: new Set(
-          chipReads
-            .filter((read) => startCheckpointIds.includes(read.checkpointId))
-            .map((read) => normalizeScanValue(read.bibNumber)),
-        ).size,
-        totalFinished: finishedCount,
-        leaders,
-        officialResults,
-        ...(dnfResults.length > 0 ? { dnfResults } : {}),
-        publicStats,
-      });
+      const summary = buildPayload(new Date().toISOString());
 
-      const summary = fitLiveResultsPayload(buildPayload(new Date().toISOString()));
-
-      const digest = JSON.stringify(fitLiveResultsPayload(buildPayload('stable')));
+      const digest = JSON.stringify(buildPayload('stable'));
       if (digest === lastPublishedDigestRef.current) return;
       lastPublishedDigestRef.current = digest;
 
@@ -728,7 +626,7 @@ export function TimingConsoleForRace({
       });
     }, 1500);
     return () => window.clearTimeout(timeout);
-  }, [canPublishResults, chipReads, finishedCount, hasWaveStarted, isRaceCompleted, publicDnfResults, publicLeaders, publicOfficialResults, effectiveRace, runnerProfiles, runnerProfiles.length, startCheckpoint?.id]);
+  }, [canPublishResults, chipReads, finishedCount, hasWaveStarted, isRaceCompleted, publicDnfResults, publicLeaders, publicOfficialResults, effectiveRace, results, runnerProfiles, runnerProfiles.length, startCheckpoint?.id, startCheckpointIds]);
 
   const actionLabel = selectedCheckpointType === 'checkin'
     ? 'Check In Runner'
@@ -1046,7 +944,7 @@ export function TimingConsoleForRace({
         && waveStartTime
         ? ' • official gun-time fallback'
         : '';
-      setFeedback({ type: 'success', text: `${queuedOffline ? 'Saved to device queue' : 'Recorded'} ${runnerTimingName(matchedRunner)}${matchedRunner.isFreeSlot ? '' : ` • bib ${bibNumber}`} @ ${checkpointLabel(selectedCheckpointId)}${skippedCheckInNote}${gunFallbackNote}${lateForCutoff ? ' • AFTER CUTOFF' : ''}` });
+      setFeedback({ type: 'success', text: `${queuedOffline ? 'Saved to device queue' : 'Recorded'} ${runnerTimingName(matchedRunner)}${isUnnamedFreeSlot(matchedRunner) ? '' : ` • bib ${bibNumber}`} @ ${checkpointLabel(selectedCheckpointId)}${skippedCheckInNote}${gunFallbackNote}${lateForCutoff ? ' • AFTER CUTOFF' : ''}` });
       announceScanThrottled();
       setBibInput('');
       if (scanSource === 'keyboard') scanInputRef.current?.focus();
@@ -1223,7 +1121,7 @@ export function TimingConsoleForRace({
       if (recordsToSave.length === 1 && lastRecordedRunner) {
         setFeedback({
           type: 'success',
-          text: `${queuedOffline ? 'Saved to device queue' : 'Recorded'} ${runnerTimingName(lastRecordedRunner)}${lastRecordedRunner.isFreeSlot ? '' : ` • bib ${lastRecordedRunner.bibNumber}`} @ ${checkpointLabel(targetCheckpoint.id)} (${formatClockTime(lastRecordedTimestamp)})`,
+          text: `${queuedOffline ? 'Saved to device queue' : 'Recorded'} ${runnerTimingName(lastRecordedRunner)}${isUnnamedFreeSlot(lastRecordedRunner) ? '' : ` • bib ${lastRecordedRunner.bibNumber}`} @ ${checkpointLabel(targetCheckpoint.id)} (${formatClockTime(lastRecordedTimestamp)})`,
         });
       } else {
         setFeedback({
@@ -2113,7 +2011,7 @@ export function TimingConsoleForRace({
     const term = normalizeScanValue(runnerSearch);
     if (!term) return [];
     return runnerProfiles
-      .filter((runner) => runner.isFreeSlot
+      .filter((runner) => isUnnamedFreeSlot(runner)
         ? normalizeScanValue(runner.bibNumber).includes(term) || normalizeScanValue(runner.chipId || '').includes(term)
         : normalizeScanValue(runner.fullName).includes(term)
           || normalizeScanValue(runner.bibNumber).includes(term)
@@ -2129,7 +2027,7 @@ export function TimingConsoleForRace({
     const term = normalizeScanValue(bibInput);
     if (!term || scanSource !== 'keyboard') return [];
     return runnerProfiles
-      .filter((runner) => runner.isFreeSlot
+      .filter((runner) => isUnnamedFreeSlot(runner)
         ? normalizeScanValue(runner.bibNumber).includes(term)
         : normalizeScanValue(runner.bibNumber).includes(term)
           || normalizeScanValue(runner.fullName).includes(term))
@@ -2159,7 +2057,7 @@ export function TimingConsoleForRace({
         && read.checkpointId === checkInCheckpoint.id,
     );
     if (previousRead) {
-      setFeedback({ type: 'warning', text: `${runnerTimingName(runner)}${runner.isFreeSlot ? '' : ` • bib ${runner.bibNumber}`} is already checked in at ${formatClockTime(previousRead.timestamp)}.` });
+      setFeedback({ type: 'warning', text: `${runnerTimingName(runner)}${isUnnamedFreeSlot(runner) ? '' : ` • bib ${runner.bibNumber}`} is already checked in at ${formatClockTime(previousRead.timestamp)}.` });
       return;
     }
 
@@ -2185,7 +2083,7 @@ export function TimingConsoleForRace({
       };
       enqueueScan(record);
       const queuedOffline = typeof navigator !== 'undefined' && !navigator.onLine;
-      setFeedback({ type: 'success', text: `${queuedOffline ? 'Saved to this device' : 'Checked in'} ${runnerTimingName(runner)}${runner.isFreeSlot ? '' : ` • bib ${runner.bibNumber}`}.` });
+      setFeedback({ type: 'success', text: `${queuedOffline ? 'Saved to this device' : 'Checked in'} ${runnerTimingName(runner)}${isUnnamedFreeSlot(runner) ? '' : ` • bib ${runner.bibNumber}`}.` });
       announceSuccessfulScan();
     } finally {
       setMobileCheckInBib(null);
@@ -2278,33 +2176,25 @@ export function TimingConsoleForRace({
     setArmStartOnEnter(false);
     try {
       const completedAt = new Date().toISOString();
-      const finishedPublicStats = buildPublicRaceStats({
-        race: { ...race, completedAt },
-        raceRunners: runnerProfiles,
-        chipReads,
-        completed: true,
-        canPublishTiming: true,
-      });
-      const finishedDnfResults = buildPublicDnfEntries({ ...race, completedAt }, results);
+      const finishedRace = { ...effectiveRace, completedAt };
       const batch = writeBatch(db);
       batch.update(doc(db, 'races', race.id), { completedAt, registrationOpen: false });
-      batch.set(doc(db, 'liveResults', race.id), fitLiveResultsPayload({
-        raceId: race.id,
-        raceName: race.name,
-        updatedAt: completedAt,
-        status: 'completed',
-        totalRegistered: runnerProfiles.length,
-        totalStarted: new Set(
-          chipReads
-            .filter((read) => startCheckpointIds.includes(read.checkpointId))
-            .map((read) => normalizeScanValue(read.bibNumber)),
-        ).size,
-        totalFinished: finishedCount,
-        leaders: publicLeaders,
-        officialResults: publicOfficialResults,
-        ...(finishedDnfResults.length > 0 ? { dnfResults: finishedDnfResults } : {}),
-        publicStats: finishedPublicStats,
-      }));
+      batch.set(
+        doc(db, 'liveResults', race.id),
+        buildPublicLiveResultsSnapshot({
+          race: finishedRace,
+          runnerProfiles,
+          chipReads,
+          results,
+          updatedAt: completedAt,
+          completed: true,
+          canPublishTiming: true,
+          hasWaveStarted: true,
+          startCheckpointIds,
+          leaders: publicLeaders,
+          officialResults: publicOfficialResults,
+        }),
+      );
       await batch.commit();
       setFeedback({ type: 'success', text: `Race finished. ${finishedCount} official finisher${finishedCount === 1 ? '' : 's'} are now published in Done Races.` });
     } catch (error: any) {
@@ -2316,35 +2206,41 @@ export function TimingConsoleForRace({
 
   const republishResults = async () => {
     if (!isRaceCompleted || updatingRaceStatus) return;
+    if (chipReadsLoading || Boolean(runnerProfilesError)) {
+      const msg = runnerProfilesError
+        ? 'Could not republish while the runner roster has a sync error. Refresh and try again.'
+        : 'Timing scans are still loading. Wait a moment and click Republish again.';
+      setFeedback({ type: 'warning', text: msg });
+      notify({ tone: 'info', title: 'Waiting for race data', message: msg });
+      return;
+    }
     setUpdatingRaceStatus(true);
     try {
       const updatedAt = new Date().toISOString();
-      await setDoc(doc(db, 'liveResults', race.id), fitLiveResultsPayload({
-        raceId: race.id,
-        raceName: race.name,
-        updatedAt,
-        status: 'completed',
-        totalRegistered: runnerProfiles.length,
-        totalStarted: new Set(
-          chipReads
-            .filter((read) => startCheckpointIds.includes(read.checkpointId))
-            .map((read) => normalizeScanValue(read.bibNumber)),
-        ).size,
-        totalFinished: finishedCount,
-        leaders: publicLeaders,
-        officialResults: publicOfficialResults,
-        ...(publicDnfResults.length > 0 ? { dnfResults: publicDnfResults } : {}),
-        publicStats: buildPublicRaceStats({
-          race,
-          raceRunners: runnerProfiles,
+      await setDoc(
+        doc(db, 'liveResults', race.id),
+        buildPublicLiveResultsSnapshot({
+          race: effectiveRace,
+          runnerProfiles,
           chipReads,
+          results,
+          updatedAt,
           completed: true,
           canPublishTiming: true,
+          hasWaveStarted: true,
+          startCheckpointIds,
+          leaders: publicLeaders,
+          officialResults: publicOfficialResults,
+          dnfResults: publicDnfResults,
         }),
-      }));
-      setFeedback({ type: 'success', text: `Published ${finishedCount} official finisher${finishedCount === 1 ? '' : 's'} to the public results page.` });
+      );
+      const successText = `Published ${finishedCount} official finisher${finishedCount === 1 ? '' : 's'} to the public results page.`;
+      setFeedback({ type: 'success', text: successText });
+      notify({ tone: 'success', title: 'Final results republished', message: successText });
     } catch (error: any) {
-      setFeedback({ type: 'error', text: error.message || 'Could not republish results. Please try again.' });
+      const errText = error.message || 'Could not republish results. Please try again.';
+      setFeedback({ type: 'error', text: errText });
+      notify({ tone: 'error', title: 'Republish failed', message: errText });
     } finally {
       setUpdatingRaceStatus(false);
     }
@@ -2392,6 +2288,46 @@ export function TimingConsoleForRace({
         onFixtureRunnersChange?.(nextProfiles);
       }
     : undefined;
+
+  const syncCompletedRaceAfterRunnerEdit = async (
+    payload: RunnerEditPersistPayload,
+  ): Promise<'live' | 'republished' | 'needs-republish'> => {
+    if (!isRaceCompleted) return 'live';
+    if (fixtureRunners) return 'live';
+    if (!can('results.publish') || chipReadsLoading || Boolean(runnerProfilesError) || chipReads.length === 0) {
+      return 'needs-republish';
+    }
+    try {
+      const nextProfiles = runnerProfiles.map((candidate) =>
+        candidate.uid === payload.runner.uid
+          ? applyRunnerEditToProfile(candidate, payload.setFields, payload.clearFields)
+          : candidate,
+      );
+      const nextResults = computeResults(
+        effectiveRace.checkpoints,
+        chipReads,
+        nextProfiles,
+        effectiveRace.ageCategories || [],
+        effectiveRace,
+      );
+      const summary = buildPublicLiveResultsSnapshot({
+        race: effectiveRace,
+        runnerProfiles: nextProfiles,
+        chipReads,
+        results: nextResults,
+        updatedAt: new Date().toISOString(),
+        completed: true,
+        canPublishTiming: true,
+        hasWaveStarted: true,
+        startCheckpointIds,
+      });
+      await setDoc(doc(db, 'liveResults', race.id), summary);
+      return 'republished';
+    } catch (error) {
+      console.warn('Automatic republish after runner edit failed:', error);
+      return 'needs-republish';
+    }
+  };
 
   return (
     <div className="w-full flex flex-col gap-3 px-3 sm:px-4 py-2 pb-6 lg:flex-1 lg:min-h-0 lg:p-0 lg:gap-0 lg:overflow-hidden">
@@ -2652,7 +2588,13 @@ export function TimingConsoleForRace({
 
       {mode === 'assign' && (
         <div className="flex flex-col px-0 py-0 lg:flex-1 lg:min-h-0 lg:p-4 lg:overflow-hidden">
-          <ChipAssignmentPanel race={race} runnerProfiles={runnerProfiles} chipReads={chipReads} />
+          <ChipAssignmentPanel
+            race={race}
+            runnerProfiles={runnerProfiles}
+            chipReads={chipReads}
+            onPersistRunnerEdit={persistFixtureRunnerEdit}
+            onRunnerEditSaved={syncCompletedRaceAfterRunnerEdit}
+          />
         </div>
       )}
 
@@ -2706,6 +2648,7 @@ export function TimingConsoleForRace({
             onRestoreDequeued={restoreDequeuedFinisher}
             onDismissDequeued={(bibNumber) => setRecentlyDequeued((current) => current.filter((item) => item.bibNumber !== bibNumber))}
             onPersistRunnerEdit={persistFixtureRunnerEdit}
+            onRunnerEditSaved={syncCompletedRaceAfterRunnerEdit}
           />
         </div>
       )}
@@ -2971,7 +2914,7 @@ export function TimingConsoleForRace({
                   )}
                   {recentReads.map((r) => {
                     const matchedRunner = runnerByBibMap.get(normalizeScanValue(r.bibNumber));
-                    const runnerName = matchedRunner ? (matchedRunner.isFreeSlot ? 'Free Slot' : matchedRunner.fullName) : '';
+                    const runnerName = matchedRunner ? (isUnnamedFreeSlot(matchedRunner) ? 'Free Slot' : matchedRunner.fullName) : '';
                     const stationLabel = checkpointLabel(r.checkpointId);
                     const isSwapSource = swapSourceRead?.id === r.id;
                     const isSwapTarget = Boolean(
@@ -3112,7 +3055,7 @@ export function TimingConsoleForRace({
                               {r.disqualified ? 'DQ' : r.rank ? `#${r.rank}` : '--'}
                             </span>
                             <span className={`font-semibold truncate ${r.disqualified ? 'line-through text-[var(--text-secondary)]' : 'text-[var(--text-primary)]'}`}>
-                              {r.runnerProfile?.fullName || `Bib ${r.bibNumber}`}
+                              {runnerTimingName(r.runnerProfile, r.bibNumber)}
                             </span>
                           </div>
                           <div className="flex flex-wrap items-center gap-x-2 gap-y-1 min-w-0">

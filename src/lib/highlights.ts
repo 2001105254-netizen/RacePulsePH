@@ -11,6 +11,7 @@ import { getDownloadURL, ref, uploadBytes } from 'firebase/storage';
 import { db } from '../firebase';
 import { storage } from '../firebaseStorage';
 import { getWaveStartTime } from './timing';
+import { isUnnamedFreeSlot } from './raceEntry';
 import { sanitizePhotoReference } from './security';
 import {
   ChipRead,
@@ -1154,7 +1155,7 @@ export function buildRunnerDirectory(params: {
 
   const runnersByRace = new Map<string, RunnerProfile[]>();
   for (const reg of runners) {
-    if (reg.isFreeSlot || !reg.fullName?.trim()) continue;
+    if (isUnnamedFreeSlot(reg) || !reg.fullName?.trim()) continue;
     const list = runnersByRace.get(reg.raceId) || [];
     list.push(reg);
     runnersByRace.set(reg.raceId, list);
@@ -1195,7 +1196,7 @@ export function buildRunnerDirectory(params: {
   };
 
   for (const reg of runners) {
-    if (reg.isFreeSlot || !reg.fullName?.trim()) continue;
+    if (isUnnamedFreeSlot(reg) || !reg.fullName?.trim()) continue;
     const race = raceMap.get(reg.raceId);
     const live = liveResultsByRace[reg.raceId];
     const result = findResultForBib(reg.raceId, reg.bibNumber, liveResultsByRace, computedResultsByRace);
@@ -1312,7 +1313,7 @@ export function buildRunnerDirectory(params: {
     const race = raceMap.get(raceId);
     const combined = [...(live.officialResults || []), ...(live.leaders || [])];
     for (const leaderEntry of combined) {
-      if (leaderEntry.isFreeSlot || !leaderEntry.fullName?.trim()) continue;
+      if (isUnnamedFreeSlot(leaderEntry) || !leaderEntry.fullName?.trim()) continue;
       const fallbackPhoto = resolveRunnerAccountPhoto({
         fullName: leaderEntry.fullName,
         userPhotosByUid,

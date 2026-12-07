@@ -25,7 +25,11 @@ interface QuickEditRunnerFormProps {
   titleId?: string;
   descriptionId?: string;
   onPersistUpdate?: (payload: RunnerEditPersistPayload) => Promise<void>;
-  onSaved: (result: { nextBib: string; summary: string }) => void;
+  onSaved: (result: {
+    nextBib: string;
+    summary: string;
+    payload?: RunnerEditPersistPayload;
+  }) => void | Promise<void>;
   onCancel: () => void;
 }
 
@@ -154,19 +158,21 @@ export function QuickEditRunnerForm({
       return;
     }
 
+    const persistPayload: RunnerEditPersistPayload = {
+      runner,
+      setFields: built.setFields,
+      clearFields: built.clearFields,
+      nextBib: built.nextBib,
+      bibChanged: built.bibChanged,
+      bibCounterBump: built.bibCounterBump,
+      summary: built.summary,
+    };
+
     setSaving(true);
     setError('');
     try {
       if (onPersistUpdate) {
-        await onPersistUpdate({
-          runner,
-          setFields: built.setFields,
-          clearFields: built.clearFields,
-          nextBib: built.nextBib,
-          bibChanged: built.bibChanged,
-          bibCounterBump: built.bibCounterBump,
-          summary: built.summary,
-        });
+        await onPersistUpdate(persistPayload);
       } else {
         const payload: UpdateData<DocumentData> = { ...built.setFields };
         for (const field of built.clearFields) {
@@ -190,7 +196,7 @@ export function QuickEditRunnerForm({
         }
       }
 
-      onSaved({ nextBib: built.nextBib, summary: built.summary });
+      await onSaved({ nextBib: built.nextBib, summary: built.summary, payload: persistPayload });
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Could not update runner details.');
     } finally {

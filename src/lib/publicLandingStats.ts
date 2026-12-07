@@ -4,7 +4,7 @@ import {
   formatShortDuration,
 } from './eventAnalytics';
 import { parseRaceDurationSeconds } from './preciseTime';
-import { entryCategoryLabels, entryMemberCount } from './raceEntry';
+import { entryCategoryLabels, entryMemberCount, isUnnamedFreeSlot } from './raceEntry';
 import { isRaceRegistrationOpen, philippineDate } from './raceRegistration';
 import type { RaceRouteCatalogEntry } from './routes/types';
 import type {
@@ -1274,7 +1274,7 @@ export function computePublicLandingBundle({
           raceId: race.id,
           raceName: race.name,
           bibNumber: entry.bibNumber,
-          displayName: entry.isFreeSlot ? `Bib ${entry.bibNumber}` : entry.fullName,
+          displayName: isUnnamedFreeSlot(entry) ? `Bib ${entry.bibNumber}` : entry.fullName,
           distance: entry.distance,
           awards: entry.specialAgeAwards,
           finishTime: entry.finishTime,
@@ -1464,7 +1464,7 @@ export function computePublicLandingBundle({
       raceId: item.race.id,
       raceName: item.race.name,
       bibNumber: item.entry.bibNumber,
-      displayName: item.entry.isFreeSlot ? `Bib ${item.entry.bibNumber}` : item.entry.fullName,
+      displayName: isUnnamedFreeSlot(item.entry) ? `Bib ${item.entry.bibNumber}` : item.entry.fullName,
       distance: item.entry.distance,
       baseDistance: item.parsed.baseDistance || item.entry.distance,
       categoryLabel: item.entry.categoryLabel,

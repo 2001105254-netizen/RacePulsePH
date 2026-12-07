@@ -46,12 +46,14 @@ export function getCheckpointByType(checkpoints: Checkpoint[], type: CheckpointT
 
 export function findRunnerAgeCategory(
   ageCategories: AgeCategory[],
-  runner: Pick<RunnerProfile, 'gender' | 'age' | 'ageCategoryOverrideId'>,
+  runner: Pick<RunnerProfile, 'gender' | 'age' | 'ageCategoryOverrideId' | 'ageNotProvided'>,
 ): AgeCategory | undefined {
   const override = runner.ageCategoryOverrideId
     ? ageCategories.find((category) => category.id === runner.ageCategoryOverrideId && category.gender === runner.gender)
     : undefined;
-  return override || ageCategories.find((category) => category.gender === runner.gender
+  if (override) return override;
+  if (runner.ageNotProvided) return undefined;
+  return ageCategories.find((category) => category.gender === runner.gender
     && runner.age >= category.minAge
     && runner.age <= category.maxAge);
 }
@@ -155,7 +157,6 @@ export function orderFemaleOverallResults(
     .filter((result) => result.finishSeconds !== undefined
       && !result.disqualified
       && Boolean(result.runnerProfile)
-      && !result.runnerProfile!.isFreeSlot
       && runnerEntryCategory(result.runnerProfile!) === 'solo'
       && result.runnerProfile!.gender === 'female')
     .sort((a, b) => compareFinishMeasurements(a, b) || compareResultFinishOrder(a, b));
@@ -505,7 +506,7 @@ export function computeResults(
   const ageCategoryAwardExclusions = new Set<string>();
   for (const [division, list] of byDivision.entries()) {
     const eligibleSolo = list
-      .filter((result) => result.finishSeconds !== undefined && !result.disqualified && !result.runnerProfile?.isFreeSlot && runnerEntryCategory(result.runnerProfile) === 'solo')
+      .filter((result) => result.finishSeconds !== undefined && !result.disqualified && runnerEntryCategory(result.runnerProfile) === 'solo')
       .sort((a, b) => compareFinishMeasurements(a, b) || compareResultFinishOrder(a, b));
     let soloRank = 0;
     eligibleSolo.forEach((result, idx) => {
@@ -533,9 +534,6 @@ export function computeResults(
   const byAgeCategory = new Map<string, RunnerResult[]>();
   for (const result of results) {
     if (result.finishSeconds === undefined || result.disqualified || !result.runnerProfile) continue;
-    // Free slots are anonymous race-day places. They can receive a time and
-    // a rank in their own division, but never an age-category place.
-    if (result.runnerProfile.isFreeSlot) continue;
     // Duo and Trio are team divisions: the representative/captain's age must
     // not decide the team's ranking. They receive their own overall division
     // rank only (e.g. 10K Duo #1), while age categories stay Solo-only.
@@ -570,7 +568,7 @@ export function computeResults(
     const candidatesByDivisionAndGender = new Map<string, RunnerResult[]>();
     for (const result of results) {
       const runner = result.runnerProfile;
-      if (!runner || result.finishSeconds === undefined || result.disqualified || runner.isFreeSlot || runner.ageNotProvided || runnerEntryCategory(runner) !== 'solo') continue;
+      if (!runner || result.finishSeconds === undefined || result.disqualified || runner.ageNotProvided || runnerEntryCategory(runner) !== 'solo') continue;
       const key = `${runnerDivisionLabel(runner)}|${runner.gender}`;
       const list = candidatesByDivisionAndGender.get(key) || [];
       list.push(result);

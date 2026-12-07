@@ -25,15 +25,25 @@ export function runnerEntryCategory(runner?: Pick<RunnerProfile, 'entryCategory'
   return runner?.entryCategory || 'solo';
 }
 
+const FREE_SLOT_PLACEHOLDER_RE =
+  /^(?:FREE\s+(?:(?:SOLO|DUO|TRIO|GROUP)\s+)?SLOTS?(?:\s+[-#]?\s*\S+)?|BIB\s+#?\S+)$/i;
+
+/** True when a Free Slot still has its placeholder name rather than an organizer-entered runner name. */
+export function isUnnamedFreeSlot(
+  runner?: { fullName?: string; isFreeSlot?: boolean } | null,
+): boolean {
+  if (!runner?.isFreeSlot) return false;
+  const trimmed = (runner.fullName || '').trim();
+  return !trimmed || FREE_SLOT_PLACEHOLDER_RE.test(trimmed);
+}
+
 export function runnerDivisionLabel(runner?: Pick<RunnerProfile, 'distance' | 'entryCategory' | 'isFreeSlot'>): string {
   if (!runner) return 'Unknown';
-  if (runner.isFreeSlot) return `${runner.distance} ${entryCategoryLabels[runnerEntryCategory(runner)]} Free Slots`;
   return `${runner.distance} ${entryCategoryLabels[runnerEntryCategory(runner)]}`;
 }
 
-// A Free Slot is a placeholder in an existing Solo/Duo/Trio/Group wave, not
-// its own race wave.  Keep this separate from runnerDivisionLabel because the
-// latter deliberately distinguishes Free Slots in rosters and results.
+// A Free Slot starts with its matching Solo/Duo/Trio/Group wave and ranks in
+// that same division alongside registered runners.
 export function runnerWaveLabel(runner?: Pick<RunnerProfile, 'distance' | 'entryCategory'>): string {
   if (!runner) return 'Unknown';
   return `${runner.distance} ${entryCategoryLabels[runnerEntryCategory(runner)]}`;

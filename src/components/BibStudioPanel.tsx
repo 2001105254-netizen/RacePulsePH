@@ -331,7 +331,7 @@ export default function BibStudioPanel({ draftUid = 'bib-studio' }: { draftUid?:
       const runners: RunnerProfile[] = selectedRows.map((row, index) => ({
         uid: `studio-${index}`,
         raceId: race.id,
-        fullName: row.fullName,
+        fullName: hideRunnerNames ? '' : row.fullName,
         bibNumber: row.bibNumber,
         distance: row.distance,
         gender: 'male',
