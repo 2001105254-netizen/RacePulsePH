@@ -11,6 +11,7 @@ import {
 } from '../../lib/mobileCheckIn';
 import { formatClockTime } from '../../lib/preciseTime';
 import { entryCategoryLabels, isUnnamedFreeSlot, runnerEntryCategory } from '../../lib/raceEntry';
+import { FreeSlotName } from '../ui/FreeSlotName';
 import QrScannerModal from '../QrScannerModal';
 import DialogSurface from '../ui/DialogSurface';
 import GearPenaltyBadge from '../ui/GearPenaltyBadge';
@@ -320,7 +321,7 @@ export function MobileCheckInPanel({
                       <span className="shrink-0 font-mono font-semibold text-xs text-[var(--text-primary)]">#{runner.bibNumber}</span>
                       <div className="min-w-0 flex-1">
                         <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-                          <p className="font-semibold text-sm text-[var(--text-primary)] truncate">{runnerTimingName(runner)}</p>
+                          <FreeSlotName runner={runner} nameClassName="font-semibold text-sm text-[var(--text-primary)] truncate" />
                           {gearPenalty && (
                             <GearPenaltyBadge
                               penaltySeconds={gearPenalty.penaltySeconds}
@@ -560,9 +561,7 @@ export function MobileCheckInPanel({
                         </span>
                         <div className="min-w-0 flex-1">
                           <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-                            <p className="text-sm font-semibold text-[var(--text-primary)] truncate">
-                              {runnerTimingName(runner)}
-                            </p>
+                            <FreeSlotName runner={runner} nameClassName="text-sm font-semibold text-[var(--text-primary)] truncate" />
                             {gearPenalty && (
                               <GearPenaltyBadge
                                 penaltySeconds={gearPenalty.penaltySeconds}

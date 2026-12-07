@@ -10,10 +10,11 @@ import WorkspaceShell from '../../src/components/WorkspaceShell';
 import type { WorkspaceNavItem } from '../../src/components/BottomNav';
 import { AnimatedTabView } from '../../src/components/ui/MotionPrimitives';
 import { TimingConsoleForRace } from '../../src/components/TimingConsole';
+import { DashboardScheduleCalendar } from '../../src/components/DashboardScheduleCalendar';
 import type { ChipRead, Race, RunnerProfile, UserProfile } from '../../src/types';
 import { CalendarDays, Flag, LayoutGrid, LogOut, Moon, Sun, Timer, Tv } from 'lucide-react';
 
-type TimingMode = 'record' | 'mobile-checkin' | 'assign' | 'roster' | 'payments' | 'rankings' | 'rollcall';
+type TimingMode = 'record' | 'mobile-checkin' | 'assign' | 'roster' | 'payments' | 'rankings' | 'rollcall' | 'zone-test';
 
 const VALID_MODES: TimingMode[] = [
   'record',
@@ -23,10 +24,12 @@ const VALID_MODES: TimingMode[] = [
   'payments',
   'rankings',
   'rollcall',
+  'zone-test',
 ];
 
 const params = new URLSearchParams(window.location.search);
 const initialTheme = params.get('theme') === 'light' ? 'light' : 'dark';
+const requestedView = params.get('view');
 const requestedMode = params.get('mode') as TimingMode | null;
 const initialMode: TimingMode = requestedMode && VALID_MODES.includes(requestedMode) ? requestedMode : 'record';
 const isLiveMode = params.get('live') === '1';
@@ -91,9 +94,12 @@ const syntheticRunners: RunnerProfile[] = Array.from({ length: 36 }, (_, idx) =>
   const bibPrefix = dist.replace('K', '');
   const bibNumber = `${bibPrefix}-${String(idx + 101).padStart(3, '0')}`;
   const isLongName = idx % 5 === 0;
-  const fullName = isLongName
-    ? `CHRISTOPHER ALEXANDER MONTENEGRO-VILLANUEVA ${idx + 1}`
-    : `MARIA CLARA DELOS SANTOS ${idx + 1}`;
+  const isFreeSlot = idx === 2 || idx === 7;
+  const fullName = isFreeSlot
+    ? (idx === 2 ? 'JUAN DELA CRUZ' : 'MARIA SANTOS')
+    : isLongName
+      ? `CHRISTOPHER ALEXANDER MONTENEGRO-VILLANUEVA ${idx + 1}`
+      : `MARIA CLARA DELOS SANTOS ${idx + 1}`;
   const hasChip = idx % 3 !== 0;
   const chipId = hasChip ? `E28068940000401A7B3C${String(1000 + idx)}` : undefined;
   const isPaid = idx % 2 === 0;
@@ -103,6 +109,7 @@ const syntheticRunners: RunnerProfile[] = Array.from({ length: 36 }, (_, idx) =>
     fullName,
     bibNumber,
     chipId,
+    isFreeSlot: isFreeSlot || undefined,
     kitClaimedAt: idx % 4 === 0 ? '2026-11-29T10:00:00.000Z' : undefined,
     shirtSize: idx % 2 === 0 ? 'M' : 'L',
     distance: dist,
@@ -312,18 +319,32 @@ function TimingFixtureShell() {
               </div>
             </div>
 
-            <TimingConsoleForRace
-              race={liveRace}
-              races={[liveRace]}
-              onSelectRace={() => {}}
-              uid={syntheticProfile.uid}
-              initialMode={initialMode}
-              initialModeNonce={modeNonce}
-              fixtureRunners={fixtureRunners}
-              fixtureChipReads={fixtureReads}
-              onFixtureRunnersChange={setFixtureRunners}
-              onFixtureChipReadsChange={isLiveMode ? setFixtureReads : undefined}
-            />
+            {requestedView === 'calendar' ? (
+              <DashboardScheduleCalendar
+                races={[
+                  liveRace,
+                  { ...liveRace, id: 'race-cebu-2026', name: 'CEBU COASTAL HALF MARATHON', date: '2026-11-15', completedAt: undefined },
+                  { ...liveRace, id: 'race-davao-2026', name: 'DAVAO HIGHLANDS 50K', date: '2026-11-22', completedAt: undefined },
+                ]}
+                runnerCountByRaceId={{ 'race-sumilao-2026': 36, 'race-cebu-2026': 412, 'race-davao-2026': 185 }}
+                onOpenTiming={() => {}}
+                onOpenSetup={() => {}}
+                onOpenLiveHub={() => {}}
+              />
+            ) : (
+              <TimingConsoleForRace
+                race={liveRace}
+                races={[liveRace]}
+                onSelectRace={() => {}}
+                uid={syntheticProfile.uid}
+                initialMode={initialMode}
+                initialModeNonce={modeNonce}
+                fixtureRunners={fixtureRunners}
+                fixtureChipReads={fixtureReads}
+                onFixtureRunnersChange={setFixtureRunners}
+                onFixtureChipReadsChange={isLiveMode ? setFixtureReads : undefined}
+              />
+            )}
           </AnimatedTabView>
         </WorkspaceShell>
       </div>

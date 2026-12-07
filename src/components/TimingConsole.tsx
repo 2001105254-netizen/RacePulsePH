@@ -11,7 +11,12 @@ import { checkpointType, computeResults, DEFAULT_PRE_GUN_START_GRACE_MS, getChec
 import { computeRemainingRunnersByCategory } from '../lib/courseTracking';
 import { buildCheckInReadMap, buildDistanceCheckInSummaries } from '../lib/mobileCheckIn';
 import { deriveEffectiveGunStartTime, formatCountdownClock } from '../lib/gunStartClock';
-import { DEFAULT_RFID_AUTO_ARM_LEAD_MS, evaluateAutoArmSchedule, makeAutoArmTriggerKey } from '../lib/rfidAutoArm';
+import {
+  DEFAULT_RFID_AUTO_ARM_LEAD_MS,
+  evaluateWaveAutoArmLifecycle,
+  makeAutoArmTriggerKey,
+  makeFinishAutoArmTriggerKey,
+} from '../lib/rfidAutoArm';
 import { createSplitDequeProcessor, type SplitDequeProcessor, type SplitDequeSnapshot } from '../lib/splitDeque';
 import {
   applyChipReadSwapToList,
@@ -33,11 +38,21 @@ import { buildChipReadId } from '../lib/chipReadId';
 import { buildCorralGunStartReads } from '../lib/corralGunStart';
 import { computeBackoffMs, parseRetryAfterSeconds } from '../lib/resilientFetch';
 import { consumeAuthenticatedRfidStream } from '../lib/rfidStream';
-import { Checkpoint, Race, ChipRead, MandatoryGearPenalty, PublicDnfEntry, PublicLeaderboardEntry, RunnerProfile, RunnerResult } from '../types';
+import { Checkpoint, Race, ChipRead, MandatoryGearPenalty, PublicDnfEntry, PublicLeaderboardEntry, RunnerProfile, RunnerResult, WaveTimingSettings } from '../types';
 import { entryCategoryLabels, isUnnamedFreeSlot, runnerDivisionLabel, runnerEntryCategory, runnerWaveLabel } from '../lib/raceEntry';
-import { Radio, ScanLine, Trophy, Clock, Wifi, WifiOff, QrCode, RefreshCw, ArrowLeft, ArrowLeftRight, Cpu, Users2, ListChecks, CheckCircle2, Keyboard, Smartphone, Search, Undo2, X, Database } from 'lucide-react';
+import { Radio, ScanLine, Trophy, Clock, Wifi, WifiOff, QrCode, RefreshCw, ArrowLeft, ArrowLeftRight, Cpu, Users2, ListChecks, CheckCircle2, Keyboard, Smartphone, Search, Undo2, X, Database, Settings, Headphones, ChevronDown, Flag } from 'lucide-react';
 import QrScannerModal from './QrScannerModal';
 import SpoolImportModal, { type StationSpoolSummary } from './timing/SpoolImportModal';
+import { ZoneAlignmentPanel } from './timing/ZoneAlignmentPanel';
+import { TechnicalDiagnosticsDrawer } from './timing/TechnicalDiagnosticsDrawer';
+import {
+  TIMING_WORKSPACES,
+  buildBridgeSummaryPayload,
+  getSubTabsForWorkspace,
+  getWorkspaceForMode,
+  type TimingConsoleMode,
+  type TimingWorkspaceId,
+} from '../lib/timingWorkspaces';
 import RaceList from './RaceList';
 import UnmatchedChipsPanel, { type UnmatchedRfidEntry } from './timing/UnmatchedChipsPanel';
 import {
@@ -64,6 +79,7 @@ import {
 import { MobileCheckInPanel, type CheckInGearOptions } from './timing/MobileCheckInPanel';
 import { MandatoryGearPenaltyControl } from './timing/MandatoryGearPenaltyControl';
 import GearPenaltyBadge from './ui/GearPenaltyBadge';
+import { FreeSlotName } from './ui/FreeSlotName';
 import { ChipAssignmentPanel } from './timing/ChipAssignmentPanel';
 import { StartRollCallPanel } from './timing/StartRollCallPanel';
 import { PaymentListPanel } from './timing/PaymentListPanel';
@@ -219,7 +235,7 @@ interface TimingConsoleForRaceProps {
   races: Race[];
   onSelectRace: (raceId: string) => void;
   uid: string;
-  initialMode?: 'record' | 'mobile-checkin' | 'assign' | 'roster' | 'payments' | 'rankings' | 'rollcall';
+  initialMode?: TimingConsoleMode;
   initialModeNonce?: number;
   fixtureRunners?: RunnerProfile[];
   fixtureChipReads?: ChipRead[];
@@ -243,11 +259,31 @@ export function TimingConsoleForRace({
   const { confirm, notify } = useFeedback();
   const headerCtx = useWorkspaceHeader();
   const isDesktop = useIsDesktop();
-  const defaultMode = can('timing.view') ? 'record' : (can('roster.view') ? 'roster' : 'assign');
-  const [mode, setMode] = useState<'record' | 'mobile-checkin' | 'assign' | 'roster' | 'payments' | 'rankings' | 'rollcall'>(() => initialMode || defaultMode);
+  const defaultMode: TimingConsoleMode = can('timing.view') ? 'record' : (can('roster.view') ? 'roster' : 'assign');
+  const [mode, setMode] = useState<TimingConsoleMode>(() => initialMode || defaultMode);
+  const [lastPreRaceMode, setLastPreRaceMode] = useState<TimingConsoleMode>('roster');
+  const [showDiagnosticsDrawer, setShowDiagnosticsDrawer] = useState(false);
+  const [showRaceDetailsPopover, setShowRaceDetailsPopover] = useState(false);
+  const [livePayloadBytes, setLivePayloadBytes] = useState(0);
   const [mobileRecordPane, setMobileRecordPane] = useState<'reads' | 'results'>('reads');
   const modeRibbonScrollRef = useRef<HTMLDivElement>(null);
   const modeTabRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+
+  const activeWorkspace: TimingWorkspaceId = getWorkspaceForMode(mode);
+  const selectMode = (nextMode: TimingConsoleMode) => {
+    if (getWorkspaceForMode(nextMode) === 'pre-race') {
+      setLastPreRaceMode(nextMode);
+    }
+    setMode(nextMode);
+  };
+  const selectWorkspace = (workspace: TimingWorkspaceId) => {
+    if (workspace === 'pre-race') {
+      setMode(lastPreRaceMode);
+      return;
+    }
+    const def = TIMING_WORKSPACES.find((item) => item.id === workspace);
+    if (def) setMode(def.defaultMode);
+  };
 
   useEffect(() => {
     const scrollActiveTab = () => {
@@ -295,6 +331,8 @@ export function TimingConsoleForRace({
   const recordedStartTimestampsRef = useRef<Map<string, number>>(new Map());
   const autoArmBypassDisarmRef = useRef(false);
   const autoArmedWaveKeysRef = useRef<Set<string>>(new Set());
+  const autoArmedFinishWaveKeysRef = useRef<Set<string>>(new Set());
+  const [localWaveTimingSettings, setLocalWaveTimingSettings] = useState<Record<string, WaveTimingSettings>>({});
   const [autoArmRfidAtTMinus5, setAutoArmRfidAtTMinus5] = useState<boolean>(() => {
     if (typeof localStorage === 'undefined') return true;
     try {
@@ -501,14 +539,19 @@ export function TimingConsoleForRace({
         mergedGearPenalties[bibKey] = override;
       }
     }
+    const mergedWaveTimingSettings: Record<string, WaveTimingSettings> = {
+      ...(race.waveTimingSettings || {}),
+      ...localWaveTimingSettings,
+    };
     return {
       ...race,
       waveStartTimes: mergedWaves,
+      ...(Object.keys(mergedWaveTimingSettings).length > 0 ? { waveTimingSettings: mergedWaveTimingSettings } : {}),
       ...(nextGun ? { gunStartTime: nextGun } : { gunStartTime: undefined }),
       ...(Object.keys(mergedGearPenalties).length > 0 ? { gearPenalties: mergedGearPenalties } : { gearPenalties: undefined }),
       ...(localPenaltyAffectsCutoff !== undefined ? { penaltyAffectsCutoff: localPenaltyAffectsCutoff } : {}),
     };
-  }, [race, waveOverrides, localGearPenalties, localPenaltyAffectsCutoff]);
+  }, [race, waveOverrides, localWaveTimingSettings, localGearPenalties, localPenaltyAffectsCutoff]);
 
   const selectedCheckpoint = orderedCheckpoints.find((checkpoint) => checkpoint.id === selectedCheckpointId);
   const selectedCheckpointIndex = selectedCheckpoint ? orderedCheckpoints.findIndex((checkpoint) => checkpoint.id === selectedCheckpoint.id) : -1;
@@ -699,6 +742,10 @@ export function TimingConsoleForRace({
     () => results.reduce((count, result) => count + (result.finishTime && !result.disqualified ? 1 : 0), 0),
     [results],
   );
+  const startedCount = useMemo(
+    () => results.reduce((count, result) => count + (result.startStatus === 'scanned' || result.startStatus === 'course-fallback' ? 1 : 0), 0),
+    [results],
+  );
   const remainingByCategory = useMemo(
     () => computeRemainingRunnersByCategory({ results, race: effectiveRace }),
     [results, effectiveRace],
@@ -754,6 +801,7 @@ export function TimingConsoleForRace({
       const summary = buildPayload(new Date().toISOString());
 
       const digest = JSON.stringify(buildPayload('stable'));
+      setLivePayloadBytes(new TextEncoder().encode(digest).length);
       if (digest === lastPublishedDigestRef.current) return;
       lastPublishedDigestRef.current = digest;
 
@@ -838,25 +886,30 @@ export function TimingConsoleForRace({
     setFeedback({ type: 'success', text: 'Official gun time saved. Start RFID scanner is armed and ready for runner chips.' });
   }, [armStartOnEnter, mode, scanSource, selectedCheckpointType]);
 
-  // Background T-5s RFID auto-arm scheduler: owned by TimingConsoleForRace so
-  // switching tabs never cancels scheduled wave arming.
+  // Background per-distance RFID auto-arm lifecycle scheduler:
+  // 1) Arms Start RFID ahead of each wave's gun start (per wave lead seconds).
+  // 2) Once the configurable late-start window passes (default 10m) and no other
+  //    wave is still inside its start window, automatically arms Finish Line RFID.
   useEffect(() => {
-    if (!autoArmRfidAtTMinus5 || isRaceCompleted || !startCheckpoint || !can('timing.scan')) {
+    if (isRaceCompleted || !startCheckpoint || !can('timing.scan')) {
       setAutoArmStatusText('');
       return;
     }
     const tick = () => {
-      const evaluation = evaluateAutoArmSchedule({
-        enabled: autoArmRfidAtTMinus5,
+      const lifecycle = evaluateWaveAutoArmLifecycle({
+        globalAutoArmEnabled: autoArmRfidAtTMinus5,
         waveStartTimes: effectiveRace.waveStartTimes,
+        waveTimingSettings: effectiveRace.waveTimingSettings,
         nowMs: Date.now(),
-        triggeredKeys: autoArmedWaveKeysRef.current,
-        leadMs: DEFAULT_RFID_AUTO_ARM_LEAD_MS,
+        triggeredStartKeys: autoArmedWaveKeysRef.current,
+        triggeredFinishKeys: autoArmedFinishWaveKeysRef.current,
       });
-      if (evaluation.dueWave) {
-        const due = evaluation.dueWave;
+
+      if (lifecycle.dueStartWave) {
+        const due = lifecycle.dueStartWave;
+        const leadMs = Math.max(0, due.waveStartMs - due.armAtMs);
         autoArmedWaveKeysRef.current.add(makeAutoArmTriggerKey(due.waveKey, due.waveStartIso));
-        replayAfterTimestampRef.current = new Date(due.waveStartMs - DEFAULT_RFID_AUTO_ARM_LEAD_MS).toISOString();
+        replayAfterTimestampRef.current = new Date(due.waveStartMs - Math.max(DEFAULT_RFID_AUTO_ARM_LEAD_MS, leadMs)).toISOString();
         setStartReplayNonce((n) => n + 1);
         setScanSource('vf787p');
         if (selectedCheckpointId !== startCheckpoint.id) {
@@ -868,17 +921,49 @@ export function TimingConsoleForRace({
           ? `Armed early (${formatCountdownClock(due.msUntilGun)}) for ${due.waveKey}`
           : `Armed for ${due.waveKey}`;
         setAutoArmStatusText(leadNotice);
-        setFeedback({ type: 'success', text: `${due.waveKey}: Start RFID auto-armed 5s ahead of gun start.` });
+        setFeedback({ type: 'success', text: `${due.waveKey}: Start RFID auto-armed ahead of gun start.` });
         notify({
           tone: 'success',
-          title: `Start RFID auto-armed (T-5s)`,
+          title: 'Start RFID auto-armed',
           message: `${due.waveKey} Start RFID armed automatically ahead of gun time (${formatClockTime(due.waveStartIso).slice(0, 8)}).`,
         });
         return;
       }
-      if (evaluation.nextUpcoming) {
-        const next = evaluation.nextUpcoming;
-        setAutoArmStatusText(`Next auto-arm (${next.waveKey}): in ${formatCountdownClock(next.msUntilArm).replace(/^T-/, '')}`);
+
+      if (lifecycle.dueFinishHandoffWave && finishCheckpoint && finishCheckpoint.id !== startCheckpoint.id) {
+        const dueFinish = lifecycle.dueFinishHandoffWave;
+        for (const candidate of lifecycle.finishCandidates) {
+          if (candidate.state === 'due-finish-arm') {
+            autoArmedFinishWaveKeysRef.current.add(makeFinishAutoArmTriggerKey(candidate.waveKey, candidate.waveStartIso));
+          }
+        }
+        setScanSource('vf787p');
+        if (selectedCheckpointId !== finishCheckpoint.id) {
+          autoArmBypassDisarmRef.current = true;
+          setSelectedCheckpointId(finishCheckpoint.id);
+        }
+        setScannerArmed(true);
+        setAutoArmStatusText(`Finish RFID auto-armed after ${dueFinish.waveKey} (${dueFinish.lateStartWindowMinutes}m window)`);
+        setFeedback({
+          type: 'success',
+          text: `${dueFinish.waveKey} late start window (${dueFinish.lateStartWindowMinutes}m) passed. Finish Line RFID auto-armed.`,
+        });
+        notify({
+          tone: 'success',
+          title: 'Finish Line RFID auto-armed',
+          message: `${dueFinish.waveKey} late window (${dueFinish.lateStartWindowMinutes}m) elapsed. Reader switched to ${finishCheckpoint.label}; late crossings without start scans are flagged.`,
+        });
+        return;
+      }
+
+      if (lifecycle.nextUpcomingStart) {
+        const next = lifecycle.nextUpcomingStart;
+        setAutoArmStatusText(`Next Start auto-arm (${next.waveKey}): in ${formatCountdownClock(next.msUntilArm).replace(/^T-/, '')}`);
+      } else if (lifecycle.activeStartWindowWaves.length > 0) {
+        const latestWindow = lifecycle.activeStartWindowWaves[lifecycle.activeStartWindowWaves.length - 1];
+        setAutoArmStatusText(
+          `Finish auto-arm in ${formatCountdownClock(latestWindow.msUntilLateWindowEnd).replace(/^T-/, '')} (${latestWindow.waveKey} ${latestWindow.lateStartWindowMinutes}m window)`,
+        );
       } else {
         setAutoArmStatusText('');
       }
@@ -886,7 +971,7 @@ export function TimingConsoleForRace({
     tick();
     const timer = window.setInterval(tick, 250);
     return () => window.clearInterval(timer);
-  }, [autoArmRfidAtTMinus5, effectiveRace.waveStartTimes, isRaceCompleted, startCheckpoint, selectedCheckpointId, can, notify]);
+  }, [autoArmRfidAtTMinus5, effectiveRace.waveStartTimes, effectiveRace.waveTimingSettings, isRaceCompleted, startCheckpoint, finishCheckpoint, selectedCheckpointId, can, notify]);
 
   // Sweep the start window whenever a wave fires while the Start scanner is already armed.
   useEffect(() => {
@@ -1610,9 +1695,26 @@ export function TimingConsoleForRace({
     };
   }, [race.id]);
 
-  // Automatically bind an active race to the local Timing Station server when opened on localhost or private LAN.
+  // Automatically bind an active race and sync rich status summary to the local Timing Station server when opened on localhost or private LAN.
+  const bridgeSummaryPayload = useMemo(
+    () => buildBridgeSummaryPayload({
+      race: effectiveRace,
+      activeCheckpoint: selectedCheckpoint?.label || stationName,
+      operatorLabel: 'Timing Console',
+      counts: {
+        registered: runnerProfiles.length,
+        checkedIn: checkInCount,
+        started: startedCount,
+        finished: finishedCount,
+      },
+    }),
+    [effectiveRace, selectedCheckpoint?.label, stationName, runnerProfiles.length, checkInCount, startedCount, finishedCount],
+  );
+  const bridgeSummaryPayloadRef = useRef(bridgeSummaryPayload);
+  bridgeSummaryPayloadRef.current = bridgeSummaryPayload;
+
   useEffect(() => {
-    if (!race?.id || isRaceCompleted || typeof window === 'undefined') return;
+    if (!race?.id || typeof window === 'undefined') return;
     const host = window.location.hostname.toLowerCase();
     const isLocalOrLan = host === 'localhost'
       || host === '127.0.0.1'
@@ -1624,14 +1726,19 @@ export function TimingConsoleForRace({
     if (!isLocalOrLan) return;
 
     const controller = new AbortController();
-    void authenticatedFetch('/api/bridge/bind-race', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ raceId: race.id }),
-      signal: controller.signal,
-    }).catch(() => undefined);
-    return () => controller.abort();
-  }, [race?.id, isRaceCompleted]);
+    const timer = window.setTimeout(() => {
+      void authenticatedFetch('/api/bridge/bind-race', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(bridgeSummaryPayloadRef.current),
+        signal: controller.signal,
+      }).catch(() => undefined);
+    }, 350);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [race?.id, bridgeSummaryPayload]);
 
   // Poll connected Timing Station read-only spool summary so Timing Console can
   // display a live one-click "Transfer Queued Scans (N)" button when connected.
@@ -1813,7 +1920,7 @@ export function TimingConsoleForRace({
             const binding = await authenticatedFetch('/api/bridge/bind-race', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ raceId: race.id }),
+              body: JSON.stringify(bridgeSummaryPayloadRef.current),
               signal: controller.signal,
             });
             const result = await binding.json().catch(() => null) as { success?: boolean; bridgeRaceId?: string; bridgeConfigured?: boolean } | null;
@@ -2927,15 +3034,24 @@ export function TimingConsoleForRace({
     }
   };
 
-  const timingModes = [
-    { key: 'record' as const, label: 'Record Splits', shortLabel: 'Timing', Icon: Radio },
-    { key: 'mobile-checkin' as const, label: 'Check-In Tracker', shortLabel: 'Check-In', Icon: Smartphone },
-    { key: 'assign' as const, label: 'Assign Chips', shortLabel: 'Chips', Icon: Cpu },
-    { key: 'roster' as const, label: 'Roster', shortLabel: 'Roster', Icon: Users2 },
-    ...(can('payment.confirm') || can('revenue.view') ? [{ key: 'payments' as const, label: 'Payments', shortLabel: 'Payments', Icon: CheckCircle2 }] : []),
-    { key: 'rankings' as const, label: 'Rankings', shortLabel: 'Rankings', Icon: Trophy },
-    { key: 'rollcall' as const, label: 'Start Roll Call', shortLabel: 'Roll Call', Icon: ListChecks },
-  ];
+  const canPaymentsTab = can('payment.confirm') || can('revenue.view');
+  const preRaceSubTabs = getSubTabsForWorkspace('pre-race', { canPayments: canPaymentsTab });
+  const workspaceIcons: Record<TimingWorkspaceId, typeof Radio> = {
+    'pre-race': Users2,
+    'start-line': Flag,
+    'live-timing': Radio,
+    results: Trophy,
+  };
+  const subTabIcons: Record<TimingConsoleMode, typeof Radio> = {
+    roster: Users2,
+    assign: Cpu,
+    'mobile-checkin': Smartphone,
+    payments: CheckCircle2,
+    'zone-test': Headphones,
+    rollcall: ListChecks,
+    record: Radio,
+    rankings: Trophy,
+  };
 
   const persistFixtureRunnerEdit = fixtureRunners
     ? async ({ runner, setFields, clearFields }: RunnerEditPersistPayload) => {
@@ -3019,6 +3135,68 @@ export function TimingConsoleForRace({
                 { value: '', label: 'All race events...' },
               ]}
             />
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setShowRaceDetailsPopover((open) => !open)}
+                aria-expanded={showRaceDetailsPopover}
+                aria-label="Race details"
+                className="inline-flex items-center gap-1.5 min-h-11 px-3 rounded-xl border border-white/15 bg-white/10 hover:bg-white/15 text-xs font-semibold text-white/90 transition-colors shrink-0"
+              >
+                <span>Details</span>
+                <ChevronDown className={`w-3.5 h-3.5 transition-transform ${showRaceDetailsPopover ? 'rotate-180' : ''}`} aria-hidden="true" />
+              </button>
+              {showRaceDetailsPopover && (
+                <div className="absolute left-0 top-13 z-50 w-72 rounded-2xl border border-[var(--border-default)] bg-[var(--surface-card)] shadow-2xl p-3.5 space-y-2.5 text-[var(--text-primary)]">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="text-xs font-semibold truncate">{effectiveRace.name}</p>
+                      <p className="text-[11px] text-[var(--text-secondary)]">
+                        {effectiveRace.date || 'Date not set'} · {effectiveRace.distances.length} distance{effectiveRace.distances.length === 1 ? '' : 's'}
+                      </p>
+                    </div>
+                    <span className={`text-[11px] font-semibold px-2 py-0.5 rounded-md ${
+                      isRaceCompleted
+                        ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                        : hasWaveStarted
+                          ? 'bg-red-600/15 text-red-700 dark:text-red-300'
+                          : 'bg-sky-500/15 text-sky-700 dark:text-sky-300'
+                    }`}>
+                      {isRaceCompleted ? 'Completed' : hasWaveStarted ? 'Live' : 'Pre-Race'}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-3 gap-1.5 text-center text-xs font-mono tabular-nums">
+                    <div className="glass-inset rounded-lg py-1.5">
+                      <span className="font-sans text-[10px] text-[var(--text-secondary)] block">Runners</span>
+                      <strong>{runnerProfiles.length}</strong>
+                    </div>
+                    <div className="glass-inset rounded-lg py-1.5">
+                      <span className="font-sans text-[10px] text-[var(--text-secondary)] block">Checked In</span>
+                      <strong>{checkInCount}</strong>
+                    </div>
+                    <div className="glass-inset rounded-lg py-1.5">
+                      <span className="font-sans text-[10px] text-[var(--text-secondary)] block">Finished</span>
+                      <strong>{finishedCount}</strong>
+                    </div>
+                  </div>
+                  <div className="flex items-center justify-between gap-2 pt-1 border-t border-[var(--border-default)] text-xs">
+                    <span className="text-[var(--text-secondary)]">
+                      Public Hub: <strong className="text-[var(--text-primary)]">{effectiveRace.liveBroadcastEnabled ? 'Live' : 'Standard'}</strong>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowRaceDetailsPopover(false);
+                        selectMode('zone-test');
+                      }}
+                      className="text-xs font-semibold text-sky-700 dark:text-sky-300 hover:underline"
+                    >
+                      Test Chip Audio
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
           </div>
         ) : (
           <div className="flex lg:hidden items-center gap-2 min-w-0 flex-1">
@@ -3105,6 +3283,15 @@ export function TimingConsoleForRace({
               {updatingRaceStatus ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <CheckCircle2 className="w-3.5 h-3.5" />} Finish race
             </button>
           )}
+          <button
+            type="button"
+            onClick={() => setShowDiagnosticsDrawer(true)}
+            aria-label="Open timing diagnostics"
+            title="Technical Diagnostics & Queue Inspector"
+            className="w-11 h-11 shrink-0 rounded-xl border border-white/15 bg-white/10 text-white/90 hover:text-white hover:border-white/35 flex items-center justify-center transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-400"
+          >
+            <Settings className="w-4 h-4" aria-hidden="true" />
+          </button>
         </div>,
         headerCtx.rightSlotEl,
       )}
@@ -3163,6 +3350,15 @@ export function TimingConsoleForRace({
                   <RefreshCw className="w-3.5 h-3.5 animate-spin" aria-hidden="true" /> {pendingScanCount} queued
                 </span>
               )}
+              <button
+                type="button"
+                onClick={() => setShowDiagnosticsDrawer(true)}
+                aria-label="Open timing diagnostics"
+                className="inline-flex items-center gap-1.5 text-xs font-semibold px-2.5 min-h-10 rounded-lg border border-[var(--border-default)] bg-[var(--surface-inset)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+              >
+                <Settings className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Diagnostics</span>
+              </button>
             </div>
             <div className="flex flex-wrap items-center gap-3 [&>button]:flex-1">
               {isRaceCompleted ? (
@@ -3202,46 +3398,79 @@ export function TimingConsoleForRace({
         </div>
       </div>
 
-      {/* Mode navigation + read-only telemetry ribbon */}
-      <div className="glass-panel rounded-2xl px-3 py-2 lg:rounded-none lg:border-x-0 lg:border-t-0 lg:border-b lg:border-[var(--border-default)] lg:bg-[var(--surface-card)] lg:shadow-none lg:px-4 lg:py-2 flex items-center justify-between gap-3 shrink-0">
-        <div ref={modeRibbonScrollRef} className="w-full racepulse-horizontal-scroll touch-pan-x md:flex-1 md:min-w-0">
-          <div role="tablist" aria-label="Timing tools" className="flex min-w-max items-center gap-1.5 py-1">
-            {timingModes.map(({ key, label, shortLabel, Icon }) => {
-              const active = mode === key;
-              return (
-                <button
-                  key={key}
-                  ref={(node) => { modeTabRefs.current[key] = node; }}
-                  type="button"
-                  role="tab"
-                  aria-selected={active}
-                  aria-label={label}
-                  title={label}
-                  onClick={() => setMode(key)}
-                  className={`flex items-center justify-center md:justify-start gap-1.5 2xl:gap-2 whitespace-nowrap shrink-0 min-w-11 min-h-11 px-3 md:px-2.5 2xl:px-3 rounded-xl text-xs font-semibold uppercase tracking-normal transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400 ${
-                    active
-                      ? 'bg-red-700 text-white shadow-sm'
-                      : 'bg-[var(--surface-inset)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)]'
-                  }`}
-                >
-                  <Icon className="w-4 h-4 shrink-0" aria-hidden="true" />
-                  <span className="md:hidden">{shortLabel}</span>
-                  <span className="hidden md:inline">{label}</span>
-                </button>
-              );
-            })}
+      {/* 4-Workspace Lifecycle Navigation + Contextual Sub-Tabs */}
+      <div className="glass-panel rounded-2xl px-3 py-2 lg:rounded-none lg:border-x-0 lg:border-t-0 lg:border-b lg:border-[var(--border-default)] lg:bg-[var(--surface-card)] lg:shadow-none lg:px-4 lg:py-2 space-y-2 shrink-0">
+        <div className="flex items-center justify-between gap-3">
+          <div ref={modeRibbonScrollRef} className="w-full racepulse-horizontal-scroll touch-pan-x md:flex-1 md:min-w-0">
+            <div role="tablist" aria-label="Race lifecycle workspaces" className="flex min-w-max items-center gap-1.5 py-0.5">
+              {TIMING_WORKSPACES.map(({ id, label, shortLabel }) => {
+                const active = activeWorkspace === id;
+                const Icon = workspaceIcons[id];
+                return (
+                  <button
+                    key={id}
+                    ref={(node) => { modeTabRefs.current[id] = node; }}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    aria-label={label}
+                    title={label}
+                    onClick={() => selectWorkspace(id)}
+                    className={`flex items-center justify-center md:justify-start gap-2 whitespace-nowrap shrink-0 min-w-11 min-h-11 px-3.5 rounded-xl text-xs font-semibold uppercase tracking-normal transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400 ${
+                      active
+                        ? 'bg-red-700 text-white shadow-sm'
+                        : 'bg-[var(--surface-inset)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)]'
+                    }`}
+                  >
+                    <Icon className="w-4 h-4 shrink-0" aria-hidden="true" />
+                    <span className="md:hidden">{shortLabel}</span>
+                    <span className="hidden md:inline">{label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="hidden xl:flex items-center gap-1 2xl:gap-2 text-xs font-mono tracking-tight 2xl:tracking-normal text-[var(--text-secondary)] tabular-nums shrink-0">
+            <span>{orderedCheckpoints.length} stations</span>
+            <span aria-hidden="true">&bull;</span>
+            <span>{runnerProfiles.length} runners</span>
+            <span aria-hidden="true">&bull;</span>
+            <span>{checkInCount} in</span>
+            <span aria-hidden="true">&bull;</span>
+            <span>{finishedCount} finished</span>
           </div>
         </div>
 
-        <div className="hidden xl:flex items-center gap-1 2xl:gap-2 text-xs font-mono tracking-tight 2xl:tracking-normal text-[var(--text-secondary)] tabular-nums shrink-0">
-          <span>{orderedCheckpoints.length} stations</span>
-          <span aria-hidden="true">&bull;</span>
-          <span>{runnerProfiles.length} runners</span>
-          <span aria-hidden="true">&bull;</span>
-          <span>{checkInCount} in</span>
-          <span aria-hidden="true">&bull;</span>
-          <span>{finishedCount} finished</span>
-        </div>
+        {activeWorkspace === 'pre-race' && preRaceSubTabs.length > 0 && (
+          <div className="w-full racepulse-horizontal-scroll touch-pan-x border-t border-[var(--border-default)] pt-2">
+            <div role="tablist" aria-label="Before race tools" className="flex min-w-max items-center gap-1.5">
+              {preRaceSubTabs.map(({ key, label, shortLabel }) => {
+                const active = mode === key;
+                const Icon = subTabIcons[key];
+                return (
+                  <button
+                    key={key}
+                    ref={(node) => { modeTabRefs.current[key] = node; }}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    onClick={() => selectMode(key)}
+                    className={`flex items-center gap-1.5 whitespace-nowrap shrink-0 min-h-10 px-3 rounded-lg text-xs font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400 ${
+                      active
+                        ? 'bg-[var(--text-primary)] text-[var(--surface-card)]'
+                        : 'bg-[var(--surface-inset)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    <Icon className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                    <span className="sm:hidden">{shortLabel}</span>
+                    <span className="hidden sm:inline">{label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
       </div>
 
       {scannerArmed && scanSource === 'vf787p' && mode !== 'record' && (
@@ -3276,6 +3505,12 @@ export function TimingConsoleForRace({
         <p role="alert" className="lg:mx-3 mt-2 text-xs font-semibold text-red-700 dark:text-red-400 glass-inset px-3 py-2 shrink-0">
           Could not load registered runners: {runnerProfilesError}
         </p>
+      )}
+
+      {mode === 'zone-test' && (
+        <div className="flex flex-col px-0 py-0 lg:flex-1 lg:min-h-0 lg:p-4 lg:overflow-hidden">
+          <ZoneAlignmentPanel raceId={race.id} lanConnected={Boolean(lanConnected)} />
+        </div>
       )}
 
       {mode === 'assign' && (
@@ -3382,6 +3617,16 @@ export function TimingConsoleForRace({
             autoArmStatusText={autoArmStatusText}
             onOpenStartScanner={openStartScanner}
             onWaveUpdate={applyLocalWaveOverride}
+            onSaveWaveTimingSettings={async (waveKey, settings) => {
+              const nextMap: Record<string, WaveTimingSettings> = {
+                ...(effectiveRace.waveTimingSettings || {}),
+                [waveKey]: settings,
+              };
+              setLocalWaveTimingSettings((prev) => ({ ...prev, [waveKey]: settings }));
+              if (!fixtureRunners) {
+                await updateDoc(doc(db, 'races', race.id), { waveTimingSettings: nextMap });
+              }
+            }}
             onRecoverStartWindow={recoverStartWindow}
             onManualStartCorral={manualStartCorralRunners}
           />
@@ -3765,8 +4010,8 @@ export function TimingConsoleForRace({
                           <div className="flex items-center gap-2 min-w-0">
                             <span className="font-mono font-semibold text-[var(--text-primary)] shrink-0">#{r.bibNumber}</span>
                             {r.source === 'rfid-bridge' && <Cpu className="w-3.5 h-3.5 text-emerald-700 dark:text-emerald-400 shrink-0" aria-label="RFID scan" />}
-                            {runnerName ? (
-                              <span className="font-semibold text-[var(--text-primary)] truncate">{runnerName}</span>
+                            {matchedRunner ? (
+                              <FreeSlotName runner={matchedRunner} fallbackBib={r.bibNumber} nameClassName="font-semibold text-[var(--text-primary)] truncate" />
                             ) : (
                               <span className="text-[var(--text-secondary)] truncate">{stationLabel}</span>
                             )}
@@ -3884,9 +4129,11 @@ export function TimingConsoleForRace({
                             <span className={`font-mono font-semibold shrink-0 tabular-nums ${r.disqualified || r.cutoffExceeded ? 'text-rose-700 dark:text-rose-400' : 'text-red-700 dark:text-red-400'}`}>
                               {r.disqualified ? 'DQ' : r.cutoffExceeded ? 'CUT-OFF' : r.rank ? `#${r.rank}` : '--'}
                             </span>
-                            <span className={`font-semibold truncate ${r.disqualified ? 'line-through text-[var(--text-secondary)]' : 'text-[var(--text-primary)]'}`}>
-                              {runnerTimingName(r.runnerProfile, r.bibNumber)}
-                            </span>
+                            <FreeSlotName
+                              runner={r.runnerProfile}
+                              fallbackBib={r.bibNumber}
+                              nameClassName={`font-semibold truncate ${r.disqualified ? 'line-through text-[var(--text-secondary)]' : 'text-[var(--text-primary)]'}`}
+                            />
                           </div>
                           <div className="flex flex-wrap items-center gap-x-2 gap-y-1 min-w-0">
                             <span className="text-[var(--text-secondary)] font-mono">#{r.bibNumber}</span>
@@ -4178,33 +4425,57 @@ export function TimingConsoleForRace({
               instructions="Scan the runner's race bib QR code to log their time at this checkpoint."
             />
           )}
-
-          {showSpoolImportModal && (
-            <SpoolImportModal
-              race={effectiveRace}
-              checkpoints={orderedCheckpoints}
-              initialCheckpointId={selectedCheckpointId}
-              runners={runnerProfiles}
-              existingChipReads={chipReads}
-              recordedBy={uid}
-              isRaceCompleted={isRaceCompleted}
-              canReopenTiming={can('timing.reopen')}
-              lanConnected={lanConnected}
-              stationSpoolSummary={stationSpoolSummary}
-              autoLoadFromStation={autoLoadSpoolFromStation}
-              pendingScanIds={pendingScanIds}
-              queueError={queueError}
-              onReopenTiming={reopenTiming}
-              onCommitSpoolImport={handleCommitSpoolImport}
-              onRetryDatabaseSync={retryScanSync}
-              onClose={() => {
-                setShowSpoolImportModal(false);
-                setAutoLoadSpoolFromStation(false);
-              }}
-            />
-          )}
         </div>
       )}
+
+      {showSpoolImportModal && (
+        <SpoolImportModal
+          race={effectiveRace}
+          checkpoints={orderedCheckpoints}
+          initialCheckpointId={selectedCheckpointId}
+          runners={runnerProfiles}
+          existingChipReads={chipReads}
+          recordedBy={uid}
+          isRaceCompleted={isRaceCompleted}
+          canReopenTiming={can('timing.reopen')}
+          lanConnected={lanConnected}
+          stationSpoolSummary={stationSpoolSummary}
+          autoLoadFromStation={autoLoadSpoolFromStation}
+          pendingScanIds={pendingScanIds}
+          queueError={queueError}
+          onReopenTiming={reopenTiming}
+          onCommitSpoolImport={handleCommitSpoolImport}
+          onRetryDatabaseSync={retryScanSync}
+          onClose={() => {
+            setShowSpoolImportModal(false);
+            setAutoLoadSpoolFromStation(false);
+          }}
+        />
+      )}
+
+      <TechnicalDiagnosticsDrawer
+        open={showDiagnosticsDrawer}
+        onClose={() => setShowDiagnosticsDrawer(false)}
+        raceId={race.id}
+        raceName={effectiveRace.name}
+        lanConnected={Boolean(lanConnected)}
+        bridgeEndpointReady={bridgeEndpointReady}
+        bridgeConnectionMessage={bridgeConnectionMessage}
+        pendingScanCount={pendingScanCount}
+        queueError={queueError}
+        dequeStats={dequeStats}
+        stationSpoolSummary={stationSpoolSummary}
+        livePayloadBytes={livePayloadBytes}
+        canScan={can('timing.scan')}
+        onOpenSpoolImport={() => {
+          const hasStationQueue = Boolean(
+            stationSpoolSummary && (stationSpoolSummary.totalCount > 0 || stationSpoolSummary.serverWalCount > 0),
+          );
+          setAutoLoadSpoolFromStation(hasStationQueue || lanConnected === true);
+          setShowSpoolImportModal(true);
+        }}
+        onOpenZoneTest={() => selectMode('zone-test')}
+      />
     </div>
   );
 }

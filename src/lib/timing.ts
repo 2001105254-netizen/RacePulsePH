@@ -6,13 +6,15 @@ import {
   parsePenaltySecondsFromClockSource,
   sanitizeMissingGearNote,
 } from './penalties';
-import { AgeCategory, Checkpoint, CheckpointType, ChipRead, MandatoryGearPenalty, Race, RaceEntryCategory, RunnerProfile, RunnerResult, RunnerSplit } from '../types';
-import { entryCategoryLabels, runnerDivisionLabel, runnerEntryCategory } from './raceEntry';
+import { AgeCategory, Checkpoint, CheckpointType, ChipRead, MandatoryGearPenalty, Race, RaceEntryCategory, RunnerProfile, RunnerResult, RunnerSplit, SequenceFlag } from '../types';
+import { entryCategoryLabels, runnerDivisionLabel, runnerEntryCategory, runnerWaveLabel } from './raceEntry';
+import { isLateScanWithoutStart, resolveWaveTimingSettings } from './rfidAutoArm';
 
 export type RaceTimingOptions = Partial<Pick<
   Race,
   | 'gunStartTime'
   | 'waveStartTimes'
+  | 'waveTimingSettings'
   | 'finishReviewWindowMs'
   | 'femaleOverallRankOverrides'
   | 'youngestRunnerAwardEnabled'
@@ -551,9 +553,16 @@ export function computeResults(
       ? (raceDqReason || dqRead?.chipId || 'Invalidated by race official').trim()
       : undefined;
     const hasValidStart = Boolean(validStartRead);
-    const corralVerified = checkInCheckpoints.some((cp) => checkpointMap.has(cp.id));
-    const hasPostStartActivity = Boolean(validFinishRead)
-      || orderedCheckpoints.some((cp, index) => checkpointType(cp, index, orderedCheckpoints.length) === 'intermediate' && checkpointMap.has(cp.id));
+    const firstCheckInRead = checkInCheckpoints
+      .map((cp) => checkpointMap.get(cp.id))
+      .filter((r): r is ChipRead => Boolean(r))
+      .sort(compareReadOrder)[0];
+    const corralVerified = Boolean(firstCheckInRead);
+    const intermediateReads = orderedCheckpoints
+      .filter((cp, index) => checkpointType(cp, index, orderedCheckpoints.length) === 'intermediate' && checkpointMap.has(cp.id))
+      .map((cp) => checkpointMap.get(cp.id)!)
+      .sort(compareReadOrder);
+    const hasPostStartActivity = Boolean(validFinishRead) || intermediateReads.length > 0;
     const startStatus: RunnerResult['startStatus'] = hasValidStart
       ? 'scanned'
       : hasPostStartActivity
@@ -562,6 +571,43 @@ export function computeResults(
           ? 'corral-fallback'
           : 'pending';
     const missingStartScan = Boolean((finishTime || validFinishRead) && startCheckpoint && !hasValidStart && !runnerProfile.startsAfterBib);
+
+    // Sequential scan integrity: Check-in -> Start -> Finish
+    const sequenceFlags: SequenceFlag[] = [];
+    const hasProgressScan = hasValidStart || hasPostStartActivity;
+    if (checkInCheckpoints.length > 0 && hasProgressScan && !corralVerified) {
+      sequenceFlags.push('missing_checkin');
+    }
+    if ((missingStartScan || (hasPostStartActivity && startCheckpoint && !hasValidStart)) && !runnerProfile.startsAfterBib) {
+      sequenceFlags.push('missing_start');
+    }
+    const checkInTicks = firstCheckInRead ? preciseTimestampTicks(firstCheckInRead.timestamp) : undefined;
+    const startReadTicks = validStartRead ? preciseTimestampTicks(validStartRead.timestamp) : undefined;
+    const finishReadTicks = validFinishRead ? preciseTimestampTicks(validFinishRead.timestamp) : undefined;
+    const outOfOrder =
+      (checkInTicks !== undefined && startReadTicks !== undefined && checkInTicks > startReadTicks)
+      || (checkInTicks !== undefined && finishReadTicks !== undefined && checkInTicks > finishReadTicks)
+      || (startReadTicks !== undefined && finishReadTicks !== undefined && startReadTicks > finishReadTicks)
+      || ignoredPreStartFinishReads > 0;
+    if (outOfOrder) {
+      sequenceFlags.push('out_of_order');
+    }
+
+    const waveSettings = resolveWaveTimingSettings(raceTiming, runnerWaveLabel(runnerProfile));
+    const firstPostStartTimestamp = intermediateReads[0]?.timestamp ?? validFinishRead?.timestamp;
+    const lateWithoutStartScan = !runnerProfile.startsAfterBib && isLateScanWithoutStart({
+      scanTimestampIso: firstPostStartTimestamp,
+      waveGunStartIso: gunStart,
+      lateStartWindowMinutes: waveSettings.lateStartWindowMinutes,
+      hasStartScan: hasValidStart,
+    });
+    if (lateWithoutStartScan) {
+      sequenceFlags.push('late_without_start');
+    }
+    const sequenceStatus: RunnerResult['sequenceStatus'] =
+      sequenceFlags.length > 0
+        ? 'flagged'
+        : (corralVerified || hasProgressScan ? 'valid' : undefined);
     const courseStatus: NonNullable<RunnerResult['courseStatus']> = disqualified
       ? 'disqualified'
       : (finishTime !== undefined || finishSeconds !== undefined || Boolean(validFinishRead))
@@ -601,6 +647,9 @@ export function computeResults(
       courseStatus,
       ...(disqualified ? { disqualified: true, dqReason } : {}),
       ...(missingStartScan ? { missingStartScan: true } : {}),
+      ...(sequenceStatus ? { sequenceStatus } : {}),
+      ...(sequenceFlags.length > 0 ? { sequenceFlags } : {}),
+      ...(lateWithoutStartScan ? { lateWithoutStartScan: true } : {}),
       ...(missingIntermediateLabels.length > 0 ? { missingIntermediateLabels } : {}),
       ...(chipTime ? { chipTime, chipSeconds } : {}),
       ...(gunTime ? { gunTime, gunSeconds } : {}),

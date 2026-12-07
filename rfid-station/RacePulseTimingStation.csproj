@@ -11,7 +11,24 @@
   <!-- The same tested reader service used by RacePulseRfidBridge.exe. -->
   <ItemGroup>
     <Compile Include="..\rfid-bridge\BridgeModels.cs" Link="BridgeModels.cs" />
+    <Compile Include="..\rfid-bridge\SpscRingBuffer.cs" Link="SpscRingBuffer.cs" />
+    <Compile Include="..\rfid-bridge\AdaptiveResourceManager.cs" Link="AdaptiveResourceManager.cs" />
+    <Compile Include="..\rfid-bridge\CrossingWindowAggregator.cs" Link="CrossingWindowAggregator.cs" />
+    <Compile Include="..\rfid-bridge\BridgeJsonWriter.cs" Link="BridgeJsonWriter.cs" />
     <Compile Include="..\rfid-bridge\RfidBridgeService.cs" Link="RfidBridgeService.cs" />
+  </ItemGroup>
+
+  <!--
+    Optional NAudio 2.2.1 backend: pass -p:UseNAudio=true once NuGet HTTPS restore
+    is available on the build host. Otherwise StationAudioEngine uses the built-in
+    winmm.dll stereo PCM mixer with identical 44.1kHz stereo tones and Geiger cadence.
+  -->
+  <PropertyGroup>
+    <UseNAudio Condition="'$(UseNAudio)' == ''">false</UseNAudio>
+    <DefineConstants Condition="'$(UseNAudio)' == 'true'">$(DefineConstants);USE_NAUDIO</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(UseNAudio)' == 'true'">
+    <PackageReference Include="NAudio" Version="2.2.1" />
   </ItemGroup>
 
   <!-- Supplied by the VF-787P SDK. Keep these local; they are gitignored. -->

@@ -8,7 +8,8 @@ import { dataUrlToImageBlob, imageExtensionForMime, resizeImageToDataUrl, resize
 import { subscribeRacePublishedCourses } from '../lib/routes/routeStore';
 import type { PublishedRaceRoute } from '../lib/routes/types';
 import { AgeCategory, CheckpointType, Gender, Race, RaceBibCustomFont, RaceBibFont, RaceBibTemplate, RaceDistance, RaceEntryCategory, RunnerProfile, UserProfile } from '../types';
-import { entryCategoryLabels, raceEntryCategories } from '../lib/raceEntry';
+import { entryCategoryLabels, parseFreeSlotNames, raceEntryCategories } from '../lib/raceEntry';
+import { FreeSlotName } from './ui/FreeSlotName';
 import { generateRunnerRosterPdf } from '../lib/runnerReport';
 import { generateRaceBibsPdf } from '../lib/raceBibPdf';
 import { hasRaceBibTemplate } from '../lib/raceBib';
@@ -2386,6 +2387,7 @@ function FreeSlotsDialog({ race, onClose }: FreeSlotsDialogProps) {
   const supportedCategories = raceEntryCategories(race);
   const [entryCategory, setEntryCategory] = useState<RaceEntryCategory>(supportedCategories[0] || 'solo');
   const [quantity, setQuantity] = useState(1);
+  const [runnerNamesInput, setRunnerNamesInput] = useState('');
   const [slots, setSlots] = useState<RunnerProfile[]>([]);
   const [creating, setCreating] = useState(false);
   const [message, setMessage] = useState('');
@@ -2398,6 +2400,7 @@ function FreeSlotsDialog({ race, onClose }: FreeSlotsDialogProps) {
     setDistanceLabel(race.distances[0]?.label || '');
     setEntryCategory(raceEntryCategories(race)[0] || 'solo');
     setQuantity(1);
+    setRunnerNamesInput('');
     setMessage('');
     return onSnapshot(query(collection(db, 'runners'), where('raceId', '==', race.id)), (snapshot) => {
       const current: RunnerProfile[] = [];
@@ -2421,6 +2424,11 @@ function FreeSlotsDialog({ race, onClose }: FreeSlotsDialogProps) {
       setMessage('Enter a quantity from 1 to 100.');
       return;
     }
+    const parsedNames = parseFreeSlotNames(runnerNamesInput, safeQuantity);
+    if (parsedNames.error) {
+      setMessage(parsedNames.error);
+      return;
+    }
     setCreating(true);
     setMessage('');
     try {
@@ -2435,7 +2443,7 @@ function FreeSlotsDialog({ race, onClose }: FreeSlotsDialogProps) {
         const slot: RunnerProfile = {
           uid: slotUid,
           raceId: race.id,
-          fullName: `FREE ${entryCategoryLabels[entryCategory].toUpperCase()} SLOT`,
+          fullName: parsedNames.names[index],
           bibNumber: bib,
           distance: distance.label,
           entryCategory,
@@ -2448,6 +2456,7 @@ function FreeSlotsDialog({ race, onClose }: FreeSlotsDialogProps) {
         batch.set(doc(db, 'runners', `${slotUid}_${race.id}`), slot);
       });
       await batch.commit();
+      setRunnerNamesInput('');
       setMessage(`${bibs.length} ${entryCategoryLabels[entryCategory]} Free Slot${bibs.length === 1 ? '' : 's'} created for ${distance.label}: ${bibs[0]}${bibs.length > 1 ? ` to ${bibs[bibs.length - 1]}` : ''}.`);
     } catch (error: any) {
       console.warn('Failed to create Free Slots:', error);
@@ -2475,7 +2484,7 @@ function FreeSlotsDialog({ race, onClose }: FreeSlotsDialogProps) {
         <div>
           <h3 id="free-slots-title" className="text-lg font-display font-semibold text-[var(--text-primary)]">Free Slots</h3>
           <p className="mt-1 text-xs font-semibold uppercase tracking-widest text-cyan-800 dark:text-cyan-300">Race-day roster</p>
-          <p className="mt-1 text-xs leading-relaxed text-[var(--text-secondary)]">Create empty Solo, Duo, Trio, or Group bib slots for late/on-site runners. They rank in their division's overall standings, and once edited with a runner's name, gender, and age, their details appear in results and age categories.</p>
+          <p className="mt-1 text-xs leading-relaxed text-[var(--text-secondary)]">Create named Free Slots for late, sponsor, or on-site runners. Every Free Slot requires the runner's name and displays a (Free-slot) label above their name across timing and results.</p>
         </div>
         <button type="button" onClick={onClose} disabled={creating} className="min-h-11 min-w-11 flex items-center justify-center rounded-lg p-2 text-[var(--text-secondary)] hover:text-red-700 dark:hover:text-red-400 disabled:opacity-40" aria-label="Close Free Slots"><X className="w-5 h-5" aria-hidden="true" /></button>
       </div>
@@ -2510,22 +2519,53 @@ function FreeSlotsDialog({ race, onClose }: FreeSlotsDialogProps) {
           <input type="number" min="1" max="100" step="1" value={quantity} onChange={(event) => setQuantity(Number(event.target.value))} disabled={creating} className="w-full min-h-11 glass-inset px-3 py-3 text-sm font-semibold text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-cyan-500/50 disabled:opacity-50" />
         </label>
       </div>
+      <label className="mt-3 block">
+        <span className="mb-1.5 block text-xs font-semibold uppercase tracking-wide text-[var(--text-secondary)]">
+          {quantity > 1 ? `Runner Names (${quantity} required, one per line)` : 'Runner Name (Required)'}
+        </span>
+        {quantity > 1 ? (
+          <textarea
+            rows={Math.min(5, Math.max(2, quantity))}
+            value={runnerNamesInput}
+            onChange={(event) => setRunnerNamesInput(event.target.value)}
+            disabled={creating}
+            placeholder={'Juan Dela Cruz\nMaria Santos'}
+            className="w-full glass-inset px-3 py-2.5 text-sm font-semibold text-[var(--text-primary)] placeholder:text-[var(--text-secondary)] focus:outline-none focus:ring-2 focus:ring-cyan-500/50 disabled:opacity-50"
+          />
+        ) : (
+          <input
+            type="text"
+            value={runnerNamesInput}
+            onChange={(event) => setRunnerNamesInput(event.target.value)}
+            disabled={creating}
+            placeholder="Enter runner full name"
+            className="w-full min-h-11 glass-inset px-3 py-2.5 text-sm font-semibold text-[var(--text-primary)] placeholder:text-[var(--text-secondary)] focus:outline-none focus:ring-2 focus:ring-cyan-500/50 disabled:opacity-50"
+          />
+        )}
+      </label>
       <button type="button" onClick={() => void createSlots()} disabled={creating || race.distances.length === 0} className="mt-3 min-h-11 flex w-full items-center justify-center gap-2 rounded-xl bg-cyan-700 px-4 py-3 text-xs font-semibold uppercase tracking-widest text-white transition hover:bg-cyan-600 disabled:cursor-not-allowed disabled:opacity-55">
         {creating ? <RefreshCw className="h-4 w-4 motion-safe:animate-spin" aria-hidden="true" /> : <Plus className="h-4 w-4" aria-hidden="true" />} {creating ? 'Creating slots...' : 'Create Free Slots'}
       </button>
-      {message && <p role="status" className={`mt-3 rounded-xl px-3 py-2 text-xs font-semibold ${message.startsWith('Could') || message.startsWith('Choose') || message.startsWith('Enter') ? 'bg-red-500/10 text-red-700 dark:text-red-400' : 'bg-emerald-500/10 text-emerald-800 dark:text-emerald-300'}`}>{message}</p>}
+      {message && <p role="status" className={`mt-3 rounded-xl px-3 py-2 text-xs font-semibold ${message.startsWith('Could') || message.startsWith('Choose') || message.startsWith('Enter') || message.startsWith('Expected') || message.startsWith('"') ? 'bg-red-500/10 text-red-700 dark:text-red-400' : 'bg-emerald-500/10 text-emerald-800 dark:text-emerald-300'}`}>{message}</p>}
 
       <div className="mt-5 border-t border-[var(--border-subtle)] pt-4">
         <div className="flex items-center justify-between gap-3">
           <h4 className="text-xs font-semibold uppercase tracking-widest text-[var(--text-secondary)]">Created Free Slots</h4>
           <span className="font-mono text-xs font-semibold text-cyan-800 dark:text-cyan-300">{slots.length}</span>
         </div>
-        {slots.length === 0 ? <p className="mt-3 text-xs text-[var(--text-secondary)]">No empty slots yet.</p> : (
+        {slots.length === 0 ? <p className="mt-3 text-xs text-[var(--text-secondary)]">No Free Slots yet.</p> : (
           <div className="mt-3 max-h-48 space-y-2 overflow-y-auto pr-1">
             {slotsByDivision.map(({ distance, entryCategory: category, slots: distanceSlots }) => (
-              <div key={`${distance.id}_${category}`} className="rounded-xl glass-inset px-3 py-2">
+              <div key={`${distance.id}_${category}`} className="rounded-xl glass-inset px-3 py-2 space-y-1.5">
                 <p className="text-xs font-semibold uppercase tracking-wide text-[var(--text-secondary)]">{distance.label} {entryCategoryLabels[category]} &bull; {distanceSlots.length} slots</p>
-                <p className="mt-1 break-words font-mono text-xs font-semibold text-[var(--text-primary)]">{distanceSlots.map((slot) => slot.bibNumber).join(' • ')}</p>
+                <div className="flex flex-wrap gap-2">
+                  {distanceSlots.map((slot) => (
+                    <span key={slot.uid} className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--surface-card)] px-2 py-1 text-xs">
+                      <span className="font-mono font-semibold text-[var(--text-secondary)]">#{slot.bibNumber}</span>
+                      <FreeSlotName runner={slot} nameClassName="font-semibold text-[var(--text-primary)]" />
+                    </span>
+                  ))}
+                </div>
               </div>
             ))}
           </div>

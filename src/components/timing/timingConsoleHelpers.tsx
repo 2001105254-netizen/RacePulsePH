@@ -46,7 +46,17 @@ export function finisherAnomalyLabels(result: RunnerResult): string[] {
   if (result.cutoffExceeded) {
     labels.push(result.cutoffExceededByPenalty ? 'Over cut-off (+30m gear)' : 'Over cut-off');
   }
-  if (result.missingStartScan) labels.push('No start scan (gun fallback)');
+  if (result.lateWithoutStartScan || result.sequenceFlags?.includes('late_without_start')) {
+    labels.push('Late scan without start');
+  } else if (result.missingStartScan || result.sequenceFlags?.includes('missing_start')) {
+    labels.push('No start scan (gun fallback)');
+  }
+  if (result.sequenceFlags?.includes('missing_checkin')) {
+    labels.push('Missing check-in scan');
+  }
+  if (result.sequenceFlags?.includes('out_of_order')) {
+    labels.push('Out-of-order scan sequence');
+  }
   if (result.missingIntermediateLabels?.length) {
     labels.push(`Missed: ${result.missingIntermediateLabels.join(', ')}`);
   }

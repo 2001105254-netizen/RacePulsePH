@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const policy = require('../functions/access-policy');
 const { initializeTestEnvironment, assertSucceeds, assertFails } = require('@firebase/rules-unit-testing');
-const { doc, setDoc, getDoc, updateDoc, deleteDoc, collection, query, where, orderBy, getDocs, runTransaction, writeBatch } = require('firebase/firestore');
+const { doc, setDoc, getDoc, updateDoc, deleteDoc, deleteField, collection, query, where, orderBy, getDocs, runTransaction, writeBatch } = require('firebase/firestore');
 let env;
 before(async () => {
   env = await initializeTestEnvironment({ projectId: 'demo-racepulse-rbac', firestore: { host: '127.0.0.1', port: 8080, rules: fs.readFileSync('firestore.rules','utf8') } });
@@ -2769,6 +2769,135 @@ test('liveResults allows live publishes, atomic finish batch, and explicit compl
   await assertFails(setDoc(doc(orgDb, 'liveResults', 'race_repub_live'), basePayload('race_repub_live', { status: 'completed', totalFinished: -1 })));
   await assertFails(setDoc(doc(orgDb, 'liveResults', 'race_repub_live'), basePayload('race_repub_live', { status: 'completed', extraPollutedField: 'bad' })));
   await assertSucceeds(getDoc(doc(env.unauthenticatedContext().firestore(), 'liveResults', 'race_repub_live')));
+});
+
+test('waveTimingSettings enforces timing.start/timing.correct/race.categories permissions, race scope, map type, and 32-entry cap on create and update', async () => {
+  const mkEntries = (count) => Object.fromEntries(
+    Array.from({ length: count }, (_, i) => [
+      `${i + 1}K`,
+      {
+        autoArmStartRfid: true,
+        autoArmLeadSeconds: 5,
+        lateStartWindowMinutes: 15,
+        autoArmFinishAfterLateWindow: true,
+      },
+    ]),
+  );
+
+  await env.withSecurityRulesDisabled(async (ctx) => {
+    const root = ctx.firestore();
+    const users = [
+      { uid: 'wave_start_only', role: 'organizer', approved: true, scope: 'selected', raceIds: ['race_wave_a'], overrides: { 'timing.start': true, 'timing.correct': false, 'race.categories': false, 'race.edit': false } },
+      { uid: 'wave_correct_only', role: 'admin', approved: true, scope: 'selected', raceIds: ['race_wave_a'], overrides: { 'timing.start': false, 'timing.correct': true, 'race.categories': false, 'race.edit': false } },
+      { uid: 'wave_categories_only', role: 'organizer', approved: true, scope: 'selected', raceIds: ['race_wave_a'], overrides: { 'timing.start': false, 'timing.correct': false, 'race.categories': true, 'race.edit': false } },
+      { uid: 'wave_scan_edit_only', role: 'organizer', approved: true, scope: 'selected', raceIds: ['race_wave_a'], overrides: { 'timing.start': false, 'timing.correct': false, 'race.categories': false, 'timing.scan': true, 'race.edit': true } },
+    ];
+    for (const u of users) {
+      const userDoc = { uid: u.uid, role: u.role, approved: u.approved, email: `${u.uid}@example.com`, displayName: u.uid, createdAt: '2026-01-01' };
+      await setDoc(doc(root, 'users', u.uid), userDoc);
+      const state = { status: 'active', scope: u.scope, raceIds: u.raceIds, overrides: u.overrides };
+      await setDoc(doc(root, 'userAccess', u.uid), {
+        ...state,
+        permissions: Object.fromEntries(policy.keys.map((key) => [key, policy.can(userDoc, state, key)])),
+      });
+    }
+    await setDoc(doc(root, 'races', 'race_wave_a'), {
+      id: 'race_wave_a',
+      createdBy: 'organizer',
+      createdAt: '2026-01-01',
+      name: 'Wave Timing Race A',
+      date: '2026-12-07',
+      registrationOpen: true,
+      checkpoints: [],
+      distances: [{ id: '5K', label: '5K', km: 5, price: 0 }, { id: '10K', label: '10K', km: 10, price: 0 }],
+    });
+    await setDoc(doc(root, 'races', 'race_wave_other'), {
+      id: 'race_wave_other',
+      createdBy: 'other',
+      createdAt: '2026-01-01',
+      name: 'Wave Timing Race Other',
+      date: '2026-12-07',
+      registrationOpen: true,
+      checkpoints: [],
+      distances: [],
+    });
+  });
+
+  const sampleSettings = {
+    '5K': { autoArmStartRfid: true, autoArmLeadSeconds: 5, lateStartWindowMinutes: 15, autoArmFinishAfterLateWindow: true },
+    '10K': { autoArmStartRfid: true, autoArmLeadSeconds: 10, lateStartWindowMinutes: 20, autoArmFinishAfterLateWindow: false },
+  };
+
+  // Authorized updates via each allowed permission independently + exact 32-entry boundary + deleteField.
+  await assertSucceeds(updateDoc(doc(db('wave_start_only'), 'races', 'race_wave_a'), { waveTimingSettings: sampleSettings }));
+  await assertSucceeds(updateDoc(doc(db('wave_correct_only'), 'races', 'race_wave_a'), { waveTimingSettings: mkEntries(32) }));
+  await assertSucceeds(updateDoc(doc(db('wave_categories_only'), 'races', 'race_wave_a'), { waveTimingSettings: {} }));
+  await assertSucceeds(updateDoc(doc(db('wave_start_only'), 'races', 'race_wave_a'), { waveTimingSettings: deleteField() }));
+  // Compound RaceSetupPanel + TimingConsole saves with 74-key userAccess stay under Firestore expression limit.
+  await assertSucceeds(updateDoc(doc(db('organizer'), 'races', 'race_wave_a'), {
+    name: 'Wave Timing Race A Updated',
+    date: '2026-12-08',
+    checkpoints: [{ id: 'start', type: 'start', label: 'Start', order: 0 }],
+    distances: [{ id: '5K', label: '5K', km: 5, price: 0 }, { id: '10K', label: '10K', km: 10, price: 0 }],
+    registrationOpen: true,
+    penaltyAffectsCutoff: true,
+    waveTimingSettings: sampleSettings,
+  }));
+  await assertSucceeds(updateDoc(doc(db('wave_start_only'), 'races', 'race_wave_a'), {
+    waveStartTimes: { '5K': '2026-12-08T05:00:00Z' },
+    waveTimingSettings: sampleSettings,
+  }));
+
+  const alteredSettings = {
+    ...sampleSettings,
+    '21K': { autoArmStartRfid: false, autoArmLeadSeconds: 15, lateStartWindowMinutes: 30, autoArmFinishAfterLateWindow: false },
+  };
+
+  // Denied updates: missing required permissions, out-of-scope organizer, runner, unauthenticated.
+  await assertFails(updateDoc(doc(db('wave_scan_edit_only'), 'races', 'race_wave_a'), { waveTimingSettings: alteredSettings }));
+  await assertFails(updateDoc(doc(db('wave_start_only'), 'races', 'race_wave_other'), { waveTimingSettings: alteredSettings }));
+  await assertFails(updateDoc(doc(db('organizer'), 'races', 'race_wave_other'), { waveTimingSettings: alteredSettings }));
+  await assertFails(updateDoc(doc(db('runner'), 'races', 'race_wave_a'), { waveTimingSettings: alteredSettings }));
+  await assertFails(updateDoc(doc(env.unauthenticatedContext().firestore(), 'races', 'race_wave_a'), { waveTimingSettings: alteredSettings }));
+
+  // Denied invalid types and oversized map (> 32 entries) on update.
+  await assertFails(updateDoc(doc(db('wave_start_only'), 'races', 'race_wave_a'), { waveTimingSettings: ['5K'] }));
+  await assertFails(updateDoc(doc(db('wave_start_only'), 'races', 'race_wave_a'), { waveTimingSettings: null }));
+  await assertFails(updateDoc(doc(db('wave_start_only'), 'races', 'race_wave_a'), { waveTimingSettings: mkEntries(33) }));
+
+  // Create parity: valid map (<= 32) succeeds; non-map, null, and > 32 entries fail.
+  await assertSucceeds(setDoc(doc(db('organizer'), 'races', 'race_wave_create_ok'), {
+    id: 'race_wave_create_ok',
+    createdBy: 'organizer',
+    createdAt: '2026-01-01',
+    name: 'Wave Create Valid',
+    date: '2026-12-07',
+    waveTimingSettings: mkEntries(32),
+  }));
+  await assertFails(setDoc(doc(db('organizer'), 'races', 'race_wave_create_list'), {
+    id: 'race_wave_create_list',
+    createdBy: 'organizer',
+    createdAt: '2026-01-01',
+    name: 'Wave Create List',
+    date: '2026-12-07',
+    waveTimingSettings: ['5K'],
+  }));
+  await assertFails(setDoc(doc(db('organizer'), 'races', 'race_wave_create_null'), {
+    id: 'race_wave_create_null',
+    createdBy: 'organizer',
+    createdAt: '2026-01-01',
+    name: 'Wave Create Null',
+    date: '2026-12-07',
+    waveTimingSettings: null,
+  }));
+  await assertFails(setDoc(doc(db('organizer'), 'races', 'race_wave_create_over'), {
+    id: 'race_wave_create_over',
+    createdBy: 'organizer',
+    createdAt: '2026-01-01',
+    name: 'Wave Create Oversized',
+    date: '2026-12-07',
+    waveTimingSettings: mkEntries(33),
+  }));
 });
 
 

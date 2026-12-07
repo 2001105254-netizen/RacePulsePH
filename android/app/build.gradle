@@ -11,8 +11,8 @@ android {
         applicationId "com.racepulseph.app"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 106
-        versionName "1.0.105"
+        versionCode 107
+        versionName "1.0.106"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
     }
     androidResources {

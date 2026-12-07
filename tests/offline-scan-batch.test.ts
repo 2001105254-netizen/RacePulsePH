@@ -1,6 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mergeQueuedBatchEntries, type QueuedScanEntry } from '../src/lib/offlineScanQueue';
+import {
+  FIRESTORE_BATCH_LIMIT,
+  LAN_BATCH_LIMIT,
+  mergeQueuedBatchEntries,
+  runDecoupledLanAndCloudWorkers,
+  type QueuedScanEntry,
+} from '../src/lib/offlineScanQueue';
 import type { ChipRead } from '../src/types';
 
 function makeRead(id: string, overrides: Partial<ChipRead> = {}): ChipRead {
@@ -45,4 +51,31 @@ test('mergeQueuedBatchEntries deduplicates existing and intra-batch records in o
   assert.equal(result.added[0].storageKey, 'op1:race_a:r_new_0');
   assert.equal(result.added[0].lanSynced, false);
   assert.equal(result.added[0].cloudSynced, false);
+});
+
+test('LAN and Firestore batch limits are raised to 250 and decoupled workers let LAN finish while Cloud is slow', async () => {
+  assert.equal(LAN_BATCH_LIMIT, 250);
+  assert.equal(FIRESTORE_BATCH_LIMIT, 250);
+
+  let lanDoneAt = 0;
+  let cloudDoneAt = 0;
+  const startedAt = Date.now();
+  const outcome = await runDecoupledLanAndCloudWorkers({
+    runLan: async () => {
+      await new Promise((r) => setTimeout(r, 20));
+      lanDoneAt = Date.now() - startedAt;
+      return 250;
+    },
+    runCloud: async () => {
+      await new Promise((r) => setTimeout(r, 180));
+      cloudDoneAt = Date.now() - startedAt;
+      return 250;
+    },
+  });
+
+  assert.equal(outcome.lanOk, true);
+  assert.equal(outcome.cloudOk, true);
+  assert.equal(outcome.lanValue, 250);
+  assert.equal(outcome.cloudValue, 250);
+  assert.ok(lanDoneAt < cloudDoneAt - 80, `Expected LAN (${lanDoneAt}ms) to finish well ahead of slow Cloud (${cloudDoneAt}ms)`);
 });

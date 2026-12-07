@@ -35,6 +35,7 @@ import { isRaceRegistrationOpen, philippineDate } from '../lib/raceRegistration'
 import { useWorkspaceHeader } from '../lib/workspaceHeader';
 import { ChipRead, Race, RunnerProfile } from '../types';
 import EventDataViewer from './EventDataViewer';
+import { DashboardScheduleCalendar } from './DashboardScheduleCalendar';
 import {
   BottomTelemetryDock,
   computeRowMicroMetrics,
@@ -165,7 +166,7 @@ export default function MyRaceEventsPanel({
   );
   const [selectedRaceChipReads, setSelectedRaceChipReads] = useState<ChipRead[]>([]);
   const [posterLightboxRace, setPosterLightboxRace] = useState<Race | null>(null);
-  const [viewMode, setViewMode] = useState<'directory' | 'viewer'>('directory');
+  const [viewMode, setViewMode] = useState<'directory' | 'calendar' | 'viewer'>('directory');
   const [viewerCategory, setViewerCategory] = useState<DataViewerCategory>('performance');
   const [viewerDistanceFilter, setViewerDistanceFilter] = useState<string>('all');
 
@@ -641,7 +642,7 @@ export default function MyRaceEventsPanel({
       <div className="flex items-center gap-2 shrink-0">
         <CalendarDays className="w-4 h-4 text-red-400 shrink-0" aria-hidden="true" />
         <span className="text-xs font-display font-semibold uppercase tracking-wider text-white whitespace-nowrap">
-          {viewMode === 'viewer' ? 'Event Data Viewer' : 'My Race Events'}
+          {viewMode === 'viewer' ? 'Event Data Viewer' : viewMode === 'calendar' ? 'Race Schedule Calendar' : 'My Race Events'}
         </span>
       </div>
 
@@ -720,6 +721,20 @@ export default function MyRaceEventsPanel({
           })}
         </div>
       )}
+
+      <button
+        type="button"
+        onClick={() => setViewMode((prev) => (prev === 'calendar' ? 'directory' : 'calendar'))}
+        aria-pressed={viewMode === 'calendar'}
+        className={`min-h-11 px-3 rounded-lg border text-xs font-semibold inline-flex items-center gap-2 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-400 whitespace-nowrap ${
+          viewMode === 'calendar'
+            ? 'bg-white text-zinc-900 border-white hover:bg-zinc-100'
+            : 'bg-white/10 hover:bg-white/15 text-white border-white/15'
+        }`}
+      >
+        <Calendar className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+        <span>{viewMode === 'calendar' ? 'Directory' : 'Calendar'}</span>
+      </button>
 
       {canViewAnalytics && (
         <button
@@ -871,6 +886,14 @@ export default function MyRaceEventsPanel({
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setViewMode('calendar')}
+                  className="min-h-11 px-4 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-primary)] inline-flex items-center gap-2"
+                >
+                  <Calendar className="w-4 h-4 text-red-700 dark:text-red-400 shrink-0" aria-hidden="true" />
+                  <span>Calendar</span>
+                </button>
                 {canViewAnalytics && (
                   <button
                     type="button"
@@ -948,7 +971,32 @@ export default function MyRaceEventsPanel({
         </div>
       )}
 
-      {viewMode === 'viewer' && canViewAnalytics ? (
+      {!isDesktop && viewMode === 'calendar' && (
+        <div className="mb-3 flex items-center justify-between gap-2 glass-panel px-4 py-3">
+          <div className="flex items-center gap-2 min-w-0">
+            <CalendarDays className="w-4 h-4 text-red-700 dark:text-red-400 shrink-0" aria-hidden="true" />
+            <h2 className="text-sm font-display font-semibold text-[var(--text-primary)] truncate">Race Schedule Calendar</h2>
+          </div>
+          <button
+            type="button"
+            onClick={() => setViewMode('directory')}
+            className="min-h-10 px-3 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] text-xs font-semibold text-[var(--text-primary)] shrink-0"
+          >
+            Back to Directory
+          </button>
+        </div>
+      )}
+
+      {viewMode === 'calendar' ? (
+        <DashboardScheduleCalendar
+          races={races}
+          runnerCountByRaceId={Object.fromEntries(eventRows.map((row) => [row.race.id, row.runnerCount]))}
+          onSelectRace={selectRace}
+          onOpenTiming={canViewTiming ? handleLaunchTiming : undefined}
+          onOpenSetup={canEditRace && onOpenSetup ? handleLaunchSetup : undefined}
+          onOpenLiveHub={onOpenLiveHub ? handleLaunchLiveHub : undefined}
+        />
+      ) : viewMode === 'viewer' && canViewAnalytics ? (
         <EventDataViewer
           races={sortedViewerRaces}
           selectedRaceId={activeViewerEvent?.race.id || selectedRaceId}

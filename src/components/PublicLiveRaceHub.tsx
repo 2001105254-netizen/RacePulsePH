@@ -5,6 +5,7 @@ import { CirclePlay, ExternalLink, MapPinned, Radio, RefreshCw, Search, Trophy, 
 import { subscribeLiveResultByRace } from '../lib/liveResultsStore';
 import { embeddableMapUrl, safeExternalUrl, youtubeEmbedUrl } from '../lib/liveBroadcast';
 import { isUnnamedFreeSlot } from '../lib/raceEntry';
+import { FreeSlotName } from './ui/FreeSlotName';
 import { SAFE_IFRAME_SANDBOX } from '../lib/security';
 import { filterPublicLeaderboardByAgeCategory } from '../lib/rankingFolders';
 import { PublicLiveResults, Race } from '../types';
@@ -184,7 +185,7 @@ export default function PublicLiveRaceHub({ races }: PublicLiveRaceHubProps) {
                     <div key={`${leader.distance}_${leader.rank}_${leader.bibNumber}`} className="glass-inset px-4 py-3 flex items-center gap-3">
                       <span className="w-7 h-7 rounded-full bg-red-700/10 text-red-700 dark:bg-red-500/15 dark:text-red-400 flex items-center justify-center text-xs font-mono font-semibold shrink-0">{leader.rank}</span>
                       <span className="min-w-0 flex-1">
-                        <span className="block text-sm font-semibold text-[var(--text-primary)] truncate">{isUnnamedFreeSlot(leader) ? `Bib ${leader.bibNumber}` : leader.fullName}</span>
+                        <FreeSlotName runner={leader} nameClassName="block text-sm font-semibold text-[var(--text-primary)] truncate" />
                         <span className="block text-xs text-[var(--text-secondary)] truncate">
                           {leader.distance} · #{leader.bibNumber}
                           {leader.categoryLabel ? ` · ${leader.categoryLabel}${leader.categoryRank ? ` #${leader.categoryRank}` : ''}` : ''}
@@ -274,7 +275,7 @@ export default function PublicLiveRaceHub({ races }: PublicLiveRaceHubProps) {
                         <div key={`${result.distance}_${result.rank}_${result.bibNumber}`} className="glass-inset px-4 py-3 flex items-center gap-3">
                           <span className="w-7 text-center font-mono font-semibold text-red-700 dark:text-red-400 shrink-0">#{shownRank}</span>
                           <span className="min-w-0 flex-1">
-                            <span className="block text-sm font-semibold text-[var(--text-primary)] truncate">{isUnnamedFreeSlot(result) ? `Bib ${result.bibNumber}` : result.fullName}</span>
+                            <FreeSlotName runner={result} nameClassName="block text-sm font-semibold text-[var(--text-primary)] truncate" />
                             <span className="block text-xs text-[var(--text-secondary)] truncate">
                               {result.distance} · Bib #{result.bibNumber}
                               {showingCat

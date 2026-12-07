@@ -22,6 +22,7 @@ import { buildBroadcastShortcutGuide, getDistanceLabelsForRace } from '../../lib
 import { formatClockTime, formatElapsedTicks, formatRaceTime } from '../../lib/preciseTime';
 import { MANDATORY_GEAR_PENALTY_SECONDS, formatPenaltyDuration } from '../../lib/penalties';
 import { isUnnamedFreeSlot, runnerDivisionLabel } from '../../lib/raceEntry';
+import { FreeSlotName } from '../ui/FreeSlotName';
 import { getAvailableAgeCategoryLabels, groupRankingFolders } from '../../lib/rankingFolders';
 import { downloadRankingsCsv, generateRankingsReportPdf } from '../../lib/rankingsReport';
 import type { RunnerEditPersistPayload } from '../../lib/runnerEdit';
@@ -537,7 +538,7 @@ export function RaceRankingsPanel({
                                     <div className="flex items-start sm:items-center gap-3 min-w-0 flex-1">
                                       <span className={`font-mono font-semibold w-9 shrink-0 tabular-nums ${rank === 1 ? 'text-amber-700 dark:text-amber-400' : rank === 2 ? 'text-[var(--text-secondary)]' : rank === 3 ? 'text-orange-700 dark:text-orange-400' : 'text-red-700 dark:text-red-400'}`}>#{rank}</span>
                                       <div className="min-w-0 flex-1" title={runnerTimingName(r.runnerProfile, r.bibNumber)}>
-                                        <span className="block truncate font-semibold text-[var(--text-primary)]">{runnerTimingName(r.runnerProfile, r.bibNumber)}</span>
+                                        <FreeSlotName runner={r.runnerProfile} fallbackBib={r.bibNumber} nameClassName="block truncate font-semibold text-[var(--text-primary)]" />
                                         <span className="block text-[var(--text-secondary)] font-mono tabular-nums">
                                           Bib #{r.bibNumber}
                                           {runnerBasicMetaLabel(r.runnerProfile) ? ` • ${runnerBasicMetaLabel(r.runnerProfile)}` : ''}
@@ -617,7 +618,7 @@ export function RaceRankingsPanel({
                                 penaltyLabel={r.penaltyLabel}
                                 missingGearNote={r.missingGearNote}
                               />
-                              <span className="font-semibold text-xs text-[var(--text-primary)] truncate">{runnerTimingName(r.runnerProfile, r.bibNumber)}</span>
+                              <FreeSlotName runner={r.runnerProfile} fallbackBib={r.bibNumber} nameClassName="font-semibold text-xs text-[var(--text-primary)] truncate" />
                               <span className="font-mono text-xs text-[var(--text-secondary)] tabular-nums">
                                 Bib #{r.bibNumber} &bull; {runnerDivisionLabel(r.runnerProfile)}
                                 {runnerBasicMetaLabel(r.runnerProfile) ? ` • ${runnerBasicMetaLabel(r.runnerProfile)}` : ''}
@@ -686,7 +687,7 @@ export function RaceRankingsPanel({
                                   <div className="min-w-0 flex-1 space-y-1">
                                     <div className="flex flex-wrap items-center gap-2">
                                       <span className="font-mono text-xs font-semibold uppercase tracking-wider text-rose-700 dark:text-rose-400 px-2 py-1 rounded bg-rose-500/10">DQ</span>
-                                      <span className="font-semibold text-xs text-[var(--text-primary)] truncate">{runnerTimingName(r.runnerProfile, r.bibNumber)}</span>
+                                      <FreeSlotName runner={r.runnerProfile} fallbackBib={r.bibNumber} nameClassName="font-semibold text-xs text-[var(--text-primary)] truncate" />
                                       <span className="font-mono text-xs text-[var(--text-secondary)] tabular-nums">
                                         Bib #{r.bibNumber} &bull; {runnerDivisionLabel(r.runnerProfile)}
                                         {runnerBasicMetaLabel(r.runnerProfile) ? ` • ${runnerBasicMetaLabel(r.runnerProfile)}` : ''}

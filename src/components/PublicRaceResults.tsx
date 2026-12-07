@@ -9,6 +9,7 @@ import { subscribeLiveResultByRace } from '../lib/liveResultsStore';
 import { buildFinisherCertificateViewModel, downloadFinisherCertificate } from '../lib/finisherCertificate';
 import { formatPenaltyDuration, formatPenaltyNoticeLabel } from '../lib/penalties';
 import { isUnnamedFreeSlot } from '../lib/raceEntry';
+import { FreeSlotName } from './ui/FreeSlotName';
 import { isRaceRegistrationOpen } from '../lib/raceRegistration';
 import { filterPublicLeaderboardByAgeCategory } from '../lib/rankingFolders';
 import { PublicDnfEntry, PublicLeaderboardEntry, PublicLiveResults, Race, RunnerResult } from '../types';
@@ -467,7 +468,7 @@ export default function PublicRaceResults({
                       </span>
                     </div>
                     <h4 className="font-display text-base sm:text-lg font-semibold text-[var(--text-primary)] truncate">
-                      {verifiedFinisher.isFreeSlot ? `Bib ${verifiedFinisher.bibNumber}` : verifiedFinisher.fullName}
+                      <FreeSlotName runner={verifiedFinisher} nameClassName="block truncate font-display text-base sm:text-lg font-semibold text-[var(--text-primary)]" />
                     </h4>
                   </div>
                   <div className="flex items-center gap-2 shrink-0">
@@ -594,7 +595,7 @@ export default function PublicRaceResults({
                       </span>
                     </div>
                     <h4 className="font-display text-base font-semibold text-[var(--text-primary)]">
-                      {verifiedDnf.isFreeSlot ? `Bib ${verifiedDnf.bibNumber}` : verifiedDnf.fullName}
+                      <FreeSlotName runner={verifiedDnf} nameClassName="block font-display text-base font-semibold text-[var(--text-primary)]" />
                     </h4>
                     <p className="text-xs text-[var(--text-secondary)]">
                       {verifiedDnf.reason}
@@ -634,7 +635,7 @@ export default function PublicRaceResults({
                         </span>
                         <span className="min-w-0 flex-1">
                           <span className="flex flex-wrap items-center gap-1.5">
-                            <span className="truncate text-sm font-semibold text-[var(--text-primary)]">{participantLabel}</span>
+                            <FreeSlotName runner={entry} nameClassName="truncate text-sm font-semibold text-[var(--text-primary)]" />
                             <GearPenaltyBadge
                               penaltySeconds={entry.penaltySeconds}
                               penaltyLabel={entry.penaltyLabel}
@@ -690,7 +691,7 @@ export default function PublicRaceResults({
                         className="min-w-0 flex-1 text-left rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
                         title={`View verified split breakdown for ${finisherLabel}`}
                       >
-                        <span className="block truncate text-sm font-semibold text-[var(--text-primary)] hover:text-red-700 dark:hover:text-red-400 transition-colors">{finisherLabel}</span>
+                        <FreeSlotName runner={entry} nameClassName="block truncate text-sm font-semibold text-[var(--text-primary)] hover:text-red-700 dark:hover:text-red-400 transition-colors" />
                         <span className="block mt-0.5 text-xs tabular-nums text-[var(--text-secondary)] truncate">
                           {entry.distance} · Bib #{entry.bibNumber}
                           {showingCategoryRank

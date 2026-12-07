@@ -123,6 +123,13 @@ export interface RaceDistance {
   cutoffMinutes?: number;
 }
 
+export interface WaveTimingSettings {
+  autoArmStartRfid: boolean;
+  autoArmLeadSeconds: number;
+  lateStartWindowMinutes: number;
+  autoArmFinishAfterLateWindow: boolean;
+}
+
 export interface MandatoryGearPenalty {
   penaltySeconds: number;
   penaltyLabel: string;
@@ -232,6 +239,9 @@ export interface Race {
   // RFC3339 start time per distance label (e.g. "10K", "5K"). Falls back to
   // gunStartTime for legacy races and races with one shared start.
   waveStartTimes?: Record<string, string>;
+  // Per-distance roll-call settings controlling RFID gun-start auto-arm,
+  // configurable late-start flag window (default 10 min), and automatic Finish arming.
+  waveTimingSettings?: Record<string, WaveTimingSettings>;
   // Optional organizer-confirmed Female Overall order per Solo division
   // (for example { "5K Solo": ["5-154", "5-157", "5-145"] }).
   femaleOverallRankOverrides?: Record<string, string[]>;
@@ -572,6 +582,8 @@ export interface RunnerSplit {
 
 export type RunnerCourseStatus = 'finished' | 'disqualified' | 'on-course' | 'in-corral' | 'pending';
 
+export type SequenceFlag = 'missing_checkin' | 'missing_start' | 'out_of_order' | 'late_without_start';
+
 export interface RunnerResult {
   bibNumber: string;
   runnerProfile?: RunnerProfile;
@@ -580,6 +592,9 @@ export interface RunnerResult {
   disqualified?: boolean;
   dqReason?: string;
   missingStartScan?: boolean;
+  sequenceStatus?: 'valid' | 'flagged';
+  sequenceFlags?: SequenceFlag[];
+  lateWithoutStartScan?: boolean;
   ignoredPreGunStartReads?: number;
   corralVerified?: boolean;
   startStatus?: 'scanned' | 'corral-fallback' | 'course-fallback' | 'pending';

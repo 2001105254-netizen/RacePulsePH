@@ -16,6 +16,7 @@ import {
 } from '../../lib/runnerReport';
 import { ChipRead, Race, RunnerProfile } from '../../types';
 import { useFeedback } from '../ui/FeedbackProvider';
+import { FreeSlotName } from '../ui/FreeSlotName';
 import { Select } from '../ui/Select';
 
 interface RunnerRosterPanelProps {
@@ -252,7 +253,7 @@ export function RunnerRosterPanel({
                   <div key={r.uid} data-roster-row="true" className="flex items-center justify-between glass-inset px-3 py-3 text-xs gap-2">
                     <span className="font-mono font-semibold text-[var(--text-primary)] w-16 shrink-0">#{r.bibNumber}</span>
                     <div className="flex-1 min-w-0">
-                      <span className="block truncate text-[var(--text-primary)] font-semibold">{r.fullName}</span>
+                      <FreeSlotName runner={r} nameClassName="block truncate text-[var(--text-primary)] font-semibold" />
                       {sortBy === 'date' && (
                         <span className="block sm:hidden text-[var(--text-secondary)] font-mono tabular-nums mt-0.5">
                           {formatRosterRegistrationDate(r.createdAt)}
