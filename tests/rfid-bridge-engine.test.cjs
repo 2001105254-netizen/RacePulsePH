@@ -333,7 +333,7 @@ test('RfidBridgeService enforces Standby/AlignmentTest/ArmedCapture isolation, T
     const res = await runBridgeScriptAsync(`
 $cfg = New-Object RacePulseRfidBridge.BridgeConfig
 $cfg.RacePulseEndpoint = 'http://127.0.0.1:${port}/api/rfid-events'
-$cfg.BridgeKey = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
+$cfg.BridgeKey = 'test-pairing-key-012345678901234567890'
 $cfg.SpoolDirectory = ${JSON.stringify(spoolDir)}
 $cfg.UsbMirrorDirectory = ${JSON.stringify(usbDir)}
 $cfg.Antennas = @(1, 2, 3, 4, 5, 6, 7, 8)
