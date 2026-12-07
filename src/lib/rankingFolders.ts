@@ -1,4 +1,4 @@
-import { Race, RunnerResult } from '../types';
+import { PublicLeaderboardEntry, Race, RunnerResult } from '../types';
 import { entryCategoryLabels, runnerEntryCategory } from './raceEntry';
 import { orderFemaleOverallResults } from './timing';
 
@@ -30,12 +30,67 @@ function buildRankedBibMap(
   return ranks;
 }
 
+export interface RankingFolderFilterOptions {
+  distanceFilter?: string;
+  ageCategoryFilter?: string;
+}
+
+export function getAvailableAgeCategoryLabels(results: RunnerResult[], distanceFilter = 'all'): string[] {
+  const labels = new Set<string>();
+  for (const result of results) {
+    if (result.rank === undefined || !result.categoryLabel) continue;
+    if (distanceFilter !== 'all' && result.runnerProfile?.distance !== distanceFilter) continue;
+    labels.add(result.categoryLabel);
+  }
+  return [...labels].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+}
+
+export function filterPublicLeaderboardByAgeCategory(
+  entries: PublicLeaderboardEntry[],
+  options: { distance?: string; categoryLabel?: string; search?: string } = {},
+): PublicLeaderboardEntry[] {
+  const distance = options.distance ?? 'all';
+  const categoryLabel = options.categoryLabel ?? 'all';
+  const term = (options.search ?? '').trim().toLowerCase();
+
+  const filtered = entries.filter((entry) => {
+    const matchesDistance = distance === 'all' || entry.distance === distance;
+    const matchesCategory = categoryLabel === 'all' || entry.categoryLabel === categoryLabel;
+    const matchesSearch = !term
+      || entry.fullName.toLowerCase().includes(term)
+      || entry.bibNumber.toLowerCase().includes(term)
+      || (entry.categoryLabel || '').toLowerCase().includes(term);
+    return matchesDistance && matchesCategory && matchesSearch;
+  });
+
+  return [...filtered].sort((a, b) => {
+    const distCmp = a.distance.localeCompare(b.distance, undefined, { numeric: true });
+    if (distCmp !== 0) return distCmp;
+    if (categoryLabel !== 'all') {
+      const catA = a.categoryRank ?? Number.MAX_SAFE_INTEGER;
+      const catB = b.categoryRank ?? Number.MAX_SAFE_INTEGER;
+      if (catA !== catB) return catA - catB;
+    }
+    const overallA = a.overallRank ?? a.rank;
+    const overallB = b.overallRank ?? b.rank;
+    if (overallA !== overallB) return overallA - overallB;
+    return a.bibNumber.localeCompare(b.bibNumber, undefined, { numeric: true });
+  });
+}
+
 export function groupRankingFolders(
   results: RunnerResult[],
   search = '',
   race?: Pick<Race, 'femaleOverallRankOverrides'>,
+  options?: RankingFolderFilterOptions,
 ): RankingFolder[] {
   const term = search.trim().toLowerCase().replace(/^#/, '');
+  const distanceFilter = options?.distanceFilter && options.distanceFilter !== 'all'
+    ? options.distanceFilter
+    : undefined;
+  const ageCategoryFilter = options?.ageCategoryFilter && options.ageCategoryFilter !== 'all'
+    ? options.ageCategoryFilter
+    : undefined;
 
   // Pre-compute 1-based Male Overall and Female Overall ranks per distance before applying search,
   // so filtering by name/bib preserves each runner's true gender-overall position.
@@ -86,6 +141,8 @@ export function groupRankingFolders(
       if (!searchableValues.some((value) => value.toLowerCase().includes(term))) continue;
     }
     const distance = runner?.distance || 'Unknown';
+    if (distanceFilter && distance !== distanceFilter) continue;
+    if (ageCategoryFilter && result.categoryLabel !== ageCategoryFilter) continue;
     const entry = runnerEntryCategory(runner);
     const divisionId = `${entry}${runner?.isFreeSlot ? '-free' : ''}`;
     const divisionLabel = `${entryCategoryLabels[entry]}${runner?.isFreeSlot ? ' Free Slots' : ''}`;
@@ -109,22 +166,24 @@ export function groupRankingFolders(
       }
       category.results.push(result);
     };
-    addResult(divisionId, `${divisionLabel} rankings`, 'overall');
-    if (entry === 'solo' && !runner?.isFreeSlot) {
-      if (runner?.gender === 'male') {
-        addResult(
-          'solo-male-overall',
-          `${divisionLabel} · Overall Male`,
-          'male-overall',
-          maleRanksByDistance.get(distance),
-        );
-      } else if (runner?.gender === 'female') {
-        addResult(
-          'solo-female-overall',
-          `${divisionLabel} · Overall Female`,
-          'female-overall',
-          femaleRanksByDistance.get(distance),
-        );
+    if (!ageCategoryFilter) {
+      addResult(divisionId, `${divisionLabel} rankings`, 'overall');
+      if (entry === 'solo' && !runner?.isFreeSlot) {
+        if (runner?.gender === 'male') {
+          addResult(
+            'solo-male-overall',
+            `${divisionLabel} · Overall Male`,
+            'male-overall',
+            maleRanksByDistance.get(distance),
+          );
+        } else if (runner?.gender === 'female') {
+          addResult(
+            'solo-female-overall',
+            `${divisionLabel} · Overall Female`,
+            'female-overall',
+            femaleRanksByDistance.get(distance),
+          );
+        }
       }
     }
     // Only use official age places; team captains and anonymous slots do not
@@ -132,7 +191,7 @@ export function groupRankingFolders(
     if (entry === 'solo' && !runner?.isFreeSlot && result.categoryRank !== undefined && result.categoryLabel) {
       addResult(`${divisionId}-age-${result.categoryLabel}`, `${divisionLabel} · ${result.categoryLabel}`, 'age');
     }
-    if (entry === 'solo' && !runner?.isFreeSlot) {
+    if (!ageCategoryFilter && entry === 'solo' && !runner?.isFreeSlot) {
       for (const award of result.specialAgeAwards || []) {
         addResult(`${divisionId}-special-${award}`, `${divisionLabel} · ${award}`, 'special');
       }

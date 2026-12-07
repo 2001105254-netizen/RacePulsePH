@@ -14,6 +14,11 @@ import BadgeStudioPanel from '../../src/components/admin/BadgeStudioPanel';
 import ModerationQueuePanel from '../../src/components/admin/ModerationQueuePanel';
 import { OrganizersPanel, RunnersPanel } from '../../src/components/AdminDashboard';
 import BibStudioPanel from '../../src/components/BibStudioPanel';
+import FrameStudioPanel from '../../src/components/admin/FrameStudioPanel';
+import RaceFramesCard from '../../src/components/frames/RaceFramesCard';
+import EventCourseRunnerPanel from '../../src/components/routes/EventCourseRunnerPanel';
+import { PILOT_CEBU_RACE } from '../../src/lib/routes/routeStore';
+import type { FrameTemplate } from '../../src/lib/frames/frameStore';
 import HighlightsStudioPanel from '../../src/components/HighlightsStudioPanel';
 import RaceSetupPanel from '../../src/components/RaceSetupPanel';
 import RunnerClubsPanel from '../../src/components/runner/RunnerClubsPanel';
@@ -47,6 +52,7 @@ import {
   Award,
   Building2,
   Flag,
+  Frame,
   Medal,
   Moon,
   Printer,
@@ -64,11 +70,13 @@ type StudioView =
   | 'organizers'
   | 'runners'
   | 'bibstudio'
+  | 'frames'
   | 'highlights'
   | 'race'
   | 'runner-clubs'
   | 'runner-badges'
   | 'runner-profile'
+  | 'runner-course-frames'
   | 'rankings';
 
 const VALID_VIEWS: readonly StudioView[] = [
@@ -78,13 +86,33 @@ const VALID_VIEWS: readonly StudioView[] = [
   'organizers',
   'runners',
   'bibstudio',
+  'frames',
   'highlights',
   'race',
   'runner-clubs',
   'runner-badges',
   'runner-profile',
+  'runner-course-frames',
   'rankings',
 ];
+
+const raceLinkedTestFrame: FrameTemplate = {
+  id: 'race_frame_cebu_21k',
+  name: 'Cebu Highlands 21K Frame',
+  imageUrl: '/frames/asturias-trail-quest.jpg',
+  storagePath: null,
+  width: 1024,
+  height: 1024,
+  window: null,
+  raceId: PILOT_CEBU_RACE.id,
+  visibility: 'runners',
+  archived: false,
+  knockout: { threshold: 40, feather: 24 },
+  builtIn: false,
+  createdBy: 'e2e-superadmin',
+  createdAt: '2026-12-01T00:00:00.000Z',
+  updatedAt: '2026-12-01T00:00:00.000Z',
+};
 
 const params = new URLSearchParams(window.location.search);
 const requestedView = params.get('view') as StudioView | null;
@@ -303,6 +331,7 @@ function AdminStudiosFixtureShell() {
     view === 'runner-clubs' ||
     view === 'runner-badges' ||
     view === 'runner-profile' ||
+    view === 'runner-course-frames' ||
     view === 'rankings';
   const activeProfile = isRunnerView ? runnerProfile : superAdminProfile;
 
@@ -317,6 +346,7 @@ function AdminStudiosFixtureShell() {
   const navItems: WorkspaceNavItem[] = [
     { key: 'race', icon: <Flag className="w-4 h-4" />, label: 'Race Setup', shortLabel: 'Setup', active: view === 'race', onClick: () => setView('race') },
     { key: 'bibstudio', icon: <Printer className="w-4 h-4" />, label: 'Bib Studio', shortLabel: 'Bibs', active: view === 'bibstudio', onClick: () => setView('bibstudio') },
+    { key: 'frames', icon: <Frame className="w-4 h-4" />, label: 'Frame Studio', shortLabel: 'Frames', active: view === 'frames', onClick: () => setView('frames') },
     { key: 'highlights', icon: <Sparkles className="w-4 h-4" />, label: 'Highlights Studio', shortLabel: 'Highlights', active: view === 'highlights', onClick: () => setView('highlights') },
     { key: 'badges', icon: <Medal className="w-4 h-4" />, label: 'Badge Studio', shortLabel: 'Badges', active: view === 'badges', onClick: () => setView('badges') },
     { key: 'clubs', icon: <Building2 className="w-4 h-4" />, label: 'Club Studio', shortLabel: 'Clubs', active: view === 'clubs', onClick: () => setView('clubs') },
@@ -325,6 +355,7 @@ function AdminStudiosFixtureShell() {
     { key: 'runners', icon: <Users className="w-4 h-4" />, label: 'Runners', shortLabel: 'Runners', active: view === 'runners', onClick: () => setView('runners') },
     { key: 'runner-clubs', icon: <Award className="w-4 h-4" />, label: 'Runner Clubs', shortLabel: 'Clubs', active: view === 'runner-clubs' || view === 'runner-profile', onClick: () => setView('runner-clubs') },
     { key: 'runner-badges', icon: <Medal className="w-4 h-4" />, label: 'Trophy Case', shortLabel: 'Trophies', active: view === 'runner-badges', onClick: () => setView('runner-badges') },
+    { key: 'runner-course-frames', icon: <Frame className="w-4 h-4" />, label: 'Course & Frames', shortLabel: 'Course', active: view === 'runner-course-frames', onClick: () => setView('runner-course-frames') },
     { key: 'rankings', icon: <Award className="w-4 h-4" />, label: 'Rankings', shortLabel: 'Rankings', active: view === 'rankings', onClick: () => setView('rankings') },
   ];
 
@@ -390,6 +421,7 @@ function AdminStudiosFixtureShell() {
               />
             )}
             {view === 'bibstudio' && <BibStudioPanel draftUid={superAdminProfile.uid} />}
+            {view === 'frames' && <FrameStudioPanel profile={superAdminProfile} />}
             {view === 'highlights' && (
               <HighlightsStudioPanel
                 profile={superAdminProfile}
@@ -473,6 +505,17 @@ function AdminStudiosFixtureShell() {
                       setClaimingAllBadges(false);
                     }
                   }}
+                />
+              </div>
+            )}
+            {view === 'runner-course-frames' && (
+              <div className="max-w-5xl mx-auto space-y-4">
+                <EventCourseRunnerPanel race={PILOT_CEBU_RACE} preferredDistance="21K" />
+                <RaceFramesCard
+                  race={PILOT_CEBU_RACE}
+                  uid={runnerProfile.uid}
+                  defaultCaption="21K Finisher · 2:14:32"
+                  framesOverride={[raceLinkedTestFrame]}
                 />
               </div>
             )}

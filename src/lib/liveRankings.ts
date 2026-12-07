@@ -1,3 +1,4 @@
+import { getRunnerCourseStatus } from './courseTracking';
 import { timestampTicks } from './preciseTime';
 import { Race, RunnerResult } from '../types';
 import { checkpointType, getCheckpointByType, getCheckpointsByType, getWaveStartTime } from './timing';
@@ -149,7 +150,7 @@ export function buildBroadcastCourseFeed(
 
   for (const result of scopedResults) {
     if (result.disqualified) continue;
-    const isFinished = result.rank !== undefined && result.finishTime !== undefined;
+    const isFinished = getRunnerCourseStatus(result, finishId) === 'finished';
     const waveStart = result.runnerProfile
       ? getWaveStartTime(race, result.runnerProfile.distance, runnerEntryCategory(result.runnerProfile))
       : race.gunStartTime;

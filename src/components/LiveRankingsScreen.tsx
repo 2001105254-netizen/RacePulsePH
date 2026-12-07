@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Activity, Clock, Flag, Keyboard, Radio, Trophy, Users } from 'lucide-react';
 import DialogSurface from './ui/DialogSurface';
+import GearPenaltyBadge from './ui/GearPenaltyBadge';
 import LiveRankingsTouchControls from './LiveRankingsTouchControls';
 import { useAndroidBackHandler } from '../lib/capacitorAndroid';
 import {
@@ -155,14 +156,19 @@ function resolveActiveGunStart(
 }
 
 function scanCategoryBadge(result: RunnerResult): { label: string; styleClass: string } {
-  const rankText = result.rank !== undefined ? ` · #${result.rank}` : '';
   const division = runnerDivisionLabel(result.runnerProfile);
   if (result.categoryLabel) {
+    const catRankText = result.categoryRank !== undefined
+      ? ` · #${result.categoryRank}`
+      : result.rank !== undefined
+        ? ` · #${result.rank}`
+        : '';
     return {
-      label: `${division} · ${result.categoryLabel}${rankText}`,
+      label: `${division} · ${result.categoryLabel}${catRankText}`,
       styleClass: 'border-[#f59e0b]/40 bg-[#1a1408] text-[#fcd34d]',
     };
   }
+  const rankText = result.rank !== undefined ? ` · #${result.rank}` : '';
   return {
     label: `${division}${rankText}`,
     styleClass: 'border-white/15 bg-white/5 text-[#e4e4e7]',
@@ -755,8 +761,16 @@ export default function LiveRankingsScreen({
             </span>
           </div>
           <div className="flex items-center gap-3">
-            <span className="font-mono text-sm sm:text-base font-semibold text-[#f4f4f5] tabular-nums">
-              {formatSafeRaceTime(podiumAlert.runner.finishTime)}
+            <span className="inline-flex items-center gap-1.5">
+              <span className="font-mono text-sm sm:text-base font-semibold text-[#f4f4f5] tabular-nums">
+                {formatSafeRaceTime(podiumAlert.runner.finishTime)}
+              </span>
+              <GearPenaltyBadge
+                variant="broadcast"
+                penaltySeconds={podiumAlert.runner.penaltySeconds}
+                penaltyLabel={podiumAlert.runner.penaltyLabel}
+                missingGearNote={podiumAlert.runner.missingGearNote}
+              />
             </span>
             <span
               className={`rounded border px-2 py-0.5 font-mono text-xs font-semibold tabular-nums ${
@@ -1040,8 +1054,16 @@ export default function LiveRankingsScreen({
 
                               <div className="border-t border-white/10 pt-2 flex items-end justify-between gap-2">
                                 <div>
-                                  <div className={`font-mono text-sm font-semibold tabular-nums ${cfg.accentTextClass}`}>
-                                    {formatSafeRaceTime(runner.finishTime)}
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <span className={`font-mono text-sm font-semibold tabular-nums ${cfg.accentTextClass}`}>
+                                      {formatSafeRaceTime(runner.finishTime)}
+                                    </span>
+                                    <GearPenaltyBadge
+                                      variant="broadcast"
+                                      penaltySeconds={runner.penaltySeconds}
+                                      penaltyLabel={runner.penaltyLabel}
+                                      missingGearNote={runner.missingGearNote}
+                                    />
                                   </div>
                                   {pace && (
                                     <div className="font-mono text-xs font-normal text-[#a1a1aa] tabular-nums">
@@ -1182,8 +1204,16 @@ export default function LiveRankingsScreen({
 
                       <div className="border-t border-white/10 pt-2 flex items-end justify-between gap-2">
                         <div>
-                          <div className={`font-mono text-base sm:text-xl font-semibold tabular-nums leading-none ${cfg.accentTextClass}`}>
-                            {formatSafeRaceTime(runner.finishTime)}
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className={`font-mono text-base sm:text-xl font-semibold tabular-nums leading-none ${cfg.accentTextClass}`}>
+                              {formatSafeRaceTime(runner.finishTime)}
+                            </span>
+                            <GearPenaltyBadge
+                              variant="broadcast"
+                              penaltySeconds={runner.penaltySeconds}
+                              penaltyLabel={runner.penaltyLabel}
+                              missingGearNote={runner.missingGearNote}
+                            />
                           </div>
                           {pace && (
                             <div className="mt-1 font-mono text-xs font-normal text-[#a1a1aa] tabular-nums">
@@ -1261,8 +1291,16 @@ export default function LiveRankingsScreen({
                           </div>
                           <div className="col-span-4 sm:col-span-4 flex items-center justify-end gap-2">
                             <div className="text-right">
-                              <div className="font-mono text-sm font-semibold text-[#f4f4f5] tabular-nums">
-                                {formatSafeRaceTime(runner.finishTime)}
+                              <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                                <span className="font-mono text-sm font-semibold text-[#f4f4f5] tabular-nums">
+                                  {formatSafeRaceTime(runner.finishTime)}
+                                </span>
+                                <GearPenaltyBadge
+                                  variant="broadcast"
+                                  penaltySeconds={runner.penaltySeconds}
+                                  penaltyLabel={runner.penaltyLabel}
+                                  missingGearNote={runner.missingGearNote}
+                                />
                               </div>
                               <div className="font-mono text-xs font-normal text-[#d4d4d8] tabular-nums">
                                 {gapLabel}
@@ -1549,8 +1587,16 @@ function FinishChuteFeedPanel({
                 </div>
               </div>
               <div className="flex flex-col items-end gap-1 shrink-0">
-                <span className="font-mono text-sm font-semibold text-[#f4f4f5] tabular-nums">
-                  {formatSafeRaceTime(entry.result.finishTime)}
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="font-mono text-sm font-semibold text-[#f4f4f5] tabular-nums">
+                    {formatSafeRaceTime(entry.result.finishTime)}
+                  </span>
+                  <GearPenaltyBadge
+                    variant="broadcast"
+                    penaltySeconds={entry.result.penaltySeconds}
+                    penaltyLabel={entry.result.penaltyLabel}
+                    missingGearNote={entry.result.missingGearNote}
+                  />
                 </span>
                 <span className="rounded border border-[#10b981]/35 bg-[#10b981]/12 px-1.5 py-0.5 text-xs font-normal text-[#6ee7b7]">
                   Finished

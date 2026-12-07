@@ -23,11 +23,15 @@ import { useAccess } from '../../lib/access';
 import { useAndroidBackHandler } from '../../lib/capacitorAndroid';
 import { evaluateCertificateEligibility } from '../../lib/finisherCertificate';
 import { formatClockTime, formatRaceTime } from '../../lib/preciseTime';
+import { formatPenaltyDuration } from '../../lib/penalties';
+import GearPenaltyBadge from '../ui/GearPenaltyBadge';
 import { raceBibNameLines, resolveRaceBibTemplate } from '../../lib/raceBib';
 import { ensureRaceBibCustomFont, raceBibFontFamily } from '../../lib/raceBibFont';
 import { runnerDivisionLabel, runnerEntryCategory } from '../../lib/raceEntry';
 import { checkpointType, computeResults, getWaveStartTime } from '../../lib/timing';
+import { buildRaceFrameDefaultCaption } from '../../lib/frames/frameCompose';
 import { ChipRead, PublicLeaderboardEntry, PublicLiveResults, Race, RunnerProfile } from '../../types';
+import RaceFramesCard from '../frames/RaceFramesCard';
 import EventCourseRunnerPanel from '../routes/EventCourseRunnerPanel';
 import { TimingChipDot } from '../ui/KineticTelemetry';
 import RaceTimeText from '../ui/RaceTimeText';
@@ -391,12 +395,19 @@ function useLivePassTelemetry(runnerProfile: RunnerProfile, race: Race | undefin
     return {
       ...localResult,
       finishTime: formatRaceTime(officialEntry.finishTime),
+      rawFinishTime: officialEntry.rawFinishTime
+        ? formatRaceTime(officialEntry.rawFinishTime)
+        : localResult.rawFinishTime,
+      penaltySeconds: officialEntry.penaltySeconds ?? localResult.penaltySeconds,
+      penaltyLabel: officialEntry.penaltyLabel ?? localResult.penaltyLabel,
+      missingGearNote: officialEntry.missingGearNote ?? localResult.missingGearNote,
       finishReviewRequired: officialEntry.finishReviewRequired,
       chipTime: officialEntry.chipTime ? formatRaceTime(officialEntry.chipTime) : undefined,
       gunTime: officialEntry.gunTime ? formatRaceTime(officialEntry.gunTime) : undefined,
       sequenceStartTime: officialEntry.sequenceStartTime,
       rank: officialEntry.overallRank ?? officialEntry.rank,
       overallRank: officialEntry.overallRank ?? officialEntry.rank,
+      genderRank: officialEntry.genderRank ?? localResult.genderRank,
       categoryRank: officialEntry.categoryRank,
       categoryLabel: officialEntry.categoryLabel,
       timingMethod: officialEntry.timingMethod || localResult.timingMethod,
@@ -633,7 +644,19 @@ function ActiveRunMobileView({
         </section>
 
         {activeRace && (
-          <EventCourseRunnerPanel race={activeRace} preferredDistance={runnerProfile.distance} compact />
+          <>
+            <EventCourseRunnerPanel race={activeRace} preferredDistance={runnerProfile.distance} compact />
+            <RaceFramesCard
+              race={activeRace}
+              uid={runnerProfile.uid}
+              defaultCaption={buildRaceFrameDefaultCaption({
+                raceName: activeRace.name,
+                distance: runnerProfile.distance,
+                finishTime: result?.finishTime ? formatRaceTime(result.finishTime) : undefined,
+              })}
+              compact
+            />
+          </>
         )}
       </div>
 
@@ -646,10 +669,17 @@ function ActiveRunMobileView({
           <div className="min-w-0">
             <p className="text-xs font-semibold text-[var(--text-primary)] truncate">
               {result?.finishTime && !certEval?.isDnf ? (
-                <>
-                  Finish <span className="font-mono tabular-nums text-emerald-700 dark:text-emerald-400">{formatRaceTime(result.finishTime)}</span>
-                  {result.overallRank ? ` · Rank #${result.overallRank}` : ''}
-                </>
+                <span className="inline-flex flex-wrap items-center gap-1.5">
+                  <span>
+                    Finish <span className="font-mono tabular-nums text-emerald-700 dark:text-emerald-400">{formatRaceTime(result.finishTime)}</span>
+                    {result.overallRank ? ` · Rank #${result.overallRank}` : ''}
+                  </span>
+                  <GearPenaltyBadge
+                    penaltySeconds={result.penaltySeconds}
+                    penaltyLabel={result.penaltyLabel}
+                    missingGearNote={result.missingGearNote}
+                  />
+                </span>
               ) : certEval?.isDnf ? (
                 <>
                   Status <span className="font-mono tabular-nums text-red-700 dark:text-red-400">Did Not Finish (DNF)</span>
@@ -915,11 +945,23 @@ function RunnerPassInspector({
                   ) : (
                     <>
                       <p className="text-xs font-semibold uppercase tracking-wider text-emerald-700 dark:text-emerald-400">
-                        Finish Time
+                        Official Time
                       </p>
-                      <p className="text-xl font-mono font-semibold tabular-nums text-emerald-800 dark:text-emerald-300">
+                      <p className="inline-flex flex-wrap items-center gap-2 text-xl font-mono font-semibold tabular-nums text-emerald-800 dark:text-emerald-300">
                         <RaceTimeText value={result!.finishTime} />
+                        <GearPenaltyBadge
+                          penaltySeconds={result?.penaltySeconds}
+                          penaltyLabel={result?.penaltyLabel}
+                          missingGearNote={result?.missingGearNote}
+                        />
                       </p>
+                      {result?.penaltySeconds && result.penaltySeconds > 0 && (
+                        <p className="text-xs font-mono text-orange-900 dark:text-amber-300 tabular-nums">
+                          {result.rawFinishTime ? `Raw: ${formatRaceTime(result.rawFinishTime)} · ` : ''}
+                          Penalty: {formatPenaltyDuration(result.penaltySeconds)} ({result.penaltyLabel || 'Without Mandatory Gear'})
+                          {result.missingGearNote ? ` · Missing: ${result.missingGearNote}` : ''}
+                        </p>
+                      )}
                       {result?.overallRank && (
                         <p className="text-xs text-[var(--text-secondary)] tabular-nums">
                           Overall #{result.overallRank} in {runnerDivisionLabel(runnerProfile)}
@@ -994,7 +1036,18 @@ function RunnerPassInspector({
       </div>
 
       {activeRace && (
-        <EventCourseRunnerPanel race={activeRace} preferredDistance={runnerProfile.distance} />
+        <>
+          <EventCourseRunnerPanel race={activeRace} preferredDistance={runnerProfile.distance} />
+          <RaceFramesCard
+            race={activeRace}
+            uid={runnerProfile.uid}
+            defaultCaption={buildRaceFrameDefaultCaption({
+              raceName: activeRace.name,
+              distance: runnerProfile.distance,
+              finishTime: result?.finishTime ? formatRaceTime(result.finishTime) : undefined,
+            })}
+          />
+        </>
       )}
     </div>
   );

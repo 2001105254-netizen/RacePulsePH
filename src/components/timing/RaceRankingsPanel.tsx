@@ -19,15 +19,18 @@ import { db } from '../../firebase';
 import { useAccess } from '../../lib/access';
 import { evaluateCertificateEligibility } from '../../lib/finisherCertificate';
 import { buildBroadcastShortcutGuide, getDistanceLabelsForRace } from '../../lib/liveRankings';
-import { formatClockTime, formatRaceTime } from '../../lib/preciseTime';
+import { formatClockTime, formatElapsedTicks, formatRaceTime } from '../../lib/preciseTime';
+import { MANDATORY_GEAR_PENALTY_SECONDS, formatPenaltyDuration } from '../../lib/penalties';
 import { runnerDivisionLabel } from '../../lib/raceEntry';
-import { groupRankingFolders } from '../../lib/rankingFolders';
-import { generateRankingsReportPdf } from '../../lib/rankingsReport';
+import { getAvailableAgeCategoryLabels, groupRankingFolders } from '../../lib/rankingFolders';
+import { downloadRankingsCsv, generateRankingsReportPdf } from '../../lib/rankingsReport';
 import type { RunnerEditPersistPayload } from '../../lib/runnerEdit';
 import { ChipRead, Race, RunnerProfile, RunnerResult } from '../../types';
 import LiveRankingsScreen from '../LiveRankingsScreen';
 import DialogSurface from '../ui/DialogSurface';
 import { useFeedback } from '../ui/FeedbackProvider';
+import GearPenaltyBadge from '../ui/GearPenaltyBadge';
+import { MandatoryGearPenaltyControl } from './MandatoryGearPenaltyControl';
 import { QuickEditRunnerForm } from './QuickEditRunnerForm';
 import {
   DQ_PRESET_REASONS,
@@ -53,6 +56,9 @@ interface RaceRankingsPanelProps {
   onDequeueFinisher?: (result: RunnerResult) => Promise<void>;
   onDisqualifyFinisher?: (result: RunnerResult, reason: string) => Promise<void>;
   onReinstateFinisher?: (result: RunnerResult) => Promise<void>;
+  onSetGearPenalty?: (result: RunnerResult, missingGearNote?: string) => Promise<void>;
+  onClearGearPenalty?: (result: RunnerResult) => Promise<void>;
+  onTogglePenaltyAffectsCutoff?: (enabled: boolean) => Promise<void>;
   onRestoreDequeued?: (entry: DequeuedFinisherRecord) => Promise<void>;
   onDismissDequeued?: (bibNumber: string) => void;
   onPersistRunnerEdit?: (payload: RunnerEditPersistPayload) => Promise<void>;
@@ -68,6 +74,9 @@ export function RaceRankingsPanel({
   onDequeueFinisher,
   onDisqualifyFinisher,
   onReinstateFinisher,
+  onSetGearPenalty,
+  onClearGearPenalty,
+  onTogglePenaltyAffectsCutoff,
   onRestoreDequeued,
   onDismissDequeued,
   onPersistRunnerEdit,
@@ -80,20 +89,31 @@ export function RaceRankingsPanel({
   const [savingReview, setSavingReview] = useState(false);
   const [rankingSearch, setRankingSearch] = useState('');
   const [rankingFilter, setRankingFilter] = useState<'all' | 'flagged' | 'dnf' | 'invalidated'>('all');
+  const [distanceFilter, setDistanceFilter] = useState('all');
+  const [ageCategoryFilter, setAgeCategoryFilter] = useState('all');
   const [downloadingCertBib, setDownloadingCertBib] = useState<string | null>(null);
   const [managingFinisher, setManagingFinisher] = useState<RunnerResult | null>(null);
   const [editingRunner, setEditingRunner] = useState<RunnerProfile | null>(null);
   const [dqReasonInput, setDqReasonInput] = useState(DQ_PRESET_REASONS[0]);
   const [dqReasonError, setDqReasonError] = useState('');
+  const [gearPenaltyChecked, setGearPenaltyChecked] = useState(false);
+  const [gearPenaltyNote, setGearPenaltyNote] = useState('');
+  const [savingCutoffToggle, setSavingCutoffToggle] = useState(false);
+  const [cutoffToggleError, setCutoffToggleError] = useState('');
   const cancelManageRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => setReviewWindow(String(race.finishReviewWindowMs ?? 0)), [race.id, race.finishReviewWindowMs]);
   useEffect(() => {
     setRankingSearch('');
     setRankingFilter('all');
+    setDistanceFilter('all');
+    setAgeCategoryFilter('all');
     setManagingFinisher(null);
     setEditingRunner(null);
     setDqReasonError('');
+    setGearPenaltyChecked(false);
+    setGearPenaltyNote('');
+    setCutoffToggleError('');
   }, [race.id]);
 
   const saveReviewWindow = async () => {
@@ -105,8 +125,24 @@ export function RaceRankingsPanel({
     finally { setSavingReview(false); }
   };
 
+  const handleToggleCutoffRule = async (enabled: boolean) => {
+    setSavingCutoffToggle(true);
+    setCutoffToggleError('');
+    try {
+      if (onTogglePenaltyAffectsCutoff) {
+        await onTogglePenaltyAffectsCutoff(enabled);
+      } else {
+        await updateDoc(doc(db, 'races', race.id), { penaltyAffectsCutoff: enabled });
+      }
+    } catch {
+      setCutoffToggleError('Could not update the mandatory gear cut-off setting.');
+    } finally {
+      setSavingCutoffToggle(false);
+    }
+  };
+
   const canManageFinishers = Boolean(
-    (onDequeueFinisher || onDisqualifyFinisher || onReinstateFinisher)
+    (onDequeueFinisher || onDisqualifyFinisher || onReinstateFinisher || onSetGearPenalty || onClearGearPenalty)
     && (authority || can('timing.correct') || (can('timing.scan') && !race.completedAt)),
   );
   const canEditRunners = can('roster.edit');
@@ -151,6 +187,24 @@ export function RaceRankingsPanel({
   };
 
   const rankingFolders = useMemo(() => groupRankingFolders(results, '', race), [results, race]);
+  const availableDistances = useMemo(
+    () => rankingFolders.map((folder) => folder.distance),
+    [rankingFolders],
+  );
+  const availableAgeCategories = useMemo(
+    () => getAvailableAgeCategoryLabels(results, distanceFilter),
+    [results, distanceFilter],
+  );
+  useEffect(() => {
+    if (distanceFilter !== 'all' && !availableDistances.includes(distanceFilter)) {
+      setDistanceFilter('all');
+    }
+  }, [availableDistances, distanceFilter]);
+  useEffect(() => {
+    if (ageCategoryFilter !== 'all' && !availableAgeCategories.includes(ageCategoryFilter)) {
+      setAgeCategoryFilter('all');
+    }
+  }, [ageCategoryFilter, availableAgeCategories]);
   const flaggedResults = useMemo(
     () => results.filter((result) => result.rank !== undefined && finisherAnomalyLabels(result).length > 0),
     [results],
@@ -199,9 +253,13 @@ export function RaceRankingsPanel({
 
   const folderSourceResults = rankingFilter === 'flagged' ? flaggedResults : results;
   const visibleFolders = useMemo(
-    () => groupRankingFolders(folderSourceResults, rankingSearch, race),
-    [folderSourceResults, rankingSearch, race],
+    () => groupRankingFolders(folderSourceResults, rankingSearch, race, {
+      distanceFilter,
+      ageCategoryFilter,
+    }),
+    [folderSourceResults, rankingSearch, race, distanceFilter, ageCategoryFilter],
   );
+  const isFilteredByCategory = distanceFilter !== 'all' || ageCategoryFilter !== 'all';
 
   const matchCount = visibleFolders.reduce((sum, folder) => sum + folder.finisherCount, 0);
   const totalFinishers = rankingFolders.reduce((sum, folder) => sum + folder.finisherCount, 0);
@@ -210,8 +268,24 @@ export function RaceRankingsPanel({
 
   const openManageFinisher = (result: RunnerResult) => {
     setManagingFinisher(result);
+    setGearPenaltyChecked(Boolean(result.penaltySeconds && result.penaltySeconds > 0));
+    setGearPenaltyNote(result.missingGearNote || '');
     setDqReasonInput(result.missingIntermediateLabels?.length ? 'Missed checkpoint or course cut' : DQ_PRESET_REASONS[0]);
     setDqReasonError('');
+  };
+
+  const handleSaveGearPenalty = async () => {
+    if (!managingFinisher) return;
+    const target = managingFinisher;
+    if (gearPenaltyChecked && onSetGearPenalty) {
+      setManagingFinisher(null);
+      await onSetGearPenalty(target, gearPenaltyNote);
+      return;
+    }
+    if (!gearPenaltyChecked && onClearGearPenalty) {
+      setManagingFinisher(null);
+      await onClearGearPenalty(target);
+    }
   };
 
   const handleConfirmDequeue = async () => {
@@ -328,6 +402,74 @@ export function RaceRankingsPanel({
               </div>
             </div>
 
+            {showRankedFolders && (availableDistances.length > 1 || availableAgeCategories.length > 0) && (
+              <div className="space-y-2 shrink-0">
+                {availableDistances.length > 1 && (
+                  <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Filter rankings by distance">
+                    <button
+                      type="button"
+                      aria-pressed={distanceFilter === 'all'}
+                      onClick={() => setDistanceFilter('all')}
+                      className={`min-h-9 px-3 rounded-full border text-xs font-semibold transition-colors ${
+                        distanceFilter === 'all'
+                          ? 'border-red-700 bg-red-700 text-white'
+                          : 'border-[var(--border-default)] bg-[var(--surface-inset)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                      }`}
+                    >
+                      All distances
+                    </button>
+                    {availableDistances.map((dist) => (
+                      <button
+                        key={dist}
+                        type="button"
+                        aria-pressed={distanceFilter === dist}
+                        onClick={() => setDistanceFilter(dist)}
+                        className={`min-h-9 px-3 rounded-full border text-xs font-semibold transition-colors ${
+                          distanceFilter === dist
+                            ? 'border-red-700 bg-red-700 text-white'
+                            : 'border-[var(--border-default)] bg-[var(--surface-inset)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                        }`}
+                      >
+                        {dist}
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                {availableAgeCategories.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Filter rankings by age category">
+                    <button
+                      type="button"
+                      aria-pressed={ageCategoryFilter === 'all'}
+                      onClick={() => setAgeCategoryFilter('all')}
+                      className={`min-h-9 px-3 rounded-full border text-xs font-semibold transition-colors ${
+                        ageCategoryFilter === 'all'
+                          ? 'border-amber-600 bg-amber-600 text-white'
+                          : 'border-[var(--border-default)] bg-[var(--surface-inset)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                      }`}
+                    >
+                      All Age Categories
+                    </button>
+                    {availableAgeCategories.map((cat) => (
+                      <button
+                        key={cat}
+                        type="button"
+                        aria-pressed={ageCategoryFilter === cat}
+                        onClick={() => setAgeCategoryFilter(cat)}
+                        className={`min-h-9 px-3 rounded-full border text-xs font-semibold transition-colors ${
+                          ageCategoryFilter === cat
+                            ? 'border-amber-600 bg-amber-600 text-white'
+                            : 'border-amber-700/25 bg-amber-500/10 text-amber-900 dark:text-amber-300 hover:border-amber-600'
+                        }`}
+                      >
+                        {cat}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
             <div className="space-y-3 lg:flex-1 lg:min-h-0 lg:overflow-y-auto lg:pr-1">
               {showRankedFolders && (
                 <div className="space-y-3">
@@ -354,7 +496,7 @@ export function RaceRankingsPanel({
                   )}
 
                   {visibleFolders.map((folder) => (
-                    <details key={`${rankingFilter}-${isSearching ? rankingSearch : 'browse'}-${folder.distance}`} open={isSearching || rankingFilter === 'flagged' || undefined} className="group/distance glass-inset overflow-hidden">
+                    <details key={`${rankingFilter}-${distanceFilter}-${ageCategoryFilter}-${isSearching ? rankingSearch : 'browse'}-${folder.distance}`} open={isSearching || rankingFilter === 'flagged' || isFilteredByCategory || undefined} className="group/distance glass-inset overflow-hidden">
                       <summary className="flex min-h-11 cursor-pointer list-none items-center gap-3 p-4 [&::-webkit-details-marker]:hidden focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-red-600">
                         <Folder aria-hidden="true" className="w-5 h-5 shrink-0 text-red-700 dark:text-red-400 group-open/distance:hidden" />
                         <FolderOpen aria-hidden="true" className="hidden w-5 h-5 shrink-0 text-red-700 dark:text-red-400 group-open/distance:block" />
@@ -368,7 +510,7 @@ export function RaceRankingsPanel({
                       </summary>
                       <div className="border-t border-[var(--border-default)] px-3 pb-3 sm:px-4">
                         {folder.subcategories.map((category) => (
-                          <details key={category.id} open={isSearching || rankingFilter === 'flagged' || undefined} className="group/category border-b last:border-b-0 border-[var(--border-default)]">
+                          <details key={category.id} open={isSearching || rankingFilter === 'flagged' || isFilteredByCategory || undefined} className="group/category border-b last:border-b-0 border-[var(--border-default)]">
                             <summary className="flex min-h-11 cursor-pointer list-none items-center gap-3 py-3 [&::-webkit-details-marker]:hidden focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 rounded-lg">
                               <Folder aria-hidden="true" className="w-4 h-4 shrink-0 text-[var(--text-secondary)] group-open/category:hidden" />
                               <FolderOpen aria-hidden="true" className="hidden w-4 h-4 shrink-0 text-red-700 dark:text-red-400 group-open/category:block" />
@@ -393,6 +535,7 @@ export function RaceRankingsPanel({
                                         <span className="block text-[var(--text-secondary)] font-mono tabular-nums">
                                           Bib #{r.bibNumber}
                                           {runnerBasicMetaLabel(r.runnerProfile) ? ` • ${runnerBasicMetaLabel(r.runnerProfile)}` : ''}
+                                          {category.ranking !== 'age' && r.categoryLabel ? ` • ${r.categoryLabel}${r.categoryRank ? ` #${r.categoryRank}` : ''}` : ''}
                                         </span>
                                         {anomalies.length > 0 && (
                                           <div className="flex flex-wrap gap-2 mt-2">
@@ -406,7 +549,14 @@ export function RaceRankingsPanel({
                                       </div>
                                     </div>
                                     <div className="flex flex-wrap items-center justify-between sm:justify-end gap-2 shrink-0 pl-0">
-                                      <span className="font-mono font-semibold text-[var(--text-primary)] tabular-nums">{formatRaceTime(r.finishTime)}</span>
+                                      <span className="inline-flex items-center gap-1.5">
+                                        <span className="font-mono font-semibold text-[var(--text-primary)] tabular-nums">{formatRaceTime(r.finishTime)}</span>
+                                        <GearPenaltyBadge
+                                          penaltySeconds={r.penaltySeconds}
+                                          penaltyLabel={r.penaltyLabel}
+                                          missingGearNote={r.missingGearNote}
+                                        />
+                                      </span>
                                       {renderEditRunnerButton(r, isBusy)}
                                       <button
                                         type="button"
@@ -426,7 +576,7 @@ export function RaceRankingsPanel({
                                           aria-label={`Manage finisher Bib #${r.bibNumber}`}
                                           className="min-h-11 px-3 rounded-xl border border-[var(--border-strong)] text-xs font-semibold text-[var(--text-secondary)] hover:border-red-600 hover:text-red-700 dark:hover:text-red-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 disabled:opacity-50 transition-colors"
                                         >
-                                          {isBusy ? 'Updating...' : 'Dequeue / DQ'}
+                                          {isBusy ? 'Updating...' : 'Edit / Flags'}
                                         </button>
                                       )}
                                     </div>
@@ -456,6 +606,11 @@ export function RaceRankingsPanel({
                           <div className="min-w-0 flex-1 space-y-1">
                             <div className="flex flex-wrap items-center gap-2">
                               <span className="font-mono text-xs font-semibold uppercase tracking-wider text-red-700 dark:text-red-400 px-2 py-1 rounded bg-red-500/10">DNF</span>
+                              <GearPenaltyBadge
+                                penaltySeconds={r.penaltySeconds}
+                                penaltyLabel={r.penaltyLabel}
+                                missingGearNote={r.missingGearNote}
+                              />
                               <span className="font-semibold text-xs text-[var(--text-primary)] truncate">{runnerTimingName(r.runnerProfile, r.bibNumber)}</span>
                               <span className="font-mono text-xs text-[var(--text-secondary)] tabular-nums">
                                 Bib #{r.bibNumber} &bull; {runnerDivisionLabel(r.runnerProfile)}
@@ -467,9 +622,26 @@ export function RaceRankingsPanel({
                               {certEval.totalCheckpoints > 0 ? ` · ${certEval.checkpointsCompleted}/${certEval.totalCheckpoints} checkpoints` : ''}
                               {certEval.lastCheckpointLabel ? ` · Last: ${certEval.lastCheckpointLabel}` : ''}
                             </p>
+                            {(r.rawFinishTime || r.missingGearNote) && (
+                              <p className="text-xs font-mono text-[var(--text-secondary)] tabular-nums">
+                                {r.rawFinishTime ? `Raw: ${formatRaceTime(r.rawFinishTime)}` : ''}
+                                {r.rawFinishTime && r.finishTime ? ` · Adjusted: ${formatRaceTime(r.finishTime)}` : ''}
+                                {r.missingGearNote ? `${r.rawFinishTime ? ' · ' : ''}Missing gear: ${r.missingGearNote}` : ''}
+                              </p>
+                            )}
                           </div>
                           <div className="flex flex-wrap items-center gap-2 shrink-0">
                             {renderEditRunnerButton(r)}
+                            {canManageFinishers && (onSetGearPenalty || onClearGearPenalty) && (r.cutoffExceededByPenalty || Boolean(r.penaltySeconds)) && (
+                              <button
+                                type="button"
+                                disabled={busyFinisherBib === r.bibNumber}
+                                onClick={() => openManageFinisher(r)}
+                                className="min-h-11 px-3 rounded-xl border border-[var(--border-strong)] text-xs font-semibold text-[var(--text-secondary)] hover:border-orange-600 hover:text-orange-800 dark:hover:text-amber-300 disabled:opacity-50 transition-colors"
+                              >
+                                Edit / Flags
+                              </button>
+                            )}
                             <button
                               type="button"
                               disabled={downloadingCertBib === r.bibNumber}
@@ -643,13 +815,27 @@ export function RaceRankingsPanel({
           <button
             type="button"
             onClick={async () => {
-              if (!(await generateRankingsReportPdf(race, results))) {
+              if (!(await generateRankingsReportPdf(race, results, distanceFilter === 'all' ? undefined : distanceFilter))) {
                 notify({ tone: 'info', title: 'No ranked finishers yet', message: 'Record at least one valid finish before exporting the PDF report.' });
               }
             }}
             className="w-full min-h-11 text-xs font-semibold uppercase tracking-wider px-4 rounded-xl border border-[var(--border-strong)] bg-[var(--surface-inset)] text-[var(--text-primary)] hover:border-red-600 hover:text-red-700 dark:hover:text-red-400 flex items-center justify-center gap-2 transition-colors"
           >
-            <FileDown className="w-4 h-4" aria-hidden="true" /> Download PDF
+            <FileDown className="w-4 h-4" aria-hidden="true" /> Download PDF{distanceFilter !== 'all' ? ` (${distanceFilter})` : ''}
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              if (!downloadRankingsCsv(race, results, {
+                distanceFilter: distanceFilter === 'all' ? undefined : distanceFilter,
+                ageCategoryFilter: ageCategoryFilter === 'all' ? undefined : ageCategoryFilter,
+              })) {
+                notify({ tone: 'info', title: 'No ranked finishers yet', message: 'Record at least one valid finish before exporting CSV rankings.' });
+              }
+            }}
+            className="w-full min-h-11 text-xs font-semibold uppercase tracking-wider px-4 rounded-xl border border-[var(--border-strong)] bg-[var(--surface-inset)] text-[var(--text-primary)] hover:border-emerald-600 hover:text-emerald-700 dark:hover:text-emerald-400 flex items-center justify-center gap-2 transition-colors"
+          >
+            <FileDown className="w-4 h-4" aria-hidden="true" /> Export CSV (Age Categories)
           </button>
         </div>
 
@@ -736,6 +922,30 @@ export function RaceRankingsPanel({
               0 flags identical times only. Set a wider window after comparing reader detections with finish-line video.
             </p>
             {reviewError && <p role="alert" className="text-xs font-semibold text-red-700 dark:text-red-400">{reviewError}</p>}
+
+            <div className="border-t border-[var(--border-subtle)] pt-3 space-y-2">
+              <label htmlFor="penalty-affects-cutoff-toggle" className="flex items-start gap-3 min-h-11 cursor-pointer select-none">
+                <input
+                  id="penalty-affects-cutoff-toggle"
+                  type="checkbox"
+                  checked={race.penaltyAffectsCutoff === true}
+                  disabled={savingCutoffToggle}
+                  onChange={(event) => { void handleToggleCutoffRule(event.target.checked); }}
+                  className="mt-0.5 h-5 w-5 shrink-0 rounded border-[var(--border-strong)] accent-orange-600 focus:ring-2 focus:ring-orange-600/60"
+                />
+                <span className="min-w-0 flex-1">
+                  <span className="block font-semibold text-[var(--text-primary)]">
+                    Count +30:00 gear penalty toward category cut-off
+                  </span>
+                  <span className="block text-xs text-[var(--text-secondary)] leading-relaxed mt-0.5">
+                    {race.penaltyAffectsCutoff === true
+                      ? 'ON: penalized Official Time exceeding final cut-off marks the finisher Over Cut-Off (DNF).'
+                      : 'OFF: +30:00 adjusts Overall, Gender, and Age rankings without pushing borderline finishers past cut-off.'}
+                  </span>
+                </span>
+              </label>
+              {cutoffToggleError && <p role="alert" className="text-xs font-semibold text-red-700 dark:text-red-400">{cutoffToggleError}</p>}
+            </div>
           </div>
         )}
       </section>
@@ -755,7 +965,14 @@ export function RaceRankingsPanel({
               </h2>
               <p id="manage-finisher-desc" className="text-xs text-[var(--text-secondary)] tabular-nums">
                 {runnerTimingName(managingFinisher.runnerProfile, managingFinisher.bibNumber)} ({runnerDivisionLabel(managingFinisher.runnerProfile)})
-                {managingFinisher.finishTime ? ` · Recorded ${formatRaceTime(managingFinisher.finishTime)}` : ''}
+                {managingFinisher.rawFinishTime
+                  ? ` · Raw ${formatRaceTime(managingFinisher.rawFinishTime)}`
+                  : managingFinisher.finishTime
+                    ? ` · Recorded ${formatRaceTime(managingFinisher.finishTime)}`
+                    : ''}
+                {managingFinisher.penaltySeconds && managingFinisher.finishTime
+                  ? ` · Official ${formatRaceTime(managingFinisher.finishTime)} (${formatPenaltyDuration(managingFinisher.penaltySeconds)})`
+                  : ''}
               </p>
               {finisherAnomalyLabels(managingFinisher).length > 0 && (
                 <div className="flex flex-wrap gap-2 pt-2">
@@ -767,6 +984,61 @@ export function RaceRankingsPanel({
                 </div>
               )}
             </div>
+
+            {(onSetGearPenalty || onClearGearPenalty) && (() => {
+              const currentlyPenalized = Boolean(managingFinisher.penaltySeconds && managingFinisher.penaltySeconds > 0);
+              const penaltyTicks = BigInt(MANDATORY_GEAR_PENALTY_SECONDS) * 10000000n;
+              const adjustedTicks = managingFinisher.rawFinishTicks !== undefined
+                ? managingFinisher.rawFinishTicks + penaltyTicks
+                : undefined;
+              const previewText = gearPenaltyChecked
+                ? (adjustedTicks !== undefined && managingFinisher.rawFinishTime
+                    ? `Raw ${formatRaceTime(managingFinisher.rawFinishTime)} -> Official ${formatRaceTime(formatElapsedTicks(adjustedTicks))} (${formatPenaltyDuration(MANDATORY_GEAR_PENALTY_SECONDS)})`
+                    : `Official Time will include ${formatPenaltyDuration(MANDATORY_GEAR_PENALTY_SECONDS)} (Without Mandatory Gear).`)
+                : undefined;
+              const cutoffWarning =
+                gearPenaltyChecked
+                && race.penaltyAffectsCutoff === true
+                && managingFinisher.cutoffMinutes
+                && adjustedTicks !== undefined
+                && adjustedTicks > BigInt(Math.round(managingFinisher.cutoffMinutes * 60)) * 10000000n
+                  ? `Cut-off rule is ON: adding +00:30:00 exceeds the ${managingFinisher.cutoffMinutes}-min category cut-off and marks this runner Over Cut-Off (DNF).`
+                  : undefined;
+              const canSaveGear = gearPenaltyChecked
+                ? Boolean(onSetGearPenalty)
+                : (currentlyPenalized && Boolean(onClearGearPenalty));
+
+              return (
+                <div className="space-y-3">
+                  <MandatoryGearPenaltyControl
+                    idPrefix={`manage-finisher-${managingFinisher.bibNumber}`}
+                    checked={gearPenaltyChecked}
+                    note={gearPenaltyNote}
+                    onCheckedChange={setGearPenaltyChecked}
+                    onNoteChange={setGearPenaltyNote}
+                    disabled={busyFinisherBib === managingFinisher.bibNumber}
+                    previewText={previewText}
+                    cutoffWarning={cutoffWarning}
+                  />
+                  {canSaveGear && (
+                    <button
+                      type="button"
+                      disabled={busyFinisherBib === managingFinisher.bibNumber}
+                      onClick={() => { void handleSaveGearPenalty(); }}
+                      className={`w-full min-h-11 rounded-xl px-4 py-2 text-xs font-semibold uppercase tracking-wider disabled:opacity-50 transition-colors ${
+                        gearPenaltyChecked
+                          ? 'bg-orange-700 text-white hover:bg-orange-600 dark:bg-amber-400 dark:text-zinc-950 dark:hover:bg-amber-300'
+                          : 'border border-emerald-700/40 bg-emerald-500/12 text-emerald-800 hover:bg-emerald-700 hover:text-white dark:border-emerald-400/40 dark:text-emerald-300'
+                      }`}
+                    >
+                      {gearPenaltyChecked
+                        ? (currentlyPenalized ? 'Update Mandatory Gear Penalty (+30:00)' : 'Apply Mandatory Gear Penalty (+30:00)')
+                        : 'Clear Mandatory Gear Penalty'}
+                    </button>
+                  )}
+                </div>
+              );
+            })()}
 
             {onDequeueFinisher && (
               <div className="glass-inset p-4 space-y-3 border border-amber-700/30">

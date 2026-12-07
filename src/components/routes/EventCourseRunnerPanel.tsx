@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   Camera,
+  CheckCircle2,
   ChevronLeft,
   ChevronRight,
   Download,
@@ -14,6 +15,7 @@ import {
   MapPin,
   Maximize2,
   Mountain,
+  WifiOff,
   X,
 } from 'lucide-react';
 import { safeExternalUrl } from '../../lib/liveBroadcast';
@@ -22,9 +24,23 @@ import { locateAtChainage } from '../../lib/routes/anchoring';
 import { buildCourseAnalytics } from '../../lib/routes/courseAnalytics';
 import {
   exportSanitizedGpx,
+  geodesicDistanceM,
   processCanonicalGeometry,
   type ProcessedRoute,
 } from '../../lib/routes/geometry';
+import {
+  getOfflineCoursePack,
+  removeOfflineCoursePack,
+  saveOfflineCoursePack,
+  summarizeOfflinePackStatus,
+  type OfflineCoursePack,
+} from '../../lib/routes/offlinePacks';
+import {
+  findMatchingOfflinePack,
+  predownloadOfflineMapArea,
+  type OfflineDownloadProgress,
+  type OfflineMapPackSummary,
+} from '../../lib/routes/offlineMapCache';
 import type { MapThemeMode } from '../../lib/routes/mapProviders';
 import {
   ensureDemoCoursesSeeded,
@@ -42,6 +58,7 @@ import type {
 } from '../../lib/routes/types';
 import {
   computeRunnerLocationRelativeToRoute,
+  formatAccuracy,
   selectPublishedCourseForDistance,
   useRunnerGeolocation,
 } from '../../lib/routes/useRunnerGeolocation';
@@ -134,6 +151,10 @@ export default function EventCourseRunnerPanel({
 }: EventCourseRunnerPanelProps) {
   const [mapStyleTheme, setMapStyleTheme] = useState<MapThemeMode>('light');
   const [courses, setCourses] = useState<PublishedRaceRoute[]>([]);
+  const [courseMeta, setCourseMeta] = useState<{
+    remoteResolved: boolean;
+    missingPublicationIds: string[];
+  }>({ remoteResolved: false, missingPublicationIds: [] });
   const [selectedDistanceId, setSelectedDistanceId] = useState<string>('');
   const [legacyGpx, setLegacyGpx] = useState<{
     route: GpxRoute | null;
@@ -151,6 +172,12 @@ export default function EventCourseRunnerPanel({
   const [activeTab, setActiveTab] = useState<RunnerInspectorTab>('trailmarks');
   const [expandOpen, setExpandOpen] = useState(false);
   const [activeSnapshotIndex, setActiveSnapshotIndex] = useState<number | null>(null);
+  const [offlineCoursePack, setOfflineCoursePack] = useState<OfflineCoursePack | null>(null);
+  const [offlineMapSummary, setOfflineMapSummary] = useState<OfflineMapPackSummary | null>(null);
+  const [offlineBusy, setOfflineBusy] = useState(false);
+  const [offlineProgress, setOfflineProgress] = useState<OfflineDownloadProgress | null>(null);
+  const [offlineNotice, setOfflineNotice] = useState('');
+  const offlineAbortRef = useRef<AbortController | null>(null);
   const [flyToTrigger, setFlyToTrigger] = useState<{
     lat: number;
     lon: number;
@@ -166,7 +193,7 @@ export default function EventCourseRunnerPanel({
       void ensurePilotCoursesSeeded();
       void ensureDemoCoursesSeeded();
     }
-    return subscribeRacePublishedCourses(race.id, setCourses);
+    return subscribeRacePublishedCourses(race.id, setCourses, setCourseMeta);
   }, [race.id]);
 
   // Load legacy race GPX cleanly when no Route Studio publication is attached yet
@@ -420,6 +447,106 @@ export default function EventCourseRunnerPanel({
     URL.revokeObjectURL(url);
   };
 
+  useEffect(
+    () => () => {
+      offlineAbortRef.current?.abort();
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (!activePub || !activeRoute) {
+      setOfflineCoursePack(null);
+      setOfflineMapSummary(null);
+      return;
+    }
+    let cancelled = false;
+    const scopeId = `${activePub.raceId}_${activePub.distanceId}`;
+    setOfflineMapSummary(findMatchingOfflinePack({ bounds: activeRoute.bounds }, scopeId));
+    void getOfflineCoursePack(activePub.raceId, activePub.distanceId).then((pack) => {
+      if (!cancelled) setOfflineCoursePack(pack);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [activePub, activeRoute]);
+
+  const handleToggleOfflinePack = async () => {
+    if (offlineBusy) {
+      offlineAbortRef.current?.abort();
+      offlineAbortRef.current = null;
+      setOfflineBusy(false);
+      setOfflineNotice('Offline tile download cancelled. Route geometry remains saved if already cached.');
+      return;
+    }
+    if (!activePub || !activeRoute) return;
+
+    if (offlineCoursePack && offlineCoursePack.publicationId === activePub.id) {
+      setOfflineBusy(true);
+      setOfflineNotice('');
+      try {
+        await removeOfflineCoursePack(activePub.raceId, activePub.distanceId);
+        setOfflineCoursePack(null);
+        setOfflineNotice('Removed saved offline course pack.');
+      } finally {
+        setOfflineBusy(false);
+      }
+      return;
+    }
+
+    const ctrl = new AbortController();
+    offlineAbortRef.current = ctrl;
+    setOfflineBusy(true);
+    setOfflineNotice('');
+    setOfflineProgress({ completed: 0, total: 0, cachedTiles: 0, failedTiles: 0, cachedBytes: 0 });
+    try {
+      const gpxText = exportSanitizedGpx(activeRoute.canonicalGeometry, {
+        title: `${activePub.raceName} ${activePub.distanceLabel}`,
+        markers: activeMarkers,
+      });
+      const pack: OfflineCoursePack = {
+        key: `${activePub.raceId}_${activePub.distanceId}`,
+        publicationId: activePub.id,
+        versionNumber: activePub.versionNumber,
+        savedAt: new Date().toISOString(),
+        publication: activePub,
+        gpxText,
+      };
+      await saveOfflineCoursePack(pack);
+      setOfflineCoursePack(pack);
+
+      try {
+        const summary = await predownloadOfflineMapArea({
+          area: { bounds: activeRoute.bounds },
+          scopeId: `${activePub.raceId}_${activePub.distanceId}`,
+          label: `${activePub.raceName} (${activePub.distanceLabel})`,
+          include3DTerrain: true,
+          maxVectorTiles: 64,
+          maxDemTiles: 24,
+          signal: ctrl.signal,
+          onProgress: (prog) => setOfflineProgress(prog),
+        });
+        setOfflineMapSummary(summary);
+        setOfflineNotice(
+          `Saved offline v${activePub.versionNumber} (${summary.vectorTileCount} map tiles, ${summary.demTileCount} 3D tiles).`,
+        );
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          setOfflineNotice('Saved course route offline. Map tile prefetch cancelled.');
+        } else {
+          setOfflineNotice('Saved course route and checkpoints offline. Map tiles will cache once online.');
+        }
+      }
+    } catch (err) {
+      setOfflineNotice(err instanceof Error ? err.message : 'Could not save offline course pack.');
+    } finally {
+      if (offlineAbortRef.current === ctrl) {
+        offlineAbortRef.current = null;
+      }
+      setOfflineBusy(false);
+    }
+  };
+
   // Fallback for races with legacy GPX error or external course URL only
   if (!activeRoute || !selection || !analytics || !terrainSummary) {
     if (legacyGpx.loading) {
@@ -469,7 +596,34 @@ export default function EventCourseRunnerPanel({
         </section>
       );
     }
-    return null;
+    if (!courseMeta.remoteResolved) {
+      return (
+        <div
+          role="status"
+          className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] p-4 text-xs text-[var(--text-secondary)]"
+        >
+          Loading course map...
+        </div>
+      );
+    }
+    if (courseMeta.missingPublicationIds.length > 0) {
+      return (
+        <div
+          role="status"
+          className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-4 text-xs text-[var(--text-primary)]"
+        >
+          Course is published but the map data has not reached this device yet. Organizer: open Route Studio and tap Re-sync published courses.
+        </div>
+      );
+    }
+    return (
+      <div
+        role="status"
+        className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] p-4 text-xs text-[var(--text-secondary)]"
+      >
+        Course map not published yet. Check back before race day.
+      </div>
+    );
   }
 
   const courseUrl = activePub
@@ -625,105 +779,133 @@ export default function EventCourseRunnerPanel({
 
         {/* Live Runner Location Readout relative to Course */}
         {geo.status !== 'idle' && (
-          <div
-            role={geo.error ? 'alert' : 'status'}
-            aria-live="polite"
-            className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs ${
-              geo.error
-                ? 'border-amber-500/50 bg-amber-500/10 text-[var(--text-primary)]'
-                : 'border-sky-600/40 bg-sky-600/10 text-[var(--text-primary)]'
-            }`}
-          >
-            {geo.error ? (
-              <>
-                <span>{geo.error}</span>
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={handleLocateMe}
-                    className="min-h-11 rounded-lg border border-[var(--border-control)] bg-[var(--surface-card)] px-3 font-semibold hover:border-red-600/50"
-                  >
-                    Try again
-                  </button>
+          <div className="space-y-1.5">
+            <div
+              role={geo.error ? 'alert' : 'status'}
+              aria-live="polite"
+              className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs ${
+                geo.error
+                  ? 'border-red-600/40 bg-red-500/10 text-red-800 dark:text-red-300'
+                  : geo.status === 'locating'
+                    ? 'border-[var(--border-default)] bg-[var(--surface-inset)] text-[var(--text-secondary)]'
+                    : 'border-sky-600/40 bg-sky-600/10 text-[var(--text-primary)]'
+              }`}
+            >
+              {geo.error ? (
+                <>
+                  <span>{geo.error}</span>
+                  <div className="flex items-center gap-2">
+                    {(geo.status === 'denied' || geo.status === 'unavailable' || geo.status === 'error') && (
+                      <button
+                        type="button"
+                        onClick={geo.startTracking}
+                        className="min-h-11 rounded-lg border border-[var(--border-control)] bg-[var(--surface-card)] px-3 font-semibold text-[var(--text-primary)] hover:border-red-600/50"
+                      >
+                        Retry
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={geo.stopTracking}
+                      className="min-h-11 rounded-lg px-3 font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                    >
+                      Dismiss
+                    </button>
+                  </div>
+                </>
+              ) : geo.status === 'locating' ? (
+                <>
+                  <span>{geo.notice || 'Finding your location...'}</span>
                   <button
                     type="button"
                     onClick={geo.stopTracking}
-                    className="min-h-11 rounded-lg px-3 font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                    className="min-h-11 rounded-lg border border-[var(--border-control)] bg-[var(--surface-card)] px-3 font-semibold text-[var(--text-primary)]"
                   >
-                    Dismiss
+                    Cancel
                   </button>
-                </div>
-              </>
-            ) : geo.status === 'locating' ? (
-              <>
-                <span>Finding your location...</span>
-                <button
-                  type="button"
-                  onClick={geo.stopTracking}
-                  className="min-h-11 rounded-lg border border-[var(--border-control)] bg-[var(--surface-card)] px-3 font-semibold"
-                >
-                  Cancel
-                </button>
-              </>
-            ) : locationProjection && geo.position ? (
-              <>
-                <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-                  <span className="inline-flex items-center gap-1 font-semibold text-sky-700 dark:text-sky-300">
-                    <span className="h-2 w-2 rounded-full bg-sky-600" aria-hidden="true" />
-                    {locationProjection.onCourse
-                      ? `On route (±${geo.position.accuracyM}m)`
-                      : `${formatDistanceOffset(locationProjection.offRouteMeters)} off route (±${geo.position.accuracyM}m)`}
-                  </span>
-                  <span className="font-mono text-[var(--text-secondary)]">
-                    {(locationProjection.chainageM / 1000).toFixed(2)} km mark
-                    {locationProjection.nearestElevationM !== undefined
-                      ? ` · ${Math.round(locationProjection.nearestElevationM)} m`
-                      : ''}
-                  </span>
-                  {locationProjection.nextMarker && (
-                    <span className="text-[var(--text-secondary)]">
-                      Next: <strong className="text-[var(--text-primary)]">{locationProjection.nextMarker.name}</strong>
-                      {locationProjection.nextMarkerDistanceAlongM !== null
-                        ? ` (+${formatDistanceOffset(locationProjection.nextMarkerDistanceAlongM)})`
+                </>
+              ) : locationProjection && geo.position ? (
+                <>
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                    <span className="inline-flex items-center gap-1 font-semibold text-sky-700 dark:text-sky-300">
+                      <span className="h-2 w-2 rounded-full bg-sky-600" aria-hidden="true" />
+                      {(() => {
+                        const accText = formatAccuracy(geo.position.accuracyM);
+                        if (locationProjection.onCourse) {
+                          return `On route (${accText})`;
+                        }
+                        if (locationProjection.offRouteMeters > 1000 && activeRoute.points.length > 0) {
+                          const startLineDistM = geodesicDistanceM(
+                            { latitude: geo.position.lat, longitude: geo.position.lon },
+                            {
+                              latitude: activeRoute.points[0].latitude,
+                              longitude: activeRoute.points[0].longitude,
+                            },
+                          );
+                          return `${(locationProjection.offRouteMeters / 1000).toFixed(1)} km from the course · ${(startLineDistM / 1000).toFixed(1)} km to the start line (${accText})`;
+                        }
+                        return `${formatDistanceOffset(locationProjection.offRouteMeters)} off route (${accText})`;
+                      })()}
+                    </span>
+                    <span className="font-mono text-[var(--text-secondary)]">
+                      {(locationProjection.chainageM / 1000).toFixed(2)} km mark
+                      {locationProjection.nearestElevationM !== undefined
+                        ? ` · ${Math.round(locationProjection.nearestElevationM)} m`
                         : ''}
                     </span>
-                  )}
-                </div>
-                <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    aria-pressed={geo.autoFollow}
-                    onClick={() => geo.setAutoFollow(!geo.autoFollow)}
-                    className={`min-h-11 rounded-lg border px-3 font-semibold ${
-                      geo.autoFollow
-                        ? 'border-sky-600 bg-sky-600 text-white'
-                        : 'border-[var(--border-control)] bg-[var(--surface-card)] text-[var(--text-primary)]'
-                    }`}
-                  >
-                    Follow
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      handleSelectChainage(
-                        locationProjection.chainageM,
-                        locationProjection.passNumber,
-                      )
-                    }
-                    className="min-h-11 rounded-lg border border-sky-600/40 bg-[var(--surface-card)] px-3 font-semibold text-sky-700 hover:border-sky-600 dark:text-sky-300"
-                  >
-                    Show on chart
-                  </button>
-                  <button
-                    type="button"
-                    onClick={geo.stopTracking}
-                    className="min-h-11 rounded-lg border border-[var(--border-control)] bg-[var(--surface-card)] px-3 font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                  >
-                    Stop
-                  </button>
-                </div>
-              </>
-            ) : null}
+                    {locationProjection.nextMarker && (
+                      <span className="text-[var(--text-secondary)]">
+                        Next: <strong className="text-[var(--text-primary)]">{locationProjection.nextMarker.name}</strong>
+                        {locationProjection.nextMarkerDistanceAlongM !== null
+                          ? ` (+${formatDistanceOffset(locationProjection.nextMarkerDistanceAlongM)})`
+                          : ''}
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      aria-pressed={geo.autoFollow}
+                      onClick={() => geo.setAutoFollow(!geo.autoFollow)}
+                      className={`min-h-11 rounded-lg border px-3 font-semibold ${
+                        geo.autoFollow
+                          ? 'border-sky-600 bg-sky-600 text-white'
+                          : 'border-[var(--border-control)] bg-[var(--surface-card)] text-[var(--text-primary)]'
+                      }`}
+                    >
+                      Follow
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleSelectChainage(
+                          locationProjection.chainageM,
+                          locationProjection.passNumber,
+                        )
+                      }
+                      className="min-h-11 rounded-lg border border-sky-600/40 bg-[var(--surface-card)] px-3 font-semibold text-sky-700 hover:border-sky-600 dark:text-sky-300"
+                    >
+                      Show on chart
+                    </button>
+                    <button
+                      type="button"
+                      onClick={geo.stopTracking}
+                      className="min-h-11 rounded-lg border border-[var(--border-control)] bg-[var(--surface-card)] px-3 font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                    >
+                      Stop
+                    </button>
+                  </div>
+                </>
+              ) : null}
+            </div>
+            {!geo.error && geo.status === 'active' && geo.notice && (
+              <div
+                role="status"
+                className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-inset)] px-3 py-1.5 text-xs text-[var(--text-secondary)]"
+              >
+                {geo.notice}
+              </div>
+            )}
           </div>
         )}
 
@@ -1329,6 +1511,10 @@ export default function EventCourseRunnerPanel({
     ? locateAtChainage(activeRoute, activeSnapshot.marker.chainageM, activeSnapshot.marker.passNumber).elevation
     : undefined;
 
+  const offlineStatus = activePub
+    ? summarizeOfflinePackStatus(offlineCoursePack, activePub.id, offlineMapSummary)
+    : null;
+
   return (
     <section
       aria-label={`${race.name} interactive course map, elevation, snapshots and location`}
@@ -1370,6 +1556,32 @@ export default function EventCourseRunnerPanel({
             <Download className="h-3.5 w-3.5" aria-hidden="true" />
             GPX
           </button>
+          {activePub && offlineStatus && (
+            <button
+              type="button"
+              onClick={() => void handleToggleOfflinePack()}
+              className={`inline-flex min-h-11 lg:min-h-9 items-center gap-1.5 rounded-xl border px-2.5 text-xs font-semibold transition-colors ${
+                offlineStatus.state === 'ready'
+                  ? 'border-emerald-600/45 bg-emerald-600/10 text-emerald-800 dark:text-emerald-300'
+                  : offlineStatus.state === 'stale'
+                    ? 'border-amber-500/50 bg-amber-500/10 text-amber-800 dark:text-amber-300'
+                    : 'border-[var(--border-default)] bg-[var(--surface-inset)] text-[var(--text-primary)] hover:border-red-600/50'
+              }`}
+            >
+              {offlineStatus.state === 'ready' && !offlineBusy ? (
+                <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              ) : (
+                <WifiOff className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              )}
+              <span>
+                {offlineBusy
+                  ? offlineProgress && offlineProgress.total > 0
+                    ? `Cancel (${offlineProgress.completed}/${offlineProgress.total})`
+                    : 'Caching...'
+                  : offlineStatus.buttonLabel}
+              </span>
+            </button>
+          )}
           <a
             href={courseUrl}
             onClick={(e) => {
@@ -1383,6 +1595,15 @@ export default function EventCourseRunnerPanel({
           </a>
         </div>
       </div>
+
+      {(offlineNotice || offlineStatus?.detail) && (
+        <div
+          role="status"
+          className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-inset)] px-3 py-1.5 text-xs text-[var(--text-secondary)]"
+        >
+          {offlineNotice || offlineStatus?.detail}
+        </div>
+      )}
 
       {renderExplorerContent(false)}
 

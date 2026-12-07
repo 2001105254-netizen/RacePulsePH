@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { ChipRead, Race, RunnerProfile } from '../src/types.ts';
 import {
+  buildCheckInCsv,
   buildCheckInReadMap,
   buildCheckInRosterGroups,
   buildDistanceCheckInSummaries,
@@ -167,4 +168,110 @@ test('buildCheckInRosterGroups filters by distance and status, preserves group c
     all5k[0].entries.map((entry) => entry.runner.bibNumber),
     ['5-1', '5-2', '5-10'],
   );
+});
+
+test('buildDistanceCheckInSummaries optionally includes configured distances with zero runners', () => {
+  const runners: RunnerProfile[] = [
+    makeRunner({ uid: 'u-1', bibNumber: '5-001', fullName: 'Runner 5A', distance: '5K' }),
+  ];
+  const map = buildCheckInReadMap([], 'cp-checkin');
+
+  const withEmpty = buildDistanceCheckInSummaries(runners, map, raceDistances, {
+    includeEmptyConfiguredDistances: true,
+  });
+  assert.deepEqual(
+    withEmpty.map((s) => [s.distance, s.total, s.checkedIn, s.notCheckedIn]),
+    [
+      ['5K', 1, 0, 1],
+      ['10K', 0, 0, 0],
+      ['21K', 0, 0, 0],
+    ],
+  );
+});
+
+test('buildCheckInRosterGroups filters by searchQuery across bib, name, team members, and chipId while preserving group totals', () => {
+  const runners: RunnerProfile[] = [
+    makeRunner({ uid: 'u-1', bibNumber: '5-001', fullName: 'Juan Dela Cruz', distance: '5K', chipId: 'EPC-AAA' }),
+    makeRunner({ uid: 'u-2', bibNumber: '5-002', fullName: 'Maria Santos', distance: '5K', teamMembers: ['Maria Santos', 'Pedro Reyes'] }),
+    makeRunner({ uid: 'u-3', bibNumber: '10-001', fullName: 'Carlos Lopez', distance: '10K', chipId: 'EPC-999' }),
+  ];
+  const reads: ChipRead[] = [
+    makeRead({ id: 'r-1', bibNumber: '5-001', checkpointId: 'cp-checkin', timestamp: '2026-11-30T04:01:00.000Z' }),
+  ];
+  const checkInReadByBib = buildCheckInReadMap(reads, 'cp-checkin');
+
+  const byMember = buildCheckInRosterGroups({
+    runners,
+    checkInReadByBib,
+    distanceFilter: 'all',
+    statusFilter: 'all',
+    searchQuery: 'pedro',
+    raceDistances,
+  });
+  assert.equal(byMember.length, 1);
+  assert.equal(byMember[0].distance, '5K');
+  assert.equal(byMember[0].total, 2);
+  assert.equal(byMember[0].checkedIn, 1);
+  assert.deepEqual(byMember[0].entries.map((e) => e.runner.bibNumber), ['5-002']);
+
+  const byChip = buildCheckInRosterGroups({
+    runners,
+    checkInReadByBib,
+    distanceFilter: 'all',
+    statusFilter: 'all',
+    searchQuery: 'epc-999',
+    raceDistances,
+  });
+  assert.equal(byChip.length, 1);
+  assert.equal(byChip[0].distance, '10K');
+  assert.deepEqual(byChip[0].entries.map((e) => e.runner.bibNumber), ['10-001']);
+
+  const byHashBib = buildCheckInRosterGroups({
+    runners,
+    checkInReadByBib,
+    distanceFilter: 'all',
+    statusFilter: 'all',
+    searchQuery: '#5-001',
+    raceDistances,
+  });
+  assert.equal(byHashBib.length, 1);
+  assert.deepEqual(byHashBib[0].entries.map((e) => e.runner.bibNumber), ['5-001']);
+});
+
+test('buildCheckInCsv exports filtered attendance by distance and escapes spreadsheet formulas', () => {
+  const runners: RunnerProfile[] = [
+    makeRunner({ uid: 'u-1', bibNumber: '5-001', fullName: '=SUM(A1:A2)', distance: '5K', chipId: 'EPC-01', kitClaimedAt: '2026-11-29T08:00:00.000Z' }),
+    makeRunner({ uid: 'u-2', bibNumber: '5-002', fullName: 'Ana, Cruz', distance: '5K' }),
+    makeRunner({ uid: 'u-3', bibNumber: '10-001', fullName: 'Ben Reyes', distance: '10K' }),
+  ];
+  const reads: ChipRead[] = [
+    makeRead({ id: 'r-1', bibNumber: '5-001', checkpointId: 'cp-checkin', timestamp: '2026-11-30T04:01:00.000Z' }),
+  ];
+  const map = buildCheckInReadMap(reads, 'cp-checkin');
+
+  const csvAll = buildCheckInCsv({
+    runners,
+    checkInReadByBib: map,
+    distanceFilter: 'all',
+    statusFilter: 'all',
+    raceDistances,
+  });
+  const lines = csvAll.trim().split('\n');
+  assert.equal(lines.length, 4);
+  assert.equal(lines[0], 'Distance,Status,Check-In Time,Bib,Runner,Entry Category,RFID Chip,Kit Claimed');
+  assert.ok(lines[1].startsWith('5K,Checked In,'));
+  assert.ok(lines[1].includes("'=SUM(A1:A2)"));
+  assert.ok(lines[1].endsWith(',EPC-01,Yes'));
+  assert.ok(lines[2].includes('"Ana, Cruz"'));
+  assert.ok(lines[2].includes(',Not Checked In,'));
+  assert.ok(lines[3].startsWith('10K,Not Checked In,'));
+
+  const csvUnchecked10k = buildCheckInCsv({
+    runners,
+    checkInReadByBib: map,
+    distanceFilter: '10K',
+    statusFilter: 'not-checked-in',
+    raceDistances,
+  });
+  assert.equal(csvUnchecked10k.trim().split('\n').length, 2);
 });

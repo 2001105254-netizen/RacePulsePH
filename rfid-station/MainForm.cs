@@ -85,9 +85,12 @@ namespace RacePulseTimingStation
         private readonly Button _stopBridgeButton = new Button();
         private readonly Button _clearDedupeButton = new Button();
         private readonly Button _replayDeadLetterButton = new Button();
+        private readonly Button _flushSpoolKeepButton = new Button();
+        private readonly Button _resetQueueButton = new Button();
         private readonly Button _startConsoleButton = new Button();
         private readonly Button _openConsoleButton = new Button();
         private readonly Button _setupPresetsButton = new Button();
+        private readonly ToolTip _toolTip = new ToolTip();
         private Process _localConsoleProcess;
         private string _spoolDirectory = "";
         private string _runningConsoleBridgeKey = "";
@@ -99,6 +102,9 @@ namespace RacePulseTimingStation
         private int _unexpectedServerExitCount;
         private long _lastServerStartTick;
         private bool _applyingPreset;
+        private bool _resettingQueue;
+        private bool _flushingSpoolKeep;
+        private CancellationTokenSource _flushSpoolKeepCts;
         private bool _healthPollInFlight;
         private int _healthPollTickCounter;
         private int _pendingLogCount;
@@ -142,6 +148,7 @@ namespace RacePulseTimingStation
             _bridge.TagRead += BridgeOnTagRead;
             _bridge.HealthChanged += BridgeOnHealthChanged;
             UpdateBridgeState(false);
+            Shown += async (sender, args) => await RefreshQueueCountsOnStartupAsync();
             AddLog("Ready. Test the reader first, then start the local console and bridge.", false);
         }
 
@@ -284,18 +291,28 @@ namespace RacePulseTimingStation
             ConfigureButton(_stopBridgeButton, "Stop bridge", Color.FromArgb(80, 80, 88));
             ConfigureButton(_clearDedupeButton, "Clear dedupe (pre-gun)", Color.FromArgb(40, 114, 152));
             ConfigureButton(_replayDeadLetterButton, "Replay failed", Color.FromArgb(130, 88, 28));
+            ConfigureButton(_flushSpoolKeepButton, "Send queue (keep spool)", Color.FromArgb(24, 120, 82));
+            ConfigureButton(_resetQueueButton, "Reset queue", Color.FromArgb(148, 44, 44));
             _clearDedupeButton.Enabled = false;
             _replayDeadLetterButton.Enabled = false;
+            _flushSpoolKeepButton.Enabled = false;
+            _resetQueueButton.Enabled = false;
+            _toolTip.SetToolTip(_flushSpoolKeepButton, "Send queued scans to RacePulse without connecting the RFID reader and without deleting spool.ndjson.");
+            _toolTip.SetToolTip(_resetQueueButton, "Discard all unsent queued and failed scans from this station's local spool.");
             _testButton.Click += async (sender, args) => { try { await TestReaderAsync(); } catch (Exception ex) { if (!IsDisposed && !Disposing) AddLog(ex.Message, true); } };
             _startBridgeButton.Click += async (sender, args) => { try { await StartBridgeAsync(); } catch (Exception ex) { if (!IsDisposed && !Disposing) AddLog(ex.Message, true); } };
             _stopBridgeButton.Click += (sender, args) => StopBridge();
             _clearDedupeButton.Click += (sender, args) => _bridge.ResetDedupeCache();
             _replayDeadLetterButton.Click += (sender, args) => ReplayDeadLetter();
+            _flushSpoolKeepButton.Click += async (sender, args) => { try { await FlushSpoolKeepAsync(); } catch (Exception ex) { if (!IsDisposed && !Disposing) AddLog("Spool push failed: " + ex.Message, true); } };
+            _resetQueueButton.Click += async (sender, args) => { try { await ResetQueueAsync(); } catch (Exception ex) { if (!IsDisposed && !Disposing) AddLog("Queue reset failed: " + ex.Message, true); } };
             actionFlow.Controls.Add(_testButton);
             actionFlow.Controls.Add(_startBridgeButton);
             actionFlow.Controls.Add(_stopBridgeButton);
             actionFlow.Controls.Add(_clearDedupeButton);
             actionFlow.Controls.Add(_replayDeadLetterButton);
+            actionFlow.Controls.Add(_flushSpoolKeepButton);
+            actionFlow.Controls.Add(_resetQueueButton);
             layout.Controls.Add(actionFlow, 0, 11);
             layout.SetColumnSpan(actionFlow, 2);
             return panel;
@@ -588,6 +605,8 @@ namespace RacePulseTimingStation
             {
                 dialog.ShowDialog(this);
             }
+            UpdateQueueButtons(_bridge.PendingCount, _bridge.DeadLetterCount);
+            UpdateCountersLabel();
         }
 
         private BridgeConfig ReadConfig()
@@ -750,16 +769,226 @@ namespace RacePulseTimingStation
         {
             _bridge.Stop();
             UpdateBridgeState(false);
+            UpdateCountersLabel();
         }
 
         private void ReplayDeadLetter()
         {
-            var count = _bridge.ReplayDeadLetter();
+            var count = _bridge.ReplayDeadLetter(_spoolDirectory);
             if (count == 0)
             {
                 AddLog("No failed scans found in dead-letter spool.", false);
             }
-            _replayDeadLetterButton.Enabled = _bridge.DeadLetterCount > 0;
+            UpdateQueueButtons(_bridge.PendingCount, _bridge.DeadLetterCount);
+            UpdateCountersLabel();
+        }
+
+        private async Task RefreshQueueCountsOnStartupAsync()
+        {
+            if (IsDisposed || Disposing) return;
+            try
+            {
+                var counts = await Task.Run(() => _bridge.GetQueueCounts(_spoolDirectory));
+                if (IsDisposed || Disposing) return;
+                UpdateQueueButtons(counts.PendingCount, counts.DeadLetterCount);
+                UpdateCountersLabel();
+                if (counts.TotalCount > 0)
+                {
+                    AddLog("Found " + counts.PendingCount + " queued and " + counts.DeadLetterCount + " failed scan(s) in local spool. Click Send queue (keep spool) to push without the reader, or open Timing Console -> Recover Spool to import spool.ndjson directly.", false, BridgeLogCategory.Warning);
+                }
+            }
+            catch (Exception ex)
+            {
+                if (!IsDisposed && !Disposing)
+                    AddLog("Could not inspect local spool counts: " + ex.Message, false, BridgeLogCategory.Warning);
+            }
+        }
+
+        private async Task ResetQueueAsync()
+        {
+            if (_resettingQueue || IsDisposed || Disposing) return;
+            var counts = await Task.Run(() => _bridge.GetQueueCounts(_spoolDirectory));
+            if (IsDisposed || Disposing) return;
+
+            if (counts.TotalCount == 0)
+            {
+                AddLog("Queue is already empty (0 queued, 0 failed).", false, BridgeLogCategory.System);
+                UpdateQueueButtons(0, 0);
+                UpdateCountersLabel();
+                return;
+            }
+
+            var message = "Discard all unsent scans in this station's local queue?\r\n\r\n" +
+                "- Queued pending delivery: " + counts.PendingCount + "\r\n" +
+                "- Failed (dead-letter): " + counts.DeadLetterCount + "\r\n" +
+                "- Total scans to discard: " + counts.TotalCount + "\r\n\r\n" +
+                "This removes only local unsent/failed bridge scans and cannot be undone. Already delivered scans in RacePulse are not affected.";
+            var confirm = MessageBox.Show(
+                this,
+                message,
+                "Confirm Reset Queue",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning,
+                MessageBoxDefaultButton.Button2);
+            if (confirm != DialogResult.Yes) return;
+
+            _resettingQueue = true;
+            UpdateQueueButtons(counts.PendingCount, counts.DeadLetterCount);
+            try
+            {
+                await Task.Run(() => _bridge.ResetQueues(_spoolDirectory, true));
+            }
+            finally
+            {
+                _resettingQueue = false;
+                if (!IsDisposed && !Disposing)
+                {
+                    UpdateQueueButtons(_bridge.PendingCount, _bridge.DeadLetterCount);
+                    UpdateCountersLabel();
+                }
+            }
+        }
+
+        private async Task FlushSpoolKeepAsync()
+        {
+            if (IsDisposed || Disposing) return;
+            if (_flushingSpoolKeep)
+            {
+                if (_flushSpoolKeepCts != null)
+                {
+                    AddLog("Stopping non-destructive spool push…", false, BridgeLogCategory.Warning);
+                    _flushSpoolKeepCts.Cancel();
+                }
+                return;
+            }
+            if (_bridge.IsRunning)
+            {
+                AddLog("Stop the live reader bridge before running readerless Send queue (keep spool).", false, BridgeLogCategory.Warning);
+                return;
+            }
+
+            var config = ReadConfig();
+            if (string.IsNullOrWhiteSpace(config.BridgeKey) || config.BridgeKey.Length < 32)
+            {
+                config.BridgeKey = BridgeConfig.GenerateSecureBridgeKey();
+                _bridgeKeyBox.Text = config.BridgeKey;
+            }
+            SaveSettings(config);
+
+            var counts = await Task.Run(() => _bridge.GetQueueCounts(config.SpoolDirectory));
+            if (IsDisposed || Disposing) return;
+            if (counts.TotalCount == 0)
+            {
+                AddLog("No queued or failed scans found in local spool.", false, BridgeLogCategory.System);
+                return;
+            }
+
+            Uri endpointUri;
+            if (Uri.TryCreate(config.RacePulseEndpoint, UriKind.Absolute, out endpointUri) && endpointUri.IsLoopback)
+            {
+                var localReady = await StartLocalConsoleAsync(true);
+                if (IsDisposed || Disposing || !localReady) return;
+            }
+
+            _flushingSpoolKeep = true;
+            _flushSpoolKeepCts = new CancellationTokenSource();
+            var token = _flushSpoolKeepCts.Token;
+            UpdateQueueButtons(counts.PendingCount, counts.DeadLetterCount);
+            _startBridgeButton.Enabled = false;
+            _bridgeStatus.Text = "SENDING QUEUED SCANS (SPOOL PRESERVED)…";
+            _bridgeStatus.BackColor = Color.FromArgb(24, 54, 86);
+            _bridgeStatus.ForeColor = Color.FromArgb(147, 197, 253);
+            AddLog("Sending queued scans to " + config.RacePulseEndpoint + " without connecting the reader (spool.ndjson will NOT be deleted)…", false, BridgeLogCategory.System);
+
+            try
+            {
+                var result = await Task.Run(() => _bridge.FlushSpoolPreservingQueue(
+                    config,
+                    true,
+                    false,
+                    token,
+                    progress => SafeUi(() =>
+                    {
+                        if (!string.IsNullOrWhiteSpace(progress.StatusMessage))
+                            _bridgeStatus.Text = progress.StatusMessage.ToUpperInvariant();
+                    })));
+                if (IsDisposed || Disposing) return;
+
+                if (!result.Cancelled && string.IsNullOrEmpty(result.StoppedReason) && result.DeliveredCount == 0 && result.SkippedAlreadySentCount > 0)
+                {
+                    var resend = MessageBox.Show(
+                        this,
+                        "All " + result.SkippedAlreadySentCount + " scan(s) in spool.ndjson were already pushed in an earlier non-destructive run.\r\n\r\n" +
+                        "Re-send all " + result.TotalCandidateCount + " scan(s) to RacePulse again? (Duplicates are ignored safely by ID, and spool.ndjson is never deleted.)",
+                        "Re-send Spooled Scans",
+                        MessageBoxButtons.YesNo,
+                        MessageBoxIcon.Question,
+                        MessageBoxDefaultButton.Button2);
+                    if (resend == DialogResult.Yes && !IsDisposed && !Disposing)
+                    {
+                        result = await Task.Run(() => _bridge.FlushSpoolPreservingQueue(
+                            config,
+                            true,
+                            true,
+                            token,
+                            progress => SafeUi(() =>
+                            {
+                                if (!string.IsNullOrWhiteSpace(progress.StatusMessage))
+                                    _bridgeStatus.Text = progress.StatusMessage.ToUpperInvariant();
+                            })));
+                        if (IsDisposed || Disposing) return;
+                    }
+                }
+
+                if (string.IsNullOrEmpty(result.StoppedReason))
+                {
+                    AddLog("Non-destructive push complete: delivered " + result.DeliveredCount + " of " + result.TotalCandidateCount + " scan(s) (skipped already-sent: " + result.SkippedAlreadySentCount + ", failed: " + result.FailedCount + "). spool.ndjson remains intact. Open Timing Console -> Recover Spool to commit them to the race database.", false, BridgeLogCategory.Delivery);
+                }
+                else
+                {
+                    AddLog("Non-destructive push paused (" + result.DeliveredCount + " sent so far; spool preserved): " + result.StoppedReason, !result.Cancelled, BridgeLogCategory.Warning);
+                }
+            }
+            finally
+            {
+                _flushingSpoolKeep = false;
+                if (_flushSpoolKeepCts != null)
+                {
+                    _flushSpoolKeepCts.Dispose();
+                    _flushSpoolKeepCts = null;
+                }
+                if (!IsDisposed && !Disposing)
+                {
+                    UpdateBridgeState(_bridge.IsRunning);
+                    UpdateCountersLabel();
+                }
+            }
+        }
+
+        private void UpdateQueueButtons(int pendingCount, int deadLetterCount)
+        {
+            var nextReplayText = deadLetterCount > 0 ? "Replay failed (" + deadLetterCount + ")" : "Replay failed";
+            if (!string.Equals(_replayDeadLetterButton.Text, nextReplayText, StringComparison.Ordinal))
+                _replayDeadLetterButton.Text = nextReplayText;
+
+            var nextReplayEnabled = !_resettingQueue && !_flushingSpoolKeep && deadLetterCount > 0;
+            if (_replayDeadLetterButton.Enabled != nextReplayEnabled)
+                _replayDeadLetterButton.Enabled = nextReplayEnabled;
+
+            var nextFlushText = _flushingSpoolKeep
+                ? "Stop sending"
+                : (pendingCount + deadLetterCount) > 0
+                    ? "Send queue (" + (pendingCount + deadLetterCount) + ", keep spool)"
+                    : "Send queue (keep spool)";
+            if (!string.Equals(_flushSpoolKeepButton.Text, nextFlushText, StringComparison.Ordinal))
+                _flushSpoolKeepButton.Text = nextFlushText;
+            var nextFlushEnabled = _flushingSpoolKeep || (!_resettingQueue && !_bridge.IsRunning && (pendingCount + deadLetterCount) > 0);
+            if (_flushSpoolKeepButton.Enabled != nextFlushEnabled)
+                _flushSpoolKeepButton.Enabled = nextFlushEnabled;
+
+            var nextResetEnabled = !_resettingQueue && !_flushingSpoolKeep && (pendingCount + deadLetterCount) > 0;
+            if (_resetQueueButton.Enabled != nextResetEnabled)
+                _resetQueueButton.Enabled = nextResetEnabled;
         }
 
         private void UpdateBridgeState(bool isRunning)
@@ -772,15 +1001,14 @@ namespace RacePulseTimingStation
             _clearDedupeButton.Enabled = isRunning;
             _stationProfile.Enabled = !isRunning;
             _testButton.Enabled = !isRunning;
-            _replayDeadLetterButton.Enabled = _bridge.DeadLetterCount > 0;
+            UpdateQueueButtons(_bridge.PendingCount, _bridge.DeadLetterCount);
         }
 
         private void BridgeOnHealthChanged(object sender, BridgeHealthEventArgs args)
         {
             SafeUi(() =>
             {
-                _replayDeadLetterButton.Enabled = args.DeadLetterCount > 0;
-                _replayDeadLetterButton.Text = args.DeadLetterCount > 0 ? "Replay failed (" + args.DeadLetterCount + ")" : "Replay failed";
+                UpdateQueueButtons(args.PendingCount, args.DeadLetterCount);
                 if (!_bridge.IsRunning && args.State == BridgeHealthState.Stopped)
                 {
                     UpdateBridgeState(false);
@@ -887,9 +1115,12 @@ namespace RacePulseTimingStation
                     RedirectStandardError = true
                 };
                 info.EnvironmentVariables["NODE_ENV"] = "production";
+                info.EnvironmentVariables["UV_THREADPOOL_SIZE"] = Math.Max(8, Environment.ProcessorCount).ToString(System.Globalization.CultureInfo.InvariantCulture);
+                info.EnvironmentVariables["NODE_OPTIONS"] = "--max-old-space-size=4096";
                 var dataDirectory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "RacePulseTimingStation", "data");
                 Directory.CreateDirectory(dataDirectory);
                 info.EnvironmentVariables["RACEPULSE_DATA_DIR"] = dataDirectory;
+                info.EnvironmentVariables["RACEPULSE_BRIDGE_SPOOL_DIR"] = _bridge.GetSpoolDirectoryPath(_spoolDirectory);
                 if (!string.IsNullOrWhiteSpace(bridgeKey))
                     info.EnvironmentVariables["RACEPULSE_BRIDGE_KEY"] = bridgeKey;
                 if (!string.IsNullOrWhiteSpace(raceId))
@@ -912,6 +1143,7 @@ namespace RacePulseTimingStation
                 };
                 _localConsoleProcess = proc;
                 proc.Start();
+                try { proc.PriorityClass = ProcessPriorityClass.AboveNormal; } catch { }
                 proc.BeginOutputReadLine();
                 proc.BeginErrorReadLine();
                 AddLog("Starting local RacePulse at http://127.0.0.1:3000…", false, BridgeLogCategory.Server);
@@ -1277,6 +1509,7 @@ namespace RacePulseTimingStation
             _allLogLines.Clear();
             _errorLogLines.Clear();
             Interlocked.Exchange(ref _totalErrorsCount, 0);
+            UpdateQueueButtons(_bridge.PendingCount, _bridge.DeadLetterCount);
             UpdateCountersLabel();
         }
 
@@ -1408,6 +1641,7 @@ namespace RacePulseTimingStation
                 var _ = PollLocalHealthBadgeAsync();
             }
 
+            UpdateQueueButtons(_bridge.PendingCount, _bridge.DeadLetterCount);
             UpdateCountersLabel();
         }
 
@@ -1441,11 +1675,16 @@ namespace RacePulseTimingStation
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
             _intentionalServerStop = true;
+            if (_flushSpoolKeepCts != null)
+            {
+                try { _flushSpoolKeepCts.Cancel(); } catch { }
+            }
             _uiRefreshTimer.Stop();
             _uiRefreshTimer.Dispose();
             _bridge.LogReceived -= BridgeOnLogReceived;
             _bridge.TagRead -= BridgeOnTagRead;
             _bridge.HealthChanged -= BridgeOnHealthChanged;
+            _toolTip.Dispose();
             try { _bridge.Dispose(); } catch { }
             StopLocalConsoleProcess();
             base.OnFormClosing(e);

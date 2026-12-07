@@ -26,11 +26,11 @@ namespace RacePulseRfidBridge
     /// </summary>
     public sealed class RfidBridgeService : IDisposable
     {
-        private const int MaxSpoolQueuedEvents = 25000;
-        private const int DeliveryBatchSize = 100;
+        private const int MaxSpoolQueuedEvents = 150000;
+        private const int DeliveryBatchSize = 500;
         private const int SpoolFlushBatchSize = 100;
         private const int SpoolFlushIntervalMs = 40;
-        private const int AckCompactionThreshold = 250;
+        private const int AckCompactionThreshold = 25000;
         private const double IdleCompactionIntervalSeconds = 15.0;
         private const double ActiveReadWatchdogGraceSeconds = 10.0;
 
@@ -76,11 +76,17 @@ namespace RacePulseRfidBridge
             }
         }
 
-        private readonly HttpClient _http = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
-        private readonly HttpClient _localHttp = new HttpClient(new HttpClientHandler { UseProxy = false }) { Timeout = TimeSpan.FromSeconds(5) };
+        private struct SpoolWriteItem
+        {
+            public BridgeEvent Event;
+            public long Generation;
+        }
+
+        private readonly HttpClient _http = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
+        private readonly HttpClient _localHttp = new HttpClient(new HttpClientHandler { UseProxy = false }) { Timeout = TimeSpan.FromSeconds(15) };
         private readonly object _queueLock = new object();
         private readonly Queue<BridgeEvent> _pendingEvents = new Queue<BridgeEvent>();
-        private readonly ConcurrentQueue<BridgeEvent> _spoolWriteQueue = new ConcurrentQueue<BridgeEvent>();
+        private readonly ConcurrentQueue<SpoolWriteItem> _spoolWriteQueue = new ConcurrentQueue<SpoolWriteItem>();
         private readonly object _spoolFileLock = new object();
         private readonly object _readerLock = new object();
         private readonly AutoResetEvent _queueSignal = new AutoResetEvent(false);
@@ -91,6 +97,7 @@ namespace RacePulseRfidBridge
         private readonly Random _jitter = new Random();
 
         private long _readSequence;
+        private long _queueGeneration;
         private long _anchorUtcFileTime;
         private long _anchorStopwatchTicks;
         private long _lastDriftWarnTick;
@@ -120,6 +127,7 @@ namespace RacePulseRfidBridge
         private BridgeHealthState _lastNotifiedHealthState = BridgeHealthState.Stopped;
         private bool _lastNotifiedHadPending;
         private int _lastNotifiedDeadLetter = -1;
+        private string _lastHealthDetail = "";
 
         public event EventHandler<BridgeLogEventArgs> LogReceived;
         public event EventHandler<TagReadEventArgs> TagRead;
@@ -622,22 +630,24 @@ namespace RacePulseRfidBridge
             };
 
             BridgeEvent dropped = null;
+            long generation;
             lock (_queueLock)
             {
+                generation = _queueGeneration;
                 if (_pendingEvents.Count >= MaxSpoolQueuedEvents)
                 {
                     dropped = _pendingEvents.Dequeue();
                 }
                 _pendingEvents.Enqueue(read);
                 Volatile.Write(ref _pendingCount, _pendingEvents.Count);
+                _spoolWriteQueue.Enqueue(new SpoolWriteItem { Event = read, Generation = generation });
+                Interlocked.Increment(ref _spoolWriteQueuedCount);
             }
             if (dropped != null)
             {
-                AppendDeadLetterLine(dropped, "spool_capacity_overflow");
+                AppendDeadLetterLine(dropped, "spool_capacity_overflow", generation);
             }
 
-            _spoolWriteQueue.Enqueue(read);
-            Interlocked.Increment(ref _spoolWriteQueuedCount);
             _spoolSignal.Set();
             _queueSignal.Set();
             WriteLog("EPC " + epc, false, BridgeLogCategory.Scan, antenna);
@@ -662,6 +672,7 @@ namespace RacePulseRfidBridge
 
         private void SpoolWriterLoop(CancellationToken stopToken)
         {
+            try { Thread.CurrentThread.Priority = ThreadPriority.AboveNormal; } catch { }
             while (!stopToken.IsCancellationRequested || Volatile.Read(ref _spoolWriteQueuedCount) > 0 || !_spoolWriteQueue.IsEmpty)
             {
                 if (!stopToken.IsCancellationRequested && _spoolWriteQueue.IsEmpty)
@@ -681,8 +692,8 @@ namespace RacePulseRfidBridge
                     stopToken.WaitHandle.WaitOne(SpoolFlushIntervalMs);
                 }
 
-                var batch = new List<BridgeEvent>(SpoolFlushBatchSize);
-                BridgeEvent item;
+                var batch = new List<SpoolWriteItem>(SpoolFlushBatchSize);
+                SpoolWriteItem item;
                 while (batch.Count < SpoolFlushBatchSize && _spoolWriteQueue.TryDequeue(out item))
                 {
                     batch.Add(item);
@@ -698,6 +709,7 @@ namespace RacePulseRfidBridge
 
         private void SendLoop(CancellationToken stopToken)
         {
+            try { Thread.CurrentThread.Priority = ThreadPriority.AboveNormal; } catch { }
             var consecutiveFailures = 0;
             var lastPruneTick = Stopwatch.GetTimestamp();
             long lastWaitLogTick = 0;
@@ -705,8 +717,10 @@ namespace RacePulseRfidBridge
             while (!stopToken.IsCancellationRequested)
             {
                 List<BridgeEvent> batch;
+                long batchGeneration = 0;
                 lock (_queueLock)
                 {
+                    batchGeneration = _queueGeneration;
                     if (_pendingEvents.Count == 0)
                     {
                         batch = null;
@@ -755,7 +769,14 @@ namespace RacePulseRfidBridge
                     int statusCode;
                     string responseBody;
                     int retryAfterSeconds;
-                    PostSignedPayload(targetUrl, payload, stopToken, out statusCode, out responseBody, out retryAfterSeconds);
+                    PostSignedPayload(targetUrl, payload, _config.BridgeKey, stopToken, out statusCode, out responseBody, out retryAfterSeconds);
+
+                    if (Volatile.Read(ref _queueGeneration) != batchGeneration)
+                    {
+                        consecutiveFailures = 0;
+                        wasWaitingForRace = false;
+                        continue;
+                    }
 
                     if (statusCode >= 200 && statusCode < 300)
                     {
@@ -763,7 +784,7 @@ namespace RacePulseRfidBridge
                         wasWaitingForRace = false;
                         lastWaitLogTick = 0;
                         var delivered = useBatch ? batch : new List<BridgeEvent> { batch[0] };
-                        MarkDeliveredAndCompactIfNeeded(delivered);
+                        MarkDeliveredAndCompactIfNeeded(delivered, batchGeneration);
                         SetHealth(BridgeHealthState.Connected, "Connected");
                         WriteLog("Sent " + delivered.Count + " scan(s) to RacePulse.", false, BridgeLogCategory.Delivery);
                         continue;
@@ -832,19 +853,25 @@ namespace RacePulseRfidBridge
                         var singleFailed = 0;
                         foreach (var item in batch)
                         {
+                            if (Volatile.Read(ref _queueGeneration) != batchGeneration)
+                                break;
+
                             int singleStatus;
                             string singleBody;
                             int singleRetryAfter;
-                            PostSignedPayload(_config.RacePulseEndpoint, json.Serialize(ToWireEvent(item)), stopToken, out singleStatus, out singleBody, out singleRetryAfter);
+                            PostSignedPayload(_config.RacePulseEndpoint, json.Serialize(ToWireEvent(item)), _config.BridgeKey, stopToken, out singleStatus, out singleBody, out singleRetryAfter);
+                            if (Volatile.Read(ref _queueGeneration) != batchGeneration)
+                                break;
+
                             if (singleStatus >= 200 && singleStatus < 300)
                             {
-                                MarkDeliveredAndCompactIfNeeded(new List<BridgeEvent> { item });
+                                MarkDeliveredAndCompactIfNeeded(new List<BridgeEvent> { item }, batchGeneration);
                             }
                             else if (singleStatus == 400 || singleStatus == 422)
                             {
                                 singleFailed += 1;
-                                MarkDeliveredAndCompactIfNeeded(new List<BridgeEvent> { item });
-                                AppendDeadLetterLine(item, "HTTP_" + singleStatus + (string.IsNullOrWhiteSpace(singleBody) ? "" : ": " + singleBody.Trim()));
+                                MarkDeliveredAndCompactIfNeeded(new List<BridgeEvent> { item }, batchGeneration);
+                                AppendDeadLetterLine(item, "HTTP_" + singleStatus + (string.IsNullOrWhiteSpace(singleBody) ? "" : ": " + singleBody.Trim()), batchGeneration);
                             }
                             else
                             {
@@ -860,15 +887,15 @@ namespace RacePulseRfidBridge
                     if (statusCode == 400 || statusCode == 422)
                     {
                         consecutiveFailures = 0;
-                        MarkDeliveredAndCompactIfNeeded(new List<BridgeEvent> { batch[0] });
-                        AppendDeadLetterLine(batch[0], "HTTP_" + statusCode + (string.IsNullOrWhiteSpace(responseBody) ? "" : ": " + responseBody.Trim()));
+                        MarkDeliveredAndCompactIfNeeded(new List<BridgeEvent> { batch[0] }, batchGeneration);
+                        AppendDeadLetterLine(batch[0], "HTTP_" + statusCode + (string.IsNullOrWhiteSpace(responseBody) ? "" : ": " + responseBody.Trim()), batchGeneration);
                         WriteLog("Moved malformed scan to dead-letter (HTTP " + statusCode + ").", true, BridgeLogCategory.Error);
                         continue;
                     }
 
                     throw new InvalidOperationException("RacePulse returned HTTP " + statusCode + (string.IsNullOrWhiteSpace(serverMessage) ? "" : ": " + serverMessage));
                 }
-                catch (OperationCanceledException)
+                catch (OperationCanceledException) when (stopToken.IsCancellationRequested)
                 {
                     break;
                 }
@@ -964,14 +991,14 @@ namespace RacePulseRfidBridge
             return false;
         }
 
-        private void PostSignedPayload(string url, string payload, CancellationToken stopToken, out int statusCode, out string responseBody, out int retryAfterSeconds)
+        private void PostSignedPayload(string url, string payload, string bridgeKey, CancellationToken stopToken, out int statusCode, out string responseBody, out int retryAfterSeconds)
         {
             retryAfterSeconds = 0;
             var ts = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture);
             var nonce = Guid.NewGuid().ToString("N");
             var sigInput = ts + "." + nonce + "." + payload;
             string signature;
-            using (var hmac = new HMACSHA256(Encoding.UTF8.GetBytes(_config.BridgeKey)))
+            using (var hmac = new HMACSHA256(Encoding.UTF8.GetBytes(bridgeKey ?? string.Empty)))
             {
                 var hashBytes = hmac.ComputeHash(Encoding.UTF8.GetBytes(sigInput));
                 signature = BitConverter.ToString(hashBytes).Replace("-", string.Empty).ToLowerInvariant();
@@ -998,44 +1025,517 @@ namespace RacePulseRfidBridge
             }
         }
 
-        public int ClearPendingSpool(string spoolDirectory = null)
+        public BridgeQueueCounts GetQueueCounts(string spoolDirectory = null)
         {
             if (_isRunning)
-                throw new InvalidOperationException("Stop the RFID bridge before clearing queued scans.");
+            {
+                return new BridgeQueueCounts
+                {
+                    PendingCount = PendingCount,
+                    DeadLetterCount = DeadLetterCount
+                };
+            }
 
-            var baseDir = ResolveSpoolDirectory(spoolDirectory);
-            var spoolPath = !string.IsNullOrEmpty(_spoolPath) ? _spoolPath : Path.Combine(baseDir, "spool.ndjson");
-            var ackPath = !string.IsNullOrEmpty(_ackPath) ? _ackPath : Path.Combine(baseDir, "spool.ack");
-            var cleared = 0;
+            string spoolPath;
+            string ackPath;
+            string deadLetterPath;
+            ResolveSpoolFilePaths(spoolDirectory, out spoolPath, out ackPath, out deadLetterPath);
 
+            int pending;
+            int deadLetter;
             lock (_queueLock)
             {
-                cleared = _pendingEvents.Count;
-                _pendingEvents.Clear();
-                Volatile.Write(ref _pendingCount, 0);
-                _ackedSinceCompaction = 0;
                 lock (_spoolFileLock)
                 {
-                    if (cleared == 0 && File.Exists(spoolPath))
+                    if (_pendingEvents.Count > 0 && string.Equals(spoolPath, _spoolPath, StringComparison.OrdinalIgnoreCase))
+                        pending = _pendingEvents.Count;
+                    else
+                        pending = CountPendingOnDiskLocked(spoolPath, ackPath);
+
+                    deadLetter = CountNonEmptyLines(deadLetterPath);
+
+                    if (string.IsNullOrEmpty(_spoolPath) || string.Equals(spoolPath, _spoolPath, StringComparison.OrdinalIgnoreCase))
                     {
-                        try { cleared = File.ReadLines(spoolPath, Encoding.UTF8).Count(l => !string.IsNullOrWhiteSpace(l)); }
-                        catch { }
+                        _spoolPath = spoolPath;
+                        _ackPath = ackPath;
+                        _deadLetterPath = deadLetterPath;
+                        Volatile.Write(ref _pendingCount, pending);
+                        Volatile.Write(ref _deadLetterCount, deadLetter);
                     }
-                    if (File.Exists(spoolPath))
-                        File.WriteAllText(spoolPath, string.Empty, Encoding.UTF8);
-                    if (File.Exists(ackPath))
-                        File.WriteAllText(ackPath, string.Empty, Encoding.UTF8);
                 }
             }
 
-            WriteLog("Cleared " + cleared + " queued scan(s) from local spool.", false, BridgeLogCategory.System);
-            NotifyHealth("Cleared queued scans.");
-            return cleared;
+            return new BridgeQueueCounts
+            {
+                PendingCount = pending,
+                DeadLetterCount = deadLetter
+            };
         }
 
-        public int ReplayDeadLetter()
+        public BridgeQueueResetResult ResetQueues(string spoolDirectory = null, bool includeDeadLetter = true)
         {
-            if (string.IsNullOrEmpty(_deadLetterPath) || !File.Exists(_deadLetterPath)) return 0;
+            string spoolPath;
+            string ackPath;
+            string deadLetterPath;
+            ResolveSpoolFilePaths(spoolDirectory, out spoolPath, out ackPath, out deadLetterPath);
+
+            var clearedPending = 0;
+            var clearedDeadLetter = 0;
+
+            lock (_queueLock)
+            {
+                lock (_spoolFileLock)
+                {
+                    Interlocked.Increment(ref _queueGeneration);
+
+                    clearedPending = _pendingEvents.Count;
+                    _pendingEvents.Clear();
+                    Volatile.Write(ref _pendingCount, 0);
+                    _ackedSinceCompaction = 0;
+                    _lastCompactionTick = Stopwatch.GetTimestamp();
+
+                    SpoolWriteItem discarded;
+                    while (_spoolWriteQueue.TryDequeue(out discarded)) { }
+                    Volatile.Write(ref _spoolWriteQueuedCount, 0);
+
+                    if (clearedPending == 0 && File.Exists(spoolPath))
+                        clearedPending = CountPendingOnDiskLocked(spoolPath, ackPath);
+
+                    TruncateFileWithRetry(spoolPath);
+                    TruncateFileWithRetry(ackPath);
+                    var tmpPath = spoolPath + ".tmp";
+                    if (File.Exists(tmpPath))
+                    {
+                        try { File.Delete(tmpPath); } catch { }
+                    }
+
+                    if (includeDeadLetter)
+                    {
+                        clearedDeadLetter = File.Exists(deadLetterPath)
+                            ? CountNonEmptyLines(deadLetterPath)
+                            : Volatile.Read(ref _deadLetterCount);
+                        TruncateFileWithRetry(deadLetterPath);
+                        Volatile.Write(ref _deadLetterCount, 0);
+                    }
+                }
+            }
+
+            var result = new BridgeQueueResetResult
+            {
+                ClearedPendingCount = clearedPending,
+                ClearedDeadLetterCount = clearedDeadLetter
+            };
+
+            if (includeDeadLetter)
+            {
+                WriteLog("Queue reset: cleared " + result.ClearedPendingCount + " queued and " + result.ClearedDeadLetterCount + " failed scan(s).", false, BridgeLogCategory.System);
+            }
+            else
+            {
+                WriteLog("Cleared " + result.ClearedPendingCount + " queued scan(s) from local spool.", false, BridgeLogCategory.System);
+            }
+
+            NotifyHealth("Queue reset.", true);
+            return result;
+        }
+
+        public int ClearPendingSpool(string spoolDirectory = null)
+        {
+            return ResetQueues(spoolDirectory, false).ClearedPendingCount;
+        }
+
+        public string GetSpoolDirectoryPath(string spoolDirectory = null)
+        {
+            return ResolveSpoolDirectory(spoolDirectory);
+        }
+
+        /// <summary>
+        /// Exports a clean, read-only NDJSON copy of the local spool (and optionally
+        /// unwrapped dead-letter records) without modifying or deleting any spool file.
+        /// </summary>
+        public int ExportSpoolBackupCopy(string spoolDirectory, string destinationPath, bool includeDeadLetter = false)
+        {
+            if (string.IsNullOrWhiteSpace(destinationPath))
+                throw new ArgumentException("Destination file path is required.", nameof(destinationPath));
+
+            var events = ReadPreservedSpoolSnapshot(spoolDirectory, includeDeadLetter);
+            var json = GetThreadJson();
+            var parent = Path.GetDirectoryName(destinationPath);
+            if (!string.IsNullOrEmpty(parent))
+                Directory.CreateDirectory(parent);
+
+            var tmpPath = destinationPath + ".tmp";
+            using (var writer = new StreamWriter(tmpPath, false, new UTF8Encoding(false)))
+            {
+                foreach (var ev in events)
+                {
+                    writer.WriteLine(json.Serialize(ev));
+                }
+                writer.Flush();
+            }
+            ReplaceFileWithRetry(tmpPath, destinationPath);
+            try { File.Delete(tmpPath); } catch { }
+            WriteLog("Exported " + events.Count + " spooled scan(s) to " + destinationPath + " (source spool untouched).", false, BridgeLogCategory.System);
+            return events.Count;
+        }
+
+        /// <summary>
+        /// Delivers spooled scans to the RacePulse server WITHOUT connecting to a physical
+        /// VF-787P reader and WITHOUT modifying, compacting, or deleting spool.ndjson,
+        /// spool.ack, or dead-letter.ndjson. Tracks non-destructive progress in a separate
+        /// spool-preserved-sent.ack sidecar so interrupted flushes resume cleanly.
+        /// </summary>
+        public BridgeSpoolFlushResult FlushSpoolPreservingQueue(
+            BridgeConfig config,
+            bool includeDeadLetter = true,
+            bool includeAlreadySent = false,
+            CancellationToken stopToken = default(CancellationToken),
+            Action<BridgeSpoolFlushProgress> onProgress = null)
+        {
+            BridgeConfig.ValidateForDelivery(config);
+            var spoolDir = ResolveSpoolDirectory(config.SpoolDirectory);
+            var sentCursorPath = Path.Combine(spoolDir, "spool-preserved-sent.ack");
+
+            var allEvents = ReadPreservedSpoolSnapshot(config.SpoolDirectory, includeDeadLetter);
+            var alreadySent = includeAlreadySent
+                ? new HashSet<string>(StringComparer.Ordinal)
+                : ReadAckSetReadOnly(sentCursorPath);
+
+            var toSend = new List<BridgeEvent>(allEvents.Count);
+            var skippedAlreadySent = 0;
+            foreach (var ev in allEvents)
+            {
+                if (!includeAlreadySent && !string.IsNullOrEmpty(ev.Id) && alreadySent.Contains(ev.Id))
+                {
+                    skippedAlreadySent += 1;
+                    continue;
+                }
+                toSend.Add(ev);
+            }
+
+            var result = new BridgeSpoolFlushResult
+            {
+                TotalCandidateCount = allEvents.Count,
+                SkippedAlreadySentCount = skippedAlreadySent,
+                SpoolPreserved = true
+            };
+
+            if (toSend.Count == 0)
+            {
+                onProgress?.Invoke(new BridgeSpoolFlushProgress
+                {
+                    TotalCandidateCount = result.TotalCandidateCount,
+                    DeliveredCount = 0,
+                    SkippedAlreadySentCount = result.SkippedAlreadySentCount,
+                    FailedCount = 0,
+                    StatusMessage = allEvents.Count == 0
+                        ? "No scans found in spool."
+                        : "All " + skippedAlreadySent + " spooled scan(s) were already sent (spool preserved)."
+                });
+                return result;
+            }
+
+            var json = GetThreadJson();
+            var batchEndpointUnsupported = false;
+            string batchUrl;
+            var hasBatchUrl = TryResolveBatchEndpoint(config.RacePulseEndpoint, out batchUrl);
+            var offset = 0;
+            var transientFailures = 0;
+
+            while (offset < toSend.Count)
+            {
+                if (stopToken.IsCancellationRequested)
+                {
+                    result.Cancelled = true;
+                    result.StoppedReason = "Cancelled by operator.";
+                    break;
+                }
+
+                var take = batchEndpointUnsupported ? 1 : Math.Min(DeliveryBatchSize, toSend.Count - offset);
+                var batch = toSend.GetRange(offset, take);
+                var useBatch = !batchEndpointUnsupported && batch.Count > 1 && hasBatchUrl;
+                var targetUrl = useBatch ? batchUrl : config.RacePulseEndpoint;
+                var payload = useBatch
+                    ? json.Serialize(new { events = batch.Select(ToWireEvent).ToArray() })
+                    : json.Serialize(ToWireEvent(batch[0]));
+
+                try
+                {
+                    int statusCode;
+                    string responseBody;
+                    int retryAfterSeconds;
+                    PostSignedPayload(targetUrl, payload, config.BridgeKey, stopToken, out statusCode, out responseBody, out retryAfterSeconds);
+
+                    if (statusCode >= 200 && statusCode < 300)
+                    {
+                        transientFailures = 0;
+                        var delivered = useBatch ? batch : new List<BridgeEvent> { batch[0] };
+                        AppendPreservedSentIds(sentCursorPath, delivered);
+                        offset += delivered.Count;
+                        result.DeliveredCount += delivered.Count;
+                        WriteLog("Sent " + delivered.Count + " queued scan(s) to RacePulse (spool preserved).", false, BridgeLogCategory.Delivery);
+                        onProgress?.Invoke(new BridgeSpoolFlushProgress
+                        {
+                            TotalCandidateCount = result.TotalCandidateCount,
+                            DeliveredCount = result.DeliveredCount,
+                            SkippedAlreadySentCount = result.SkippedAlreadySentCount,
+                            FailedCount = result.FailedCount,
+                            StatusMessage = "Sent " + result.DeliveredCount + " / " + toSend.Count + " scan(s) (spool preserved)…"
+                        });
+                        continue;
+                    }
+
+                    if (useBatch && statusCode == 404)
+                    {
+                        batchEndpointUnsupported = true;
+                        continue;
+                    }
+
+                    string serverCode;
+                    string serverMessage;
+                    TryParseServerError(responseBody, out serverCode, out serverMessage);
+
+                    if (statusCode == 409 || (statusCode == 401 && string.Equals(serverCode, "bridge_race_unset", StringComparison.OrdinalIgnoreCase)))
+                    {
+                        result.StoppedReason = "No active race is bound on the server. Open the race in Timing Console or enter Active Race ID, then run Send queue again.";
+                        WriteLog(result.StoppedReason, false, BridgeLogCategory.Warning);
+                        break;
+                    }
+
+                    if (statusCode == 401 || statusCode == 403 || statusCode == 404)
+                    {
+                        result.StoppedReason = statusCode == 404
+                            ? "Endpoint not found (HTTP 404) at " + targetUrl + "."
+                            : DescribeAuthRejection(statusCode, serverCode, serverMessage);
+                        WriteLog(result.StoppedReason, true, BridgeLogCategory.Error);
+                        break;
+                    }
+
+                    if (statusCode == 429)
+                    {
+                        transientFailures += 1;
+                        if (transientFailures > 6)
+                        {
+                            result.StoppedReason = "Rate limited repeatedly by RacePulse (HTTP 429). Retry shortly to resume.";
+                            WriteLog(result.StoppedReason, true, BridgeLogCategory.Warning);
+                            break;
+                        }
+                        var waitSec = Math.Max(2, retryAfterSeconds > 0 ? Math.Min(30, retryAfterSeconds) : Math.Min(20, 3 * transientFailures));
+                        WriteLog("Rate limited (HTTP 429); waiting " + waitSec + "s before resuming spool flush…", false, BridgeLogCategory.Warning);
+                        if (stopToken.WaitHandle.WaitOne(waitSec * 1000))
+                        {
+                            result.Cancelled = true;
+                            result.StoppedReason = "Cancelled by operator.";
+                            break;
+                        }
+                        continue;
+                    }
+
+                    if ((statusCode == 400 || statusCode == 422) && useBatch)
+                    {
+                        // Isolate individual records without deleting anything from source spool.
+                        foreach (var item in batch)
+                        {
+                            if (stopToken.IsCancellationRequested)
+                            {
+                                result.Cancelled = true;
+                                result.StoppedReason = "Cancelled by operator.";
+                                break;
+                            }
+                            int singleStatus;
+                            string singleBody;
+                            int singleRetryAfter;
+                            PostSignedPayload(config.RacePulseEndpoint, json.Serialize(ToWireEvent(item)), config.BridgeKey, stopToken, out singleStatus, out singleBody, out singleRetryAfter);
+                            if (singleStatus >= 200 && singleStatus < 300)
+                            {
+                                AppendPreservedSentIds(sentCursorPath, new List<BridgeEvent> { item });
+                                result.DeliveredCount += 1;
+                            }
+                            else if (singleStatus == 400 || singleStatus == 422)
+                            {
+                                result.FailedCount += 1;
+                            }
+                            else
+                            {
+                                throw new InvalidOperationException("RacePulse returned HTTP " + singleStatus);
+                            }
+                            offset += 1;
+                        }
+                        if (result.Cancelled) break;
+                        transientFailures = 0;
+                        continue;
+                    }
+
+                    if (statusCode == 400 || statusCode == 422)
+                    {
+                        result.FailedCount += 1;
+                        offset += 1;
+                        transientFailures = 0;
+                        continue;
+                    }
+
+                    throw new InvalidOperationException("RacePulse returned HTTP " + statusCode + (string.IsNullOrWhiteSpace(serverMessage) ? "" : ": " + serverMessage));
+                }
+                catch (OperationCanceledException) when (stopToken.IsCancellationRequested)
+                {
+                    result.Cancelled = true;
+                    result.StoppedReason = "Cancelled by operator.";
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    transientFailures += 1;
+                    var detail = ExtractRootExceptionMessage(ex);
+                    if (transientFailures > 3)
+                    {
+                        result.StoppedReason = "Cannot reach RacePulse API at " + config.RacePulseEndpoint + ": " + detail + ". Progress saved; run Send queue again to resume.";
+                        WriteLog(result.StoppedReason, true, BridgeLogCategory.Error);
+                        break;
+                    }
+                    var delayMs = 1000 * transientFailures;
+                    WriteLog("Temporary delivery error (" + detail + "); retrying in " + transientFailures + "s…", false, BridgeLogCategory.Warning);
+                    if (stopToken.WaitHandle.WaitOne(delayMs))
+                    {
+                        result.Cancelled = true;
+                        result.StoppedReason = "Cancelled by operator.";
+                        break;
+                    }
+                }
+            }
+
+            onProgress?.Invoke(new BridgeSpoolFlushProgress
+            {
+                TotalCandidateCount = result.TotalCandidateCount,
+                DeliveredCount = result.DeliveredCount,
+                SkippedAlreadySentCount = result.SkippedAlreadySentCount,
+                FailedCount = result.FailedCount,
+                StatusMessage = string.IsNullOrEmpty(result.StoppedReason)
+                    ? "Completed: delivered " + result.DeliveredCount + " scan(s) (spool preserved intact)."
+                    : result.StoppedReason
+            });
+            return result;
+        }
+
+        private List<BridgeEvent> ReadPreservedSpoolSnapshot(string spoolDirectory, bool includeDeadLetter)
+        {
+            string spoolPath;
+            string ackPath;
+            string deadLetterPath;
+            ResolveSpoolFilePaths(spoolDirectory, out spoolPath, out ackPath, out deadLetterPath);
+
+            var events = new List<BridgeEvent>();
+            var seenIds = new HashSet<string>(StringComparer.Ordinal);
+            var json = GetThreadJson();
+
+            lock (_spoolFileLock)
+            {
+                if (!string.IsNullOrEmpty(spoolPath) && File.Exists(spoolPath))
+                {
+                    foreach (var line in ReadLinesSharedReadOnly(spoolPath))
+                    {
+                        if (string.IsNullOrWhiteSpace(line)) continue;
+                        try
+                        {
+                            var ev = json.Deserialize<BridgeEvent>(line);
+                            if (ev != null && !string.IsNullOrWhiteSpace(ev.Epc))
+                            {
+                                if (string.IsNullOrWhiteSpace(ev.Id)) ev.Id = Guid.NewGuid().ToString("N");
+                                if (seenIds.Add(ev.Id))
+                                    events.Add(ev);
+                            }
+                        }
+                        catch
+                        {
+                            // Skip corrupt line without altering spool.ndjson.
+                        }
+                    }
+                }
+
+                if (includeDeadLetter && !string.IsNullOrEmpty(deadLetterPath) && File.Exists(deadLetterPath))
+                {
+                    foreach (var line in ReadLinesSharedReadOnly(deadLetterPath))
+                    {
+                        if (string.IsNullOrWhiteSpace(line)) continue;
+                        try
+                        {
+                            var wrapper = json.Deserialize<Dictionary<string, object>>(line);
+                            if (wrapper == null || !wrapper.ContainsKey("ev")) continue;
+                            var ev = json.Deserialize<BridgeEvent>(json.Serialize(wrapper["ev"]));
+                            if (ev != null && !string.IsNullOrWhiteSpace(ev.Epc))
+                            {
+                                if (string.IsNullOrWhiteSpace(ev.Id)) ev.Id = Guid.NewGuid().ToString("N");
+                                if (seenIds.Add(ev.Id))
+                                    events.Add(ev);
+                            }
+                        }
+                        catch
+                        {
+                            // Skip corrupt dead-letter line without altering dead-letter.ndjson.
+                        }
+                    }
+                }
+            }
+
+            return events;
+        }
+
+        private static IEnumerable<string> ReadLinesSharedReadOnly(string path)
+        {
+            using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+            using (var reader = new StreamReader(fs, Encoding.UTF8))
+            {
+                string line;
+                while ((line = reader.ReadLine()) != null)
+                {
+                    yield return line;
+                }
+            }
+        }
+
+        private static HashSet<string> ReadAckSetReadOnly(string ackPath)
+        {
+            var set = new HashSet<string>(StringComparer.Ordinal);
+            if (string.IsNullOrEmpty(ackPath) || !File.Exists(ackPath)) return set;
+            try
+            {
+                foreach (var line in ReadLinesSharedReadOnly(ackPath))
+                {
+                    var trimmed = line.Trim();
+                    if (!string.IsNullOrEmpty(trimmed)) set.Add(trimmed);
+                }
+            }
+            catch
+            {
+                // Ignore read failure on sidecar cursor.
+            }
+            return set;
+        }
+
+        private void AppendPreservedSentIds(string sentCursorPath, List<BridgeEvent> delivered)
+        {
+            if (string.IsNullOrEmpty(sentCursorPath) || delivered == null || delivered.Count == 0) return;
+            var parent = Path.GetDirectoryName(sentCursorPath);
+            if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
+            var payload = string.Join(Environment.NewLine, delivered.Select(d => d.Id)) + Environment.NewLine;
+            var bytes = Encoding.UTF8.GetBytes(payload);
+            lock (_spoolFileLock)
+            {
+                using (var fs = new FileStream(sentCursorPath, FileMode.Append, FileAccess.Write, FileShare.Read))
+                {
+                    fs.Write(bytes, 0, bytes.Length);
+                    fs.Flush(true);
+                }
+            }
+        }
+
+        public int ReplayDeadLetter(string spoolDirectory = null)
+        {
+            string spoolPath;
+            string ackPath;
+            string deadLetterPath;
+            ResolveSpoolFilePaths(spoolDirectory, out spoolPath, out ackPath, out deadLetterPath);
+            if (string.IsNullOrEmpty(deadLetterPath) || !File.Exists(deadLetterPath)) return 0;
+
             var replayed = new List<BridgeEvent>();
             var json = GetThreadJson();
 
@@ -1045,7 +1545,7 @@ namespace RacePulseRfidBridge
                 {
                     try
                     {
-                        var lines = File.ReadAllLines(_deadLetterPath, Encoding.UTF8);
+                        var lines = File.ReadAllLines(deadLetterPath, Encoding.UTF8);
                         foreach (var line in lines)
                         {
                             if (string.IsNullOrWhiteSpace(line)) continue;
@@ -1068,13 +1568,28 @@ namespace RacePulseRfidBridge
                         }
                         if (replayed.Count > 0)
                         {
+                            var parentDir = Path.GetDirectoryName(spoolPath);
+                            if (!string.IsNullOrEmpty(parentDir))
+                                Directory.CreateDirectory(parentDir);
+
+                            var sb = new StringBuilder(replayed.Count * 240);
                             foreach (var ev in replayed)
                             {
                                 _pendingEvents.Enqueue(ev);
-                                AppendLineDurable(_spoolPath, json.Serialize(ev));
+                                sb.AppendLine(json.Serialize(ev));
                             }
+                            var bytes = Encoding.UTF8.GetBytes(sb.ToString());
+                            using (var fs = new FileStream(spoolPath, FileMode.Append, FileAccess.Write, FileShare.Read))
+                            {
+                                fs.Write(bytes, 0, bytes.Length);
+                                fs.Flush(true);
+                            }
+
+                            _spoolPath = spoolPath;
+                            _ackPath = ackPath;
+                            _deadLetterPath = deadLetterPath;
                             Volatile.Write(ref _pendingCount, _pendingEvents.Count);
-                            File.WriteAllText(_deadLetterPath, string.Empty, Encoding.UTF8);
+                            TruncateFileWithRetry(deadLetterPath);
                             Volatile.Write(ref _deadLetterCount, 0);
                         }
                     }
@@ -1090,9 +1605,94 @@ namespace RacePulseRfidBridge
             {
                 _queueSignal.Set();
                 WriteLog("Re-queued " + replayed.Count + " scan(s) from dead-letter.");
-                NotifyHealth();
+                NotifyHealth("", true);
             }
             return replayed.Count;
+        }
+
+        private void ResolveSpoolFilePaths(string spoolDirectory, out string spoolPath, out string ackPath, out string deadLetterPath)
+        {
+            if (_isRunning && !string.IsNullOrEmpty(_spoolPath))
+            {
+                spoolPath = _spoolPath;
+                ackPath = _ackPath;
+                deadLetterPath = _deadLetterPath;
+                return;
+            }
+            if (!string.IsNullOrWhiteSpace(spoolDirectory))
+            {
+                var explicitDir = ResolveSpoolDirectory(spoolDirectory);
+                spoolPath = Path.Combine(explicitDir, "spool.ndjson");
+                ackPath = Path.Combine(explicitDir, "spool.ack");
+                deadLetterPath = Path.Combine(explicitDir, "dead-letter.ndjson");
+                return;
+            }
+            if (!string.IsNullOrEmpty(_spoolPath))
+            {
+                spoolPath = _spoolPath;
+                ackPath = _ackPath;
+                deadLetterPath = _deadLetterPath;
+                return;
+            }
+            var defaultDir = ResolveSpoolDirectory(null);
+            spoolPath = Path.Combine(defaultDir, "spool.ndjson");
+            ackPath = Path.Combine(defaultDir, "spool.ack");
+            deadLetterPath = Path.Combine(defaultDir, "dead-letter.ndjson");
+        }
+
+        private static int CountNonEmptyLines(string path)
+        {
+            if (string.IsNullOrEmpty(path) || !File.Exists(path)) return 0;
+            try
+            {
+                return File.ReadLines(path, Encoding.UTF8).Count(l => !string.IsNullOrWhiteSpace(l));
+            }
+            catch
+            {
+                return 0;
+            }
+        }
+
+        private static int CountPendingOnDiskLocked(string spoolPath, string ackPath)
+        {
+            var total = CountNonEmptyLines(spoolPath);
+            if (total <= 0 || string.IsNullOrEmpty(ackPath) || !File.Exists(ackPath))
+                return total;
+            try
+            {
+                var acked = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var line in File.ReadLines(ackPath, Encoding.UTF8))
+                {
+                    var trimmed = line.Trim();
+                    if (!string.IsNullOrEmpty(trimmed)) acked.Add(trimmed);
+                }
+                return Math.Max(0, total - acked.Count);
+            }
+            catch
+            {
+                return total;
+            }
+        }
+
+        private static void TruncateFileWithRetry(string path)
+        {
+            if (string.IsNullOrEmpty(path) || !File.Exists(path)) return;
+            for (var attempt = 0; attempt < 5; attempt++)
+            {
+                try
+                {
+                    File.WriteAllText(path, string.Empty, Encoding.UTF8);
+                    return;
+                }
+                catch (IOException) when (attempt < 4)
+                {
+                    Thread.Sleep(15 * (attempt + 1));
+                }
+                catch (UnauthorizedAccessException) when (attempt < 4)
+                {
+                    Thread.Sleep(15 * (attempt + 1));
+                }
+            }
         }
 
         private void PruneDedupeCacheLocked(long monotonicNow)
@@ -1211,24 +1811,40 @@ namespace RacePulseRfidBridge
             }
         }
 
-        private void AppendSpoolBatchDurable(List<BridgeEvent> batch)
+        private void AppendSpoolBatchDurable(List<SpoolWriteItem> batch)
         {
             if (string.IsNullOrEmpty(_spoolPath) || batch == null || batch.Count == 0) return;
             var json = GetThreadJson();
-            var sb = new StringBuilder(batch.Count * 240);
-            foreach (var read in batch)
-            {
-                sb.AppendLine(json.Serialize(read));
-            }
-            var bytes = Encoding.UTF8.GetBytes(sb.ToString());
             lock (_spoolFileLock)
             {
+                var activeGen = Volatile.Read(ref _queueGeneration);
+                var sb = new StringBuilder(batch.Count * 240);
+                foreach (var item in batch)
+                {
+                    if (item.Generation == activeGen && item.Event != null)
+                        sb.AppendLine(json.Serialize(item.Event));
+                }
+                if (sb.Length == 0) return;
+                var bytes = Encoding.UTF8.GetBytes(sb.ToString());
                 try
                 {
                     using (var fs = new FileStream(_spoolPath, FileMode.Append, FileAccess.Write, FileShare.Read))
                     {
                         fs.Write(bytes, 0, bytes.Length);
                         fs.Flush(true);
+                    }
+                    // Failsafe immutable raw scan archive: never deleted by spool compaction or queue reset.
+                    var spoolDir = Path.GetDirectoryName(_spoolPath);
+                    if (!string.IsNullOrEmpty(spoolDir))
+                    {
+                        var archiveDir = Path.Combine(spoolDir, "archive");
+                        Directory.CreateDirectory(archiveDir);
+                        var archiveFile = Path.Combine(archiveDir, "scans-" + DateTime.UtcNow.ToString("yyyyMMdd", CultureInfo.InvariantCulture) + ".ndjson");
+                        using (var afs = new FileStream(archiveFile, FileMode.Append, FileAccess.Write, FileShare.Read))
+                        {
+                            afs.Write(bytes, 0, bytes.Length);
+                            afs.Flush(true);
+                        }
                     }
                 }
                 catch (Exception ex)
@@ -1238,23 +1854,27 @@ namespace RacePulseRfidBridge
             }
         }
 
-        private void AppendDeadLetterLine(BridgeEvent read, string reason)
+        private void AppendDeadLetterLine(BridgeEvent read, string reason, long expectedGeneration = -1)
         {
             if (string.IsNullOrEmpty(_deadLetterPath)) return;
             var serialized = GetThreadJson().Serialize(new { failedAt = DateTime.UtcNow.ToString("O"), reason = reason, ev = read });
+            var added = false;
             lock (_spoolFileLock)
             {
+                if (expectedGeneration >= 0 && Volatile.Read(ref _queueGeneration) != expectedGeneration)
+                    return;
                 try
                 {
                     AppendLineDurable(_deadLetterPath, serialized);
                     Interlocked.Increment(ref _deadLetterCount);
+                    added = true;
                 }
                 catch (Exception ex)
                 {
                     WriteLog("Could not persist dead-letter scan: " + ex.Message, true);
                 }
             }
-            NotifyHealth();
+            if (added) NotifyHealth();
         }
 
         private static void AppendLineDurable(string filePath, string line)
@@ -1267,7 +1887,7 @@ namespace RacePulseRfidBridge
             }
         }
 
-        private void MarkDeliveredAndCompactIfNeeded(List<BridgeEvent> delivered)
+        private void MarkDeliveredAndCompactIfNeeded(List<BridgeEvent> delivered, long expectedGeneration = -1)
         {
             if (delivered == null || delivered.Count == 0) return;
             var deliveredIds = new HashSet<string>(delivered.Select(d => d.Id), StringComparer.Ordinal);
@@ -1276,6 +1896,8 @@ namespace RacePulseRfidBridge
             BridgeEvent[] compactSnapshot = null;
             lock (_queueLock)
             {
+                if (expectedGeneration >= 0 && _queueGeneration != expectedGeneration)
+                    return;
                 while (_pendingEvents.Count > 0 && deliveredIds.Contains(_pendingEvents.Peek().Id))
                 {
                     _pendingEvents.Dequeue();
@@ -1299,6 +1921,9 @@ namespace RacePulseRfidBridge
 
             lock (_spoolFileLock)
             {
+                if (expectedGeneration >= 0 && Volatile.Read(ref _queueGeneration) != expectedGeneration)
+                    return;
+                var flushToDisk = Volatile.Read(ref _pendingCount) == 0;
                 try
                 {
                     if (compactSnapshot != null)
@@ -1307,21 +1932,21 @@ namespace RacePulseRfidBridge
                     }
                     else
                     {
-                        AppendAckIdsLocked(delivered);
+                        AppendAckIdsLocked(delivered, flushToDisk);
                     }
                 }
                 catch (Exception ex)
                 {
                     if (compactSnapshot != null)
                     {
-                        try { AppendAckIdsLocked(delivered); } catch { }
+                        try { AppendAckIdsLocked(delivered, flushToDisk); } catch { }
                     }
                     WriteLog("Could not update spool state: " + ex.Message, true);
                 }
             }
         }
 
-        private void AppendAckIdsLocked(List<BridgeEvent> delivered)
+        private void AppendAckIdsLocked(List<BridgeEvent> delivered, bool flushToDisk = true)
         {
             if (string.IsNullOrEmpty(_ackPath) || delivered == null || delivered.Count == 0) return;
             var ackPayload = string.Join(Environment.NewLine, delivered.Select(d => d.Id)) + Environment.NewLine;
@@ -1329,7 +1954,7 @@ namespace RacePulseRfidBridge
             using (var fs = new FileStream(_ackPath, FileMode.Append, FileAccess.Write, FileShare.Read))
             {
                 fs.Write(ackBytes, 0, ackBytes.Length);
-                fs.Flush(true);
+                if (flushToDisk) fs.Flush(true);
             }
         }
 
@@ -1370,9 +1995,11 @@ namespace RacePulseRfidBridge
             NotifyHealth(detail);
         }
 
-        private void NotifyHealth(string detail = "")
+        private void NotifyHealth(string detail = "", bool force = false)
         {
             var handler = HealthChanged;
+            if (!string.IsNullOrEmpty(detail))
+                _lastHealthDetail = detail;
             if (handler == null) return;
 
             var state = _healthState;
@@ -1380,8 +2007,10 @@ namespace RacePulseRfidBridge
             var hasPending = pending > 0;
             var deadLetter = DeadLetterCount;
             var nowTick = Stopwatch.GetTimestamp();
+            var resolvedDetail = !string.IsNullOrEmpty(detail) ? detail : _lastHealthDetail;
 
-            if (state == BridgeHealthState.Connected &&
+            if (!force &&
+                state == BridgeHealthState.Connected &&
                 _lastNotifiedHealthState == BridgeHealthState.Connected &&
                 hasPending == _lastNotifiedHadPending &&
                 deadLetter == _lastNotifiedDeadLetter &&
@@ -1395,7 +2024,7 @@ namespace RacePulseRfidBridge
             _lastNotifiedDeadLetter = deadLetter;
             _lastHealthNotifyTick = nowTick;
 
-            handler(this, new BridgeHealthEventArgs(state, detail, pending, deadLetter));
+            handler(this, new BridgeHealthEventArgs(state, resolvedDetail, pending, deadLetter));
         }
 
         private void WriteLog(string message, bool isError = false, BridgeLogCategory? category = null, int antenna = 0)

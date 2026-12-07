@@ -6,6 +6,7 @@ export type AdminTab =
   | 'race'
   | 'routes'
   | 'bibstudio'
+  | 'frames'
   | 'highlights'
   | 'badges'
   | 'clubs'
@@ -49,7 +50,7 @@ export const ADMIN_NAV_GROUPS: readonly AdminNavGroupDefinition[] = [
     id: 'race-build',
     label: 'Race Build',
     defaultCollapsed: false,
-    tabs: ['race', 'routes', 'bibstudio'],
+    tabs: ['race', 'routes', 'bibstudio', 'frames'],
   },
   {
     id: 'community',
@@ -73,6 +74,7 @@ export const ADMIN_TAB_ORDER: readonly AdminTab[] = [
   'race',
   'routes',
   'bibstudio',
+  'frames',
   'highlights',
   'badges',
   'clubs',
@@ -129,6 +131,13 @@ export const ADMIN_NAV_ITEM_META: Record<AdminTab, AdminNavItemMeta> = {
     key: 'bibstudio',
     label: 'Bib Studio',
     shortLabel: 'Bibs',
+    groupId: 'race-build',
+    groupLabel: 'Race Build',
+  },
+  frames: {
+    key: 'frames',
+    label: 'Frame Studio',
+    shortLabel: 'Frames',
     groupId: 'race-build',
     groupLabel: 'Race Build',
   },

@@ -1,4 +1,5 @@
 import { ChipRead, Race, RunnerProfile } from '../types';
+import { entryCategoryLabels, runnerEntryCategory } from './raceEntry';
 
 export type CheckInStatusFilter = 'all' | 'checked-in' | 'not-checked-in';
 
@@ -25,12 +26,33 @@ export interface DistanceCheckInGroup {
   entries: CheckInRosterEntry[];
 }
 
+export interface DistanceSummaryOptions {
+  includeEmptyConfiguredDistances?: boolean;
+}
+
 export function normalizeCheckInBib(value: string): string {
   return value.trim().toUpperCase();
 }
 
 export function normalizeRunnerDistance(distance?: string): string {
   return (distance || '').trim() || 'Unspecified';
+}
+
+function normalizeSearchToken(value: string): string {
+  return value.trim().replace(/^#/, '').toUpperCase();
+}
+
+function runnerMatchesCheckInSearch(runner: RunnerProfile, normalizedQuery: string): boolean {
+  if (!normalizedQuery) return true;
+  if (normalizeCheckInBib(runner.bibNumber).includes(normalizedQuery)) return true;
+  if (runner.chipId && normalizeCheckInBib(runner.chipId).includes(normalizedQuery)) return true;
+  if (runner.isFreeSlot) return false;
+  const haystacks = [
+    runner.fullName || '',
+    runner.teamName || '',
+    ...(runner.teamMembers || []),
+  ];
+  return haystacks.some((part) => part.toUpperCase().includes(normalizedQuery));
 }
 
 function parseReadTimestampMs(timestamp: string): number {
@@ -96,13 +118,29 @@ export function compareDistanceLabels(
 function bucketRunnersByDistance(
   runners: RunnerProfile[],
   raceDistances?: Race['distances'],
+  options?: DistanceSummaryOptions,
 ): Array<{ distance: string; runners: RunnerProfile[] }> {
   const groups = new Map<string, RunnerProfile[]>();
+  const canonicalByLower = new Map<string, string>();
+
+  if (options?.includeEmptyConfiguredDistances && raceDistances) {
+    for (const item of raceDistances) {
+      const label = item.label.trim();
+      if (!label) continue;
+      const key = label.toLowerCase();
+      if (!canonicalByLower.has(key)) {
+        canonicalByLower.set(key, label);
+        groups.set(label, []);
+      }
+    }
+  }
+
   for (const runner of runners) {
-    const distance = normalizeRunnerDistance(runner.distance);
-    const list = groups.get(distance);
+    const rawDistance = normalizeRunnerDistance(runner.distance);
+    const canonical = canonicalByLower.get(rawDistance.toLowerCase()) || rawDistance;
+    const list = groups.get(canonical);
     if (list) list.push(runner);
-    else groups.set(distance, [runner]);
+    else groups.set(canonical, [runner]);
   }
 
   return Array.from(groups.entries())
@@ -114,8 +152,9 @@ export function buildDistanceCheckInSummaries(
   runners: RunnerProfile[],
   checkInReadByBib: Map<string, ChipRead>,
   raceDistances?: Race['distances'],
+  options?: DistanceSummaryOptions,
 ): DistanceCheckInSummary[] {
-  return bucketRunnersByDistance(runners, raceDistances).map(({ distance, runners: groupRunners }) => {
+  return bucketRunnersByDistance(runners, raceDistances, options).map(({ distance, runners: groupRunners }) => {
     let checkedIn = 0;
     for (const runner of groupRunners) {
       if (checkInReadByBib.has(normalizeCheckInBib(runner.bibNumber))) {
@@ -134,9 +173,11 @@ export function buildCheckInRosterGroups(params: {
   checkInReadByBib: Map<string, ChipRead>;
   distanceFilter: string;
   statusFilter: CheckInStatusFilter;
+  searchQuery?: string;
   raceDistances?: Race['distances'];
 }): DistanceCheckInGroup[] {
-  const { runners, checkInReadByBib, distanceFilter, statusFilter, raceDistances } = params;
+  const { runners, checkInReadByBib, distanceFilter, statusFilter, searchQuery, raceDistances } = params;
+  const normalizedQuery = normalizeSearchToken(searchQuery || '');
 
   return bucketRunnersByDistance(runners, raceDistances)
     .filter((group) => distanceFilter === 'all' || group.distance === distanceFilter)
@@ -158,8 +199,9 @@ export function buildCheckInRosterGroups(params: {
       const total = allEntries.length;
       const notCheckedInCount = Math.max(0, total - checkedInCount);
       const entries = allEntries.filter((entry) => {
-        if (statusFilter === 'checked-in') return entry.checkedIn;
-        if (statusFilter === 'not-checked-in') return !entry.checkedIn;
+        if (statusFilter === 'checked-in' && !entry.checkedIn) return false;
+        if (statusFilter === 'not-checked-in' && entry.checkedIn) return false;
+        if (normalizedQuery && !runnerMatchesCheckInSearch(entry.runner, normalizedQuery)) return false;
         return true;
       });
 
@@ -172,4 +214,87 @@ export function buildCheckInRosterGroups(params: {
       };
     })
     .filter((group) => group.entries.length > 0);
+}
+
+function escapeCsvCell(value: unknown): string {
+  const raw = String(value ?? '');
+  const trimmedStart = raw.replace(/^[\t\r\n ]+/, '');
+  const neutralized = /^[=+\-@]/.test(trimmedStart) ? `'${raw}` : raw;
+  if (/[",\r\n]/.test(neutralized)) {
+    return `"${neutralized.replace(/"/g, '""')}"`;
+  }
+  return neutralized;
+}
+
+export function buildCheckInCsv(params: {
+  runners: RunnerProfile[];
+  checkInReadByBib: Map<string, ChipRead>;
+  distanceFilter: string;
+  statusFilter: CheckInStatusFilter;
+  searchQuery?: string;
+  raceDistances?: Race['distances'];
+}): string {
+  const groups = buildCheckInRosterGroups(params);
+  const header = [
+    'Distance',
+    'Status',
+    'Check-In Time',
+    'Bib',
+    'Runner',
+    'Entry Category',
+    'RFID Chip',
+    'Kit Claimed',
+  ];
+  const rows: string[] = [header.map(escapeCsvCell).join(',')];
+
+  for (const group of groups) {
+    for (const entry of group.entries) {
+      const { runner, checkedIn, checkInRead } = entry;
+      const entryCat = runnerEntryCategory(runner);
+      const runnerLabel = runner.isFreeSlot
+        ? `Free Slot #${runner.bibNumber}`
+        : runner.fullName;
+      rows.push(
+        [
+          group.distance,
+          checkedIn ? 'Checked In' : 'Not Checked In',
+          checkInRead?.timestamp || '',
+          runner.bibNumber,
+          runnerLabel,
+          runner.isFreeSlot ? 'Free Slot' : entryCategoryLabels[entryCat] || entryCat,
+          runner.chipId || '',
+          runner.kitClaimedAt ? 'Yes' : 'No',
+        ]
+          .map(escapeCsvCell)
+          .join(','),
+      );
+    }
+  }
+
+  return `${rows.join('\n')}\n`;
+}
+
+export function downloadCheckInCsv(
+  raceName: string,
+  params: Parameters<typeof buildCheckInCsv>[0],
+): boolean {
+  const csv = buildCheckInCsv(params);
+  const lineCount = csv.trim().split('\n').length;
+  if (lineCount <= 1) return false;
+  const slug = raceName
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '') || 'race';
+  const scopeSlug = params.distanceFilter === 'all' ? 'all-distances' : params.distanceFilter.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = `${slug}-checkin-${scopeSlug}.csv`;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  URL.revokeObjectURL(url);
+  return true;
 }

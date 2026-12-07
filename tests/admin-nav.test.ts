@@ -12,6 +12,7 @@ function makeAllowed(keys: readonly adminNav.AdminTab[]): Record<adminNav.AdminT
     race: allowedSet.has('race'),
     routes: allowedSet.has('routes'),
     bibstudio: allowedSet.has('bibstudio'),
+    frames: allowedSet.has('frames'),
     highlights: allowedSet.has('highlights'),
     badges: allowedSet.has('badges'),
     clubs: allowedSet.has('clubs'),
@@ -22,10 +23,10 @@ function makeAllowed(keys: readonly adminNav.AdminTab[]): Record<adminNav.AdminT
   };
 }
 
-test('ADMIN_NAV_GROUPS and ADMIN_TAB_ORDER cover all 14 tabs cleanly without duplicates or em dashes', () => {
+test('ADMIN_NAV_GROUPS and ADMIN_TAB_ORDER cover all 15 tabs cleanly without duplicates or em dashes', () => {
   const groupTabKeys = adminNav.ADMIN_NAV_GROUPS.flatMap((group) => group.tabs);
-  assert.equal(groupTabKeys.length, 14);
-  assert.equal(new Set(groupTabKeys).size, 14);
+  assert.equal(groupTabKeys.length, 15);
+  assert.equal(new Set(groupTabKeys).size, 15);
   assert.deepEqual([...adminNav.ADMIN_TAB_ORDER], groupTabKeys);
 
   for (const group of adminNav.ADMIN_NAV_GROUPS) {
@@ -81,9 +82,10 @@ test('partitionAdminMobileNav keeps <= 5 tabs unsplit and extracts 4 primary + o
 
   const fullOps = adminNav.partitionAdminMobileNav(adminNav.ADMIN_TAB_ORDER, 4);
   assert.deepEqual(fullOps.primary, ['events', 'timing', 'hub', 'race']);
-  assert.equal(fullOps.overflow.length, 10);
+  assert.equal(fullOps.overflow.length, 11);
   assert.ok(fullOps.overflow.includes('access'));
   assert.ok(fullOps.overflow.includes('engraving'));
+  assert.ok(fullOps.overflow.includes('frames'));
 
   const noEventsBackfill = adminNav.partitionAdminMobileNav(
     ['timing', 'engraving', 'routes', 'bibstudio', 'badges', 'access'],

@@ -6,7 +6,7 @@ import type { WorkspaceNavItem } from '../../src/components/BottomNav';
 import type { WorkspaceMode } from '../../src/lib/workspaceModes';
 import type { UserProfile } from '../../src/types';
 import {
-  ArrowLeft, Award, ClipboardList, Compass, Flag, Moon, Printer, Radio, ShieldCheck, Sun, Trophy, Users, Users2,
+  ArrowLeft, Award, ClipboardList, Compass, Flag, Frame, Moon, Printer, Radio, ShieldCheck, Sun, Trophy, Users, Users2,
 } from 'lucide-react';
 
 const syntheticProfile: UserProfile = {
@@ -46,6 +46,7 @@ function WorkspaceFixture() {
     { key: 'timing', icon: <Radio className="w-4 h-4" />, label: 'Timing', active: adminTab === 'timing', onClick: () => setAdminTab('timing') },
     { key: 'race', icon: <Flag className="w-4 h-4" />, label: 'Race Setup', active: adminTab === 'race', onClick: () => setAdminTab('race') },
     { key: 'bibstudio', icon: <Printer className="w-4 h-4" />, label: 'Bib Studio', active: adminTab === 'bibstudio', onClick: () => setAdminTab('bibstudio') },
+    { key: 'frames', icon: <Frame className="w-4 h-4" />, label: 'Frame Studio', active: adminTab === 'frames', onClick: () => setAdminTab('frames') },
     { key: 'organizers', icon: <Users className="w-4 h-4" />, label: 'Organizers', active: adminTab === 'organizers', onClick: () => setAdminTab('organizers') },
     { key: 'runners', icon: <Users2 className="w-4 h-4" />, label: 'Runners', active: adminTab === 'runners', onClick: () => setAdminTab('runners') },
     { key: 'access', icon: <ShieldCheck className="w-4 h-4" />, label: 'Access', active: adminTab === 'access', onClick: () => setAdminTab('access') },

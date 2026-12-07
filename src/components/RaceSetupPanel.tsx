@@ -61,10 +61,18 @@ interface DistanceDraft {
   id: string;
   km: number;
   price: number;
+  cutoffMinutes: string;
 }
 
 function draftToDistance(d: DistanceDraft): RaceDistance {
-  return { id: d.id, km: d.km, price: d.price, label: `${d.km}K` };
+  const cutoff = Number(d.cutoffMinutes);
+  return {
+    id: d.id,
+    km: d.km,
+    price: d.price,
+    label: `${d.km}K`,
+    ...(d.cutoffMinutes.trim() && Number.isFinite(cutoff) && cutoff > 0 ? { cutoffMinutes: Math.round(cutoff) } : {}),
+  };
 }
 
 interface InclusionDraft {
@@ -132,6 +140,7 @@ interface RaceSetupDraftData {
   ageCategories: AgeCategoryDraft[];
   youngestRunnerAwardEnabled: boolean;
   oldestRunnerAwardEnabled: boolean;
+  penaltyAffectsCutoff: boolean;
   distances: DistanceDraft[];
   entryCategories: RaceEntryCategory[];
   inclusions: InclusionDraft[];
@@ -210,6 +219,7 @@ export default function RaceSetupPanel({ uid, canSeeAllRaces, canDeleteRaces, la
   const [ageCategories, setAgeCategories] = useState<AgeCategoryDraft[]>([]);
   const [youngestRunnerAwardEnabled, setYoungestRunnerAwardEnabled] = useState(false);
   const [oldestRunnerAwardEnabled, setOldestRunnerAwardEnabled] = useState(false);
+  const [penaltyAffectsCutoff, setPenaltyAffectsCutoff] = useState(false);
   const [distances, setDistances] = useState<DistanceDraft[]>([]);
   const [entryCategories, setEntryCategories] = useState<RaceEntryCategory[]>(['solo']);
   const [inclusions, setInclusions] = useState<InclusionDraft[]>([]);
@@ -278,6 +288,7 @@ export default function RaceSetupPanel({ uid, canSeeAllRaces, canDeleteRaces, la
       ageCategories,
       youngestRunnerAwardEnabled,
       oldestRunnerAwardEnabled,
+      penaltyAffectsCutoff,
       distances,
       entryCategories,
       inclusions,
@@ -331,6 +342,7 @@ export default function RaceSetupPanel({ uid, canSeeAllRaces, canDeleteRaces, la
       ageCategories,
       youngestRunnerAwardEnabled,
       oldestRunnerAwardEnabled,
+      penaltyAffectsCutoff,
       distances,
       entryCategories,
       inclusions,
@@ -403,7 +415,12 @@ export default function RaceSetupPanel({ uid, canSeeAllRaces, canDeleteRaces, la
       setAgeCategories(Array.isArray(restored.ageCategories) ? restored.ageCategories : []);
       setYoungestRunnerAwardEnabled(restored.youngestRunnerAwardEnabled === true);
       setOldestRunnerAwardEnabled(restored.oldestRunnerAwardEnabled === true);
-      setDistances(Array.isArray(restored.distances) ? restored.distances : []);
+      setPenaltyAffectsCutoff(restored.penaltyAffectsCutoff === true);
+      setDistances(
+        Array.isArray(restored.distances)
+          ? restored.distances.map((d) => ({ ...d, cutoffMinutes: typeof d.cutoffMinutes === 'string' ? d.cutoffMinutes : '' }))
+          : [],
+      );
       setEntryCategories(
         Array.isArray(restored.entryCategories) && restored.entryCategories.length > 0
           ? restored.entryCategories
@@ -505,6 +522,7 @@ export default function RaceSetupPanel({ uid, canSeeAllRaces, canDeleteRaces, la
     setAgeCategories([]);
     setYoungestRunnerAwardEnabled(false);
     setOldestRunnerAwardEnabled(false);
+    setPenaltyAffectsCutoff(false);
     setDistances([]);
     setEntryCategories(['solo']);
     setInclusions([]);
@@ -560,6 +578,7 @@ export default function RaceSetupPanel({ uid, canSeeAllRaces, canDeleteRaces, la
         ageCategories: [],
         youngestRunnerAwardEnabled: false,
         oldestRunnerAwardEnabled: false,
+        penaltyAffectsCutoff: false,
         distances: [],
         entryCategories: ['solo'],
         inclusions: [],
@@ -637,7 +656,7 @@ export default function RaceSetupPanel({ uid, canSeeAllRaces, canDeleteRaces, la
     }));
     const nextDistances = (race.distances || [])
       .sort((a, b) => a.km - b.km)
-      .map((d) => ({ id: d.id, km: d.km, price: d.price || 0 }));
+      .map((d) => ({ id: d.id, km: d.km, price: d.price || 0, cutoffMinutes: d.cutoffMinutes ? String(d.cutoffMinutes) : '' }));
     const nextEntryCategories = raceEntryCategories(race);
     const nextInclusions = (race.inclusions || []).map((text, idx) => ({
       id: `incl_${idx}_${race.id}`,
@@ -661,6 +680,7 @@ export default function RaceSetupPanel({ uid, canSeeAllRaces, canDeleteRaces, la
       ageCategories: nextAgeCategories,
       youngestRunnerAwardEnabled: race.youngestRunnerAwardEnabled === true,
       oldestRunnerAwardEnabled: race.oldestRunnerAwardEnabled === true,
+      penaltyAffectsCutoff: race.penaltyAffectsCutoff === true,
       distances: nextDistances,
       entryCategories: nextEntryCategories,
       inclusions: nextInclusions,
@@ -715,6 +735,7 @@ export default function RaceSetupPanel({ uid, canSeeAllRaces, canDeleteRaces, la
     setAgeCategories(editSnapshot.ageCategories);
     setYoungestRunnerAwardEnabled(editSnapshot.youngestRunnerAwardEnabled);
     setOldestRunnerAwardEnabled(editSnapshot.oldestRunnerAwardEnabled);
+    setPenaltyAffectsCutoff(editSnapshot.penaltyAffectsCutoff);
     setDistances(editSnapshot.distances);
     setEntryCategories(editSnapshot.entryCategories);
     setInclusions(editSnapshot.inclusions);
@@ -942,16 +963,39 @@ export default function RaceSetupPanel({ uid, canSeeAllRaces, canDeleteRaces, la
       return next;
     });
   };
+  const addStandardTenYearBrackets = () => {
+    const brackets: Array<[number, number, string]> = [
+      [18, 29, '18-29'],
+      [30, 39, '30-39'],
+      [40, 49, '40-49'],
+      [50, 59, '50-59'],
+      [60, 120, '60 & Above'],
+    ];
+    setAgeCategories((prev) => {
+      const next = [...prev];
+      const stamp = Date.now();
+      for (const [minAge, maxAge, labelSuffix] of brackets) {
+        (['male', 'female'] as Gender[]).forEach((gender) => {
+          if (!next.some((category) => category.gender === gender && category.minAge === minAge && category.maxAge === maxAge)) {
+            next.push({ id: `age_${gender}_${minAge}_${maxAge}_${stamp}`, gender, minAge, maxAge, labelSuffix });
+          }
+        });
+      }
+      return next;
+    });
+  };
   const removeAgeCategory = (idx: number) => setAgeCategories((prev) => prev.filter((_, i) => i !== idx));
   const updateAgeCategory = (idx: number, patch: Partial<AgeCategoryDraft>) =>
     setAgeCategories((prev) => prev.map((c, i) => (i === idx ? { ...c, ...patch } : c)));
 
-  const addDistance = () => setDistances((prev) => [...prev, { id: `dist_${Date.now()}`, km: 5, price: 0 }]);
+  const addDistance = () => setDistances((prev) => [...prev, { id: `dist_${Date.now()}`, km: 5, price: 0, cutoffMinutes: '' }]);
   const removeDistance = (idx: number) => setDistances((prev) => prev.filter((_, i) => i !== idx));
   const updateDistanceKm = (idx: number, km: number) =>
     setDistances((prev) => prev.map((d, i) => (i === idx ? { ...d, km } : d)));
   const updateDistancePrice = (idx: number, price: number) =>
     setDistances((prev) => prev.map((d, i) => (i === idx ? { ...d, price } : d)));
+  const updateDistanceCutoff = (idx: number, cutoffMinutes: string) =>
+    setDistances((prev) => prev.map((d, i) => (i === idx ? { ...d, cutoffMinutes } : d)));
 
   const addInclusion = () => setInclusions((prev) => [...prev, { id: `incl_${Date.now()}`, text: '' }]);
   const removeInclusion = (idx: number) => setInclusions((prev) => prev.filter((_, i) => i !== idx));
@@ -1008,7 +1052,8 @@ export default function RaceSetupPanel({ uid, canSeeAllRaces, canDeleteRaces, la
     if (checkpoints.filter((c) => c.type === 'start').length !== 1) return setError('Exactly one Start checkpoint is required.');
     if (checkpoints.filter((c) => c.type === 'finish').length !== 1) return setError('Exactly one Finish checkpoint is required.');
     if (checkpoints.filter((c) => c.type === 'checkin').length > 1) return setError('Only one Check-In checkpoint is allowed.');
-    if (checkpoints.some((c) => c.type === 'intermediate' && c.cutoffMinutes && (!Number.isFinite(Number(c.cutoffMinutes)) || Number(c.cutoffMinutes) <= 0))) return setError('Intermediate cutoff minutes must be greater than zero.');
+    if (checkpoints.some((c) => (c.type === 'intermediate' || c.type === 'finish') && c.cutoffMinutes && (!Number.isFinite(Number(c.cutoffMinutes)) || Number(c.cutoffMinutes) <= 0))) return setError('Checkpoint cutoff minutes must be greater than zero.');
+    if (distances.some((d) => d.cutoffMinutes.trim() && (!Number.isFinite(Number(d.cutoffMinutes)) || Number(d.cutoffMinutes) <= 0))) return setError('Distance cutoff minutes must be greater than zero.');
     const startIndex = checkpoints.findIndex((c) => c.type === 'start');
     const finishIndex = checkpoints.findIndex((c) => c.type === 'finish');
     const checkInIndex = checkpoints.findIndex((c) => c.type === 'checkin');
@@ -1082,11 +1127,12 @@ export default function RaceSetupPanel({ uid, canSeeAllRaces, canDeleteRaces, la
           label: c.label.trim(),
           order: idx,
           type: c.type,
-          ...(c.type === 'intermediate' && c.cutoffMinutes ? { cutoffMinutes: Number(c.cutoffMinutes) } : {}),
+          ...((c.type === 'intermediate' || c.type === 'finish') && c.cutoffMinutes ? { cutoffMinutes: Number(c.cutoffMinutes) } : {}),
         })),
         ageCategories: ageCategories.map(draftToAgeCategory),
         ...(youngestRunnerAwardEnabled ? { youngestRunnerAwardEnabled: true } : {}),
         ...(oldestRunnerAwardEnabled ? { oldestRunnerAwardEnabled: true } : {}),
+        penaltyAffectsCutoff,
         distances: savedDistances,
         entryCategories,
         inclusions: inclusions.map((i) => i.text.trim()).filter(Boolean),
@@ -1117,7 +1163,7 @@ export default function RaceSetupPanel({ uid, canSeeAllRaces, canDeleteRaces, la
       };
       if (existing) {
         // Patch only changed settings; never overwrite a concurrent start, finish or publication.
-        const operational = ['gunStartTime','waveStartTimes','completedAt','liveBroadcastEnabled','livestreamUrl','routeMapUrl','id','createdBy','createdAt'];
+        const operational = ['gunStartTime','waveStartTimes','completedAt','liveBroadcastEnabled','livestreamUrl','routeMapUrl','finishReviewWindowMs','disqualifiedBibs','gearPenalties','femaleOverallRankOverrides','id','createdBy','createdAt'];
         const existingMap = existing as unknown as Record<string, unknown>;
         const recordMap = record as unknown as Record<string, unknown>;
         const patch: Record<string, unknown> = {};
@@ -1856,7 +1902,7 @@ export default function RaceSetupPanel({ uid, canSeeAllRaces, canDeleteRaces, la
 
           <div>
             <label className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] mb-2">Checkpoints (in order)</label>
-            <p className="text-xs text-[var(--text-secondary)] mb-2">Check-In is optional and is never used for finish time. Add cutoffs to intermediate stations as minutes after the official gun start.</p>
+            <p className="text-xs text-[var(--text-secondary)] mb-2">Check-In is optional and is never used for finish time. Add cutoffs to intermediate or finish stations as minutes after the official gun start.</p>
             <div className="space-y-2">
               {checkpoints.map((cp, idx) => (
                 <div key={cp.id} className="glass-inset p-3 flex flex-wrap items-center gap-2">
@@ -1865,7 +1911,7 @@ export default function RaceSetupPanel({ uid, canSeeAllRaces, canDeleteRaces, la
                     aria-label="Checkpoint type"
                     disabled={(!!editingId && !can('race.categories'))}
                     value={cp.type}
-                    onChange={(value) => updateCheckpoint(idx, { type: value as CheckpointType, cutoffMinutes: value === 'intermediate' ? cp.cutoffMinutes : '' })}
+                    onChange={(value) => updateCheckpoint(idx, { type: value as CheckpointType, cutoffMinutes: value === 'intermediate' || value === 'finish' ? cp.cutoffMinutes : '' })}
                     surface="card"
                     size="md"
                     className="w-auto min-w-[140px]"
@@ -1886,7 +1932,7 @@ export default function RaceSetupPanel({ uid, canSeeAllRaces, canDeleteRaces, la
                     placeholder={cp.type === 'checkin' ? 'Check-In' : cp.type === 'start' ? 'Start' : cp.type === 'finish' ? 'Finish' : `Checkpoint ${idx}`}
                     className="min-w-[8rem] min-h-11 flex-1 glass-inset px-3 py-2 text-xs font-semibold text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-red-500/50"
                   />
-                  {cp.type === 'intermediate' && (
+                  {(cp.type === 'intermediate' || cp.type === 'finish') && (
                     <label className="flex items-center gap-2 text-xs font-semibold text-[var(--text-secondary)] shrink-0">
                       Cutoff
                       <input disabled={(!!editingId && !can('race.categories'))}
@@ -1932,7 +1978,7 @@ export default function RaceSetupPanel({ uid, canSeeAllRaces, canDeleteRaces, la
                     title="Kilometers"
                   />
                   <span className="text-xs text-[var(--text-secondary)] w-10 shrink-0">{draftToDistance(d).label}</span>
-                  <div className="relative flex-1">
+                  <div className="relative flex-1 min-w-[5.5rem]">
                     <span className="absolute left-3 top-1/2 -translate-y-1/2 text-xs font-semibold text-red-700 dark:text-red-400 pointer-events-none">₱</span>
                     <input disabled={(!!editingId && !can('race.categories'))}
                       type="number"
@@ -1947,6 +1993,21 @@ export default function RaceSetupPanel({ uid, canSeeAllRaces, canDeleteRaces, la
                       title="Registration price"
                     />
                   </div>
+                  <label className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-secondary)] shrink-0">
+                    <span className="sr-only">Final cutoff minutes for {draftToDistance(d).label}</span>
+                    <input disabled={(!!editingId && !can('race.categories'))}
+                      type="number"
+                      aria-label={`Distance ${idx + 1} final cutoff minutes`}
+                      min={1}
+                      step={1}
+                      value={d.cutoffMinutes}
+                      onChange={(e) => updateDistanceCutoff(idx, e.target.value)}
+                      placeholder="Cutoff"
+                      title="Optional final category cut-off (minutes from gun start)"
+                      className="w-20 min-h-11 glass-inset px-2 py-2 text-xs font-mono font-semibold text-[var(--text-primary)] placeholder-[var(--text-secondary)] focus:outline-none focus:ring-2 focus:ring-red-500/50"
+                    />
+                    <span className="text-xs text-[var(--text-secondary)]">min</span>
+                  </label>
                   <button disabled={(!!editingId && !can('race.categories'))} type="button" onClick={() => removeDistance(idx)} className="min-h-11 min-w-11 flex items-center justify-center rounded-lg text-[var(--text-secondary)] hover:text-red-700 dark:hover:text-red-400 p-2" aria-label={`Remove distance ${draftToDistance(d).label}`}>
                     <Trash2 className="w-4 h-4" aria-hidden="true" />
                   </button>
@@ -1959,6 +2020,27 @@ export default function RaceSetupPanel({ uid, canSeeAllRaces, canDeleteRaces, la
             <button disabled={(!!editingId && !can('race.categories'))} type="button" onClick={addDistance} className="mt-2 min-h-11 px-2 text-xs font-semibold text-red-700 dark:text-red-400 hover:underline flex items-center gap-2">
               <Plus className="w-3.5 h-3.5" aria-hidden="true" /> Add Distance
             </button>
+          </div>
+
+          <div className="glass-inset p-3.5 space-y-2 border border-orange-700/25 dark:border-amber-400/25">
+            <label htmlFor="race-penalty-affects-cutoff" className="flex items-start gap-3 min-h-11 cursor-pointer select-none">
+              <input
+                id="race-penalty-affects-cutoff"
+                type="checkbox"
+                disabled={Boolean(editingId && !can('race.categories') && !can('timing.correct'))}
+                checked={penaltyAffectsCutoff}
+                onChange={(event) => setPenaltyAffectsCutoff(event.target.checked)}
+                className="mt-0.5 h-5 w-5 shrink-0 rounded border-[var(--border-strong)] accent-orange-600 focus:ring-2 focus:ring-orange-600/60"
+              />
+              <span className="min-w-0 flex-1">
+                <span className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-primary)]">
+                  Mandatory gear penalty (+30:00) counts toward final cut-off
+                </span>
+                <span className="block text-xs text-[var(--text-secondary)] mt-1 leading-relaxed">
+                  Off (default): +30:00 penalty adjusts Official Time and Overall/Gender/Age rankings only. On: a borderline finisher whose penalized Official Time exceeds the category cut-off is marked Over Cut-Off (DNF).
+                </span>
+              </span>
+            </label>
           </div>
 
           <div className="glass-inset p-3 space-y-2">
@@ -2113,6 +2195,9 @@ export default function RaceSetupPanel({ uid, canSeeAllRaces, canDeleteRaces, la
               </button>
               <button disabled={(!!editingId && !can('race.categories'))} type="button" onClick={() => addAgeCategoryPreset(50, 120, '50 & Above')} className="min-h-11 px-2 text-xs font-semibold text-red-700 dark:text-red-400 hover:underline">
                 + Add 50 &amp; Above (M/F)
+              </button>
+              <button disabled={(!!editingId && !can('race.categories'))} type="button" onClick={addStandardTenYearBrackets} className="min-h-11 px-2 text-xs font-semibold text-red-700 dark:text-red-400 hover:underline">
+                + Add Standard 10-Yr Brackets (M/F)
               </button>
             </div>
             <div className="mt-3 rounded-xl border border-amber-500/20 bg-amber-500/5 p-3 space-y-2">

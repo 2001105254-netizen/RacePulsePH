@@ -11,7 +11,7 @@ const PKG_PATTERNS = {
   spreadsheet: /[\\/]node_modules[\\/](?:read-excel-file|fflate|saxen)[\\/]/,
   pdf: /[\\/]node_modules[\\/](?:jspdf|jspdf-autotable|dompurify|canvg)[\\/]/,
   html2canvas: /[\\/]node_modules[\\/]html2canvas[\\/]/,
-  qr: /[\\/]node_modules[\\/](?:html5-qrcode|qrcode(?:\.react)?|jsqr)[\\/]/,
+  qr: /[\\/]node_modules[\\/](?:html5-qrcode|qrcode(?:\.react)?|jsqr|zxing-wasm)[\\/]/,
   ui: /[\\/]node_modules[\\/](?:lucide-react|motion|framer-motion)[\\/]/,
   react: /[\\/]node_modules[\\/](?:react|react-dom|scheduler)[\\/]/,
 };
@@ -19,6 +19,9 @@ const PKG_PATTERNS = {
 export default defineConfig(() => {
   return {
     plugins: [react(), tailwindcss()],
+    optimizeDeps: {
+      exclude: ['zxing-wasm'],
+    },
     resolve: {
       alias: {
         '@': path.resolve(__dirname, '.'),

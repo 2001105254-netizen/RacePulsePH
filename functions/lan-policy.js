@@ -15,7 +15,12 @@ function authorize(s, method, route, body, existing) {
   if (cleanRoute === '/api/orders/reset' || cleanRoute === '/api/chip-reads/reset') {
     return method === 'POST' && s.authority === true && (cleanRoute.startsWith('/api/orders') || s.scope === 'all');
   }
-  if (cleanRoute === '/api/rfid-events' || cleanRoute === '/api/rfid-events/stream') {
+  if (
+    cleanRoute === '/api/rfid-events'
+    || cleanRoute === '/api/rfid-events/stream'
+    || cleanRoute === '/api/bridge/spool/summary'
+    || cleanRoute === '/api/bridge/spool/events'
+  ) {
     return method === 'GET' && can(s, 'timing.scan') && typeof payload.raceId === 'string' && scope(s, payload.raceId);
   }
   if (cleanRoute === '/api/wave-starts') {

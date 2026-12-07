@@ -35,6 +35,7 @@ import {
 import { db } from '../../firebase';
 import { useAccess } from '../../lib/access';
 import { isClientNavigationClick } from '../../lib/appRouting';
+import { buildRaceFrameDefaultCaption } from '../../lib/frames/frameCompose';
 import type { LegalDocKey } from '../../lib/legalConfig';
 import {
   createPayMongoCheckout,
@@ -57,6 +58,7 @@ import {
 } from '../../lib/personName';
 import { FriendProfile, Gender, Race, RaceEntryCategory, RunnerProfile } from '../../types';
 import { useAndroidBackHandler } from '../../lib/capacitorAndroid';
+import RaceFramesCard from '../frames/RaceFramesCard';
 import EventCourseRunnerPanel from '../routes/EventCourseRunnerPanel';
 import DialogSurface from '../ui/DialogSurface';
 import { Select } from '../ui/Select';
@@ -613,8 +615,17 @@ function OpenEventDetailsSections({
       </div>
 
       {!compactCourse && (
-        <div className="py-3">
+        <div className="py-3 space-y-3">
           <EventCourseRunnerPanel race={race} preferredDistance={preferredDistance} compact />
+          <RaceFramesCard
+            race={race}
+            uid={uid}
+            defaultCaption={buildRaceFrameDefaultCaption({
+              raceName: race.name,
+              distance: preferredDistance,
+            })}
+            compact
+          />
         </div>
       )}
 
@@ -795,6 +806,15 @@ function OpenEventCanvasView({
         )}
 
         <EventCourseRunnerPanel race={race} preferredDistance={preferredDistance} compact />
+        <RaceFramesCard
+          race={race}
+          uid={uid}
+          defaultCaption={buildRaceFrameDefaultCaption({
+            raceName: race.name,
+            distance: preferredDistance,
+          })}
+          compact
+        />
       </div>
 
       {/* 3-Detent Bottom Sheet: Quick Summary CTA & Full Spec Manifest */}
@@ -2884,6 +2904,15 @@ export default function RunnerEventsPanel({
             <EventCourseRunnerPanel
               race={selectedRace}
               preferredDistance={distance !== 'Custom' ? distance : customDistance}
+              compact
+            />
+            <RaceFramesCard
+              race={selectedRace}
+              uid={uid}
+              defaultCaption={buildRaceFrameDefaultCaption({
+                raceName: selectedRace.name,
+                distance: distance !== 'Custom' ? distance : customDistance,
+              })}
               compact
             />
           </aside>

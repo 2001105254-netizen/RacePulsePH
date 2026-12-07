@@ -1,10 +1,11 @@
 import { useMemo, useState } from 'react';
-import { QrCode, CheckCircle2, Circle, Smartphone, Search, UserCheck } from 'lucide-react';
+import { QrCode, CheckCircle2, Circle, Smartphone, Search, UserCheck, ShieldAlert, FileDown, Undo2 } from 'lucide-react';
 import { useAccess } from '../../lib/access';
 import {
   buildCheckInReadMap,
   buildCheckInRosterGroups,
   buildDistanceCheckInSummaries,
+  downloadCheckInCsv,
   normalizeCheckInBib,
   type CheckInStatusFilter,
 } from '../../lib/mobileCheckIn';
@@ -12,8 +13,15 @@ import { formatClockTime } from '../../lib/preciseTime';
 import { entryCategoryLabels, runnerEntryCategory } from '../../lib/raceEntry';
 import QrScannerModal from '../QrScannerModal';
 import DialogSurface from '../ui/DialogSurface';
-import { ChipRead, Race, RunnerProfile } from '../../types';
+import GearPenaltyBadge from '../ui/GearPenaltyBadge';
+import { ChipRead, MandatoryGearPenalty, Race, RunnerProfile } from '../../types';
+import { MandatoryGearPenaltyControl } from './MandatoryGearPenaltyControl';
 import { ScanFeedback, normalizeScanValue, runnerTimingName } from './timingConsoleHelpers';
+
+export interface CheckInGearOptions {
+  withoutMandatoryGear?: boolean;
+  missingGearNote?: string;
+}
 
 interface MobileCheckInPanelProps {
   raceId: string;
@@ -26,7 +34,11 @@ interface MobileCheckInPanelProps {
   raceCompleted: boolean;
   checkingBib: string | null;
   feedback: ScanFeedback | null;
-  onCheckIn: (runner: RunnerProfile) => Promise<void>;
+  gearPenaltiesByBib?: Map<string, MandatoryGearPenalty>;
+  onCheckIn: (runner: RunnerProfile, gearOptions?: CheckInGearOptions) => Promise<void>;
+  onUpdateGearPenalty?: (runner: RunnerProfile, enabled: boolean, missingGearNote?: string) => Promise<void>;
+  canUndoCheckIn?: boolean;
+  onUndoCheckIn?: (read: ChipRead) => Promise<void>;
 }
 
 export function MobileCheckInPanel({
@@ -40,7 +52,11 @@ export function MobileCheckInPanel({
   raceCompleted,
   checkingBib,
   feedback,
+  gearPenaltiesByBib,
   onCheckIn,
+  onUpdateGearPenalty,
+  canUndoCheckIn = false,
+  onUndoCheckIn,
 }: MobileCheckInPanelProps) {
   const { can } = useAccess();
   const [search, setSearch] = useState('');
@@ -49,6 +65,14 @@ export function MobileCheckInPanel({
   const [showQrScanner, setShowQrScanner] = useState(false);
   const [qrScanError, setQrScanError] = useState('');
   const [pendingQrRunner, setPendingQrRunner] = useState<RunnerProfile | null>(null);
+  const [flagNextCheckInGear, setFlagNextCheckInGear] = useState(false);
+  const [nextCheckInGearNote, setNextCheckInGearNote] = useState('');
+  const [pendingQrMissingGear, setPendingQrMissingGear] = useState(false);
+  const [pendingQrGearNote, setPendingQrGearNote] = useState('');
+  const [gearEditRunner, setGearEditRunner] = useState<RunnerProfile | null>(null);
+  const [gearEditChecked, setGearEditChecked] = useState(false);
+  const [gearEditNote, setGearEditNote] = useState('');
+  const [savingGearEdit, setSavingGearEdit] = useState(false);
   const normalizedSearch = normalizeScanValue(search);
 
   const checkInReadByBib = useMemo(
@@ -61,7 +85,9 @@ export function MobileCheckInPanel({
   );
 
   const distanceSummaries = useMemo(
-    () => buildDistanceCheckInSummaries(runners, checkInReadByBib, raceDistances),
+    () => buildDistanceCheckInSummaries(runners, checkInReadByBib, raceDistances, {
+      includeEmptyConfiguredDistances: true,
+    }),
     [runners, checkInReadByBib, raceDistances],
   );
 
@@ -108,9 +134,15 @@ export function MobileCheckInPanel({
         checkInReadByBib,
         distanceFilter: effectiveDistanceFilter,
         statusFilter,
+        searchQuery: search,
         raceDistances,
       }),
-    [runners, checkInReadByBib, effectiveDistanceFilter, statusFilter, raceDistances],
+    [runners, checkInReadByBib, effectiveDistanceFilter, statusFilter, search, raceDistances],
+  );
+
+  const visibleRosterCount = useMemo(
+    () => rosterGroups.reduce((sum, group) => sum + group.entries.length, 0),
+    [rosterGroups],
   );
 
   const results = useMemo(() => {
@@ -154,17 +186,57 @@ export function MobileCheckInPanel({
     setQrScanError('');
     setSearch(runner.bibNumber);
     setShowQrScanner(false);
+    const existingPenalty = gearPenaltiesByBib?.get(normalizeCheckInBib(runner.bibNumber));
+    setPendingQrMissingGear(Boolean(existingPenalty));
+    setPendingQrGearNote(existingPenalty?.missingGearNote || '');
     setPendingQrRunner(runner);
     return true;
   };
 
   const confirmQrCheckIn = async () => {
     if (!pendingQrRunner) return;
-    await onCheckIn(pendingQrRunner);
+    await onCheckIn(pendingQrRunner, {
+      withoutMandatoryGear: pendingQrMissingGear,
+      missingGearNote: pendingQrGearNote,
+    });
     setPendingQrRunner(null);
+    setPendingQrMissingGear(false);
+    setPendingQrGearNote('');
+  };
+
+  const handleQuickCheckIn = async (runner: RunnerProfile) => {
+    await onCheckIn(
+      runner,
+      flagNextCheckInGear
+        ? { withoutMandatoryGear: true, missingGearNote: nextCheckInGearNote }
+        : undefined,
+    );
+    if (flagNextCheckInGear) {
+      setFlagNextCheckInGear(false);
+      setNextCheckInGearNote('');
+    }
+  };
+
+  const openGearEdit = (runner: RunnerProfile) => {
+    const existingPenalty = gearPenaltiesByBib?.get(normalizeCheckInBib(runner.bibNumber));
+    setGearEditRunner(runner);
+    setGearEditChecked(Boolean(existingPenalty));
+    setGearEditNote(existingPenalty?.missingGearNote || '');
+  };
+
+  const saveGearEdit = async () => {
+    if (!gearEditRunner || !onUpdateGearPenalty) return;
+    setSavingGearEdit(true);
+    try {
+      await onUpdateGearPenalty(gearEditRunner, gearEditChecked, gearEditNote);
+      setGearEditRunner(null);
+    } finally {
+      setSavingGearEdit(false);
+    }
   };
 
   const canCheckInRunner = Boolean(checkInCheckpoint) && can('timing.scan') && !raceCompleted;
+  const canEditGearFlag = Boolean(onUpdateGearPenalty) && (can('timing.scan') || can('timing.correct')) && !raceCompleted;
 
   return (
     <div className="flex flex-col lg:flex-1 lg:min-h-0 lg:grid lg:grid-cols-[minmax(0,64fr)_minmax(0,36fr)] lg:grid-rows-[auto_minmax(0,1fr)] gap-3 lg:gap-4 lg:overflow-hidden">
@@ -201,6 +273,18 @@ export function MobileCheckInPanel({
               />
             </div>
 
+            {canCheckInRunner && (
+              <MandatoryGearPenaltyControl
+                idPrefix="mobile-checkin-next"
+                checked={flagNextCheckInGear}
+                note={nextCheckInGearNote}
+                onCheckedChange={setFlagNextCheckInGear}
+                onNoteChange={setNextCheckInGearNote}
+                disabled={raceCompleted || Boolean(checkingBib)}
+                compact
+              />
+            )}
+
             {feedback && (
               <p
                 role="status"
@@ -222,6 +306,7 @@ export function MobileCheckInPanel({
                   <p className="text-center text-xs text-[var(--text-secondary)] py-4">No runner matches "{search}".</p>
                 ) : results.map((runner) => {
                   const alreadyCheckedIn = checkInReadByBib.has(normalizeCheckInBib(runner.bibNumber));
+                  const gearPenalty = gearPenaltiesByBib?.get(normalizeCheckInBib(runner.bibNumber));
                   const isBusy = checkingBib === runner.bibNumber;
                   return (
                     <div
@@ -234,25 +319,56 @@ export function MobileCheckInPanel({
                     >
                       <span className="shrink-0 font-mono font-semibold text-xs text-[var(--text-primary)]">#{runner.bibNumber}</span>
                       <div className="min-w-0 flex-1">
-                        <p className="font-semibold text-sm text-[var(--text-primary)] truncate">{runnerTimingName(runner)}</p>
+                        <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                          <p className="font-semibold text-sm text-[var(--text-primary)] truncate">{runnerTimingName(runner)}</p>
+                          {gearPenalty && (
+                            <GearPenaltyBadge
+                              penaltySeconds={gearPenalty.penaltySeconds}
+                              penaltyLabel={gearPenalty.penaltyLabel}
+                              missingGearNote={gearPenalty.missingGearNote}
+                            />
+                          )}
+                        </div>
                         <p className="text-xs text-[var(--text-secondary)] truncate">
                           {runner.distance}{runner.isFreeSlot ? ' · Free Slot' : runner.entryCategory ? ` · ${entryCategoryLabels[runner.entryCategory] || runner.entryCategory}` : ''}
+                          {gearPenalty?.missingGearNote ? ` · Missing: ${gearPenalty.missingGearNote}` : ''}
                         </p>
                       </div>
                       {alreadyCheckedIn ? (
-                        <span className="shrink-0 inline-flex items-center gap-1 text-xs font-semibold uppercase tracking-wider text-emerald-700 dark:text-emerald-400">
-                          <CheckCircle2 className="w-4 h-4" aria-hidden="true" /> Done
-                        </span>
-                      ) : (
+                        <div className="shrink-0 flex items-center gap-2">
+                          {canEditGearFlag && (
+                            <button
+                              type="button"
+                              onClick={() => openGearEdit(runner)}
+                              aria-label={`Gear check for ${runnerTimingName(runner)} bib ${runner.bibNumber}`}
+                              className={`min-h-11 px-2.5 rounded-xl border text-xs font-semibold transition-colors inline-flex items-center gap-1 ${
+                                gearPenalty
+                                  ? 'border-orange-700/45 bg-orange-500/15 text-orange-900 dark:text-amber-300'
+                                  : 'border-[var(--border-default)] bg-[var(--surface-card)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                              }`}
+                            >
+                              <ShieldAlert className="w-3.5 h-3.5" aria-hidden="true" />
+                              <span>Gear</span>
+                            </button>
+                          )}
+                          <span className="inline-flex items-center gap-1 text-xs font-semibold uppercase tracking-wider text-emerald-700 dark:text-emerald-400">
+                            <CheckCircle2 className="w-4 h-4" aria-hidden="true" /> Done
+                          </span>
+                        </div>
+                      ) : canCheckInRunner ? (
                         <button
                           type="button"
                           disabled={raceCompleted || !!checkingBib}
-                          onClick={() => { void onCheckIn(runner); }}
+                          onClick={() => { void handleQuickCheckIn(runner); }}
                           aria-label={`Check in ${runnerTimingName(runner)} bib ${runner.bibNumber}`}
                           className="shrink-0 min-h-11 rounded-xl bg-red-700 hover:bg-red-600 disabled:opacity-55 px-4 text-xs font-semibold uppercase tracking-wider text-white transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
                         >
                           {isBusy ? 'Saving...' : <span className="inline-flex items-center gap-2"><UserCheck className="w-4 h-4" aria-hidden="true" /> Check in</span>}
                         </button>
+                      ) : (
+                        <span className="shrink-0 text-xs font-semibold text-[var(--text-secondary)]">
+                          Not checked in
+                        </span>
                       )}
                     </div>
                   );
@@ -275,16 +391,38 @@ export function MobileCheckInPanel({
                 {raceName}{checkInCheckpoint ? ` · ${checkInCheckpoint.label}` : ''}
               </p>
             </div>
-            <div className="shrink-0 text-right rounded-xl border border-white/15 bg-white/5 px-3 py-2 tabular-nums">
-              <div>
-                <span className="font-mono font-semibold text-lg text-white">{activeScope.checkedIn}</span>
-                <span className="text-xs text-white/75 ml-1">/ {activeScope.total}</span>
+            <div className="flex items-center gap-2 shrink-0">
+              {(can('roster.export') || can('timing.scan')) && visibleRosterCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    downloadCheckInCsv(raceName, {
+                      runners,
+                      checkInReadByBib,
+                      distanceFilter: effectiveDistanceFilter,
+                      statusFilter,
+                      searchQuery: search,
+                      raceDistances,
+                    });
+                  }}
+                  aria-label="Export filtered check-in tracker as CSV"
+                  className="min-h-11 rounded-xl border border-white/20 bg-white/10 hover:bg-white/15 px-3 text-xs font-semibold text-white inline-flex items-center gap-2 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-400"
+                >
+                  <FileDown className="w-4 h-4 shrink-0" aria-hidden="true" />
+                  <span className="hidden sm:inline">Export CSV</span>
+                </button>
+              )}
+              <div className="text-right rounded-xl border border-white/15 bg-white/5 px-3 py-2 tabular-nums">
+                <div>
+                  <span className="font-mono font-semibold text-lg text-white">{activeScope.checkedIn}</span>
+                  <span className="text-xs text-white/75 ml-1">/ {activeScope.total}</span>
+                </div>
+                <p className="text-xs text-white/75">
+                  {effectiveDistanceFilter === 'all'
+                    ? `${activeScope.notCheckedIn} not checked in`
+                    : `${activeScope.label} · ${activeScope.notCheckedIn} left`}
+                </p>
               </div>
-              <p className="text-xs text-white/75">
-                {effectiveDistanceFilter === 'all'
-                  ? `${activeScope.notCheckedIn} not checked in`
-                  : `${activeScope.label} · ${activeScope.notCheckedIn} left`}
-              </p>
             </div>
           </div>
           <div
@@ -371,11 +509,15 @@ export function MobileCheckInPanel({
             <p className="text-xs text-[var(--text-secondary)] py-3">No runners registered yet.</p>
           ) : rosterGroups.length === 0 ? (
             <p className="text-xs text-[var(--text-secondary)] py-3">
-              {statusFilter === 'checked-in'
-                ? `No runners checked in for ${activeScope.label} yet.`
-                : statusFilter === 'not-checked-in'
-                  ? `Everyone in ${activeScope.label} is checked in.`
-                  : 'No runners match the selected filters.'}
+              {search.trim()
+                ? `No runners in ${activeScope.label} match "${search.trim()}".`
+                : statusFilter === 'checked-in'
+                  ? `No runners checked in for ${activeScope.label} yet.`
+                  : statusFilter === 'not-checked-in'
+                    ? activeScope.total === 0
+                      ? `No runners registered in ${activeScope.label} yet.`
+                      : `Everyone in ${activeScope.label} is checked in.`
+                    : `No runners registered in ${activeScope.label} yet.`}
             </p>
           ) : (
             rosterGroups.map((group) => (
@@ -391,6 +533,7 @@ export function MobileCheckInPanel({
                 <ul role="list" className="space-y-2">
                   {group.entries.map((entry) => {
                     const { runner, checkedIn, checkInRead } = entry;
+                    const gearPenalty = gearPenaltiesByBib?.get(normalizeCheckInBib(runner.bibNumber));
                     const entryCategory = runnerEntryCategory(runner);
                     const detailLabel = runner.isFreeSlot
                       ? 'Free Slot'
@@ -416,20 +559,64 @@ export function MobileCheckInPanel({
                           #{runner.bibNumber}
                         </span>
                         <div className="min-w-0 flex-1">
-                          <p className="text-sm font-semibold text-[var(--text-primary)] truncate">
-                            {runnerTimingName(runner)}
-                          </p>
-                          {detailLabel && (
-                            <p className="text-xs text-[var(--text-secondary)] truncate">{detailLabel}</p>
+                          <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                            <p className="text-sm font-semibold text-[var(--text-primary)] truncate">
+                              {runnerTimingName(runner)}
+                            </p>
+                            {gearPenalty && (
+                              <GearPenaltyBadge
+                                penaltySeconds={gearPenalty.penaltySeconds}
+                                penaltyLabel={gearPenalty.penaltyLabel}
+                                missingGearNote={gearPenalty.missingGearNote}
+                              />
+                            )}
+                          </div>
+                          {(detailLabel || runner.chipId || runner.kitClaimedAt || gearPenalty?.missingGearNote) && (
+                            <p className="text-xs text-[var(--text-secondary)] truncate">
+                              {[
+                                detailLabel,
+                                runner.chipId ? 'Chip linked' : '',
+                                runner.kitClaimedAt ? 'Kit claimed' : '',
+                                gearPenalty?.missingGearNote ? `Missing: ${gearPenalty.missingGearNote}` : '',
+                              ].filter(Boolean).join(' · ')}
+                            </p>
                           )}
                         </div>
                         {checkedIn ? (
-                          <div className="shrink-0 text-right">
-                            <p className="text-xs font-semibold text-emerald-700 dark:text-emerald-400">Checked in</p>
-                            {checkInRead && (
-                              <p className="font-mono text-xs text-[var(--text-secondary)] tabular-nums">
-                                {formatClockTime(checkInRead.timestamp)}
-                              </p>
+                          <div className="shrink-0 flex items-center gap-2">
+                            {canEditGearFlag && (
+                              <button
+                                type="button"
+                                onClick={() => openGearEdit(runner)}
+                                aria-label={`Gear check for ${runnerTimingName(runner)} bib ${runner.bibNumber}`}
+                                className={`min-h-11 px-2.5 rounded-xl border text-xs font-semibold transition-colors inline-flex items-center gap-1 ${
+                                  gearPenalty
+                                    ? 'border-orange-700/45 bg-orange-500/15 text-orange-900 dark:text-amber-300'
+                                    : 'border-[var(--border-default)] bg-[var(--surface-card)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                                }`}
+                              >
+                                <ShieldAlert className="w-3.5 h-3.5" aria-hidden="true" />
+                                <span className="hidden sm:inline">{gearPenalty ? 'Edit Gear' : 'Gear'}</span>
+                              </button>
+                            )}
+                            <div className="text-right">
+                              <p className="text-xs font-semibold text-emerald-700 dark:text-emerald-400">Checked in</p>
+                              {checkInRead && (
+                                <p className="font-mono text-xs text-[var(--text-secondary)] tabular-nums">
+                                  {formatClockTime(checkInRead.timestamp)}
+                                </p>
+                              )}
+                            </div>
+                            {canUndoCheckIn && onUndoCheckIn && checkInRead && (
+                              <button
+                                type="button"
+                                onClick={() => { void onUndoCheckIn(checkInRead); }}
+                                aria-label={`Undo check-in for ${runnerTimingName(runner)} bib ${runner.bibNumber}`}
+                                title="Remove check-in scan"
+                                className="min-h-11 min-w-11 rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] hover:border-red-600/50 hover:text-red-700 dark:hover:text-red-400 text-[var(--text-secondary)] flex items-center justify-center transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
+                              >
+                                <Undo2 className="w-4 h-4" aria-hidden="true" />
+                              </button>
                             )}
                           </div>
                         ) : canCheckInRunner ? (
@@ -440,7 +627,7 @@ export function MobileCheckInPanel({
                             <button
                               type="button"
                               disabled={!!checkingBib}
-                              onClick={() => { void onCheckIn(runner); }}
+                              onClick={() => { void handleQuickCheckIn(runner); }}
                               aria-label={`Check in ${runnerTimingName(runner)} bib ${runner.bibNumber}`}
                               className="min-h-11 rounded-xl bg-red-700 hover:bg-red-600 disabled:opacity-55 px-3 text-xs font-semibold uppercase tracking-wider text-white transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
                             >
@@ -566,9 +753,19 @@ export function MobileCheckInPanel({
 
               {alreadyCheckedIn && (
                 <p className="rounded-xl border border-amber-700/30 bg-amber-500/10 px-3 py-3 text-xs font-semibold text-amber-800 dark:text-amber-300">
-                  This runner is already checked in. No new attendance record will be added.
+                  This runner is already checked in. You can still update their mandatory gear check below.
                 </p>
               )}
+
+              <MandatoryGearPenaltyControl
+                idPrefix="checkin-qr-modal"
+                checked={pendingQrMissingGear}
+                note={pendingQrGearNote}
+                onCheckedChange={setPendingQrMissingGear}
+                onNoteChange={setPendingQrGearNote}
+                disabled={raceCompleted || isSaving}
+                compact
+              />
 
               <div className="flex gap-2 pt-2 border-t border-[var(--border-default)]">
                 <button
@@ -579,21 +776,79 @@ export function MobileCheckInPanel({
                 >
                   {alreadyCheckedIn ? 'Close' : 'Cancel'}
                 </button>
-                {!alreadyCheckedIn && (
+                {alreadyCheckedIn && onUpdateGearPenalty ? (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await onUpdateGearPenalty(pendingQrRunner, pendingQrMissingGear, pendingQrGearNote);
+                      setPendingQrRunner(null);
+                    }}
+                    disabled={raceCompleted || isSaving}
+                    className="min-h-11 flex-[1.4] rounded-xl bg-orange-700 hover:bg-orange-600 px-4 text-xs font-semibold uppercase tracking-wider text-white disabled:opacity-55"
+                  >
+                    Save Gear Flag
+                  </button>
+                ) : !alreadyCheckedIn ? (
                   <button
                     type="button"
                     onClick={() => { void confirmQrCheckIn(); }}
                     disabled={raceCompleted || isSaving}
                     className="min-h-11 flex-[1.4] rounded-xl bg-red-700 hover:bg-red-600 px-4 text-xs font-semibold uppercase tracking-wider text-white disabled:opacity-55"
                   >
-                    {isSaving ? 'Checking in...' : 'Confirm Check-In'}
+                    {isSaving ? 'Checking in...' : pendingQrMissingGear ? 'Check-In + Flag (+30m)' : 'Confirm Check-In'}
                   </button>
-                )}
+                ) : null}
               </div>
             </div>
           </DialogSurface>
         );
       })()}
+
+      {gearEditRunner && (
+        <DialogSurface
+          className="rp-confirm !max-w-lg"
+          titleId="checkin-gear-edit-title"
+          descriptionId="checkin-gear-edit-desc"
+          onRequestClose={() => { if (!savingGearEdit) setGearEditRunner(null); }}
+        >
+          <div className="space-y-4">
+            <div className="space-y-1 border-b border-[var(--border-default)] pb-3">
+              <h3 id="checkin-gear-edit-title" className="font-display text-lg font-semibold text-[var(--text-primary)]">
+                Mandatory Gear Check: Bib #{gearEditRunner.bibNumber}
+              </h3>
+              <p id="checkin-gear-edit-desc" className="text-xs text-[var(--text-secondary)]">
+                {runnerTimingName(gearEditRunner)} ({gearEditRunner.distance})
+              </p>
+            </div>
+            <MandatoryGearPenaltyControl
+              idPrefix="checkin-gear-edit"
+              checked={gearEditChecked}
+              note={gearEditNote}
+              onCheckedChange={setGearEditChecked}
+              onNoteChange={setGearEditNote}
+              disabled={raceCompleted || savingGearEdit}
+            />
+            <div className="flex gap-2 pt-2 border-t border-[var(--border-default)]">
+              <button
+                type="button"
+                disabled={savingGearEdit}
+                onClick={() => setGearEditRunner(null)}
+                className="min-h-11 flex-1 rounded-xl border border-[var(--border-default)] px-4 text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] hover:text-[var(--text-primary)] disabled:opacity-55"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={raceCompleted || savingGearEdit}
+                onClick={() => { void saveGearEdit(); }}
+                className="min-h-11 flex-[1.4] rounded-xl bg-red-700 hover:bg-red-600 px-4 text-xs font-semibold uppercase tracking-wider text-white disabled:opacity-55"
+              >
+                {savingGearEdit ? 'Saving...' : 'Save Gear Status'}
+              </button>
+            </div>
+          </div>
+        </DialogSurface>
+      )}
     </div>
   );
 }

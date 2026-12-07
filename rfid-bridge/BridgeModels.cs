@@ -178,4 +178,38 @@ namespace RacePulseRfidBridge
         public int PendingCount { get; private set; }
         public int DeadLetterCount { get; private set; }
     }
+
+    public sealed class BridgeQueueCounts
+    {
+        public int PendingCount { get; set; }
+        public int DeadLetterCount { get; set; }
+        public int TotalCount { get { return PendingCount + DeadLetterCount; } }
+    }
+
+    public sealed class BridgeQueueResetResult
+    {
+        public int ClearedPendingCount { get; set; }
+        public int ClearedDeadLetterCount { get; set; }
+        public int TotalCleared { get { return ClearedPendingCount + ClearedDeadLetterCount; } }
+    }
+
+    public sealed class BridgeSpoolFlushProgress
+    {
+        public int TotalCandidateCount { get; set; }
+        public int DeliveredCount { get; set; }
+        public int SkippedAlreadySentCount { get; set; }
+        public int FailedCount { get; set; }
+        public string StatusMessage { get; set; } = "";
+    }
+
+    public sealed class BridgeSpoolFlushResult
+    {
+        public int TotalCandidateCount { get; set; }
+        public int DeliveredCount { get; set; }
+        public int SkippedAlreadySentCount { get; set; }
+        public int FailedCount { get; set; }
+        public bool Cancelled { get; set; }
+        public bool SpoolPreserved { get; set; } = true;
+        public string StoppedReason { get; set; } = "";
+    }
 }

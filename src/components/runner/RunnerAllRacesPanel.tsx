@@ -13,9 +13,11 @@ import {
   X,
 } from 'lucide-react';
 import { isRaceRegistrationOpen } from '../../lib/raceRegistration';
+import { buildRaceFrameDefaultCaption } from '../../lib/frames/frameCompose';
 import type { FriendProfile, Race } from '../../types';
 import { useAndroidBackHandler } from '../../lib/capacitorAndroid';
 import PublicRaceResults from '../PublicRaceResults';
+import RaceFramesCard from '../frames/RaceFramesCard';
 import EventCourseRunnerPanel from '../routes/EventCourseRunnerPanel';
 import DialogSurface from '../ui/DialogSurface';
 import { Select } from '../ui/Select';
@@ -144,6 +146,14 @@ function CatalogRaceCanvasView({
         )}
 
         <EventCourseRunnerPanel race={race} preferredDistance={dists[0]?.label} compact />
+        <RaceFramesCard
+          race={race}
+          defaultCaption={buildRaceFrameDefaultCaption({
+            raceName: race.name,
+            distance: dists[0]?.label,
+          })}
+          compact
+        />
       </div>
 
       {/* 3-Detent Bottom Sheet: Official Leaderboards & Registration Action */}
@@ -725,6 +735,13 @@ export default function RunnerAllRacesPanel({
                           />
                         </button>
                       )}
+
+                      <RaceFramesCard
+                        race={selectedRace}
+                        defaultCaption={buildRaceFrameDefaultCaption({
+                          raceName: selectedRace.name,
+                        })}
+                      />
 
                       <PublicRaceResults
                         embedded

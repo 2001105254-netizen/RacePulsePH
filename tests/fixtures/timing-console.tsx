@@ -29,7 +29,7 @@ const params = new URLSearchParams(window.location.search);
 const initialTheme = params.get('theme') === 'light' ? 'light' : 'dark';
 const requestedMode = params.get('mode') as TimingMode | null;
 const initialMode: TimingMode = requestedMode && VALID_MODES.includes(requestedMode) ? requestedMode : 'record';
-const isLiveFixture = params.get('live') === '1';
+const isLiveMode = params.get('live') === '1';
 
 const syntheticProfile: UserProfile = {
   uid: 'fixture-superadmin',
@@ -53,11 +53,21 @@ const syntheticRace: Race = {
   },
   completedAt: '2026-11-30T08:00:00.000Z',
   finishReviewWindowMs: 0,
+  penaltyAffectsCutoff: false,
+  gearPenalties: {
+    '5-104': {
+      penaltySeconds: 1800,
+      penaltyLabel: 'Without Mandatory Gear',
+      missingGearNote: 'Headlamp',
+      checkpointId: 'cp-finish',
+      flaggedAt: '2026-11-29T22:38:20.000Z',
+    },
+  },
   manualPaymentEnabled: true,
   distances: [
-    { id: 'd-5k', km: 5, label: '5K', price: 750 },
-    { id: 'd-10k', km: 10, label: '10K', price: 950 },
-    { id: 'd-21k', km: 21, label: '21K', price: 1450 },
+    { id: 'd-5k', km: 5, label: '5K', price: 750, cutoffMinutes: 90 },
+    { id: 'd-10k', km: 10, label: '10K', price: 950, cutoffMinutes: 150 },
+    { id: 'd-21k', km: 21, label: '21K', price: 1450, cutoffMinutes: 270 },
   ],
   entryCategories: ['solo', 'duo'],
   inclusions: ['Singlet', 'Timing Chip', 'Finisher Medal'],
@@ -166,11 +176,34 @@ const syntheticChipReads: ChipRead[] = syntheticRunners.slice(0, 20).flatMap((ru
   return reads;
 });
 
+const liveRace: Race = isLiveMode ? { ...syntheticRace, completedAt: undefined } : syntheticRace;
+const liveRunners: RunnerProfile[] = isLiveMode
+  ? syntheticRunners.map((runner, idx) => (idx === 18 ? { ...runner, startsAfterBib: '5-101' } : runner))
+  : syntheticRunners;
+const liveChipReads: ChipRead[] = isLiveMode
+  ? [
+      ...syntheticChipReads.filter((read) => read.bibNumber !== '5-119' || read.checkpointId === 'cp-checkin'),
+      ...[21, 24, 27, 22, 25].map((idx) => {
+        const runner = liveRunners[idx];
+        return {
+          id: `read-ci-live-${runner.bibNumber}`,
+          raceId: syntheticRace.id,
+          bibNumber: runner.bibNumber,
+          chipId: runner.chipId,
+          checkpointId: 'cp-checkin',
+          timestamp: `2026-11-29T21:${String(30 + idx).padStart(2, '0')}:00.0000000Z`,
+          source: 'manual' as const,
+          recordedBy: 'fixture-superadmin',
+          createdAt: `2026-11-29T21:${String(30 + idx).padStart(2, '0')}:00.000Z`,
+        };
+      }),
+    ]
+  : syntheticChipReads;
+
 function TimingFixtureShell() {
   const [dark, setDark] = useState(initialTheme === 'dark');
-  const [fixtureRunners, setFixtureRunners] = useState<RunnerProfile[]>(syntheticRunners);
-  const [fixtureReads, setFixtureReads] = useState<ChipRead[]>(syntheticChipReads);
-  const activeRace: Race = isLiveFixture ? { ...syntheticRace, completedAt: undefined } : syntheticRace;
+  const [fixtureRunners, setFixtureRunners] = useState<RunnerProfile[]>(liveRunners);
+  const [fixtureReads, setFixtureReads] = useState<ChipRead[]>(liveChipReads);
   const modeNonce = 1;
   const headerCtx = useWorkspaceHeader();
 
@@ -280,8 +313,8 @@ function TimingFixtureShell() {
             </div>
 
             <TimingConsoleForRace
-              race={activeRace}
-              races={[activeRace]}
+              race={liveRace}
+              races={[liveRace]}
               onSelectRace={() => {}}
               uid={syntheticProfile.uid}
               initialMode={initialMode}
@@ -289,7 +322,7 @@ function TimingFixtureShell() {
               fixtureRunners={fixtureRunners}
               fixtureChipReads={fixtureReads}
               onFixtureRunnersChange={setFixtureRunners}
-              onFixtureChipReadsChange={isLiveFixture ? setFixtureReads : undefined}
+              onFixtureChipReadsChange={isLiveMode ? setFixtureReads : undefined}
             />
           </AnimatedTabView>
         </WorkspaceShell>

@@ -26,6 +26,56 @@ export interface WatchDeviceLocationOptions {
   onStatusNotice?: (notice: string) => void;
 }
 
+export function normalizeLocationError(err: unknown): DeviceLocationError {
+  const obj = typeof err === 'object' && err !== null ? (err as { code?: unknown; message?: unknown }) : null;
+  const rawCode = obj?.code;
+  const rawMsg =
+    typeof obj?.message === 'string'
+      ? obj.message
+      : err instanceof Error
+        ? err.message
+        : typeof err === 'string'
+          ? err
+          : '';
+  const combined = `${typeof rawCode === 'string' ? rawCode : ''} ${rawMsg}`.toLowerCase();
+
+  if (typeof rawCode === 'number' && (rawCode === 1 || rawCode === 2 || rawCode === 3)) {
+    if (rawCode === 2 && /disabled|not enabled|services/.test(combined)) {
+      return {
+        code: 2,
+        message: 'Turn on Location (GPS) in your device quick settings, then tap Retry.',
+      };
+    }
+    return {
+      code: rawCode,
+      message: rawMsg || 'Waiting for clear GPS satellite lock. Keep moving or step outdoors.',
+    };
+  }
+
+  if (/denied|permission/.test(combined)) {
+    return {
+      code: 1,
+      message: rawMsg || 'Location permission was denied. Enable location access to see your spot on the map.',
+    };
+  }
+  if (/timeout|timed out/.test(combined)) {
+    return {
+      code: 3,
+      message: rawMsg || 'Still searching for GPS. Step outdoors or near a window.',
+    };
+  }
+  if (/disabled|not enabled|services/.test(combined)) {
+    return {
+      code: 2,
+      message: 'Turn on Location (GPS) in your device quick settings, then tap Retry.',
+    };
+  }
+  return {
+    code: 2,
+    message: rawMsg || 'Location is unavailable right now. Check GPS settings and tap Retry.',
+  };
+}
+
 /**
  * Checks whether device or browser geolocation is available in the current environment.
  */
@@ -41,8 +91,10 @@ export async function checkDeviceLocationPermission(): Promise<'granted' | 'deni
   if (Capacitor.isNativePlatform()) {
     try {
       const check = await Geolocation.checkPermissions();
-      if (check.location === 'granted') return 'granted';
-      if (check.location === 'denied') return 'denied';
+      if (check.location === 'granted' || check.coarseLocation === 'granted') return 'granted';
+      if (check.location === 'denied' && (check.coarseLocation === 'denied' || !check.coarseLocation)) {
+        return 'denied';
+      }
       return 'prompt';
     } catch {
       return 'prompt';
@@ -68,9 +120,9 @@ export async function requestDeviceLocationPermission(): Promise<'granted' | 'de
   if (Capacitor.isNativePlatform()) {
     try {
       const check = await Geolocation.checkPermissions();
-      if (check.location === 'granted') return 'granted';
+      if (check.location === 'granted' || check.coarseLocation === 'granted') return 'granted';
       const req = await Geolocation.requestPermissions({ permissions: ['location', 'coarseLocation'] });
-      return req.location === 'granted' ? 'granted' : 'denied';
+      return req.location === 'granted' || req.coarseLocation === 'granted' ? 'granted' : 'denied';
     } catch {
       return 'denied';
     }
@@ -115,16 +167,22 @@ export function watchDeviceLocation(options: WatchDeviceLocationOptions): () => 
     // 1. Android Native FusedLocationProviderClient via Capacitor
     void (async () => {
       try {
-        const perm = await Geolocation.checkPermissions();
-        if (perm.location !== 'granted') {
-          const req = await Geolocation.requestPermissions({ permissions: ['location', 'coarseLocation'] });
-          if (req.location !== 'granted') {
+        let effectivePerm = await Geolocation.checkPermissions();
+        if (effectivePerm.location !== 'granted' && effectivePerm.coarseLocation !== 'granted') {
+          effectivePerm = await Geolocation.requestPermissions({ permissions: ['location', 'coarseLocation'] });
+          if (effectivePerm.location !== 'granted' && effectivePerm.coarseLocation !== 'granted') {
             handleError({
               code: 1,
               message: 'Location permission denied. Enable Precise Location in Android Settings for RacePulsePH.',
             });
             return;
           }
+        }
+
+        if (effectivePerm.location !== 'granted' && effectivePerm.coarseLocation === 'granted') {
+          options.onStatusNotice?.(
+            'Precise location is off, so your position is approximate. Turn on Precise Location for RacePulsePH in Android settings.',
+          );
         }
 
         if (isCancelled) return;
@@ -167,10 +225,7 @@ export function watchDeviceLocation(options: WatchDeviceLocationOptions): () => 
           (pos: Position | null, err) => {
             if (isCancelled) return;
             if (err) {
-              handleError({
-                code: (err as { code?: number }).code ?? 2,
-                message: err.message || 'GNSS satellite lock dropped.',
-              });
+              handleError(normalizeLocationError(err));
               return;
             }
             if (pos?.coords) {
@@ -195,8 +250,7 @@ export function watchDeviceLocation(options: WatchDeviceLocationOptions): () => 
         }
       } catch (err: unknown) {
         if (!isCancelled) {
-          const message = err instanceof Error ? err.message : 'Failed to initialize native GNSS';
-          handleError({ code: 2, message });
+          handleError(normalizeLocationError(err));
         }
       }
     })();
@@ -238,45 +292,75 @@ export function watchDeviceLocation(options: WatchDeviceLocationOptions): () => 
     { enableHighAccuracy: false, maximumAge: 120000, timeout: 3500 },
   );
 
-  // Primary continuous high-accuracy watch
-  webWatchId = navigator.geolocation.watchPosition(
-    (pos) => {
-      if (isCancelled) return;
-      handleFix({
-        latitude: pos.coords.latitude,
-        longitude: pos.coords.longitude,
-        accuracyM: pos.coords.accuracy || 999,
-        altitudeM: pos.coords.altitude ?? undefined,
-        speedMps: pos.coords.speed ?? undefined,
-        headingDeg: pos.coords.heading ?? undefined,
-        timestamp: pos.timestamp || Date.now(),
-        provider: 'web-geolocation',
-      });
-    },
-    (err) => {
-      if (isCancelled) return;
-      if (err.code === 1) {
-        handleError({
-          code: 1,
-          message: 'Location permission was denied. Allow location in your browser address bar.',
+  let preFixTimeoutCount = 0;
+  let usingHighAccuracy = options.enableHighAccuracy ?? true;
+
+  const startWebWatch = (highAccuracy: boolean, timeoutMs: number, maximumAgeMs: number) => {
+    if (webWatchId !== null) {
+      navigator.geolocation.clearWatch(webWatchId);
+      webWatchId = null;
+    }
+    webWatchId = navigator.geolocation.watchPosition(
+      (pos) => {
+        if (isCancelled) return;
+        handleFix({
+          latitude: pos.coords.latitude,
+          longitude: pos.coords.longitude,
+          accuracyM: pos.coords.accuracy || 999,
+          altitudeM: pos.coords.altitude ?? undefined,
+          speedMps: pos.coords.speed ?? undefined,
+          headingDeg: pos.coords.heading ?? undefined,
+          timestamp: pos.timestamp || Date.now(),
+          provider: 'web-geolocation',
         });
-        return;
-      }
-      if (hasReceivedFix) {
-        // Minor momentary timeout while moving under canopy
-        options.onStatusNotice?.('Waiting for next GNSS fix (signal momentarily weak)...');
-        return;
-      }
-      handleError({
-        code: err.code,
-        message: err.message || 'Waiting for clear GPS satellite lock. Keep moving or step outdoors.',
-      });
-    },
-    {
-      enableHighAccuracy: options.enableHighAccuracy ?? true,
-      timeout: options.timeoutMs ?? 15000,
-      maximumAge: options.maximumAgeMs ?? 0,
-    },
+      },
+      (err) => {
+        if (isCancelled) return;
+        if (err.code === 1) {
+          handleError({
+            code: 1,
+            message: 'Location permission was denied. Allow location in your browser address bar.',
+          });
+          return;
+        }
+        if (err.code === 3) {
+          if (!hasReceivedFix) {
+            preFixTimeoutCount += 1;
+            if (preFixTimeoutCount >= 2 && usingHighAccuracy) {
+              usingHighAccuracy = false;
+              options.onStatusNotice?.('Using network location until GPS locks.');
+              startWebWatch(false, 30000, 60000);
+              return;
+            }
+          }
+          if (hasReceivedFix) {
+            options.onStatusNotice?.('Waiting for next GNSS fix (signal momentarily weak)...');
+            return;
+          }
+          options.onStatusNotice?.('Still searching for GPS. Step outdoors or near a window.');
+          handleError(normalizeLocationError(err));
+          return;
+        }
+        if (hasReceivedFix) {
+          // Minor momentary timeout while moving under canopy
+          options.onStatusNotice?.('Waiting for next GNSS fix (signal momentarily weak)...');
+          return;
+        }
+        handleError(normalizeLocationError(err));
+      },
+      {
+        enableHighAccuracy: highAccuracy,
+        timeout: timeoutMs,
+        maximumAge: maximumAgeMs,
+      },
+    );
+  };
+
+  // Primary continuous high-accuracy watch
+  startWebWatch(
+    usingHighAccuracy,
+    options.timeoutMs ?? 15000,
+    options.maximumAgeMs ?? 0,
   );
 
   return () => {

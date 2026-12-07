@@ -144,6 +144,12 @@ Organizer accounts begin as pending and must be approved by the Super Admin befo
 
 ## 6. Suggested product backlog
 
+### Task Tracker
+
+| Module | Task / Issue | Priority / Status |
+| --- | --- | --- |
+| Scoring & Penalties | Add Without Mandatory Gear flag that adds +00:30:00 to Official Time and recalculates Overall, Gender, and Age Category rankings | Important / Feature |
+
 These are not all bugs. They are the recommended next work items after the current feature set.
 
 ### High priority — reliability before a live race

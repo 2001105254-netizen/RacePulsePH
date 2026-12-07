@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Timer } from 'lucide-react';
 import { buildChipReadId } from '../../lib/chipReadId';
+import { formatPenaltyBadgeLabel } from '../../lib/penalties';
 import { formatClockTime, formatElapsed } from '../../lib/preciseTime';
 import { ChipRead, RunnerProfile, RunnerResult } from '../../types';
 
@@ -37,6 +38,13 @@ export function nextControlTimestamp(reads: ChipRead[]): string {
 
 export function finisherAnomalyLabels(result: RunnerResult): string[] {
   const labels: string[] = [];
+  if (result.penaltySeconds && result.penaltySeconds > 0) {
+    const base = `${formatPenaltyBadgeLabel(result.penaltySeconds)} penalty`;
+    labels.push(result.missingGearNote ? `${base}: ${result.missingGearNote}` : base);
+  }
+  if (result.cutoffExceeded) {
+    labels.push(result.cutoffExceededByPenalty ? 'Over cut-off (+30m gear)' : 'Over cut-off');
+  }
   if (result.missingStartScan) labels.push('No start scan (gun fallback)');
   if (result.missingIntermediateLabels?.length) {
     labels.push(`Missed: ${result.missingIntermediateLabels.join(', ')}`);

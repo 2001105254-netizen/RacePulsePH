@@ -426,6 +426,14 @@
         { "fieldPath": "monthKey", "order": "ASCENDING" },
         { "fieldPath": "monthElevationGainM", "order": "DESCENDING" }
       ]
+    },
+    {
+      "collectionGroup": "frameTemplates",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "visibility", "order": "ASCENDING" },
+        { "fieldPath": "archived", "order": "ASCENDING" }
+      ]
     }
   ],
   "fieldOverrides": [

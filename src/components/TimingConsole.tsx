@@ -8,22 +8,37 @@ import { collection, query, where, doc, setDoc, updateDoc, deleteDoc, onSnapshot
 import { db } from '../firebase';
 import { useDualSync } from '../lib/dualSync';
 import { checkpointType, computeResults, DEFAULT_PRE_GUN_START_GRACE_MS, getCheckpointByType, getCheckpointsByType, getWaveStartTime } from '../lib/timing';
+import { computeRemainingRunnersByCategory } from '../lib/courseTracking';
+import { buildCheckInReadMap, buildDistanceCheckInSummaries } from '../lib/mobileCheckIn';
+import { deriveEffectiveGunStartTime, formatCountdownClock } from '../lib/gunStartClock';
+import { DEFAULT_RFID_AUTO_ARM_LEAD_MS, evaluateAutoArmSchedule, makeAutoArmTriggerKey } from '../lib/rfidAutoArm';
+import { createSplitDequeProcessor, type SplitDequeProcessor, type SplitDequeSnapshot } from '../lib/splitDeque';
 import { evaluateCertificateEligibility } from '../lib/finisherCertificate';
 import {
   applyChipReadSwapToList,
   buildSwappedChipReads,
   findSwapCandidatesForRead,
+  isControlCheckpointId,
   normalizeBib,
   resolveFinishReadForResult,
 } from '../lib/splitTimeSwap';
+import {
+  MANDATORY_GEAR_CHECKPOINT_ID,
+  MANDATORY_GEAR_CLEAR_CHECKPOINT_ID,
+  MANDATORY_GEAR_PENALTY_LABEL,
+  MANDATORY_GEAR_PENALTY_SECONDS,
+  sanitizeMissingGearNote,
+} from '../lib/penalties';
 import { useOfflineScanQueue } from '../lib/offlineScanQueue';
 import { buildChipReadId } from '../lib/chipReadId';
+import { buildCorralGunStartReads } from '../lib/corralGunStart';
 import { computeBackoffMs, parseRetryAfterSeconds } from '../lib/resilientFetch';
 import { consumeAuthenticatedRfidStream } from '../lib/rfidStream';
-import { Checkpoint, Race, ChipRead, PublicDnfEntry, PublicLeaderboardEntry, PublicLiveResults, RunnerProfile, RunnerResult } from '../types';
+import { Checkpoint, Race, ChipRead, MandatoryGearPenalty, PublicDnfEntry, PublicLeaderboardEntry, PublicLeaderboardSplit, PublicLiveResults, RunnerProfile, RunnerResult } from '../types';
 import { entryCategoryLabels, runnerDivisionLabel, runnerEntryCategory, runnerWaveLabel } from '../lib/raceEntry';
-import { Radio, ScanLine, Trophy, Clock, Wifi, WifiOff, QrCode, RefreshCw, ArrowLeft, ArrowLeftRight, Cpu, Users2, ListChecks, CheckCircle2, Keyboard, Smartphone, Search, Undo2, X } from 'lucide-react';
+import { Radio, ScanLine, Trophy, Clock, Wifi, WifiOff, QrCode, RefreshCw, ArrowLeft, ArrowLeftRight, Cpu, Users2, ListChecks, CheckCircle2, Keyboard, Smartphone, Search, Undo2, X, Database } from 'lucide-react';
 import QrScannerModal from './QrScannerModal';
+import SpoolImportModal, { type StationSpoolSummary } from './timing/SpoolImportModal';
 import RaceList from './RaceList';
 import UnmatchedChipsPanel, { type UnmatchedRfidEntry } from './timing/UnmatchedChipsPanel';
 import { buildPublicRaceStats } from '../lib/publicLandingStats';
@@ -41,14 +56,16 @@ import {
   type ScanFeedback,
   type RfidBridgeEvent,
   announceSuccessfulScan,
-  LiveClock,
 } from './timing/timingConsoleHelpers';
-import { MobileCheckInPanel } from './timing/MobileCheckInPanel';
+import { MobileCheckInPanel, type CheckInGearOptions } from './timing/MobileCheckInPanel';
+import { MandatoryGearPenaltyControl } from './timing/MandatoryGearPenaltyControl';
+import GearPenaltyBadge from './ui/GearPenaltyBadge';
 import { ChipAssignmentPanel } from './timing/ChipAssignmentPanel';
 import { StartRollCallPanel } from './timing/StartRollCallPanel';
 import { PaymentListPanel } from './timing/PaymentListPanel';
 import { RunnerRosterPanel } from './timing/RunnerRosterPanel';
 import { RaceRankingsPanel } from './timing/RaceRankingsPanel';
+import { GunStartHeaderIndicator } from './timing/GunStartHeaderIndicator';
 
 export { RunnerRosterPanel, RaceRankingsPanel };
 
@@ -271,6 +288,30 @@ export function TimingConsoleForRace({
   const scanInputRef = useRef<HTMLInputElement>(null);
   const lastRecordedByKeyRef = useRef<Map<string, number>>(new Map());
   const inSessionRecordedKeysRef = useRef<Set<string>>(new Set());
+  const recordedStartTimestampsRef = useRef<Map<string, number>>(new Map());
+  const autoArmBypassDisarmRef = useRef(false);
+  const autoArmedWaveKeysRef = useRef<Set<string>>(new Set());
+  const [autoArmRfidAtTMinus5, setAutoArmRfidAtTMinus5] = useState<boolean>(() => {
+    if (typeof localStorage === 'undefined') return true;
+    try {
+      const saved = localStorage.getItem(`racepulse_auto_arm_t5_v1:${race.id}`);
+      return saved === null ? true : saved === '1';
+    } catch {
+      return true;
+    }
+  });
+  const [autoArmStatusText, setAutoArmStatusText] = useState('');
+  const [dequeStats, setDequeStats] = useState<SplitDequeSnapshot>({
+    queued: 0,
+    processing: false,
+    processedTotal: 0,
+    lastBatchSize: 0,
+    dropped: 0,
+  });
+  type QueuedSplitWork =
+    | { kind: 'single'; scanRaw: string; timestamp: string; source: 'keyboard' | 'camera' }
+    | { kind: 'bridge'; events: RfidBridgeEvent[]; bypassProcessed: boolean };
+  const splitDequeRef = useRef<SplitDequeProcessor<QueuedSplitWork> | null>(null);
   const lastPublishedDigestRef = useRef<string>('');
   const submitReadRef = useRef<(scanRaw: string, overrideTimestamp?: string, source?: 'keyboard' | 'vf787p' | 'camera', bridgeEvent?: RfidBridgeEvent) => Promise<boolean>>(async () => false);
   const submitBridgeBatchRef = useRef<(events: RfidBridgeEvent[], targetCheckpointOverride?: Checkpoint, bypassProcessedCache?: boolean) => Promise<{ recordedCount: number; unmatchedCount: number; skippedCount: number }>>(async () => ({ recordedCount: 0, unmatchedCount: 0, skippedCount: 0 }));
@@ -281,10 +322,51 @@ export function TimingConsoleForRace({
   const [bridgeEndpointReady, setBridgeEndpointReady] = useState(false);
   const [bridgeConnectionMessage, setBridgeConnectionMessage] = useState('');
   const [liveResultsLimit, setLiveResultsLimit] = useState(60);
+  const [showSpoolImportModal, setShowSpoolImportModal] = useState(false);
+  const [autoLoadSpoolFromStation, setAutoLoadSpoolFromStation] = useState(false);
+  const [stationSpoolSummary, setStationSpoolSummary] = useState<StationSpoolSummary | null>(null);
+  const [fixtureAddedReads, setFixtureAddedReads] = useState<ChipRead[]>([]);
+  const [localGearPenalties, setLocalGearPenalties] = useState<Record<string, MandatoryGearPenalty | null>>({});
+  const [localPenaltyAffectsCutoff, setLocalPenaltyAffectsCutoff] = useState<boolean | undefined>(undefined);
+  const [flagNextScanGear, setFlagNextScanGear] = useState(false);
+  const [nextScanGearNote, setNextScanGearNote] = useState('');
+  const flagNextScanGearRef = useRef(false);
+  const nextScanGearNoteRef = useRef('');
+  flagNextScanGearRef.current = flagNextScanGear;
+  nextScanGearNoteRef.current = nextScanGearNote;
 
   useEffect(() => {
     setLiveResultsLimit(60);
+    setFixtureAddedReads([]);
+    setLocalGearPenalties({});
+    setLocalPenaltyAffectsCutoff(undefined);
+    setFlagNextScanGear(false);
+    setNextScanGearNote('');
+    recordedStartTimestampsRef.current.clear();
+    autoArmedWaveKeysRef.current.clear();
+    if (typeof localStorage !== 'undefined') {
+      try {
+        const saved = localStorage.getItem(`racepulse_auto_arm_t5_v1:${race.id}`);
+        setAutoArmRfidAtTMinus5(saved === null ? true : saved === '1');
+      } catch {
+        setAutoArmRfidAtTMinus5(true);
+      }
+    }
   }, [race.id]);
+
+  const handleToggleAutoArmRfid = (enabled: boolean) => {
+    setAutoArmRfidAtTMinus5(enabled);
+    if (typeof localStorage !== 'undefined') {
+      try {
+        localStorage.setItem(`racepulse_auto_arm_t5_v1:${race.id}`, enabled ? '1' : '0');
+      } catch {
+        // Ignore storage limits.
+      }
+    }
+    if (!enabled) {
+      setAutoArmStatusText('');
+    }
+  };
 
   const [unmatchedEpcs, setUnmatchedEpcs] = useState<UnmatchedRfidEntry[]>(() => {
     if (typeof sessionStorage === 'undefined') return [];
@@ -342,6 +424,8 @@ export function TimingConsoleForRace({
         delete waveStartTimes[distance];
         delete waveStartTimes[`${distance} Free Slots`];
         clearedSet.add(distance);
+        const remaining = deriveEffectiveGunStartTime(waveStartTimes);
+        gunStartTime = remaining;
       }
       const next: LocalWaveOverrides = {
         waveStartTimes,
@@ -398,13 +482,29 @@ export function TimingConsoleForRace({
         delete mergedWaves[`${cleared} Free Slots`];
       }
     }
-    const nextGun = race.gunStartTime || waveOverrides.gunStartTime;
+    const nextGun = deriveEffectiveGunStartTime(
+      mergedWaves,
+      Object.keys(mergedWaves).length === 0 && waveOverrides.clearedDistances.length > 0
+        ? undefined
+        : (race.gunStartTime || waveOverrides.gunStartTime),
+    );
+    const mergedGearPenalties: Record<string, MandatoryGearPenalty> = { ...(race.gearPenalties || {}) };
+    for (const [bibKey, override] of Object.entries(localGearPenalties)) {
+      if (override === null) {
+        delete mergedGearPenalties[bibKey];
+        delete mergedGearPenalties[bibKey.toUpperCase()];
+      } else {
+        mergedGearPenalties[bibKey] = override;
+      }
+    }
     return {
       ...race,
       waveStartTimes: mergedWaves,
-      ...(nextGun ? { gunStartTime: nextGun } : {}),
+      ...(nextGun ? { gunStartTime: nextGun } : { gunStartTime: undefined }),
+      ...(Object.keys(mergedGearPenalties).length > 0 ? { gearPenalties: mergedGearPenalties } : { gearPenalties: undefined }),
+      ...(localPenaltyAffectsCutoff !== undefined ? { penaltyAffectsCutoff: localPenaltyAffectsCutoff } : {}),
     };
-  }, [race, waveOverrides]);
+  }, [race, waveOverrides, localGearPenalties, localPenaltyAffectsCutoff]);
 
   const selectedCheckpoint = orderedCheckpoints.find((checkpoint) => checkpoint.id === selectedCheckpointId);
   const selectedCheckpointIndex = selectedCheckpoint ? orderedCheckpoints.findIndex((checkpoint) => checkpoint.id === selectedCheckpoint.id) : -1;
@@ -433,17 +533,27 @@ export function TimingConsoleForRace({
     getId: (r) => r.id,
     getUpdatedAt: (r) => r.createdAt,
   });
-  const { pendingCount: pendingScanCount, pendingReads, enqueue: enqueueScan, enqueueBatch: enqueueScanBatch, discard: discardQueuedScan, queueError } = useOfflineScanQueue(race.id);
+  const { pendingCount: pendingScanCount, pendingReads, enqueue: enqueueScan, enqueueBatch: enqueueScanBatch, flush: retryScanSync, discard: discardQueuedScan, queueError } = useOfflineScanQueue(race.id);
+  const pendingScanIds = useMemo(() => new Set(pendingReads.map((r) => r.id)), [pendingReads]);
   const chipReads = useMemo(() => {
     const base = (fixtureChipReads ?? rawChipReads).filter((read) => read.raceId === race.id);
-    if (fixtureChipReads || pendingReads.length === 0) return base;
+    if (fixtureChipReads) {
+      if (fixtureAddedReads.length === 0) return base;
+      const merged = new Map<string, ChipRead>();
+      for (const r of base) merged.set(r.id, r);
+      for (const r of fixtureAddedReads) {
+        if (r.raceId === race.id && !merged.has(r.id)) merged.set(r.id, r);
+      }
+      return [...merged.values()];
+    }
+    if (pendingReads.length === 0) return base;
     const merged = new Map<string, ChipRead>();
     for (const r of base) merged.set(r.id, r);
     for (const r of pendingReads) {
       if (r.raceId === race.id && !merged.has(r.id)) merged.set(r.id, r);
     }
     return [...merged.values()];
-  }, [fixtureChipReads, rawChipReads, pendingReads, race.id]);
+  }, [fixtureChipReads, fixtureAddedReads, rawChipReads, pendingReads, race.id]);
 
   const [runnerProfiles, setRunnerProfiles] = useState<RunnerProfile[]>(() => fixtureRunners ?? []);
   const [runnerProfilesError, setRunnerProfilesError] = useState('');
@@ -546,6 +656,22 @@ export function TimingConsoleForRace({
     return map;
   }, [results]);
 
+  const gearPenaltiesByBib = useMemo(() => {
+    const map = new Map<string, MandatoryGearPenalty>();
+    for (const r of results) {
+      if (r.penaltySeconds && r.penaltySeconds > 0) {
+        map.set(normalizeScanValue(r.bibNumber), {
+          penaltySeconds: r.penaltySeconds,
+          penaltyLabel: r.penaltyLabel || MANDATORY_GEAR_PENALTY_LABEL,
+          ...(r.missingGearNote ? { missingGearNote: r.missingGearNote } : {}),
+          ...(r.penaltyCheckpointId ? { checkpointId: r.penaltyCheckpointId } : {}),
+          flaggedAt: r.finishReadAt || new Date().toISOString(),
+        });
+      }
+    }
+    return map;
+  }, [results]);
+
   const announceScanThrottled = () => {
     const now = Date.now();
     if (now - lastChimeAtRef.current < 150) return;
@@ -558,10 +684,20 @@ export function TimingConsoleForRace({
     [orderedCheckpoints],
   );
   const checkpointLabel = (id: string) => checkpointLabelMap.get(id) || id;
-  const checkInCount = checkedInBibSet.size;
+  const checkInCount = useMemo(
+    () => runnerProfiles.reduce(
+      (count, runner) => count + (checkedInBibSet.has(normalizeScanValue(runner.bibNumber)) ? 1 : 0),
+      0,
+    ),
+    [runnerProfiles, checkedInBibSet],
+  );
   const finishedCount = useMemo(
     () => results.reduce((count, result) => count + (result.finishTime && !result.disqualified ? 1 : 0), 0),
     [results],
+  );
+  const remainingByCategory = useMemo(
+    () => computeRemainingRunnersByCategory({ results, race: effectiveRace }),
+    [results, effectiveRace],
   );
   const isRaceCompleted = !!effectiveRace.completedAt;
   const hasWaveStarted = Object.keys(effectiveRace.waveStartTimes || {}).length > 0 || !!effectiveRace.gunStartTime;
@@ -569,6 +705,13 @@ export function TimingConsoleForRace({
   // becomes publishable only after an official wave start, or after the
   // organizer explicitly finishes the race.
   const canPublishResults = isRaceCompleted || hasWaveStarted;
+  const buildPublicSplits = (result: RunnerResult): PublicLeaderboardSplit[] =>
+    result.splits.map((split) => ({
+      checkpointId: split.checkpointId,
+      label: checkpointLabel(split.checkpointId),
+      timestamp: split.timestamp,
+    }));
+
   const publicLeaders = useMemo<PublicLeaderboardEntry[]>(() => {
     const byDivision = new Map<string, PublicLeaderboardEntry[]>();
     for (const result of results) {
@@ -576,13 +719,16 @@ export function TimingConsoleForRace({
       const division = runnerDivisionLabel(result.runnerProfile);
       const list = byDivision.get(division) ?? [];
       if (list.length >= 5) continue;
+      const splits = buildPublicSplits(result);
       list.push({
         bibNumber: result.bibNumber,
         fullName: runnerTimingName(result.runnerProfile, result.bibNumber),
         ...(result.runnerProfile?.isFreeSlot ? { isFreeSlot: true } : {}),
+        ...(result.runnerProfile && !result.runnerProfile.isFreeSlot ? { gender: result.runnerProfile.gender } : {}),
         distance: division,
         rank: result.rank,
         overallRank: result.overallRank ?? result.rank,
+        ...(result.genderRank ? { genderRank: result.genderRank } : {}),
         ...(result.categoryRank ? { categoryRank: result.categoryRank } : {}),
         ...(result.categoryLabel ? { categoryLabel: result.categoryLabel } : {}),
         ...(result.specialAgeAwards?.length ? { specialAgeAwards: result.specialAgeAwards } : {}),
@@ -590,22 +736,32 @@ export function TimingConsoleForRace({
         ...(result.sequenceStartTime ? { sequenceStartTime: result.sequenceStartTime } : {}),
         ...(result.chipTime ? { chipTime: result.chipTime } : {}),
         ...(result.gunTime ? { gunTime: result.gunTime } : {}),
+        ...(result.rawFinishTime ? { rawFinishTime: result.rawFinishTime } : {}),
         finishTime: result.finishTime,
+        ...(result.penaltySeconds ? { penaltySeconds: result.penaltySeconds, penaltyLabel: result.penaltyLabel || MANDATORY_GEAR_PENALTY_LABEL } : {}),
+        ...(result.missingGearNote ? { missingGearNote: result.missingGearNote } : {}),
+        ...(splits.length > 0 ? { splits } : {}),
         finishReviewRequired: !!result.finishReviewRequired,
+        ...(result.missingStartScan ? { missingStartScan: true } : {}),
+        ...(result.missingIntermediateLabels?.length ? { missingIntermediateLabels: result.missingIntermediateLabels } : {}),
       });
       byDivision.set(division, list);
     }
     return Array.from(byDivision.values()).flat();
-  }, [results]);
+  }, [results, checkpointLabelMap]);
   const publicOfficialResults = useMemo<PublicLeaderboardEntry[]>(() => results
     .filter((result) => result.finishTime && result.rank)
-    .map((result) => ({
-      bibNumber: result.bibNumber,
-      fullName: runnerTimingName(result.runnerProfile, result.bibNumber),
-      ...(result.runnerProfile?.isFreeSlot ? { isFreeSlot: true } : {}),
+    .map((result) => {
+      const splits = buildPublicSplits(result);
+      return {
+        bibNumber: result.bibNumber,
+        fullName: runnerTimingName(result.runnerProfile, result.bibNumber),
+        ...(result.runnerProfile?.isFreeSlot ? { isFreeSlot: true } : {}),
+        ...(result.runnerProfile && !result.runnerProfile.isFreeSlot ? { gender: result.runnerProfile.gender } : {}),
         distance: runnerDivisionLabel(result.runnerProfile),
         rank: result.rank!,
         overallRank: result.overallRank ?? result.rank,
+        ...(result.genderRank ? { genderRank: result.genderRank } : {}),
         ...(result.categoryRank ? { categoryRank: result.categoryRank } : {}),
         ...(result.categoryLabel ? { categoryLabel: result.categoryLabel } : {}),
         ...(result.specialAgeAwards?.length ? { specialAgeAwards: result.specialAgeAwards } : {}),
@@ -613,10 +769,17 @@ export function TimingConsoleForRace({
         ...(result.sequenceStartTime ? { sequenceStartTime: result.sequenceStartTime } : {}),
         ...(result.chipTime ? { chipTime: result.chipTime } : {}),
         ...(result.gunTime ? { gunTime: result.gunTime } : {}),
+        ...(result.rawFinishTime ? { rawFinishTime: result.rawFinishTime } : {}),
         finishTime: result.finishTime!,
-          finishReviewRequired: !!result.finishReviewRequired,
-    }))
-    .sort((a, b) => a.distance.localeCompare(b.distance) || a.rank - b.rank), [results]);
+        ...(result.penaltySeconds ? { penaltySeconds: result.penaltySeconds, penaltyLabel: result.penaltyLabel || MANDATORY_GEAR_PENALTY_LABEL } : {}),
+        ...(result.missingGearNote ? { missingGearNote: result.missingGearNote } : {}),
+        ...(splits.length > 0 ? { splits } : {}),
+        finishReviewRequired: !!result.finishReviewRequired,
+        ...(result.missingStartScan ? { missingStartScan: true } : {}),
+        ...(result.missingIntermediateLabels?.length ? { missingIntermediateLabels: result.missingIntermediateLabels } : {}),
+      };
+    })
+    .sort((a, b) => a.distance.localeCompare(b.distance, undefined, { numeric: true }) || a.rank - b.rank), [results, checkpointLabelMap]);
 
   const buildPublicDnfEntries = (targetRace: Race, sourceResults: RunnerResult[]): PublicDnfEntry[] =>
     sourceResults
@@ -636,6 +799,10 @@ export function TimingConsoleForRace({
           checkpointsCompleted: evalResult.checkpointsCompleted,
           totalCheckpoints: evalResult.totalCheckpoints,
           ...(evalResult.startedAt ? { startedAt: evalResult.startedAt } : {}),
+          ...(result.rawFinishTime ? { rawFinishTime: result.rawFinishTime } : {}),
+          ...(result.finishTime ? { finishTime: result.finishTime } : {}),
+          ...(result.penaltySeconds ? { penaltySeconds: result.penaltySeconds, penaltyLabel: result.penaltyLabel || MANDATORY_GEAR_PENALTY_LABEL } : {}),
+          ...(result.missingGearNote ? { missingGearNote: result.missingGearNote } : {}),
         };
       })
       .filter((entry): entry is PublicDnfEntry => entry !== null)
@@ -652,6 +819,12 @@ export function TimingConsoleForRace({
       officialResults: [...initial.officialResults],
       ...(initial.dnfResults ? { dnfResults: [...initial.dnfResults] } : {}),
     };
+    if (measureBytes(next) > 850_000) {
+      next = {
+        ...next,
+        officialResults: next.officialResults.map(({ splits: _splits, ...entry }) => entry),
+      };
+    }
     while (measureBytes(next) > 850_000 && next.dnfResults && next.dnfResults.length > 0) {
       const nextLen = Math.max(0, Math.floor(next.dnfResults.length * 0.8) - 1);
       const trimmedDnf = next.dnfResults.slice(0, nextLen);
@@ -790,6 +963,10 @@ export function TimingConsoleForRace({
   // Moving to another station, switching capture hardware, or closing timing
   // pauses automatic RFID input. Switching inspection tabs keeps an armed mat active.
   useEffect(() => {
+    if (autoArmBypassDisarmRef.current) {
+      autoArmBypassDisarmRef.current = false;
+      return;
+    }
     setScannerArmed(false);
   }, [selectedCheckpointId, race.completedAt]);
 
@@ -799,6 +976,56 @@ export function TimingConsoleForRace({
     setArmStartOnEnter(false);
     setFeedback({ type: 'success', text: 'Official gun time saved. Start RFID scanner is armed and ready for runner chips.' });
   }, [armStartOnEnter, mode, scanSource, selectedCheckpointType]);
+
+  // Background T-5s RFID auto-arm scheduler: owned by TimingConsoleForRace so
+  // switching tabs never cancels scheduled wave arming.
+  useEffect(() => {
+    if (!autoArmRfidAtTMinus5 || isRaceCompleted || !startCheckpoint || !can('timing.scan')) {
+      setAutoArmStatusText('');
+      return;
+    }
+    const tick = () => {
+      const evaluation = evaluateAutoArmSchedule({
+        enabled: autoArmRfidAtTMinus5,
+        waveStartTimes: effectiveRace.waveStartTimes,
+        nowMs: Date.now(),
+        triggeredKeys: autoArmedWaveKeysRef.current,
+        leadMs: DEFAULT_RFID_AUTO_ARM_LEAD_MS,
+      });
+      if (evaluation.dueWave) {
+        const due = evaluation.dueWave;
+        autoArmedWaveKeysRef.current.add(makeAutoArmTriggerKey(due.waveKey, due.waveStartIso));
+        replayAfterTimestampRef.current = new Date(due.waveStartMs - DEFAULT_RFID_AUTO_ARM_LEAD_MS).toISOString();
+        setStartReplayNonce((n) => n + 1);
+        setScanSource('vf787p');
+        if (selectedCheckpointId !== startCheckpoint.id) {
+          autoArmBypassDisarmRef.current = true;
+          setSelectedCheckpointId(startCheckpoint.id);
+        }
+        setScannerArmed(true);
+        const leadNotice = due.msUntilGun > 0
+          ? `Armed early (${formatCountdownClock(due.msUntilGun)}) for ${due.waveKey}`
+          : `Armed for ${due.waveKey}`;
+        setAutoArmStatusText(leadNotice);
+        setFeedback({ type: 'success', text: `${due.waveKey}: Start RFID auto-armed 5s ahead of gun start.` });
+        notify({
+          tone: 'success',
+          title: `Start RFID auto-armed (T-5s)`,
+          message: `${due.waveKey} Start RFID armed automatically ahead of gun time (${formatClockTime(due.waveStartIso).slice(0, 8)}).`,
+        });
+        return;
+      }
+      if (evaluation.nextUpcoming) {
+        const next = evaluation.nextUpcoming;
+        setAutoArmStatusText(`Next auto-arm (${next.waveKey}): in ${formatCountdownClock(next.msUntilArm).replace(/^T-/, '')}`);
+      } else {
+        setAutoArmStatusText('');
+      }
+    };
+    tick();
+    const timer = window.setInterval(tick, 250);
+    return () => window.clearInterval(timer);
+  }, [autoArmRfidAtTMinus5, effectiveRace.waveStartTimes, isRaceCompleted, startCheckpoint, selectedCheckpointId, can, notify]);
 
   // Sweep the start window whenever a wave fires while the Start scanner is already armed.
   useEffect(() => {
@@ -841,7 +1068,7 @@ export function TimingConsoleForRace({
     if (mode === 'record' && scanSource === 'keyboard') scanInputRef.current?.focus();
   }, [mode, scanSource, selectedCheckpointId]);
 
-  const openStartScanner = (distance: string, startedAt?: string) => {
+  const openStartScanner = (distance: string, startedAt?: string, options?: { stayOnRollCall?: boolean }) => {
     if (isRaceCompleted) {
       setFeedback({ type: 'warning', text: 'This race is already finished. Reopen timing first if you need to make a correction.' });
       return;
@@ -852,16 +1079,55 @@ export function TimingConsoleForRace({
     }
     const anchorMs = startedAt ? Date.parse(startedAt) : Date.now();
     const safeAnchorMs = Number.isNaN(anchorMs) ? Date.now() : anchorMs;
+    if (startedAt) {
+      autoArmedWaveKeysRef.current.add(makeAutoArmTriggerKey(distance, startedAt));
+    }
     // Replay the trailing 5s before the horn so front-row runners who crossed
     // right on the gun are captured even if the browser was mid-switch.
-    replayAfterTimestampRef.current = new Date(safeAnchorMs - 5000).toISOString();
+    replayAfterTimestampRef.current = new Date(safeAnchorMs - DEFAULT_RFID_AUTO_ARM_LEAD_MS).toISOString();
     setStartReplayNonce((n) => n + 1);
     setBibInput('');
     setScanSource('vf787p');
+    if (options?.stayOnRollCall) {
+      if (selectedCheckpointId !== startCheckpoint.id) {
+        autoArmBypassDisarmRef.current = true;
+        setSelectedCheckpointId(startCheckpoint.id);
+      }
+      setScannerArmed(true);
+      setFeedback({ type: 'success', text: `${distance} Start RFID armed (T-5s lead). Waiting for gun time...` });
+      return;
+    }
     setArmStartOnEnter(true);
     setSelectedCheckpointId(startCheckpoint.id);
     setMode('record');
     setFeedback({ type: 'success', text: `${distance} gun started. Arming Start RFID and syncing start window...` });
+  };
+
+  const quickStartWaveFromHeader = async (waveKey: string) => {
+    if (isRaceCompleted || !can('timing.start')) return;
+    const startedAt = new Date().toISOString();
+    applyLocalWaveOverride(waveKey, 'start', startedAt);
+    if (autoArmRfidAtTMinus5) {
+      openStartScanner(waveKey, startedAt, { stayOnRollCall: mode !== 'record' });
+    }
+    void authenticatedFetch('/api/wave-starts', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ raceId: race.id, distance: waveKey, action: 'start', startedAt }),
+    }).catch(() => undefined);
+    try {
+      const nextWaves = { ...(effectiveRace.waveStartTimes || {}), [waveKey]: startedAt };
+      delete nextWaves[`${waveKey} Free Slots`];
+      const needsGunStart = !race.gunStartTime || race.gunStartTime.trim() === '';
+      await updateDoc(doc(db, 'races', race.id), {
+        waveStartTimes: nextWaves,
+        ...(needsGunStart ? { gunStartTime: deriveEffectiveGunStartTime(nextWaves) || startedAt } : {}),
+      });
+      notify({ tone: 'success', title: `${waveKey} started`, message: `Gun time recorded at ${formatClockTime(startedAt).slice(0, 8)}.` });
+    } catch (err: any) {
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+      notify({ tone: 'error', title: 'Start wave failed', message: err.message || `Failed to start ${waveKey}.` });
+    }
   };
 
   const hasValidStartForBib = (
@@ -1033,7 +1299,20 @@ export function TimingConsoleForRace({
       if (isOneTimeStation && (selectedCheckpointType !== 'start' || !incomingIsPreGunStart)) {
         inSessionRecordedKeysRef.current.add(scanKey);
       }
-      enqueueScan(record);
+      if (fixtureChipReads) {
+        setFixtureAddedReads((prev) => [...prev, record]);
+      } else {
+        enqueueScan(record);
+      }
+
+      let appliedGearPenaltyNote = '';
+      if (source !== 'vf787p' && flagNextScanGearRef.current) {
+        const noteSnapshot = nextScanGearNoteRef.current;
+        await applyGearPenalty(bibNumber, matchedRunner, noteSnapshot, selectedCheckpointId, { silent: true });
+        appliedGearPenaltyNote = ` • +30m Gear Penalty${sanitizeMissingGearNote(noteSnapshot) ? ` (${sanitizeMissingGearNote(noteSnapshot)})` : ''}`;
+        setFlagNextScanGear(false);
+        setNextScanGearNote('');
+      }
 
       const queuedOffline = typeof navigator !== 'undefined' && !navigator.onLine;
       const skippedCheckInNote = selectedCheckpointType === 'start' && !runnerCheckedIn
@@ -1046,7 +1325,7 @@ export function TimingConsoleForRace({
         && waveStartTime
         ? ' • official gun-time fallback'
         : '';
-      setFeedback({ type: 'success', text: `${queuedOffline ? 'Saved to device queue' : 'Recorded'} ${runnerTimingName(matchedRunner)}${matchedRunner.isFreeSlot ? '' : ` • bib ${bibNumber}`} @ ${checkpointLabel(selectedCheckpointId)}${skippedCheckInNote}${gunFallbackNote}${lateForCutoff ? ' • AFTER CUTOFF' : ''}` });
+      setFeedback({ type: 'success', text: `${queuedOffline ? 'Saved to device queue' : 'Recorded'} ${runnerTimingName(matchedRunner)}${matchedRunner.isFreeSlot ? '' : ` • bib ${bibNumber}`} @ ${checkpointLabel(selectedCheckpointId)}${skippedCheckInNote}${gunFallbackNote}${appliedGearPenaltyNote}${lateForCutoff ? ' • AFTER CUTOFF' : ''}` });
       announceScanThrottled();
       setBibInput('');
       if (scanSource === 'keyboard') scanInputRef.current?.focus();
@@ -1162,7 +1441,11 @@ export function TimingConsoleForRace({
           : existingForStation.find((read) =>
               !(targetType === 'finish' && activeDequeueAt > 0 && new Date(read.timestamp).getTime() <= activeDequeueAt)
             );
-        if (priorRead || (targetType !== 'start' && inSessionRecordedKeysRef.current.has(scanKey))) {
+        const cachedStartMs = targetType === 'start' ? recordedStartTimestampsRef.current.get(scanKey) : undefined;
+        const blockedByCachedStart = targetType === 'start'
+          && cachedStartMs !== undefined
+          && (incomingIsPreGunStart || Number.isNaN(minValidStartMs) || cachedStartMs >= minValidStartMs);
+        if (priorRead || blockedByCachedStart || (targetType !== 'start' && inSessionRecordedKeysRef.current.has(scanKey))) {
           skippedCount += 1;
           continue;
         }
@@ -1199,9 +1482,14 @@ export function TimingConsoleForRace({
       if (isOneTimeStation) {
         if (incomingIsPreGunStart) {
           batchPreGunBibKeys.add(bibKey);
+          if (targetType === 'start' && !recordedStartTimestampsRef.current.has(scanKey) && Number.isFinite(incomingTsMs)) {
+            recordedStartTimestampsRef.current.set(scanKey, incomingTsMs);
+          }
         } else {
           batchValidBibKeys.add(bibKey);
-          if (targetType !== 'start') {
+          if (targetType === 'start') {
+            recordedStartTimestampsRef.current.set(scanKey, Number.isFinite(incomingTsMs) ? incomingTsMs : nowMs);
+          } else {
             inSessionRecordedKeysRef.current.add(scanKey);
           }
         }
@@ -1306,68 +1594,99 @@ export function TimingConsoleForRace({
     }
   };
 
-  const startCorralRunners = async (
-    distance: string,
-    waveStartIso: string,
-    targetRunners: RunnerProfile[],
-  ) => {
-    if (!can('timing.scan')) {
-      notify({ tone: 'error', title: 'Scanning disabled', message: 'Your account cannot record start scans for this race.' });
-      return;
+  const manualStartCorralRunners = async (options: {
+    distanceWave?: string;
+    targetBibs?: string[];
+    allowPending?: boolean;
+  }): Promise<{ startedCount: number; skippedAlreadyStarted: number; skippedNoGunTime: number }> => {
+    if (!can('timing.scan') || !can('timing.manual')) {
+      notify({ tone: 'error', title: 'Manual timing disabled', message: 'Manual timing permission is required to start corral runners.' });
+      return { startedCount: 0, skippedAlreadyStarted: 0, skippedNoGunTime: 0 };
     }
     if (isRaceCompleted) {
-      notify({ tone: 'info', title: 'Race timing closed', message: 'Reopen timing before starting corral runners.' });
-      return;
+      notify({ tone: 'info', title: 'Race timing closed', message: 'Reopen timing before manually starting runners.' });
+      return { startedCount: 0, skippedAlreadyStarted: 0, skippedNoGunTime: 0 };
     }
     if (!startCheckpoint) {
       notify({ tone: 'error', title: 'No Start checkpoint', message: 'Configure a Start checkpoint in Race Setup first.' });
-      return;
-    }
-    const waveMs = Date.parse(waveStartIso);
-    if (Number.isNaN(waveMs)) {
-      notify({ tone: 'error', title: 'Gun time missing', message: `Start the ${distance} wave before starting corral runners.` });
-      return;
+      return { startedCount: 0, skippedAlreadyStarted: 0, skippedNoGunTime: 0 };
     }
 
-    const minValidStartMs = waveMs - DEFAULT_PRE_GUN_START_GRACE_MS;
-    const seenBibs = new Set<string>();
-    const pendingRunners = targetRunners.filter((runner) => {
-      const bibKey = normalizeScanValue(runner.bibNumber);
-      if (!bibKey || seenBibs.has(bibKey)) return false;
-      seenBibs.add(bibKey);
-      return !startCheckpointIds.some((cpId) => Boolean(hasValidStartForBib(bibKey, cpId, minValidStartMs)));
-    });
-
-    if (pendingRunners.length === 0) {
-      notify({ tone: 'info', title: 'Already started', message: `All selected runners in ${distance} already have a start record.` });
-      return;
-    }
-
-    const nowIso = new Date().toISOString();
-    const records: ChipRead[] = pendingRunners.map((runner) => ({
-      id: buildChipReadId({
-        raceId: race.id,
-        bibNumber: runner.bibNumber,
-        checkpointId: startCheckpoint.id,
-        uniqueSuffix: 'corral_gun',
-      }),
-      raceId: race.id,
-      bibNumber: runner.bibNumber,
-      ...(runner.chipId ? { chipId: runner.chipId } : {}),
-      checkpointId: startCheckpoint.id,
-      timestamp: waveStartIso,
-      clockSource: 'corral-gun-start',
-      source: 'manual',
+    const outcome = buildCorralGunStartReads({
+      race: effectiveRace,
+      runners: runnerProfiles,
+      startCheckpointId: startCheckpoint.id,
+      startCheckpointIds,
+      checkInCheckpointId: checkInCheckpoint?.id,
+      chipReads,
+      results,
       recordedBy: uid,
-      createdAt: nowIso,
-    }));
-
-    const queued = enqueueScanBatch(records);
-    notify({
-      tone: 'success',
-      title: `Started ${queued || records.length} runner(s) in ${distance}`,
-      message: `Anchored to gun time (${formatClockTime(waveStartIso)}). Any later RFID start crossing will still upgrade to chip time.`,
+      ...options,
     });
+
+    if (outcome.records.length === 0) {
+      if (outcome.skippedNoGunTime > 0) {
+        notify({
+          tone: 'info',
+          title: 'Gun start required',
+          message: options.distanceWave
+            ? `Fire the ${options.distanceWave} gun start before manually starting runners.`
+            : 'Fire the wave gun start before manually starting runners.',
+        });
+      } else {
+        notify({
+          tone: 'info',
+          title: 'No corral runners to start',
+          message: 'All selected runners are already started, on course, or not checked in.',
+        });
+      }
+      return {
+        startedCount: 0,
+        skippedAlreadyStarted: outcome.skippedAlreadyStarted,
+        skippedNoGunTime: outcome.skippedNoGunTime,
+      };
+    }
+
+    if (fixtureChipReads) {
+      setFixtureAddedReads((prev) => {
+        const existingIds = new Set(prev.map((item) => item.id));
+        const fresh = outcome.records.filter((rec) => !existingIds.has(rec.id));
+        return fresh.length > 0 ? [...prev, ...fresh] : prev;
+      });
+    } else {
+      enqueueScanBatch(outcome.records);
+    }
+
+    const nowMs = Date.now();
+    for (const record of outcome.records) {
+      lastRecordedByKeyRef.current.set(`${normalizeScanValue(record.bibNumber)}|${record.checkpointId}`, nowMs);
+    }
+    announceScanThrottled();
+
+    if (outcome.records.length === 1) {
+      const record = outcome.records[0];
+      const startedRunner = runnerByBibMap.get(normalizeScanValue(record.bibNumber));
+      const runnerLabel = startedRunner ? runnerTimingName(startedRunner) : `Bib #${record.bibNumber}`;
+      const waveLabel = options.distanceWave || (startedRunner ? runnerWaveLabel(startedRunner) : 'wave');
+      notify({
+        tone: 'success',
+        title: `${runnerLabel} (#${record.bibNumber}) started`,
+        message: `Anchored to ${waveLabel} gun time (${formatClockTime(record.timestamp)}). Any later RFID start crossing will still upgrade to chip time.`,
+      });
+    } else {
+      const gunLabel = formatClockTime(outcome.waveStartTime || outcome.records[0].timestamp);
+      notify({
+        tone: 'success',
+        title: `Started ${outcome.records.length} corral runners`,
+        message: `All ${outcome.records.length} in ${options.distanceWave || 'wave'} anchored to gun time (${gunLabel}). Any later RFID start crossing will still upgrade to chip time.`,
+      });
+    }
+
+    return {
+      startedCount: outcome.records.length,
+      skippedAlreadyStarted: outcome.skippedAlreadyStarted,
+      skippedNoGunTime: outcome.skippedNoGunTime,
+    };
   };
 
   // The reader bridge sends raw EPC sightings to the local RacePulse server.
@@ -1377,6 +1696,58 @@ export function TimingConsoleForRace({
     submitReadRef.current = submitRead;
     submitBridgeBatchRef.current = submitBridgeBatch;
   });
+
+  // Dedicated O(1) Deque processor for Record Splits: buffers manual keyboard,
+  // camera QR, and VF-787P bridge reads and drains sequentially in bounded chunks.
+  useEffect(() => {
+    const processor = createSplitDequeProcessor<QueuedSplitWork>({
+      maxQueueSize: 4096,
+      maxBatchSize: 64,
+      onSnapshot: (snapshot) => {
+        setDequeStats((prev) =>
+          prev.queued === snapshot.queued
+          && prev.processing === snapshot.processing
+          && prev.processedTotal === snapshot.processedTotal
+          && prev.dropped === snapshot.dropped
+            ? prev
+            : snapshot,
+        );
+      },
+      onBatch: async (batch) => {
+        // Coalesce contiguous bridge items into one submitBridgeBatch call for max throughput.
+        let pendingBridge: RfidBridgeEvent[] = [];
+        let pendingBypass = false;
+        const flushBridge = async () => {
+          if (pendingBridge.length === 0) return;
+          const toRun = pendingBridge;
+          const bypass = pendingBypass;
+          pendingBridge = [];
+          pendingBypass = false;
+          await submitBridgeBatchRef.current(toRun, undefined, bypass);
+        };
+        for (const item of batch) {
+          if (item.kind === 'bridge') {
+            if (pendingBridge.length > 0 && pendingBypass !== item.bypassProcessed) {
+              await flushBridge();
+            }
+            pendingBypass = item.bypassProcessed;
+            for (const ev of item.events) pendingBridge.push(ev);
+          } else {
+            await flushBridge();
+            await submitReadRef.current(item.scanRaw, item.timestamp, item.source);
+          }
+        }
+        await flushBridge();
+      },
+    });
+    splitDequeRef.current = processor;
+    return () => {
+      processor.dispose();
+      if (splitDequeRef.current === processor) {
+        splitDequeRef.current = null;
+      }
+    };
+  }, [race.id]);
 
   // Automatically bind an active race to the local Timing Station server when opened on localhost or private LAN.
   useEffect(() => {
@@ -1400,6 +1771,63 @@ export function TimingConsoleForRace({
     }).catch(() => undefined);
     return () => controller.abort();
   }, [race?.id, isRaceCompleted]);
+
+  // Poll connected Timing Station read-only spool summary so Timing Console can
+  // display a live one-click "Transfer Queued Scans (N)" button when connected.
+  const canTimingScan = can('timing.scan');
+  useEffect(() => {
+    if (!race?.id || !canTimingScan || typeof window === 'undefined') {
+      setStationSpoolSummary(null);
+      return;
+    }
+    const host = window.location.hostname.toLowerCase();
+    const isLocalOrLan = host === 'localhost'
+      || host === '127.0.0.1'
+      || host === '::1'
+      || host === '[::1]'
+      || /^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host)
+      || /^192\.168\.\d{1,3}\.\d{1,3}$/.test(host)
+      || /^172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}$/.test(host);
+    if (!isLocalOrLan && !lanConnected) {
+      setStationSpoolSummary(null);
+      return;
+    }
+
+    let cancelled = false;
+    const pollSummary = async () => {
+      if (cancelled || (typeof document !== 'undefined' && document.visibilityState === 'hidden')) return;
+      try {
+        const res = await authenticatedFetch(
+          `/api/bridge/spool/summary?raceId=${encodeURIComponent(race.id)}`,
+          { cache: 'no-store' },
+        );
+        const ct = res.headers.get('content-type') || '';
+        if (!res.ok || !ct.includes('application/json')) return;
+        const data = (await res.json()) as Partial<StationSpoolSummary>;
+        if (!cancelled && typeof data.totalCount === 'number') {
+          setStationSpoolSummary({
+            available: Boolean(data.available),
+            spoolCount: Number(data.spoolCount || 0),
+            deadLetterCount: Number(data.deadLetterCount || 0),
+            totalCount: Number(data.totalCount || 0),
+            malformedLines: Number(data.malformedLines || 0),
+            fileBytes: Number(data.fileBytes || 0),
+            serverWalCount: Number(data.serverWalCount || 0),
+            spoolDirLabel: typeof data.spoolDirLabel === 'string' ? data.spoolDirLabel : '',
+          });
+        }
+      } catch {
+        // Cloud-only session or offline Timing Station: stay silent.
+      }
+    };
+
+    void pollSummary();
+    const timer = window.setInterval(() => { void pollSummary(); }, 15_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [race?.id, lanConnected, canTimingScan]);
 
   useEffect(() => {
     if (!selectedCheckpointId || scanSource !== 'vf787p' || !scannerArmed || isRaceCompleted) {
@@ -1455,7 +1883,12 @@ export function TimingConsoleForRace({
         ? events
         : events.filter((ev) => !processedBridgeEventsRef.current.has(ev.id));
       if (fresh.length > 0) {
-        await submitBridgeBatchRef.current(fresh, undefined, bypassProcessed);
+        if (splitDequeRef.current) {
+          splitDequeRef.current.enqueue({ kind: 'bridge', events: fresh, bypassProcessed });
+          await splitDequeRef.current.whenIdle();
+        } else {
+          await submitBridgeBatchRef.current(fresh, undefined, bypassProcessed);
+        }
         const cache = processedBridgeEventsRef.current;
         for (const ev of fresh) {
           cache.add(ev.id);
@@ -1669,7 +2102,19 @@ export function TimingConsoleForRace({
 
   const handleManualSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    void submitRead(bibInput, undefined, 'keyboard');
+    const raw = bibInput.trim();
+    if (!raw) {
+      setFeedback({ type: 'error', text: 'Scan an RFID chip or enter a bib number.' });
+      return;
+    }
+    const capturedAt = new Date().toISOString();
+    setBibInput('');
+    if (scanSource === 'keyboard') scanInputRef.current?.focus();
+    if (splitDequeRef.current) {
+      splitDequeRef.current.enqueue({ kind: 'single', scanRaw: raw, timestamp: capturedAt, source: 'keyboard' });
+    } else {
+      void submitRead(raw, capturedAt, 'keyboard');
+    }
   };
 
   const [recentlyDequeued, setRecentlyDequeued] = useState<DequeuedFinisherRecord[]>([]);
@@ -1806,6 +2251,10 @@ export function TimingConsoleForRace({
   };
 
   const deleteChipReadEverywhere = async (readId: string) => {
+    if (fixtureChipReads && onFixtureChipReadsChange) {
+      onFixtureChipReadsChange(chipReads.filter((r) => r.id !== readId));
+      return;
+    }
     discardQueuedScan(readId);
     await deleteDoc(doc(db, 'chipReads', readId));
     void authenticatedFetch(`/api/chip-reads/${encodeURIComponent(readId)}?raceId=${encodeURIComponent(race.id)}`, { method: 'DELETE' }).catch(() => undefined);
@@ -1814,7 +2263,7 @@ export function TimingConsoleForRace({
   const undoTimingRead = async (read: ChipRead) => {
     if (!authority && !can('timing.correct')) return;
     const stationLabel = checkpointLabel(read.checkpointId);
-    const runner = runnerProfiles.find((profile) => profile.bibNumber === read.bibNumber);
+    const runner = runnerProfiles.find((profile) => normalizeScanValue(profile.bibNumber) === normalizeScanValue(read.bibNumber));
     const runnerLabel = runner ? runnerTimingName(runner) : `Bib ${read.bibNumber}`;
     const approved = await confirm({
       title: `Remove ${stationLabel} scan for Bib #${read.bibNumber}?`,
@@ -1830,6 +2279,7 @@ export function TimingConsoleForRace({
       const scanKey = `${normalizeScanValue(read.bibNumber)}|${read.checkpointId}`;
       inSessionRecordedKeysRef.current.delete(scanKey);
       lastRecordedByKeyRef.current.delete(scanKey);
+      recordedStartTimestampsRef.current.delete(scanKey);
       setFeedback({ type: 'success', text: `Removed ${stationLabel} read for ${runnerLabel} • bib ${read.bibNumber}.` });
       notify({
         tone: 'info',
@@ -1848,12 +2298,16 @@ export function TimingConsoleForRace({
     const bibNumber = result.bibNumber;
     const runnerName = runnerTimingName(result.runnerProfile, bibNumber);
     const division = runnerDivisionLabel(result.runnerProfile);
+    const bibKey = normalizeScanValue(bibNumber);
     const finishReads = chipReads.filter(
-      (read) => read.bibNumber === bibNumber && read.checkpointId === finishCheckpoint.id,
+      (read) => normalizeScanValue(read.bibNumber) === bibKey && read.checkpointId === finishCheckpoint.id,
     );
     const controlReads = chipReads.filter(
-      (read) => read.bibNumber === bibNumber && ['__dq__', '__reinstate__', '__dequeue__', '__restore__'].includes(read.checkpointId),
+      (read) => normalizeScanValue(read.bibNumber) === bibKey && ['__dq__', '__reinstate__', '__dequeue__', '__restore__'].includes(read.checkpointId),
     );
+    const finishScanKey = `${bibKey}|${finishCheckpoint.id}`;
+    inSessionRecordedKeysRef.current.delete(finishScanKey);
+    lastRecordedByKeyRef.current.delete(finishScanKey);
 
     setBusyFinisherBib(bibNumber);
     try {
@@ -2093,6 +2547,173 @@ export function TimingConsoleForRace({
     }
   };
 
+  const applyGearPenalty = async (
+    bibNumber: string,
+    runnerProfile?: RunnerProfile,
+    missingGearNote?: string,
+    checkpointId?: string,
+    options?: { silent?: boolean },
+  ) => {
+    if (!canManageFinishers) return;
+    const runnerName = runnerTimingName(runnerProfile, bibNumber);
+    const cleanNote = sanitizeMissingGearNote(missingGearNote);
+    const bibKey = normalizeScanValue(bibNumber);
+
+    setBusyFinisherBib(bibNumber);
+    try {
+      const existingControls = chipReads.filter(
+        (read) =>
+          normalizeScanValue(read.bibNumber) === bibKey
+          && (read.checkpointId === MANDATORY_GEAR_CHECKPOINT_ID || read.checkpointId === MANDATORY_GEAR_CLEAR_CHECKPOINT_ID),
+      );
+      const markerIso = nextControlTimestamp(existingControls);
+      const penaltyEntry: MandatoryGearPenalty = {
+        penaltySeconds: MANDATORY_GEAR_PENALTY_SECONDS,
+        penaltyLabel: MANDATORY_GEAR_PENALTY_LABEL,
+        ...(cleanNote ? { missingGearNote: cleanNote } : {}),
+        ...(checkpointId ? { checkpointId } : {}),
+        flaggedAt: markerIso,
+      };
+      const penaltyRecord: ChipRead = {
+        id: safeControlReadId('gear', race.id, `${bibNumber}_${Date.now()}`),
+        raceId: race.id,
+        bibNumber,
+        ...(cleanNote ? { chipId: cleanNote } : {}),
+        checkpointId: MANDATORY_GEAR_CHECKPOINT_ID,
+        timestamp: markerIso,
+        clockSource: `gear-penalty:${MANDATORY_GEAR_PENALTY_SECONDS}`,
+        source: 'manual',
+        recordedBy: uid,
+        createdAt: markerIso,
+      };
+
+      setLocalGearPenalties((prev) => ({ ...prev, [bibNumber]: penaltyEntry }));
+
+      if (fixtureChipReads) {
+        setFixtureAddedReads((prev) => [...prev, penaltyRecord]);
+      } else {
+        const clearReads = existingControls.filter((read) => read.checkpointId === MANDATORY_GEAR_CLEAR_CHECKPOINT_ID);
+        if (authority || can('timing.correct')) {
+          for (const read of clearReads) {
+            await deleteChipReadEverywhere(read.id);
+          }
+        }
+
+        let persisted = false;
+        if (!isRaceCompleted && can('timing.scan')) {
+          enqueueScan(penaltyRecord);
+          persisted = true;
+        }
+
+        const nextPenalties: Record<string, MandatoryGearPenalty> = {
+          ...(effectiveRace.gearPenalties || {}),
+          [bibNumber]: penaltyEntry,
+        };
+        if (persisted) {
+          void updateDoc(doc(db, 'races', race.id), { gearPenalties: nextPenalties }).catch(() => undefined);
+        } else {
+          await updateDoc(doc(db, 'races', race.id), { gearPenalties: nextPenalties });
+        }
+      }
+
+      if (!options?.silent) {
+        notify({
+          tone: 'info',
+          title: `Gear penalty applied to Bib #${bibNumber}`,
+          message: `${runnerName}: +00:30:00 (${MANDATORY_GEAR_PENALTY_LABEL})${cleanNote ? ` - Missing: ${cleanNote}` : ''}. Raw timestamps preserved.`,
+        });
+      }
+    } catch (error: any) {
+      notify({
+        tone: 'error',
+        title: 'Could not apply mandatory gear penalty',
+        message: error.message || 'Check your connection and timing permissions.',
+      });
+    } finally {
+      setBusyFinisherBib(null);
+    }
+  };
+
+  const removeGearPenalty = async (bibNumber: string, runnerProfile?: RunnerProfile) => {
+    if (!canManageFinishers) return;
+    const runnerName = runnerTimingName(runnerProfile, bibNumber);
+    const bibKey = normalizeScanValue(bibNumber);
+
+    setBusyFinisherBib(bibNumber);
+    try {
+      const existingPenaltyReads = chipReads.filter(
+        (read) =>
+          normalizeScanValue(read.bibNumber) === bibKey
+          && read.checkpointId === MANDATORY_GEAR_CHECKPOINT_ID,
+      );
+      const markerIso = nextControlTimestamp(existingPenaltyReads);
+      const clearRecord: ChipRead = {
+        id: safeControlReadId('gclr', race.id, `${bibNumber}_${Date.now()}`),
+        raceId: race.id,
+        bibNumber,
+        checkpointId: MANDATORY_GEAR_CLEAR_CHECKPOINT_ID,
+        timestamp: markerIso,
+        source: 'manual',
+        recordedBy: uid,
+        createdAt: markerIso,
+      };
+
+      setLocalGearPenalties((prev) => ({ ...prev, [bibNumber]: null }));
+
+      if (fixtureChipReads) {
+        setFixtureAddedReads((prev) => [...prev, clearRecord]);
+      } else {
+        let persisted = false;
+        if (authority || can('timing.correct')) {
+          for (const read of existingPenaltyReads) {
+            await deleteChipReadEverywhere(read.id);
+          }
+          persisted = existingPenaltyReads.length > 0;
+        } else if (!isRaceCompleted && can('timing.scan')) {
+          enqueueScan(clearRecord);
+          persisted = true;
+        }
+
+        const nextPenalties: Record<string, MandatoryGearPenalty> = { ...(effectiveRace.gearPenalties || {}) };
+        delete nextPenalties[bibNumber];
+        delete nextPenalties[bibNumber.toUpperCase()];
+        if (persisted) {
+          void updateDoc(doc(db, 'races', race.id), { gearPenalties: nextPenalties }).catch(() => undefined);
+        } else {
+          await updateDoc(doc(db, 'races', race.id), { gearPenalties: nextPenalties });
+        }
+      }
+
+      notify({
+        tone: 'success',
+        title: `Gear penalty removed for Bib #${bibNumber}`,
+        message: `${runnerName} restored to unpenalized Official Time.`,
+      });
+    } catch (error: any) {
+      notify({
+        tone: 'error',
+        title: 'Could not remove mandatory gear penalty',
+        message: error.message || 'Check your connection and timing permissions.',
+      });
+    } finally {
+      setBusyFinisherBib(null);
+    }
+  };
+
+  const togglePenaltyAffectsCutoff = async (enabled: boolean) => {
+    setLocalPenaltyAffectsCutoff(enabled);
+    if (!fixtureChipReads) {
+      await updateDoc(doc(db, 'races', race.id), { penaltyAffectsCutoff: enabled });
+    }
+    notify({
+      tone: 'info',
+      title: enabled ? 'Gear penalty counts toward cut-off' : 'Gear penalty adjusts rank only',
+      message: enabled
+        ? 'Finishers pushed past the category cut-off by +00:30:00 are now marked Over Cut-Off (DNF).'
+        : 'Borderline finishers stay ranked with +00:30:00 applied to Official Time.',
+    });
+  };
+
   const handleQrScan = async (text: string): Promise<boolean> => {
     let bib = text.trim();
     if (bib.startsWith('RPCHIPv1|')) {
@@ -2106,7 +2727,12 @@ export function TimingConsoleForRace({
       bib = bib.split('|')[3] || ''; // fall back to the engraving ticket's bib field
     }
     if (!bib) return false;
-    return submitRead(bib, undefined, 'camera');
+    const capturedAt = new Date().toISOString();
+    if (splitDequeRef.current) {
+      splitDequeRef.current.enqueue({ kind: 'single', scanRaw: bib, timestamp: capturedAt, source: 'camera' });
+      return true;
+    }
+    return submitRead(bib, capturedAt, 'camera');
   };
 
   const searchResults = useMemo(() => {
@@ -2145,7 +2771,8 @@ export function TimingConsoleForRace({
   // Designed for staff carrying a phone or tablet. This deliberately writes
   // only at the Check-In checkpoint, so it can never create a Start, Finish,
   // or split time while the staff are walking around the venue.
-  const checkInFromMobile = async (runner: RunnerProfile) => {
+  const checkInFromMobile = async (runner: RunnerProfile, gearOptions?: CheckInGearOptions) => {
+    if (!can('timing.scan')) return;
     if (isRaceCompleted) {
       setFeedback({ type: 'warning', text: 'Race timing is closed. Reopen timing first before checking in another runner.' });
       return;
@@ -2183,13 +2810,83 @@ export function TimingConsoleForRace({
         recordedBy: uid,
         createdAt: nowIso,
       };
-      enqueueScan(record);
+      if (fixtureChipReads) {
+        setFixtureAddedReads((prev) => [...prev, record]);
+      } else {
+        enqueueScan(record);
+      }
+      if (gearOptions?.withoutMandatoryGear) {
+        await applyGearPenalty(runner.bibNumber, runner, gearOptions.missingGearNote, checkInCheckpoint.id, { silent: true });
+      }
       const queuedOffline = typeof navigator !== 'undefined' && !navigator.onLine;
-      setFeedback({ type: 'success', text: `${queuedOffline ? 'Saved to this device' : 'Checked in'} ${runnerTimingName(runner)}${runner.isFreeSlot ? '' : ` • bib ${runner.bibNumber}`}.` });
+      const penaltySuffix = gearOptions?.withoutMandatoryGear
+        ? ` • +30m Gear Penalty${sanitizeMissingGearNote(gearOptions.missingGearNote) ? ` (${sanitizeMissingGearNote(gearOptions.missingGearNote)})` : ''}`
+        : '';
+      setFeedback({ type: 'success', text: `${queuedOffline ? 'Saved to this device' : 'Checked in'} ${runnerTimingName(runner)}${runner.isFreeSlot ? '' : ` • bib ${runner.bibNumber}`}${penaltySuffix}.` });
       announceSuccessfulScan();
     } finally {
       setMobileCheckInBib(null);
     }
+  };
+
+  const handleCommitSpoolImport = (records: ChipRead[], unmatchedEntries: UnmatchedRfidEntry[]): number => {
+    if (!can('timing.scan') || isRaceCompleted) {
+      return 0;
+    }
+
+    let queuedCount = 0;
+    if (records.length > 0) {
+      if (fixtureChipReads) {
+        const existingIds = new Set(chipReads.map((r) => r.id));
+        const fresh = records.filter((rec) => !existingIds.has(rec.id));
+        queuedCount = fresh.length;
+        if (fresh.length > 0) {
+          setFixtureAddedReads((prev) => {
+            const seen = new Set(prev.map((r) => r.id));
+            const toAppend = fresh.filter((rec) => !seen.has(rec.id));
+            return toAppend.length > 0 ? [...prev, ...toAppend] : prev;
+          });
+        }
+      } else {
+        queuedCount = enqueueScanBatch(records);
+      }
+
+      const nowMs = Date.now();
+      for (const rec of records) {
+        const key = `${normalizeScanValue(rec.bibNumber)}|${rec.checkpointId}`;
+        lastRecordedByKeyRef.current.set(key, nowMs);
+        if (rec.bridgeEventId) {
+          processedBridgeEventsRef.current.add(rec.bridgeEventId);
+        }
+      }
+      announceScanThrottled();
+    }
+
+    if (unmatchedEntries.length > 0) {
+      setUnmatchedEpcs((prev) => {
+        const existingEpcs = new Set(prev.map((item) => normalizeScanValue(item.epc)));
+        const existingIds = new Set(prev.map((item) => item.id));
+        const fresh = unmatchedEntries.filter(
+          (item) => !existingIds.has(item.id) && !existingEpcs.has(normalizeScanValue(item.epc)),
+        );
+        if (fresh.length === 0) return prev;
+        return [...fresh, ...prev].slice(0, 500);
+      });
+    }
+
+    if (queuedCount > 0) {
+      setFeedback({
+        type: 'success',
+        text: `Recovered ${queuedCount} scan${queuedCount === 1 ? '' : 's'} from spool (original timestamps preserved; source spool untouched).`,
+      });
+    } else if (unmatchedEntries.length > 0) {
+      setFeedback({
+        type: 'warning',
+        text: `Queued ${unmatchedEntries.length} unmatched RFID tag${unmatchedEntries.length === 1 ? '' : 's'} at original crossing time.`,
+      });
+    }
+
+    return queuedCount;
   };
 
   const handleAssignAndRecordUnmatched = async (entry: UnmatchedRfidEntry, runner: RunnerProfile) => {
@@ -2240,7 +2937,7 @@ export function TimingConsoleForRace({
   const recentReads = useMemo(() => {
     const withTime: Array<{ read: ChipRead; createdAtMs: number }> = [];
     for (const r of chipReads) {
-      if (r.checkpointId === '__dequeue__' || r.checkpointId === '__restore__' || r.checkpointId === '__dq__' || r.checkpointId === '__reinstate__') {
+      if (isControlCheckpointId(r.checkpointId)) {
         continue;
       }
       const parsed = Date.parse(r.createdAt);
@@ -2335,7 +3032,7 @@ export function TimingConsoleForRace({
         officialResults: publicOfficialResults,
         ...(publicDnfResults.length > 0 ? { dnfResults: publicDnfResults } : {}),
         publicStats: buildPublicRaceStats({
-          race,
+          race: effectiveRace,
           raceRunners: runnerProfiles,
           chipReads,
           completed: true,
@@ -2373,7 +3070,7 @@ export function TimingConsoleForRace({
 
   const timingModes = [
     { key: 'record' as const, label: 'Record Splits', shortLabel: 'Timing', Icon: Radio },
-    { key: 'mobile-checkin' as const, label: 'Mobile Check-In', shortLabel: 'Check-In', Icon: Smartphone },
+    { key: 'mobile-checkin' as const, label: 'Check-In Tracker', shortLabel: 'Check-In', Icon: Smartphone },
     { key: 'assign' as const, label: 'Assign Chips', shortLabel: 'Chips', Icon: Cpu },
     { key: 'roster' as const, label: 'Roster', shortLabel: 'Roster', Icon: Users2 },
     ...(can('payment.confirm') || can('revenue.view') ? [{ key: 'payments' as const, label: 'Payments', shortLabel: 'Payments', Icon: CheckCircle2 }] : []),
@@ -2435,7 +3132,15 @@ export function TimingConsoleForRace({
 
       {isDesktop && headerCtx?.rightSlotEl && createPortal(
         <div className="hidden lg:flex items-center gap-2 min-w-0">
-          <LiveClock gunStartTime={race.gunStartTime} size="header" />
+          <GunStartHeaderIndicator
+            race={effectiveRace}
+            runners={runnerProfiles}
+            variant="header"
+            autoArmEnabled={autoArmRfidAtTMinus5}
+            canStartWave={can('timing.start')}
+            onOpenRaceStart={() => setMode('rollcall')}
+            onQuickStartWave={(waveKey) => { void quickStartWaveFromHeader(waveKey); }}
+          />
           <span
             className={`inline-flex items-center gap-2 text-xs font-mono font-semibold px-3 min-h-11 rounded-xl border shrink-0 ${
               lanConnected
@@ -2449,6 +3154,20 @@ export function TimingConsoleForRace({
             <span className="inline-flex items-center gap-2 text-xs font-mono font-semibold px-3 min-h-11 rounded-xl border bg-sky-500/15 border-sky-400/35 text-sky-300 shrink-0">
               <Radio className="w-3.5 h-3.5" aria-hidden="true" /> Bridge
             </span>
+          )}
+          {can('timing.scan') && stationSpoolSummary && stationSpoolSummary.totalCount > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                setAutoLoadSpoolFromStation(true);
+                setShowSpoolImportModal(true);
+              }}
+              className="inline-flex items-center gap-2 text-xs font-mono font-semibold px-3 min-h-11 rounded-xl border border-emerald-400/45 bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-200 tabular-nums transition-colors shrink-0"
+              title="Transfer queued Timing Station scans into the system without deleting the spool"
+            >
+              <Database className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              <span>Transfer {stationSpoolSummary.totalCount.toLocaleString()}</span>
+            </button>
           )}
           {pendingScanCount > 0 && (
             <span className="inline-flex items-center gap-2 text-xs font-mono font-semibold px-3 min-h-11 rounded-xl border bg-amber-500/15 border-amber-400/35 text-amber-300 tabular-nums shrink-0">
@@ -2520,56 +3239,66 @@ export function TimingConsoleForRace({
           />
         </div>
 
-        <div className="grid grid-cols-1 min-[480px]:grid-cols-[1fr_auto] items-center gap-3">
-          <div className="flex flex-wrap items-center gap-3 min-w-0">
-            <LiveClock gunStartTime={race.gunStartTime} />
-            <span className={`inline-flex items-center gap-2 text-xs font-mono font-semibold px-3 py-1 rounded-lg border ${lanConnected ? 'bg-emerald-500/10 border-emerald-700/30 text-emerald-700 dark:text-emerald-400' : 'bg-red-500/10 border-red-700/30 text-red-700 dark:text-red-400'}`}>
-              {lanConnected ? <><Wifi className="w-3.5 h-3.5" aria-hidden="true" /> LAN</> : <><WifiOff className="w-3.5 h-3.5" aria-hidden="true" /> Offline</>}
-            </span>
-            {mode === 'record' && bridgeEndpointReady && (
-              <span className="inline-flex items-center gap-2 text-xs font-mono font-semibold px-3 py-1 rounded-lg border bg-sky-500/10 border-sky-700/30 text-sky-700 dark:text-sky-300">
-                <Radio className="w-3.5 h-3.5" aria-hidden="true" /> Bridge
+        <div className="space-y-3">
+          <GunStartHeaderIndicator
+            race={effectiveRace}
+            runners={runnerProfiles}
+            variant="card"
+            autoArmEnabled={autoArmRfidAtTMinus5}
+            canStartWave={can('timing.start')}
+            onOpenRaceStart={() => setMode('rollcall')}
+            onQuickStartWave={(waveKey) => { void quickStartWaveFromHeader(waveKey); }}
+          />
+          <div className="grid grid-cols-1 min-[480px]:grid-cols-[1fr_auto] items-center gap-3">
+            <div className="flex flex-wrap items-center gap-2 min-w-0">
+              <span className={`inline-flex items-center gap-2 text-xs font-mono font-semibold px-3 py-1 rounded-lg border ${lanConnected ? 'bg-emerald-500/10 border-emerald-700/30 text-emerald-700 dark:text-emerald-400' : 'bg-red-500/10 border-red-700/30 text-red-700 dark:text-red-400'}`}>
+                {lanConnected ? <><Wifi className="w-3.5 h-3.5" aria-hidden="true" /> LAN</> : <><WifiOff className="w-3.5 h-3.5" aria-hidden="true" /> Offline</>}
               </span>
-            )}
-            {pendingScanCount > 0 && (
-              <span className="inline-flex items-center gap-2 text-xs font-mono font-semibold px-3 py-1 rounded-lg border bg-amber-500/10 border-amber-700/30 text-amber-800 dark:text-amber-300 tabular-nums">
-                <RefreshCw className="w-3.5 h-3.5 animate-spin" aria-hidden="true" /> {pendingScanCount} queued
-              </span>
-            )}
-          </div>
-          <div className="flex flex-wrap items-center gap-3 [&>button]:flex-1">
-            {isRaceCompleted ? (
-              <>
+              {mode === 'record' && bridgeEndpointReady && (
+                <span className="inline-flex items-center gap-2 text-xs font-mono font-semibold px-3 py-1 rounded-lg border bg-sky-500/10 border-sky-700/30 text-sky-700 dark:text-sky-300">
+                  <Radio className="w-3.5 h-3.5" aria-hidden="true" /> Bridge
+                </span>
+              )}
+              {pendingScanCount > 0 && (
+                <span className="inline-flex items-center gap-2 text-xs font-mono font-semibold px-3 py-1 rounded-lg border bg-amber-500/10 border-amber-700/30 text-amber-800 dark:text-amber-300 tabular-nums">
+                  <RefreshCw className="w-3.5 h-3.5 animate-spin" aria-hidden="true" /> {pendingScanCount} queued
+                </span>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-3 [&>button]:flex-1">
+              {isRaceCompleted ? (
+                <>
+                  <button
+                    hidden={!can('results.publish')}
+                    type="button"
+                    onClick={() => void republishResults()}
+                    disabled={updatingRaceStatus}
+                    className="inline-flex items-center justify-center gap-2 rounded-xl border border-sky-700/30 bg-sky-500/10 px-3 min-h-11 text-xs font-semibold uppercase tracking-wider text-sky-700 dark:text-sky-300 disabled:opacity-50"
+                  >
+                    {updatingRaceStatus ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Trophy className="w-3.5 h-3.5" />} Republish
+                  </button>
+                  <button
+                    hidden={!can('timing.reopen')}
+                    type="button"
+                    onClick={() => void reopenTiming()}
+                    disabled={updatingRaceStatus}
+                    className="inline-flex items-center justify-center gap-2 rounded-xl border border-emerald-700/30 bg-emerald-500/10 px-3 min-h-11 text-xs font-semibold uppercase tracking-wider text-emerald-700 dark:text-emerald-400 disabled:opacity-50"
+                  >
+                    {updatingRaceStatus ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <CheckCircle2 className="w-3.5 h-3.5" />} Reopen
+                  </button>
+                </>
+              ) : (
                 <button
-                  hidden={!can('results.publish')}
+                  hidden={!can('timing.finish')}
                   type="button"
-                  onClick={() => void republishResults()}
+                  onClick={() => void finishRace()}
                   disabled={updatingRaceStatus}
-                  className="inline-flex items-center justify-center gap-2 rounded-xl border border-sky-700/30 bg-sky-500/10 px-3 min-h-11 text-xs font-semibold uppercase tracking-wider text-sky-700 dark:text-sky-300 disabled:opacity-50"
+                  className="inline-flex items-center justify-center gap-2 rounded-xl border border-red-600/35 bg-red-600/10 px-3 min-h-11 text-xs font-semibold uppercase tracking-wider text-red-700 dark:text-red-400 hover:bg-red-700 hover:text-white disabled:opacity-50"
                 >
-                  {updatingRaceStatus ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Trophy className="w-3.5 h-3.5" />} Republish
+                  {updatingRaceStatus ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <CheckCircle2 className="w-3.5 h-3.5" />} Finish race
                 </button>
-                <button
-                  hidden={!can('timing.reopen')}
-                  type="button"
-                  onClick={() => void reopenTiming()}
-                  disabled={updatingRaceStatus}
-                  className="inline-flex items-center justify-center gap-2 rounded-xl border border-emerald-700/30 bg-emerald-500/10 px-3 min-h-11 text-xs font-semibold uppercase tracking-wider text-emerald-700 dark:text-emerald-400 disabled:opacity-50"
-                >
-                  {updatingRaceStatus ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <CheckCircle2 className="w-3.5 h-3.5" />} Reopen
-                </button>
-              </>
-            ) : (
-              <button
-                hidden={!can('timing.finish')}
-                type="button"
-                onClick={() => void finishRace()}
-                disabled={updatingRaceStatus}
-                className="inline-flex items-center justify-center gap-2 rounded-xl border border-red-600/35 bg-red-600/10 px-3 min-h-11 text-xs font-semibold uppercase tracking-wider text-red-700 dark:text-red-400 hover:bg-red-700 hover:text-white disabled:opacity-50"
-              >
-                {updatingRaceStatus ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <CheckCircle2 className="w-3.5 h-3.5" />} Finish race
-              </button>
-            )}
+              )}
+            </div>
           </div>
         </div>
       </div>
@@ -2669,7 +3398,17 @@ export function TimingConsoleForRace({
             raceCompleted={isRaceCompleted}
             checkingBib={mobileCheckInBib}
             feedback={feedback}
+            gearPenaltiesByBib={gearPenaltiesByBib}
             onCheckIn={checkInFromMobile}
+            onUpdateGearPenalty={async (runner, enabled, note) => {
+              if (enabled) {
+                await applyGearPenalty(runner.bibNumber, runner, note, checkInCheckpoint?.id);
+              } else {
+                await removeGearPenalty(runner.bibNumber, runner);
+              }
+            }}
+            canUndoCheckIn={authority || can('timing.correct')}
+            onUndoCheckIn={undoTimingRead}
           />
         </div>
       )}
@@ -2677,7 +3416,12 @@ export function TimingConsoleForRace({
       {mode === 'roster' && (
         <div className="flex flex-col lg:flex-1 lg:min-h-0 lg:grid lg:grid-cols-[minmax(0,64fr)_minmax(0,36fr)] gap-3 lg:gap-4 px-0 py-0 lg:p-4 lg:overflow-hidden">
           <div className="order-2 lg:order-1 flex flex-col lg:min-h-0 lg:flex-1">
-            <RunnerRosterPanel race={race} runnerProfiles={runnerProfiles} />
+            <RunnerRosterPanel
+              race={race}
+              runnerProfiles={runnerProfiles}
+              chipReads={chipReads}
+              checkInCheckpoint={checkInCheckpoint}
+            />
           </div>
           <div className="order-1 lg:order-2 lg:h-full lg:overflow-y-auto shrink-0">
             <EntrySequencePanel race={race} runners={runnerProfiles} chipReads={chipReads} />
@@ -2694,7 +3438,7 @@ export function TimingConsoleForRace({
       {mode === 'rankings' && (
         <div className="flex flex-col px-0 py-0 lg:flex-1 lg:min-h-0 lg:p-4 lg:overflow-hidden">
           <RaceRankingsPanel
-            race={race}
+            race={effectiveRace}
             results={results}
             runnerProfiles={runnerProfiles}
             chipReads={chipReads}
@@ -2703,6 +3447,13 @@ export function TimingConsoleForRace({
             onDequeueFinisher={dequeueFinisher}
             onDisqualifyFinisher={disqualifyFinisher}
             onReinstateFinisher={reinstateFinisher}
+            onSetGearPenalty={async (result, note) => {
+              await applyGearPenalty(result.bibNumber, result.runnerProfile, note, finishCheckpoint?.id);
+            }}
+            onClearGearPenalty={async (result) => {
+              await removeGearPenalty(result.bibNumber, result.runnerProfile);
+            }}
+            onTogglePenaltyAffectsCutoff={togglePenaltyAffectsCutoff}
             onRestoreDequeued={restoreDequeuedFinisher}
             onDismissDequeued={(bibNumber) => setRecentlyDequeued((current) => current.filter((item) => item.bibNumber !== bibNumber))}
             onPersistRunnerEdit={persistFixtureRunnerEdit}
@@ -2720,10 +3471,13 @@ export function TimingConsoleForRace({
             startCheckpointId={startCheckpoint?.id}
             startCheckpointIds={startCheckpointIds}
             checkInCheckpointId={checkInCheckpoint?.id}
+            autoArmRfidOnGunStart={autoArmRfidAtTMinus5}
+            onToggleAutoArmRfid={handleToggleAutoArmRfid}
+            autoArmStatusText={autoArmStatusText}
             onOpenStartScanner={openStartScanner}
             onWaveUpdate={applyLocalWaveOverride}
             onRecoverStartWindow={recoverStartWindow}
-            onStartCorralRunners={startCorralRunners}
+            onManualStartCorral={manualStartCorralRunners}
           />
         </div>
       )}
@@ -2837,20 +3591,133 @@ export function TimingConsoleForRace({
               </div>
             )}
 
-            {(selectedCheckpointType === 'checkin' || selectedCheckpoint?.cutoffMinutes) && (
-              <div className="glass-inset px-3 py-2 text-xs flex flex-wrap items-center justify-between gap-2 tabular-nums">
-                {selectedCheckpointType === 'checkin' && (
-                  <span className="font-semibold text-[var(--text-primary)]">{checkInCount} / {runnerProfiles.length} checked in</span>
-                )}
-                {selectedCheckpoint?.cutoffMinutes && (
-                  <span className="font-semibold text-amber-800 dark:text-amber-300">Cutoff: {selectedCheckpoint.cutoffMinutes} min from wave gun</span>
+            {can('timing.scan') && (
+              <button
+                type="button"
+                onClick={() => {
+                  const hasStationQueue = Boolean(
+                    stationSpoolSummary && (stationSpoolSummary.totalCount > 0 || stationSpoolSummary.serverWalCount > 0),
+                  );
+                  setAutoLoadSpoolFromStation(hasStationQueue || lanConnected === true);
+                  setShowSpoolImportModal(true);
+                }}
+                className={`min-h-11 w-full rounded-xl border px-3 py-2 text-xs font-semibold flex items-center justify-center gap-2 transition-colors ${
+                  stationSpoolSummary && stationSpoolSummary.totalCount > 0
+                    ? 'border-emerald-700/45 bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-800 dark:text-emerald-200'
+                    : 'border-[var(--border-strong)] bg-[var(--surface-inset)] hover:border-red-600/50 hover:text-red-700 dark:hover:text-red-400 text-[var(--text-primary)]'
+                }`}
+              >
+                <Database className="w-4 h-4 shrink-0" aria-hidden="true" />
+                <span className="truncate">
+                  {stationSpoolSummary && stationSpoolSummary.totalCount > 0
+                    ? `Transfer Queued Scans (${stationSpoolSummary.totalCount.toLocaleString()})`
+                    : 'Transfer Queued Scans'}
+                </span>
+              </button>
+            )}
+
+            {(selectedCheckpointType === 'checkin' || selectedCheckpoint?.cutoffMinutes) && (() => {
+              const checkInByDistance = selectedCheckpointType === 'checkin'
+                ? buildDistanceCheckInSummaries(
+                    runnerProfiles,
+                    buildCheckInReadMap(chipReads, checkInCheckpoint?.id),
+                    race.distances,
+                    { includeEmptyConfiguredDistances: true },
+                  )
+                : [];
+              return (
+              <div className="glass-inset px-3 py-2 text-xs space-y-2 tabular-nums">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  {selectedCheckpointType === 'checkin' && (
+                    <span className="font-semibold text-[var(--text-primary)]">{checkInCount} / {runnerProfiles.length} checked in</span>
+                  )}
+                  {selectedCheckpoint?.cutoffMinutes && (
+                    <span className="font-semibold text-amber-800 dark:text-amber-300">Cutoff: {selectedCheckpoint.cutoffMinutes} min from wave gun</span>
+                  )}
+                </div>
+                {checkInByDistance.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5">
+                    {checkInByDistance.map((summary) => (
+                      <button
+                        key={summary.distance}
+                        type="button"
+                        onClick={() => setMode('mobile-checkin')}
+                        title="Open Check-In Tracker"
+                        className="rounded-lg border border-[var(--border-default)] bg-[var(--surface-card)] hover:border-red-600/40 px-2 py-1 text-xs font-mono font-semibold text-[var(--text-primary)] transition-colors"
+                      >
+                        {summary.distance}: {summary.checkedIn}/{summary.total}
+                      </button>
+                    ))}
+                  </div>
                 )}
               </div>
-            )}
+              );
+            })()}
           </section>
 
-          {/* Left 64% Desktop / Flow Below Capture Terminal on Mobile: Live Reads + Live Results */}
+          {/* Left 64% Desktop / Flow Below Capture Terminal on Mobile: Remaining Counter + Live Reads + Live Results */}
           <section className="order-3 lg:order-none lg:col-start-1 lg:row-start-1 lg:row-span-2 flex flex-col gap-3 lg:min-h-0 lg:flex-1">
+            {remainingByCategory.categories.length > 0 && (
+              <div
+                aria-label="Remaining runners on course by category"
+                className="glass-panel px-3 py-2.5 space-y-2 shrink-0"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
+                    Remaining on Course by Category
+                  </span>
+                  <div className="flex flex-wrap items-center gap-2 text-xs font-mono tabular-nums">
+                    <span className="font-semibold text-[var(--text-primary)]">
+                      {remainingByCategory.totalRemainingOnCourse} remaining
+                    </span>
+                    <span className="text-[var(--text-secondary)]">
+                      &bull; {remainingByCategory.totalFinished}/{remainingByCategory.totalRegistered} fin
+                    </span>
+                    {(dequeStats.queued > 0 || dequeStats.processing || dequeStats.processedTotal > 0) && (
+                      <span
+                        className={`px-2 py-0.5 rounded-full border text-xs font-semibold ${
+                          dequeStats.queued > 0 || dequeStats.processing
+                            ? 'border-sky-700/35 bg-sky-500/10 text-sky-700 dark:text-sky-300'
+                            : 'border-emerald-700/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
+                        }`}
+                      >
+                        Deque {dequeStats.queued > 0 ? `${dequeStats.queued} buffered` : `${dequeStats.processedTotal} ok`}
+                      </span>
+                    )}
+                  </div>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {remainingByCategory.categories.map((cat) => (
+                    <div
+                      key={cat.key}
+                      className={`rounded-xl border px-3 py-1.5 flex items-center gap-2 text-xs tabular-nums ${
+                        cat.remainingOnCourse > 0
+                          ? 'border-amber-700/35 bg-amber-500/10'
+                          : cat.finished > 0 && cat.registered > 0
+                            ? 'border-emerald-700/30 bg-emerald-500/10'
+                            : 'border-[var(--border-default)] bg-[var(--surface-inset)]'
+                      }`}
+                    >
+                      <span className="font-semibold text-[var(--text-primary)]">{cat.label}</span>
+                      <span
+                        className={`font-mono font-semibold ${
+                          cat.remainingOnCourse > 0
+                            ? 'text-amber-800 dark:text-amber-300'
+                            : cat.finished > 0
+                              ? 'text-emerald-700 dark:text-emerald-400'
+                              : 'text-[var(--text-secondary)]'
+                        }`}
+                      >
+                        {cat.remainingOnCourse} left
+                      </span>
+                      <span className="font-mono text-[var(--text-secondary)]">
+                        ({cat.finished}/{cat.registered} fin{cat.flaggedFinished > 0 ? `, ${cat.flaggedFinished} flag` : ''})
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
             {swapSourceRead && (() => {
               const sourceRunner = runnerByBibMap.get(normalizeBib(swapSourceRead.bibNumber));
               const sourceName = runnerTimingName(sourceRunner, swapSourceRead.bibNumber);
@@ -3108,8 +3975,8 @@ export function TimingConsoleForRace({
                       >
                         <div className="min-w-0 flex-1 space-y-1">
                           <div className="flex items-baseline gap-2 min-w-0">
-                            <span className={`font-mono font-semibold shrink-0 tabular-nums ${r.disqualified ? 'text-rose-700 dark:text-rose-400' : 'text-red-700 dark:text-red-400'}`}>
-                              {r.disqualified ? 'DQ' : r.rank ? `#${r.rank}` : '--'}
+                            <span className={`font-mono font-semibold shrink-0 tabular-nums ${r.disqualified || r.cutoffExceeded ? 'text-rose-700 dark:text-rose-400' : 'text-red-700 dark:text-red-400'}`}>
+                              {r.disqualified ? 'DQ' : r.cutoffExceeded ? 'CUT-OFF' : r.rank ? `#${r.rank}` : '--'}
                             </span>
                             <span className={`font-semibold truncate ${r.disqualified ? 'line-through text-[var(--text-secondary)]' : 'text-[var(--text-primary)]'}`}>
                               {r.runnerProfile?.fullName || `Bib ${r.bibNumber}`}
@@ -3120,6 +3987,11 @@ export function TimingConsoleForRace({
                             <span className={`font-mono font-semibold tabular-nums ${r.disqualified ? 'line-through text-[var(--text-secondary)]' : r.finishTime ? 'text-[var(--text-primary)]' : 'text-amber-800 dark:text-amber-300'}`}>
                               {r.finishTime ? formatRaceTime(r.finishTime) : (missingCheckpoints.length ? `Miss: ${missingCheckpoints.join(', ')}` : 'Review')}
                             </span>
+                            <GearPenaltyBadge
+                              penaltySeconds={r.penaltySeconds}
+                              penaltyLabel={r.penaltyLabel}
+                              missingGearNote={r.missingGearNote}
+                            />
                             {r.disqualified && r.dqReason && (
                               <span className="truncate font-semibold text-rose-700 dark:text-rose-400">DQ: {r.dqReason}</span>
                             )}
@@ -3226,9 +4098,18 @@ export function TimingConsoleForRace({
           {/* Bottom-Right Desktop / Flow Below Station on Mobile: Scan Terminal + Lookup */}
           <section className="order-2 lg:order-none lg:col-start-2 lg:row-start-2 flex flex-col gap-3 lg:min-h-0 lg:overflow-y-auto">
             {pendingScanCount > 0 && (
-              <div className="px-4 py-3 rounded-xl border border-amber-700/30 bg-amber-500/10 text-xs text-amber-800 dark:text-amber-300 flex items-start gap-2 shrink-0">
-                <WifiOff className="w-4 h-4 shrink-0 mt-1" aria-hidden="true" />
-                <span><strong>{pendingScanCount} scan{pendingScanCount === 1 ? '' : 's'} saved locally.</strong> Will sync when connection returns.</span>
+              <div className="px-4 py-3 rounded-xl border border-amber-700/30 bg-amber-500/10 text-xs text-amber-800 dark:text-amber-300 flex flex-wrap items-center justify-between gap-2 shrink-0">
+                <div className="flex items-start gap-2 min-w-0">
+                  <WifiOff className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+                  <span><strong>{pendingScanCount} scan{pendingScanCount === 1 ? '' : 's'} saved locally.</strong> Draining to database automatically.</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => { void retryScanSync(); }}
+                  className="min-h-9 px-3 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-xs font-semibold shrink-0 transition-colors"
+                >
+                  Sync now
+                </button>
               </div>
             )}
 
@@ -3249,10 +4130,10 @@ export function TimingConsoleForRace({
                     autoComplete="off"
                     autoCapitalize="characters"
                     aria-label="RFID chip or runner bib scan input"
-                    disabled={scanSource !== 'keyboard' || recording}
+                    disabled={scanSource !== 'keyboard'}
                     className="min-h-12 w-full glass-inset px-4 py-3 text-sm sm:text-base font-semibold font-mono tracking-normal sm:tracking-wider text-[var(--text-primary)] placeholder-[var(--text-secondary)] focus:outline-none focus:ring-2 focus:ring-red-600/60 disabled:opacity-50"
                   />
-                  {bibSuggestions.length > 0 && !recording && (
+                  {bibSuggestions.length > 0 && (
                     <div className="absolute z-40 left-0 right-0 top-[calc(100%+0.4rem)] overflow-hidden rounded-xl border border-emerald-700/45 bg-[var(--surface-card)] shadow-2xl">
                       <p className="border-b border-[var(--border-default)] bg-[var(--surface-inset)] px-3 py-2 text-xs font-semibold uppercase tracking-wider text-emerald-700 dark:text-emerald-400">Matching runners: tap to fill</p>
                       <div className="max-h-48 overflow-y-auto p-2 space-y-1">
@@ -3278,13 +4159,25 @@ export function TimingConsoleForRace({
                   )}
                 </div>
 
+                {can('timing.scan') && (
+                  <MandatoryGearPenaltyControl
+                    idPrefix="checkpoint-capture"
+                    compact
+                    checked={flagNextScanGear}
+                    note={nextScanGearNote}
+                    onCheckedChange={setFlagNextScanGear}
+                    onNoteChange={setNextScanGearNote}
+                    disabled={isRaceCompleted}
+                  />
+                )}
+
                 <div className="grid grid-cols-1 min-[340px]:grid-cols-[minmax(0,1fr)_auto] gap-2">
                   <button
                     type="submit"
-                    disabled={scanSource !== 'keyboard' || recording}
+                    disabled={scanSource !== 'keyboard'}
                     className="min-h-11 text-xs font-semibold uppercase tracking-wider px-3 sm:px-4 rounded-xl text-white bg-red-700 hover:bg-red-600 flex items-center justify-center gap-2 transition-colors disabled:opacity-60"
                   >
-                    {recording ? <RefreshCw className="w-4 h-4 animate-spin shrink-0" /> : <Clock className="w-4 h-4 shrink-0" />} <span className="truncate">{actionLabel}</span>
+                    {dequeStats.processing ? <RefreshCw className="w-4 h-4 animate-spin shrink-0" /> : <Clock className="w-4 h-4 shrink-0" />} <span className="truncate">{actionLabel}</span>
                   </button>
                   <button
                     hidden={!can('timing.scan')}
@@ -3343,7 +4236,7 @@ export function TimingConsoleForRace({
                     {searchResults.length === 0 ? (
                       <p className="text-xs text-[var(--text-secondary)] py-1">No runner matches "{runnerSearch}".</p>
                     ) : searchResults.map((runner) => {
-                      const alreadyCheckedIn = chipReads.some((read) => read.bibNumber === runner.bibNumber && read.checkpointId === checkInCheckpoint?.id);
+                      const alreadyCheckedIn = chipReads.some((read) => normalizeScanValue(read.bibNumber) === normalizeScanValue(runner.bibNumber) && read.checkpointId === checkInCheckpoint?.id);
                       return (
                         <button
                           key={`${runner.uid}_${runner.bibNumber}`}
@@ -3377,6 +4270,31 @@ export function TimingConsoleForRace({
               title="Checkpoint Bib Scanner"
               subtitle={`RECORDING AT ${checkpointLabel(selectedCheckpointId).toUpperCase()}`}
               instructions="Scan the runner's race bib QR code to log their time at this checkpoint."
+            />
+          )}
+
+          {showSpoolImportModal && (
+            <SpoolImportModal
+              race={effectiveRace}
+              checkpoints={orderedCheckpoints}
+              initialCheckpointId={selectedCheckpointId}
+              runners={runnerProfiles}
+              existingChipReads={chipReads}
+              recordedBy={uid}
+              isRaceCompleted={isRaceCompleted}
+              canReopenTiming={can('timing.reopen')}
+              lanConnected={lanConnected}
+              stationSpoolSummary={stationSpoolSummary}
+              autoLoadFromStation={autoLoadSpoolFromStation}
+              pendingScanIds={pendingScanIds}
+              queueError={queueError}
+              onReopenTiming={reopenTiming}
+              onCommitSpoolImport={handleCommitSpoolImport}
+              onRetryDatabaseSync={retryScanSync}
+              onClose={() => {
+                setShowSpoolImportModal(false);
+                setAutoLoadSpoolFromStation(false);
+              }}
             />
           )}
         </div>

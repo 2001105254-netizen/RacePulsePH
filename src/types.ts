@@ -119,6 +119,16 @@ export interface RaceDistance {
   km: number;
   label: string; // auto-derived, e.g. "5K", "21K"
   price: number; // registration fee in pesos, set independently per distance
+  // Optional final category cut-off in minutes from wave gun start.
+  cutoffMinutes?: number;
+}
+
+export interface MandatoryGearPenalty {
+  penaltySeconds: number;
+  penaltyLabel: string;
+  missingGearNote?: string;
+  checkpointId?: string;
+  flaggedAt?: string;
 }
 
 // A team category shares one bib/chip and produces one official result. Old
@@ -186,6 +196,10 @@ export interface RaceBibTemplate {
 export interface Race {
   finishReviewWindowMs?: number;
   disqualifiedBibs?: Record<string, string>;
+  // Non-destructive mandatory gear penalties keyed by bib number.
+  gearPenalties?: Record<string, MandatoryGearPenalty>;
+  // When true, +30:00 mandatory gear penalties can push a borderline finisher past final category cut-off.
+  penaltyAffectsCutoff?: boolean;
   id: string;
   name: string;
   date: string;
@@ -257,6 +271,12 @@ export interface Race {
   oldestRunnerAwardEnabled?: boolean;
 }
 
+export interface PublicLeaderboardSplit {
+  checkpointId: string;
+  label: string;
+  timestamp: string;
+}
+
 export interface PublicLeaderboardEntry {
   bibNumber: string;
   fullName: string;
@@ -268,17 +288,23 @@ export interface PublicLeaderboardEntry {
   // documents. It is the official overall rank for this race division.
   rank: number;
   overallRank?: number;
+  gender?: Gender;
+  genderRank?: number;
   categoryRank?: number;
   categoryLabel?: string;
   specialAgeAwards?: string[];
   timingMethod?: 'chip' | 'gun' | 'transition';
   sequenceStartTime?: string;
   // Both elapsed views are published for transparent certificates. `finishTime`
-  // remains the official result (chip time when a valid chip start exists;
-  // otherwise the documented gun-time fallback).
+  // remains the official result (including any time penalty).
   chipTime?: string;
   gunTime?: string;
+  rawFinishTime?: string;
   finishTime: string;
+  penaltySeconds?: number;
+  penaltyLabel?: string;
+  missingGearNote?: string;
+  splits?: PublicLeaderboardSplit[];
   finishReviewRequired?: boolean;
   disqualified?: boolean;
   dqReason?: string;
@@ -432,6 +458,11 @@ export interface PublicDnfEntry {
   checkpointsCompleted?: number;
   totalCheckpoints?: number;
   startedAt?: string;
+  rawFinishTime?: string;
+  finishTime?: string;
+  penaltySeconds?: number;
+  penaltyLabel?: string;
+  missingGearNote?: string;
 }
 
 // Deliberately contains only publishable result data. Raw chip reads remain
@@ -468,6 +499,8 @@ export interface RunnerProfile {
   // Set by the race-kit desk only after the runner has physically received
   // their kit (bib/shirt/timing chip as applicable).
   kitClaimedAt?: string;
+  // Legacy/boolean flag used by check-in summaries alongside kitClaimedAt.
+  kitClaimed?: boolean;
   // Race-specific apparel choice. A runner can choose a different shirt size
   // for each event without changing their general account preference.
   shirtSize?: string;
@@ -537,6 +570,8 @@ export interface RunnerSplit {
   timestamp: string;
 }
 
+export type RunnerCourseStatus = 'finished' | 'disqualified' | 'on-course' | 'in-corral' | 'pending';
+
 export interface RunnerResult {
   bibNumber: string;
   runnerProfile?: RunnerProfile;
@@ -548,10 +583,21 @@ export interface RunnerResult {
   ignoredPreGunStartReads?: number;
   corralVerified?: boolean;
   startStatus?: 'scanned' | 'corral-fallback' | 'course-fallback' | 'pending';
+  courseStatus?: RunnerCourseStatus;
   missingIntermediateLabels?: string[];
-  finishTime?: string; // formatted HH:MM:SSfffff elapsed from 'start' checkpoint to 'finish'
+  finishTime?: string; // formatted HH:MM:SSfffff elapsed official time (includes any active penalty)
   finishSeconds?: number;
   finishTicks?: bigint;
+  rawFinishTime?: string; // untouched pre-penalty elapsed time for auditability
+  rawFinishSeconds?: number;
+  rawFinishTicks?: bigint;
+  penaltySeconds?: number;
+  penaltyLabel?: string;
+  missingGearNote?: string;
+  penaltyCheckpointId?: string;
+  cutoffMinutes?: number;
+  cutoffExceeded?: boolean;
+  cutoffExceededByPenalty?: boolean;
   implausibleFinishFlag?: boolean;
   ignoredPreStartFinishReads?: number;
   // Preserve the actual crossing order when results have the same displayed
@@ -569,6 +615,7 @@ export interface RunnerResult {
   // within the organizer-configured gender/age bracket of that division.
   rank?: number;
   overallRank?: number;
+  genderRank?: number;
   categoryRank?: number;
   categoryLabel?: string;
   specialAgeAwards?: string[];
