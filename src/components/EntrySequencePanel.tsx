@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { deleteField, doc, updateDoc } from 'firebase/firestore';
 import { db } from '../firebase';
 import { ChipRead, Race, RunnerProfile } from '../types';
-import { runnerDivisionLabel } from '../lib/raceEntry';
+import { isUnnamedFreeSlot, runnerDivisionLabel } from '../lib/raceEntry';
 import { entrySequenceError } from '../lib/entrySequence';
 import { useAccess } from '../lib/access';
 import { Select } from './ui/Select';
@@ -15,7 +15,7 @@ export default function EntrySequencePanel({ race, runners, chipReads }: {
   const [previousBib, setPreviousBib] = useState('');
   const [saving, setSaving] = useState(false);
   const [feedback, setFeedback] = useState<{ error?: boolean; text: string } | null>(null);
-  const label = (runner: RunnerProfile) => `#${runner.bibNumber} · ${runnerDivisionLabel(runner)} · ${runner.isFreeSlot ? 'Free Slot' : runner.fullName}`;
+  const label = (runner: RunnerProfile) => `#${runner.bibNumber} · ${runnerDivisionLabel(runner)} · ${isUnnamedFreeSlot(runner) ? 'Free Slot' : runner.fullName}`;
   const save = async (event: React.FormEvent) => {
     event.preventDefault();
     if (!can('roster.edit')) return;

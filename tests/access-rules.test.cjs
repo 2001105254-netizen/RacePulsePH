@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const policy = require('../functions/access-policy');
 const { initializeTestEnvironment, assertSucceeds, assertFails } = require('@firebase/rules-unit-testing');
-const { doc, setDoc, getDoc, updateDoc, deleteDoc, collection, query, where, orderBy, getDocs, runTransaction } = require('firebase/firestore');
+const { doc, setDoc, getDoc, updateDoc, deleteDoc, collection, query, where, orderBy, getDocs, runTransaction, writeBatch } = require('firebase/firestore');
 let env;
 before(async () => {
   env = await initializeTestEnvironment({ projectId: 'demo-racepulse-rbac', firestore: { host: '127.0.0.1', port: 8080, rules: fs.readFileSync('firestore.rules','utf8') } });
@@ -2634,6 +2634,141 @@ test('timing.start without timing.reset can set gunStartTime when absent, null, 
   await assertFails(updateDoc(doc(starterDb, 'races', 'race_restart_after_reset'), {
     gunStartTime: start1,
   }));
+});
+
+test('liveResults allows live publishes, atomic finish batch, and explicit completed republish while blocking stale live writes and unauthorized actors', async () => {
+  await env.withSecurityRulesDisabled(async (ctx) => {
+    const root = ctx.firestore();
+    const setupAccount = async (uid, role, overrides = {}, scope = role === 'admin' || role === 'superadmin' ? 'all' : 'owned-assigned', raceIds = []) => {
+      const user = {
+        uid,
+        role,
+        approved: true,
+        email: `${uid}@example.com`,
+        displayName: uid,
+        createdAt: '2026-01-01',
+      };
+      await setDoc(doc(root, 'users', uid), user);
+      const state = { status: 'active', scope, raceIds, overrides };
+      await setDoc(doc(root, 'userAccess', uid), {
+        ...state,
+        permissions: Object.fromEntries(policy.keys.map((key) => [key, policy.can(user, state, key)])),
+      });
+    };
+
+    await setupAccount('org_repub', 'organizer');
+    await setupAccount('org_roster_only', 'organizer', { 'timing.finish': false, 'timing.correct': false, 'roster.edit': true, 'results.publish': true });
+    await setupAccount('org_publish_only', 'organizer', { 'timing.finish': false, 'timing.correct': false, 'roster.edit': false, 'results.publish': true });
+    await setupAccount('org_no_publish', 'organizer', { 'results.publish': false, 'timing.finish': false, 'roster.edit': true });
+    await setupAccount('admin_repub', 'admin');
+
+    await setDoc(doc(root, 'races', 'race_repub_live'), {
+      id: 'race_repub_live',
+      createdBy: 'org_repub',
+      organizerIds: ['org_roster_only', 'org_publish_only', 'org_no_publish'],
+      createdAt: '2026-01-01',
+      name: 'Republish Test Race',
+      date: '2026-12-07',
+      registrationOpen: true,
+      checkpoints: [],
+      distances: [{ id: '10K', label: '10K', km: 10, price: 0 }],
+    });
+
+    await setDoc(doc(root, 'races', 'race_repub_other'), {
+      id: 'race_repub_other',
+      createdBy: 'other_owner',
+      createdAt: '2026-01-01',
+      name: 'Other Organizer Completed Race',
+      date: '2026-12-07',
+      registrationOpen: false,
+      completedAt: '2026-12-07T02:00:00Z',
+      checkpoints: [],
+      distances: [],
+    });
+  });
+
+  const basePayload = (raceId, overrides = {}) => ({
+    raceId,
+    raceName: 'Republish Test Race',
+    updatedAt: '2026-12-07T01:00:00Z',
+    status: 'live',
+    totalRegistered: 10,
+    totalStarted: 9,
+    totalFinished: 4,
+    leaders: [{ bibNumber: '10-001', fullName: 'Juan Dela Cruz', distance: '10K', rank: 1, finishTime: '00:38:10' }],
+    officialResults: [{ bibNumber: '10-001', fullName: 'Juan Dela Cruz', distance: '10K', rank: 1, finishTime: '00:38:10' }],
+    publicStats: { headcount: 10 },
+    ...overrides,
+  });
+
+  const orgDb = db('org_repub');
+  const rosterOnlyDb = db('org_roster_only');
+  const publishOnlyDb = db('org_publish_only');
+  const noPublishDb = db('org_no_publish');
+  const adminDb = db('admin_repub');
+  const superDb = db('superadmin');
+
+  // 1) Live-race writes remain allowed for authorized in-scope organizers (including publish-only).
+  await assertSucceeds(setDoc(doc(orgDb, 'liveResults', 'race_repub_live'), basePayload('race_repub_live', { status: 'upcoming' })));
+  await assertSucceeds(setDoc(doc(publishOnlyDb, 'liveResults', 'race_repub_live'), basePayload('race_repub_live', { status: 'live', updatedAt: '2026-12-07T01:05:00Z' })));
+
+  // 2) Atomic finish-race completion batch rejects status:'live' and succeeds with status:'completed' + matching completedAt.
+  const badFinishAt = '2026-12-07T02:00:00Z';
+  const badBatch = writeBatch(orgDb);
+  badBatch.update(doc(orgDb, 'races', 'race_repub_live'), { completedAt: badFinishAt, registrationOpen: false });
+  badBatch.set(doc(orgDb, 'liveResults', 'race_repub_live'), basePayload('race_repub_live', { status: 'live', updatedAt: badFinishAt }));
+  await assertFails(badBatch.commit());
+
+  const completedAt = '2026-12-07T02:00:00Z';
+  const finishBatch = writeBatch(orgDb);
+  finishBatch.update(doc(orgDb, 'races', 'race_repub_live'), { completedAt, registrationOpen: false });
+  finishBatch.set(doc(orgDb, 'liveResults', 'race_repub_live'), basePayload('race_repub_live', { status: 'completed', updatedAt: completedAt }));
+  await assertSucceeds(finishBatch.commit());
+
+  // 3) Already-completed race: authorized organizer/admin/superadmin CAN explicitly republish with status:'completed'.
+  await assertSucceeds(setDoc(
+    doc(orgDb, 'liveResults', 'race_repub_live'),
+    basePayload('race_repub_live', {
+      status: 'completed',
+      updatedAt: '2026-12-07T02:15:00Z',
+      officialResults: [{ bibNumber: '10-001', fullName: 'Named Free Slot', distance: '10K', rank: 1, finishTime: '00:38:10' }],
+      dnfResults: [{ bibNumber: '10-009', fullName: 'DNF Runner', distance: '10K', status: 'dnf', reason: 'Did Not Finish' }],
+    }),
+  ));
+  await assertSucceeds(setDoc(
+    doc(rosterOnlyDb, 'liveResults', 'race_repub_live'),
+    basePayload('race_repub_live', { status: 'completed', updatedAt: '2026-12-07T02:20:00Z' }),
+  ));
+  await assertSucceeds(setDoc(
+    doc(adminDb, 'liveResults', 'race_repub_live'),
+    basePayload('race_repub_live', { status: 'completed', updatedAt: '2026-12-07T02:25:00Z' }),
+  ));
+  await assertSucceeds(setDoc(
+    doc(superDb, 'liveResults', 'race_repub_live'),
+    basePayload('race_repub_live', { status: 'completed', updatedAt: '2026-12-07T02:30:00Z' }),
+  ));
+
+  // 4) Stale pre-completion writes on an already-completed race remain strictly DENIED.
+  await assertFails(setDoc(doc(orgDb, 'liveResults', 'race_repub_live'), basePayload('race_repub_live', { status: 'live', updatedAt: '2026-12-07T02:35:00Z' })));
+  await assertFails(setDoc(doc(adminDb, 'liveResults', 'race_repub_live'), basePayload('race_repub_live', { status: 'live', updatedAt: '2026-12-07T02:36:00Z' })));
+  await assertFails(setDoc(doc(orgDb, 'liveResults', 'race_repub_live'), basePayload('race_repub_live', { status: 'upcoming', updatedAt: '2026-12-07T02:37:00Z' })));
+  await assertFails(setDoc(doc(orgDb, 'liveResults', 'race_repub_live'), basePayload('race_repub_live', { status: 'live', updatedAt: completedAt })));
+  await assertFails(setDoc(doc(orgDb, 'liveResults', 'race_repub_live'), { raceId: 'race_repub_live', updatedAt: '2026-12-07T02:38:00Z' }));
+
+  // 5) Missing post-completion permission, missing results.publish, out-of-scope organizer, runner, and unauthenticated writes are DENIED.
+  await assertFails(setDoc(doc(publishOnlyDb, 'liveResults', 'race_repub_live'), basePayload('race_repub_live', { status: 'completed', updatedAt: '2026-12-07T02:40:00Z' })));
+  await assertFails(setDoc(doc(noPublishDb, 'liveResults', 'race_repub_live'), basePayload('race_repub_live', { status: 'completed', updatedAt: '2026-12-07T02:41:00Z' })));
+  await assertFails(setDoc(doc(orgDb, 'liveResults', 'race_repub_other'), basePayload('race_repub_other', { status: 'completed', updatedAt: '2026-12-07T02:42:00Z' })));
+  await assertFails(setDoc(doc(db('runner'), 'liveResults', 'race_repub_live'), basePayload('race_repub_live', { status: 'completed', updatedAt: '2026-12-07T02:43:00Z' })));
+  await assertFails(setDoc(doc(env.unauthenticatedContext().firestore(), 'liveResults', 'race_repub_live'), basePayload('race_repub_live', { status: 'completed', updatedAt: '2026-12-07T02:44:00Z' })));
+
+  // 6) Schema/bounds enforcement: mismatched raceId, invalid updatedAt, negative counts, and extra fields are DENIED; public read succeeds.
+  await assertFails(setDoc(doc(orgDb, 'liveResults', 'race_repub_live'), basePayload('race_repub_other', { status: 'completed', updatedAt: '2026-12-07T02:45:00Z' })));
+  await assertFails(setDoc(doc(orgDb, 'liveResults', 'race_repub_live'), basePayload('race_repub_live', { status: 'completed', updatedAt: '' })));
+  await assertFails(setDoc(doc(orgDb, 'liveResults', 'race_repub_live'), basePayload('race_repub_live', { status: 'completed', updatedAt: 'x'.repeat(65) })));
+  await assertFails(setDoc(doc(orgDb, 'liveResults', 'race_repub_live'), basePayload('race_repub_live', { status: 'completed', totalFinished: -1 })));
+  await assertFails(setDoc(doc(orgDb, 'liveResults', 'race_repub_live'), basePayload('race_repub_live', { status: 'completed', extraPollutedField: 'bad' })));
+  await assertSucceeds(getDoc(doc(env.unauthenticatedContext().firestore(), 'liveResults', 'race_repub_live')));
 });
 
 

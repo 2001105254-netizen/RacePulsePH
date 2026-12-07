@@ -70,3 +70,46 @@ export function resizeImageToDataUrlContain(file: File, maxWidth: number, maxHei
     reader.readAsDataURL(file);
   });
 }
+
+const IMAGE_EXTENSION_BY_MIME: Record<string, string> = {
+  'image/jpeg': 'jpg',
+  'image/jpg': 'jpg',
+  'image/png': 'png',
+  'image/webp': 'webp',
+  'image/gif': 'gif',
+  'image/avif': 'avif',
+};
+
+export function imageExtensionForMime(mimeType: string): string {
+  return IMAGE_EXTENSION_BY_MIME[mimeType.trim().toLowerCase()] || 'jpg';
+}
+
+// Decodes an image data URI directly into a Blob without calling fetch(),
+// which avoids CSP connect-src blocks against `data:` URLs on deployed sites.
+export function dataUrlToImageBlob(dataUrl: string): Blob {
+  const commaIndex = dataUrl.indexOf(',');
+  if (!dataUrl.startsWith('data:') || commaIndex === -1) {
+    throw new Error('The selected race artwork is not a valid image.');
+  }
+  const header = dataUrl.slice(5, commaIndex);
+  const body = dataUrl.slice(commaIndex + 1);
+  const isBase64 = /;base64$/i.test(header);
+  const mimeType =
+    header.replace(/;base64$/i, '').split(';')[0].trim().toLowerCase() || 'image/jpeg';
+  if (!(mimeType in IMAGE_EXTENSION_BY_MIME)) {
+    throw new Error('The selected race artwork is not a valid image.');
+  }
+  let bytes: Uint8Array<ArrayBuffer>;
+  if (isBase64) {
+    const binary = atob(body.replace(/\s+/g, ''));
+    bytes = new Uint8Array(new ArrayBuffer(binary.length));
+    for (let i = 0; i < binary.length; i += 1) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+  } else {
+    const decoded = new TextEncoder().encode(decodeURIComponent(body));
+    bytes = new Uint8Array(new ArrayBuffer(decoded.length));
+    bytes.set(decoded);
+  }
+  return new Blob([bytes], { type: mimeType });
+}

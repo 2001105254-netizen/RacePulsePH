@@ -3,6 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server.browser';
 import { QRCodeSVG } from 'qrcode.react';
 import { Race, RunnerProfile } from '../types';
 import { raceBibNameLines, resolveRaceBibTemplate } from './raceBib';
+import { isUnnamedFreeSlot } from './raceEntry';
 import { ensureRaceBibCustomFont, raceBibFontFamily } from './raceBibFont';
 
 interface PrintableRaceBib {
@@ -181,9 +182,9 @@ function sortByBib(runners: RunnerProfile[]): RunnerProfile[] {
 
 function printableRaceBibs(runners: RunnerProfile[]): PrintableRaceBib[] {
   return sortByBib(runners).flatMap((runner) => {
-    // Free slots are printed as a clean numbered bib ready for late/on-site
+    // Unnamed free slots are printed as a clean numbered bib ready for late/on-site
     // runners. No placeholder name should appear on the physical bib.
-    if (runner.isFreeSlot) return [{ runner, runnerName: '' }];
+    if (isUnnamedFreeSlot(runner)) return [{ runner, runnerName: '' }];
     const memberNames = raceBibNameLines(runner);
     // A Group has one shared timing chip and bib number, but each person gets
     // a physical identification bib showing their own name. Duo/Trio keep
@@ -245,7 +246,7 @@ export async function generateRaceBibsPdf(race: Race, runners: RunnerProfile[], 
     if (race.raceBibShowRaffleNumber) {
       drawFittedText(ctx, runner.bibNumber, canvas.width, canvas.height, layout.raffleNumberX ?? 50, layout.raffleNumberY ?? 88, layout.raffleNumberSize ?? 7, layout.raffleNumberColor ?? '#FFFFFF', layout.raffleNumberStrokeColor ?? '#000000', layout.raffleNumberStrokeWidth ?? 0, raceBibFontFamily(layout.raffleNumberFont ?? 'mono', race.raceBibCustomFont, true), layout.raffleNumberShadowEnabled !== false);
     }
-    const nameLines = runner.isFreeSlot ? [] : runner.entryCategory === 'group' ? [runnerName] : raceBibNameLines(runner);
+    const nameLines = isUnnamedFreeSlot(runner) ? [] : runner.entryCategory === 'group' ? [runnerName] : raceBibNameLines(runner);
     if (nameLines.length > 0) {
       drawFittedTextLines(ctx, nameLines, canvas.width, canvas.height, layout.runnerNameX, layout.runnerNameY, layout.runnerNameSize ?? 5, layout.runnerNameColor ?? '#FFFFFF', layout.runnerNameStrokeColor ?? '#000000', layout.runnerNameStrokeWidth ?? 0, raceBibFontFamily(layout.runnerNameFont, race.raceBibCustomFont, true), layout.runnerNameShadowEnabled !== false);
     }

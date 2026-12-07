@@ -4,7 +4,7 @@ import { collection, doc, onSnapshot, setDoc, updateDoc, deleteField, deleteDoc,
 import { getDownloadURL, ref as storageRef, uploadBytes } from 'firebase/storage';
 import { auth, db } from '../firebase';
 import { storage } from '../firebaseStorage';
-import { resizeImageToDataUrl, resizeImageToDataUrlContain } from '../lib/image';
+import { dataUrlToImageBlob, imageExtensionForMime, resizeImageToDataUrl, resizeImageToDataUrlContain } from '../lib/image';
 import { subscribeRacePublishedCourses } from '../lib/routes/routeStore';
 import type { PublishedRaceRoute } from '../lib/routes/types';
 import { AgeCategory, CheckpointType, Gender, Race, RaceBibCustomFont, RaceBibFont, RaceBibTemplate, RaceDistance, RaceEntryCategory, RunnerProfile, UserProfile } from '../types';
@@ -1016,12 +1016,11 @@ export default function RaceSetupPanel({ uid, canSeeAllRaces, canDeleteRaces, la
     if (image === existingImage) return image;
     if (!image || !image.startsWith('data:')) return image;
 
-    const response = await fetch(image);
-    const blob = await response.blob();
-    if (!blob.type.startsWith('image/')) throw new Error('The selected race artwork is not a valid image.');
+    const blob = dataUrlToImageBlob(image);
 
     const safeName = assetName.replace(/[^a-z0-9_-]/gi, '_').toLowerCase();
-    const fileRef = storageRef(storage, `race-assets/${actorUid}/${raceId}/${safeName}-${Date.now()}.jpg`);
+    const ext = imageExtensionForMime(blob.type);
+    const fileRef = storageRef(storage, `race-assets/${actorUid}/${raceId}/${safeName}-${Date.now()}.${ext}`);
     await uploadBytes(fileRef, blob, {
       contentType: blob.type || 'image/jpeg',
       cacheControl: 'public,max-age=31536000,immutable',
@@ -2476,7 +2475,7 @@ function FreeSlotsDialog({ race, onClose }: FreeSlotsDialogProps) {
         <div>
           <h3 id="free-slots-title" className="text-lg font-display font-semibold text-[var(--text-primary)]">Free Slots</h3>
           <p className="mt-1 text-xs font-semibold uppercase tracking-widest text-cyan-800 dark:text-cyan-300">Race-day roster</p>
-          <p className="mt-1 text-xs leading-relaxed text-[var(--text-secondary)]">Create empty Solo, Duo, Trio, or Group bib slots for late/on-site runners. They show as bib-only in timing and never join age categories.</p>
+          <p className="mt-1 text-xs leading-relaxed text-[var(--text-secondary)]">Create empty Solo, Duo, Trio, or Group bib slots for late/on-site runners. They rank in their division's overall standings, and once edited with a runner's name, gender, and age, their details appear in results and age categories.</p>
         </div>
         <button type="button" onClick={onClose} disabled={creating} className="min-h-11 min-w-11 flex items-center justify-center rounded-lg p-2 text-[var(--text-secondary)] hover:text-red-700 dark:hover:text-red-400 disabled:opacity-40" aria-label="Close Free Slots"><X className="w-5 h-5" aria-hidden="true" /></button>
       </div>

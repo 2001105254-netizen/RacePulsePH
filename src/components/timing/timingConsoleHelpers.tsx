@@ -3,6 +3,7 @@ import { Timer } from 'lucide-react';
 import { buildChipReadId } from '../../lib/chipReadId';
 import { formatPenaltyBadgeLabel } from '../../lib/penalties';
 import { formatClockTime, formatElapsed } from '../../lib/preciseTime';
+import { isUnnamedFreeSlot } from '../../lib/raceEntry';
 import { ChipRead, RunnerProfile, RunnerResult } from '../../types';
 
 export interface DequeuedFinisherRecord {
@@ -124,7 +125,7 @@ export function runnerTimingName(
   fallbackBib?: string,
 ): string {
   if (!runner) return `Bib ${fallbackBib || ''}`.trim();
-  return runner.isFreeSlot ? `Bib ${runner.bibNumber}` : runner.fullName;
+  return isUnnamedFreeSlot(runner) ? `Bib ${runner.bibNumber}` : runner.fullName;
 }
 
 export type ScanFeedback = { type: 'success' | 'error' | 'warning'; text: string };

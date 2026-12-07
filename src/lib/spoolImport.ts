@@ -1,6 +1,6 @@
 import { buildChipReadId } from './chipReadId';
 import { timestampTicks } from './preciseTime';
-import { runnerEntryCategory } from './raceEntry';
+import { isUnnamedFreeSlot, runnerEntryCategory } from './raceEntry';
 import {
   checkpointType,
   DEFAULT_PRE_GUN_START_GRACE_MS,
@@ -599,7 +599,7 @@ export function planSpoolImport(options: SpoolImportPlanOptions): SpoolImportPla
       recordsToSave.push(candidateRecord);
       matchedRows.push({
         record: candidateRecord,
-        runnerName: runner.isFreeSlot ? `Bib ${runner.bibNumber}` : runner.fullName,
+        runnerName: isUnnamedFreeSlot(runner) ? `Bib ${runner.bibNumber}` : runner.fullName,
         distance: runner.distance,
         epc: chosen.epc,
         sightingCount: sightings.length,
@@ -676,7 +676,7 @@ export function planSpoolImport(options: SpoolImportPlanOptions): SpoolImportPla
       recordsToSave.push(record);
       matchedRows.push({
         record,
-        runnerName: runner.isFreeSlot ? `Bib ${runner.bibNumber}` : runner.fullName,
+        runnerName: isUnnamedFreeSlot(runner) ? `Bib ${runner.bibNumber}` : runner.fullName,
         distance: runner.distance,
         epc: ev.epc,
         sightingCount: 1,

@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { AlertTriangle, Check, Radio, Search, X } from 'lucide-react';
 import { formatClockTime } from '../../lib/preciseTime';
+import { isUnnamedFreeSlot } from '../../lib/raceEntry';
 import { RunnerProfile } from '../../types';
 
 export interface UnmatchedRfidEntry {
@@ -140,7 +141,7 @@ export default function UnmatchedChipsPanel({
               >
                 <div className="min-w-0 flex-1">
                   <p className="text-xs font-semibold text-[var(--text-primary)] truncate">
-                    #{runner.bibNumber} &bull; {runner.isFreeSlot ? `Bib ${runner.bibNumber}` : runner.fullName}
+                    #{runner.bibNumber} &bull; {isUnnamedFreeSlot(runner) ? `Bib ${runner.bibNumber}` : runner.fullName}
                   </p>
                   <p className="text-xs text-[var(--text-secondary)] truncate">
                     {runner.distance} {runner.chipId ? `(chip ${runner.chipId})` : '(no chip assigned)'}

@@ -1,7 +1,7 @@
 import type { jsPDF as JsPDFInstance } from 'jspdf';
 import { Race, RunnerResult } from '../types';
 import { formatPenaltyBadgeLabel } from './penalties';
-import { runnerDivisionLabel, runnerEntryCategory } from './raceEntry';
+import { isUnnamedFreeSlot, runnerDivisionLabel, runnerEntryCategory } from './raceEntry';
 import { orderFemaleOverallResults } from './timing';
 
 function formatReportFinishTime(result: RunnerResult): string {
@@ -20,7 +20,7 @@ function nextAutoTableY(pdf: JsPDFInstance, fallback: number, offset: number): n
 }
 
 function runnerName(result: RunnerResult): string {
-  return result.runnerProfile?.isFreeSlot ? 'FREE SLOT' : (result.runnerProfile?.fullName || `Bib ${result.bibNumber}`);
+  return isUnnamedFreeSlot(result.runnerProfile) ? 'FREE SLOT' : (result.runnerProfile?.fullName || `Bib ${result.bibNumber}`);
 }
 
 function appendFooter(pdf: JsPDFInstance): void {
@@ -201,7 +201,7 @@ export async function generateRankingsReportPdf(race: Race, results: RunnerResul
 
   const femaleGroups = new Map<string, RunnerResult[]>();
   for (const result of finishers) {
-    if (result.runnerProfile?.gender !== 'female' || result.runnerProfile.isFreeSlot) continue;
+    if (result.runnerProfile?.gender !== 'female') continue;
     if (runnerEntryCategory(result.runnerProfile) !== 'solo') continue;
     const division = runnerDivisionLabel(result.runnerProfile);
     const group = femaleGroups.get(division) || [];

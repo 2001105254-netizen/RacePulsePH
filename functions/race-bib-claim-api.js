@@ -21,6 +21,15 @@ function getClaimAllowedOrigins() {
   return getDefaultAllowedOrigins();
 }
 
+const FREE_SLOT_PLACEHOLDER_RE =
+  /^(?:FREE\s+(?:(?:SOLO|DUO|TRIO|GROUP)\s+)?SLOTS?(?:\s+[-#]?\s*\S+)?|BIB\s+#?\S+)$/i;
+
+function isUnnamedFreeSlot(runner) {
+  if (!runner || runner.isFreeSlot !== true) return false;
+  const trimmed = String(runner.fullName || '').trim();
+  return !trimmed || FREE_SLOT_PLACEHOLDER_RE.test(trimmed);
+}
+
 function isSyntheticRunnerUid(uid) {
   const value = String(uid || '');
   return (
@@ -159,7 +168,7 @@ function createRaceBibClaimApp({
         throw Object.assign(new Error('No runner was found for this bib in the selected race.'), { status: 404 });
       }
       const match = directQuery.docs[0];
-      if (match.data().isFreeSlot) {
+      if (isUnnamedFreeSlot(match.data())) {
         throw Object.assign(new Error('This is an empty race-day slot and cannot be added to an account yet.'), { status: 400 });
       }
       return match;
@@ -217,7 +226,7 @@ function createRaceBibClaimApp({
 
     const match = entry?.map?.get(bibNumber);
     if (!match) throw Object.assign(new Error('No runner was found for this bib in the selected race.'), { status: 404 });
-    if (match.data().isFreeSlot) throw Object.assign(new Error('This is an empty race-day slot and cannot be added to an account yet.'), { status: 400 });
+    if (isUnnamedFreeSlot(match.data())) throw Object.assign(new Error('This is an empty race-day slot and cannot be added to an account yet.'), { status: 400 });
     return match;
   }
 

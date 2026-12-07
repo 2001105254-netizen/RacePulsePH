@@ -9,6 +9,8 @@ import {
 } from '../src/lib/runnerEdit.ts';
 import { groupRankingFolders } from '../src/lib/rankingFolders.ts';
 import { buildDistanceDivisionViews } from '../src/lib/liveRankings.ts';
+import { buildPublicLiveResultsSnapshot } from '../src/lib/liveResultsPayload.ts';
+import { isUnnamedFreeSlot, runnerDivisionLabel } from '../src/lib/raceEntry.ts';
 import { computeResults } from '../src/lib/timing.ts';
 
 const baseRace: Race = {
@@ -717,4 +719,303 @@ test('groupRankingFolders and buildDistanceDivisionViews include Overall Male & 
   const singleFemaleOnly = results.filter((r) => r.bibNumber === '30-081');
   const singleFemaleViews = buildDistanceDivisionViews(race30k, singleFemaleOnly, '30K');
   assert.deepEqual(singleFemaleViews.map((v) => v.id), ['solo', 'solo-female-overall']);
+});
+
+test('all Free Slots are ranked inside normal division, gender-overall, and age rankings', () => {
+  const race30k: Race = {
+    ...baseRace,
+    distances: [
+      { id: 'd30', km: 30, label: '30K', price: 1500 },
+      { id: 'd10', km: 10, label: '10K', price: 800 },
+    ],
+    checkpoints: [
+      { id: 'cp-start', label: 'Start', type: 'start', order: 0 },
+      { id: 'cp-finish', label: 'Finish', type: 'finish', order: 1 },
+    ],
+    ageCategories: [
+      { id: 'm-18-29', gender: 'male', minAge: 18, maxAge: 29, label: 'Male 18-29' },
+      { id: 'f-20-29', gender: 'female', minAge: 20, maxAge: 29, label: 'Female 20-29' },
+    ],
+  };
+
+  const registeredFast: RunnerProfile[] = [
+    makeRunner({ uid: 'r1', bibNumber: '30-001', fullName: 'REG MALE 1', distance: '30K', gender: 'male', age: 25 }),
+    makeRunner({ uid: 'r2', bibNumber: '30-002', fullName: 'REG FEMALE 1', distance: '30K', gender: 'female', age: 24 }),
+    makeRunner({ uid: 'r3', bibNumber: '30-003', fullName: 'REG FEMALE 2', distance: '30K', gender: 'female', age: 25 }),
+    makeRunner({ uid: 'r4', bibNumber: '30-004', fullName: 'REG FEMALE 3', distance: '30K', gender: 'female', age: 27 }),
+  ];
+  const unnamedFreeSlot = makeRunner({
+    uid: 'fs-1',
+    bibNumber: '30-901',
+    fullName: 'FREE SOLO SLOT',
+    distance: '30K',
+    gender: 'male',
+    age: 18,
+    ageNotProvided: true,
+    isFreeSlot: true,
+  });
+  // A Free Slot edited by the organizer (name/gender/age populated, ageNotProvided cleared; isFreeSlot remains true).
+  const editedFreeSlot = makeRunner({
+    uid: 'fs-2',
+    bibNumber: '30-902',
+    fullName: 'ANGELICA MONSALUD',
+    distance: '30K',
+    gender: 'female',
+    age: 26,
+    isFreeSlot: true,
+  });
+  const duoRegistered = makeRunner({
+    uid: 'd1',
+    bibNumber: '10-D01',
+    fullName: 'TEAM ALPHA',
+    distance: '10K',
+    entryCategory: 'duo',
+    teamName: 'TEAM ALPHA',
+    teamMembers: ['A', 'B'],
+  });
+  const duoFreeSlot = makeRunner({
+    uid: 'd2',
+    bibNumber: '10-D99',
+    fullName: 'FREE DUO SLOT',
+    distance: '10K',
+    entryCategory: 'duo',
+    ageNotProvided: true,
+    isFreeSlot: true,
+  });
+
+  assert.equal(isUnnamedFreeSlot(unnamedFreeSlot), true);
+  assert.equal(isUnnamedFreeSlot(editedFreeSlot), false);
+  assert.equal(runnerDivisionLabel(unnamedFreeSlot), '30K Solo');
+  assert.equal(runnerDivisionLabel(duoFreeSlot), '10K Duo');
+
+  const makeReads = (bib: string, minute: number): ChipRead[] => [
+    {
+      id: `s-${bib}`,
+      raceId: race30k.id,
+      bibNumber: bib,
+      checkpointId: 'cp-start',
+      timestamp: '2026-12-10T05:00:00.000Z',
+      source: 'rfid-bridge',
+      recordedBy: 'system',
+      createdAt: '2026-12-10T05:00:00.000Z',
+    },
+    {
+      id: `f-${bib}`,
+      raceId: race30k.id,
+      bibNumber: bib,
+      checkpointId: 'cp-finish',
+      timestamp: `2026-12-10T07:${String(minute).padStart(2, '0')}:00.000Z`,
+      source: 'rfid-bridge',
+      recordedBy: 'system',
+      createdAt: `2026-12-10T07:${String(minute).padStart(2, '0')}:00.000Z`,
+    },
+  ];
+
+  const reads = [
+    ...makeReads('30-001', 10),
+    ...makeReads('30-002', 12),
+    ...makeReads('30-003', 14),
+    ...makeReads('30-004', 16),
+    ...makeReads('30-901', 18), // unnamed Free Slot finishes #5 overall (#2 male)
+    ...makeReads('30-902', 20), // edited Free Slot finishes #6 overall (#4 female -> #1 in Female 20-29)
+    ...makeReads('10-D01', 30),
+    ...makeReads('10-D99', 28), // Duo Free Slot finishes #1 in 10K Duo
+  ];
+
+  const allProfiles = [...registeredFast, unnamedFreeSlot, editedFreeSlot, duoRegistered, duoFreeSlot];
+  const results = computeResults(race30k.checkpoints, reads, allProfiles, race30k.ageCategories, race30k);
+  const folders = groupRankingFolders(results, '', race30k);
+
+  const folder30k = folders.find((f) => f.distance === '30K')!;
+  assert.ok(folder30k);
+  assert.equal(
+    folder30k.subcategories.some((s) => /free slot/i.test(s.label) || s.id.endsWith('-free')),
+    false,
+    'Free Slots must not have a separate Free Slots subcategory',
+  );
+
+  const soloOverall = folder30k.subcategories.find((s) => s.id === 'solo')!;
+  assert.deepEqual(
+    soloOverall.results.map((r) => [r.bibNumber, r.overallRank]),
+    [
+      ['30-001', 1],
+      ['30-002', 2],
+      ['30-003', 3],
+      ['30-004', 4],
+      ['30-901', 5],
+      ['30-902', 6],
+    ],
+  );
+
+  const maleOverall = folder30k.subcategories.find((s) => s.id === 'solo-male-overall')!;
+  assert.deepEqual(maleOverall.results.map((r) => r.bibNumber), ['30-001', '30-901']);
+  assert.deepEqual(maleOverall.ranks, { '30-001': 1, '30-901': 2 });
+
+  const femaleOverall = folder30k.subcategories.find((s) => s.id === 'solo-female-overall')!;
+  assert.deepEqual(femaleOverall.results.map((r) => r.bibNumber), ['30-002', '30-003', '30-004', '30-902']);
+  assert.equal(femaleOverall.ranks?.['30-902'], 4);
+
+  // Unnamed Free Slot with ageNotProvided=true does not falsely enter Male 18-29.
+  assert.equal(folder30k.subcategories.find((s) => s.label === 'Solo · Male 18-29'), undefined);
+
+  // Edited Free Slot with real age=26 ranks #1 in Female 20-29 and is searchable by name.
+  const femaleAge = folder30k.subcategories.find((s) => s.label === 'Solo · Female 20-29')!;
+  assert.ok(femaleAge);
+  assert.deepEqual(femaleAge.results.map((r) => [r.bibNumber, r.categoryRank]), [['30-902', 1]]);
+  const searchByName = groupRankingFolders(results, 'MONSALUD', race30k);
+  assert.equal(searchByName.length, 1);
+  assert.equal(searchByName[0].subcategories[0].results[0].bibNumber, '30-902');
+
+  // Duo Free Slot merges directly into 10K Duo rankings (#1 ahead of regular Duo).
+  const folder10k = folders.find((f) => f.distance === '10K')!;
+  assert.deepEqual(folder10k.subcategories.map((s) => s.id), ['duo']);
+  assert.deepEqual(
+    folder10k.subcategories[0].results.map((r) => [r.bibNumber, r.overallRank]),
+    [
+      ['10-D99', 1],
+      ['10-D01', 2],
+    ],
+  );
+});
+
+test('editing a Free Slot name propagates to published final results and keeps all Free Slots in overall rankings', () => {
+  // Placeholder detection covers raw Free Slot titles and published Bib placeholders without false positives.
+  assert.equal(isUnnamedFreeSlot({ isFreeSlot: true, fullName: 'FREE SOLO SLOT' }), true);
+  assert.equal(isUnnamedFreeSlot({ isFreeSlot: true, fullName: 'Free Slot 15-155' }), true);
+  assert.equal(isUnnamedFreeSlot({ isFreeSlot: true, fullName: 'Free Slots' }), true);
+  assert.equal(isUnnamedFreeSlot({ isFreeSlot: true, fullName: 'Bib 15-155' }), true);
+  assert.equal(isUnnamedFreeSlot({ isFreeSlot: true, fullName: 'Bib #15-155' }), true);
+  assert.equal(isUnnamedFreeSlot({ isFreeSlot: true, fullName: 'JUNE L. BASTIDA' }), false);
+  assert.equal(isUnnamedFreeSlot({ isFreeSlot: true, fullName: 'BIBOY CRUZ' }), false);
+
+  const race15k: Race = {
+    ...baseRace,
+    completedAt: '2026-12-06T12:00:00.000Z',
+    distances: [{ id: 'd15', km: 15, label: '15K', price: 1000 }],
+    checkpoints: [
+      { id: 'cp-start', label: 'Start', type: 'start', order: 0 },
+      { id: 'cp-finish', label: 'Finish', type: 'finish', order: 1 },
+    ],
+    ageCategories: [
+      { id: 'm-30-39', gender: 'male', minAge: 30, maxAge: 39, label: 'Male 30-39' },
+    ],
+  };
+
+  const registeredRunner = makeRunner({
+    uid: 'reg-1',
+    bibNumber: '15-001',
+    fullName: 'JUAN DELA CRUZ',
+    distance: '15K',
+    gender: 'male',
+    age: 31,
+  });
+  const freeSlotToEdit = makeRunner({
+    uid: 'free_race15_1',
+    bibNumber: '15-155',
+    fullName: 'FREE SOLO SLOT',
+    distance: '15K',
+    gender: 'male',
+    age: 18,
+    ageNotProvided: true,
+    isFreeSlot: true,
+  });
+  const unnamedFreeSlot = makeRunner({
+    uid: 'free_race15_2',
+    bibNumber: '15-156',
+    fullName: 'FREE SOLO SLOT',
+    distance: '15K',
+    gender: 'male',
+    age: 18,
+    ageNotProvided: true,
+    isFreeSlot: true,
+  });
+
+  // Organizer edits Free Slot #15-155 (already has timing reads so bib is locked) with name + age.
+  const draft = {
+    ...buildRunnerEditDraft(freeSlotToEdit, race15k),
+    fullName: 'JUNE L. BASTIDA',
+    gender: 'male' as const,
+    age: '34',
+  };
+  const built = buildRunnerEditUpdate({
+    runner: freeSlotToEdit,
+    race: race15k,
+    runnerProfiles: [registeredRunner, freeSlotToEdit, unnamedFreeSlot],
+    hasTimingReads: true,
+    canEditProfile: true,
+    canEditBib: true,
+    draft,
+  });
+  assert.equal(built.ok, true);
+  if (!built.ok || !built.hasChanges) throw new Error('Expected runner edit changes');
+  const editedProfile = applyRunnerEditToProfile(freeSlotToEdit, built.setFields, built.clearFields);
+  assert.equal(editedProfile.fullName, 'JUNE L. BASTIDA');
+  assert.equal(editedProfile.age, 34);
+  assert.equal(editedProfile.ageNotProvided, undefined);
+  assert.equal(editedProfile.isFreeSlot, true);
+
+  const makeReads = (bib: string, minute: number): ChipRead[] => [
+    {
+      id: `s-${bib}`,
+      raceId: race15k.id,
+      bibNumber: bib,
+      checkpointId: 'cp-start',
+      timestamp: '2026-12-06T05:00:00.000Z',
+      source: 'rfid-bridge',
+      recordedBy: 'system',
+      createdAt: '2026-12-06T05:00:00.000Z',
+    },
+    {
+      id: `f-${bib}`,
+      raceId: race15k.id,
+      bibNumber: bib,
+      checkpointId: 'cp-finish',
+      timestamp: `2026-12-06T06:${String(minute).padStart(2, '0')}:00.000Z`,
+      source: 'rfid-bridge',
+      recordedBy: 'system',
+      createdAt: `2026-12-06T06:${String(minute).padStart(2, '0')}:00.000Z`,
+    },
+  ];
+
+  const chipReads = [
+    ...makeReads('15-001', 10),
+    ...makeReads('15-155', 12),
+    ...makeReads('15-156', 14),
+  ];
+  const nextProfiles = [registeredRunner, editedProfile, unnamedFreeSlot];
+  const results = computeResults(race15k.checkpoints, chipReads, nextProfiles, race15k.ageCategories, race15k);
+  const snapshot = buildPublicLiveResultsSnapshot({
+    race: race15k,
+    runnerProfiles: nextProfiles,
+    chipReads,
+    results,
+    updatedAt: '2026-12-06T12:15:00.000Z',
+    completed: true,
+    canPublishTiming: true,
+  });
+
+  // All runners (registered, edited Free Slot, unnamed Free Slot) share "15K Solo" overall ranking.
+  assert.equal(
+    snapshot.officialResults.some((entry) => /free slot/i.test(entry.distance)),
+    false,
+    'Published official results must not have a Free Slots division',
+  );
+  assert.deepEqual(
+    snapshot.officialResults.map((entry) => ({
+      bib: entry.bibNumber,
+      name: entry.fullName,
+      distance: entry.distance,
+      rank: entry.overallRank,
+      isFreeSlot: Boolean(entry.isFreeSlot),
+    })),
+    [
+      { bib: '15-001', name: 'JUAN DELA CRUZ', distance: '15K Solo', rank: 1, isFreeSlot: false },
+      { bib: '15-155', name: 'JUNE L. BASTIDA', distance: '15K Solo', rank: 2, isFreeSlot: false },
+      { bib: '15-156', name: 'Bib 15-156', distance: '15K Solo', rank: 3, isFreeSlot: true },
+    ],
+  );
+  assert.equal(
+    snapshot.leaders.find((leader) => leader.bibNumber === '15-155')?.fullName,
+    'JUNE L. BASTIDA',
+  );
 });

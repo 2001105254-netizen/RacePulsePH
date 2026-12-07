@@ -709,7 +709,24 @@ test('syncOfficialRaceLeaderboards merges Marky Llandres across finalized races,
           finishTime: '00:32:00',
           isFreeSlot: true,
         },
+        {
+          bibNumber: '10-904',
+          fullName: 'JUNE L. BASTIDA',
+          distance: '10K Solo',
+          rank: 6,
+          finishTime: '00:46:10',
+        },
       ],
+    },
+    'runners/race_persevere__10_904': {
+      uid: 'free_race_persevere_904',
+      raceId: 'race_persevere',
+      fullName: 'JUNE L. BASTIDA',
+      bibNumber: '10-904',
+      distance: '10K Solo',
+      gender: 'male',
+      age: 34,
+      isFreeSlot: true,
     },
     'runners/race_persevere__10_142': {
       uid: 'import_marky_1',
@@ -833,6 +850,12 @@ test('syncOfficialRaceLeaderboards merges Marky Llandres across finalized races,
   const elenaEntries = res10k.entries.filter((e) => e.displayName === 'Elena Reyes');
   assert.equal(elenaEntries.length, 1);
   assert.equal(elenaEntries[0].uid, 'u_runner');
+
+  // Organizer-named Free Slot (free_ synthetic UID, isFreeSlot: true on runner doc) is ranked as an official athlete
+  const namedFreeSlotEntry = res10k.entries.find((e) => e.displayName.toUpperCase() === 'JUNE L. BASTIDA');
+  assert.ok(namedFreeSlotEntry, 'Named Free Slot should appear on official leaderboard');
+  assert.equal(namedFreeSlotEntry.isOfficialAthlete, true);
+  assert.ok(namedFreeSlotEntry.uid.startsWith('official_'), 'Synthetic free_ UID must map to an official athlete profile');
 
   // Disqualified, reviewRequired, freeSlot, opt-out, and unfinished race must not be ranked
   assert.equal(res10k.entries.some((e) => /Flagged|Review|Walkin|Private|Unfinished/i.test(e.displayName)), false);

@@ -761,21 +761,60 @@ service cloud.firestore {
     // A compact, organizer-published scoreboard for spectators. Raw timing
     // scans never become public: only the owner of the race (or an admin) can
     // write this collection, while anyone may read its non-sensitive summary.
+    // Assumed Data Model (liveResults/{raceId}):
+    //   - raceId: string (required, immutable, matches doc ID)
+    //   - updatedAt: string (required, 1..64 chars, ISO timestamp)
+    //   - status: 'upcoming' | 'live' | 'completed' (optional on live writes; required 'completed' on post-completion republish)
+    //   - raceName: string (optional, <= 200 chars)
+    //   - totalRegistered, totalStarted, totalFinished: int >= 0 (optional)
+    //   - leaders: list (optional, <= 500 entries)
+    //   - officialResults: list (optional, <= 10000 entries)
+    //   - officialResultsTruncated: bool | null (optional)
+    //   - dnfResults: list | null (optional, <= 10000 entries)
+    //   - publicStats: map | null (optional)
+    function isValidLiveResults(data, raceId) {
+      return data.keys().hasAll(['raceId', 'updatedAt'])
+        && data.keys().hasOnly([
+          'raceId', 'raceName', 'updatedAt', 'status',
+          'totalRegistered', 'totalStarted', 'totalFinished',
+          'leaders', 'officialResults', 'officialResultsTruncated',
+          'dnfResults', 'publicStats'
+        ])
+        && data.raceId is string
+        && data.raceId == raceId
+        && data.updatedAt is string
+        && data.updatedAt.size() >= 1
+        && data.updatedAt.size() <= 64
+        && (!('raceName' in data) || (data.raceName is string && data.raceName.size() <= 200))
+        && (!('status' in data) || data.status in ['upcoming', 'live', 'completed'])
+        && (!('totalRegistered' in data) || (data.totalRegistered is int && data.totalRegistered >= 0))
+        && (!('totalStarted' in data) || (data.totalStarted is int && data.totalStarted >= 0))
+        && (!('totalFinished' in data) || (data.totalFinished is int && data.totalFinished >= 0))
+        && (!('leaders' in data) || (data.leaders is list && data.leaders.size() <= 500))
+        && (!('officialResults' in data) || (data.officialResults is list && data.officialResults.size() <= 10000))
+        && (data.get('officialResultsTruncated', null) == null || data.officialResultsTruncated is bool)
+        && (data.get('dnfResults', null) == null || (data.dnfResults is list && data.dnfResults.size() <= 10000))
+        && (data.get('publicStats', null) == null || data.publicStats is map);
+    }
+
     match /liveResults/{raceId} {
       allow read: if true;
       // Once a race is completed, an old organizer browser tab can still hold
-      // stale in-memory scans. It must not be able to publish those back over
-      // the reviewed final leaderboard. The completion batch remains allowed:
-      // it writes the race's completedAt and the matching summary updatedAt
-      // atomically. Staff retain correction access for exceptional cases.
-      allow create, update: if request.resource.data.raceId == raceId
-        && (isStaff() || (
-          managesRace(raceId)
-          && (
-            !('completedAt' in getAfter(/databases/$(database)/documents/races/$(raceId)).data)
-            || request.resource.data.updatedAt == getAfter(/databases/$(database)/documents/races/$(raceId)).data.completedAt
-          )
-        ));
+      // stale in-memory scans (published with status 'live' or 'upcoming').
+      // It must not overwrite the reviewed final leaderboard. Allowed writes:
+      // 1) live/upcoming race (!completedAt), 2) atomic completion batch where
+      // updatedAt == races.completedAt, or 3) explicit post-completion
+      // republish / post-edit sync with status == 'completed'.
+      allow create, update: if isValidId(raceId)
+        && isValidLiveResults(request.resource.data, raceId)
+        && (isStaff() || managesRace(raceId))
+        && existsAfter(/databases/$(database)/documents/races/$(raceId))
+        && (
+          !(getAfter(/databases/$(database)/documents/races/$(raceId)).data.get('completedAt', null) is string
+            && getAfter(/databases/$(database)/documents/races/$(raceId)).data.completedAt != '')
+          || request.resource.data.updatedAt == getAfter(/databases/$(database)/documents/races/$(raceId)).data.completedAt
+          || request.resource.data.get('status', '') == 'completed'
+        );
       allow delete: if isSuperAdmin() || managesRace(raceId);
     }
 

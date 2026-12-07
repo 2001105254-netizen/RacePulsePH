@@ -10,7 +10,7 @@ import {
   sanitizeMissingGearNote,
 } from './penalties';
 import { formatClockTime, formatRaceTime, parseRaceDurationSeconds } from './preciseTime';
-import { entryCategoryLabels, runnerDivisionLabel, runnerEntryCategory } from './raceEntry';
+import { entryCategoryLabels, isUnnamedFreeSlot, runnerDivisionLabel, runnerEntryCategory } from './raceEntry';
 import { checkpointType, getWaveStartTime } from './timing';
 
 export type CertificateStatus = 'finisher' | 'dnf' | 'disqualified' | 'pending';
@@ -608,16 +608,17 @@ export async function createFinisherCertificate(
   const cx = 148.5;
   const formattedEventDate = formatCertificateDate(race.date);
   const bibText = sanitizeAsciiLabel(runner.bibNumber || 'N/A').toUpperCase();
+  const unnamedFreeSlot = isUnnamedFreeSlot(runner);
   const displayName = sanitizeAsciiLabel(
-    runner.isFreeSlot
+    unnamedFreeSlot
       ? (evaluation.isDnf ? `Bib #${bibText} Participant` : `Bib #${bibText} Finisher`)
       : (runner.fullName || `Bib #${bibText}`),
   ).toUpperCase();
   const raceTitle = sanitizeAsciiLabel(race.name || 'RacePulse Official Event');
-  const rawDistance = runner.distance || '';
-  const hasEmbeddedDivision = /\b(solo|duo|trio|group|free slots?)\b/i.test(rawDistance);
+  const rawDistance = (runner.distance || '').replace(/\s+free\s+slots?$/i, '').trim();
+  const hasEmbeddedDivision = /\b(solo|duo|trio|group)\b/i.test(rawDistance);
   const baseDistance =
-    sanitizeAsciiLabel(rawDistance.replace(/\s+(solo|duo|trio|group)(\s+free slots?)?$/i, '')).toUpperCase() || 'OPEN';
+    sanitizeAsciiLabel(rawDistance.replace(/\s+(solo|duo|trio|group)$/i, '')).toUpperCase() || 'OPEN';
   const divisionText = sanitizeAsciiLabel(
     hasEmbeddedDivision ? rawDistance : runnerDivisionLabel(runner),
   ).toUpperCase();
@@ -628,7 +629,7 @@ export async function createFinisherCertificate(
       : /\bgroup\b/i.test(rawDistance)
         ? 'Group Division'
         : `${entryCategoryLabels[runnerEntryCategory(runner)]} Division`;
-  const entryLabel = runner.isFreeSlot ? 'Free Slot Entry' : detectedEntryLabel;
+  const entryLabel = unnamedFreeSlot ? 'Free Slot Entry' : detectedEntryLabel;
 
   // 1. Archival paper base and double border frame
   pdf.setFillColor(250, 248, 245);

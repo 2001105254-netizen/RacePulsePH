@@ -3,7 +3,7 @@ import { AnimatePresence, m, useReducedMotion, type Variants } from 'motion/reac
 import { subscribeSharedRaces } from '../lib/racesStore';
 import { subscribeSharedLiveResults } from '../lib/liveResultsStore';
 import { parseDistanceAndEntryCategory } from '../lib/publicLandingStats';
-import { entryCategoryLabels } from '../lib/raceEntry';
+import { entryCategoryLabels, isUnnamedFreeSlot } from '../lib/raceEntry';
 import { isRaceRegistrationOpen, philippineDate } from '../lib/raceRegistration';
 import type { PublicLeaderboardEntry, PublicLiveResults, Race, RunnerResult } from '../types';
 import {
@@ -400,7 +400,7 @@ export default function PublicRaceLanding({
       }
       if (!term) return true;
       const bibMatch = entry.bibNumber.toLowerCase().includes(term);
-      const nameMatch = !entry.isFreeSlot && entry.fullName.toLowerCase().includes(term);
+      const nameMatch = !isUnnamedFreeSlot(entry) && entry.fullName.toLowerCase().includes(term);
       const raceMatch = race.name.toLowerCase().includes(term);
       return bibMatch || nameMatch || raceMatch;
     });
@@ -654,7 +654,7 @@ export default function PublicRaceLanding({
               parsedDist.entryCategory !== 'solo'
                 ? ` ${entryCategoryLabels[parsedDist.entryCategory]}`
                 : '';
-            const displayName = entry.isFreeSlot ? `Bib ${entry.bibNumber}` : entry.fullName;
+            const displayName = isUnnamedFreeSlot(entry) ? `Bib ${entry.bibNumber}` : entry.fullName;
             return (
               <li key={`companion_${race.id}_${entry.bibNumber}_${entry.distance}`}>
                 <button
@@ -1731,7 +1731,7 @@ export default function PublicRaceLanding({
                   const bibKey = `${race.id}_${entry.bibNumber}_${entry.distance}`;
                   const isDownloading = downloadingBibKey === bibKey;
                   const isDownloaded = downloadedBibKey === bibKey;
-                  const displayName = entry.isFreeSlot ? `Bib ${entry.bibNumber}` : entry.fullName;
+                  const displayName = isUnnamedFreeSlot(entry) ? `Bib ${entry.bibNumber}` : entry.fullName;
                   const parsedDist = parseDistanceAndEntryCategory(entry.distance);
                   const headerDist = parsedDist.baseDistance || entry.distance;
                   const headerFormat =

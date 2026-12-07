@@ -1,5 +1,5 @@
 import { computeResults } from './timing';
-import { runnerEntryCategory } from './raceEntry';
+import { isUnnamedFreeSlot, runnerEntryCategory } from './raceEntry';
 import { sanitizeCsvCell } from './security';
 import { AgeCategory, ChipRead, Race, RunnerProfile, RunnerResult } from '../types';
 
@@ -60,7 +60,7 @@ function matchConfiguredAgeCut(
   configured: AgeCategory[],
   runner: RunnerProfile,
 ): AgeCategory | undefined {
-  if (runner.ageNotProvided || runner.isFreeSlot) return undefined;
+  if (runner.ageNotProvided || isUnnamedFreeSlot(runner)) return undefined;
   if (runner.ageCategoryOverrideId) {
     const override = configured.find(
       (cat) => cat.id === runner.ageCategoryOverrideId && cat.gender === runner.gender,
@@ -188,7 +188,7 @@ function build14DayCumulativeRegSeries(
 function isRealAgeRunner(runner: RunnerProfile): boolean {
   return (
     !runner.ageNotProvided &&
-    !runner.isFreeSlot &&
+    !isUnnamedFreeSlot(runner) &&
     Number.isFinite(runner.age) &&
     runner.age > 0 &&
     runner.age <= 120
@@ -822,7 +822,7 @@ export function buildEventViewerBundle({
         const entryCat = runnerEntryCategory(res.runnerProfile);
         distEntry.topFinishers.push({
           bibNumber: res.bibNumber,
-          fullName: res.runnerProfile.isFreeSlot ? `Free Slot #${res.bibNumber}` : res.runnerProfile.fullName,
+          fullName: isUnnamedFreeSlot(res.runnerProfile) ? `Free Slot #${res.bibNumber}` : res.runnerProfile.fullName,
           distance: distLabel,
           division: `${distLabel} ${entryCat.charAt(0).toUpperCase() + entryCat.slice(1)}`,
           finishTime: res.finishTime || formatShortDuration(res.finishSeconds),
@@ -1153,7 +1153,7 @@ export function buildEventViewerBundle({
       }
       pendingPayments.push({
         bibNumber: runner.bibNumber || '--',
-        fullName: runner.isFreeSlot ? `Free Slot #${runner.bibNumber}` : runner.fullName,
+        fullName: isUnnamedFreeSlot(runner) ? `Free Slot #${runner.bibNumber}` : runner.fullName,
         distance: distLabel || 'Unassigned',
         amount: recordedAmount,
         method: runner.paymentMethod || 'manual',
@@ -1220,7 +1220,7 @@ export function buildEventViewerBundle({
           severity: 'medium',
           bibNumber: runner.bibNumber || '--',
           title: 'No RFID chip assigned',
-          detail: runner.isFreeSlot ? `Free Slot #${runner.bibNumber}` : runner.fullName,
+          detail: isUnnamedFreeSlot(runner) ? `Free Slot #${runner.bibNumber}` : runner.fullName,
           distance: distLabel,
         });
       }

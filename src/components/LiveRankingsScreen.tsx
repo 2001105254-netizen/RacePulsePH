@@ -21,7 +21,7 @@ import {
   isWaveLive,
 } from '../lib/liveRankings';
 import { elapsedSeconds, formatClockTime, formatRaceTime } from '../lib/preciseTime';
-import { entryCategoryLabels, runnerDivisionLabel, runnerEntryCategory } from '../lib/raceEntry';
+import { entryCategoryLabels, isUnnamedFreeSlot, runnerDivisionLabel, runnerEntryCategory } from '../lib/raceEntry';
 import { getWaveStartTime } from '../lib/timing';
 import { Race, RunnerResult } from '../types';
 
@@ -93,6 +93,7 @@ function formatSafeRaceTime(value?: string): string {
 }
 
 function formatRunnerName(result: RunnerResult): string {
+  if (isUnnamedFreeSlot(result.runnerProfile)) return `Bib #${result.bibNumber}`;
   return result.runnerProfile?.fullName?.trim()
     || result.runnerProfile?.teamName?.trim()
     || `Bib #${result.bibNumber}`;

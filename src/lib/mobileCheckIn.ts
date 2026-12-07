@@ -1,5 +1,5 @@
 import { ChipRead, Race, RunnerProfile } from '../types';
-import { entryCategoryLabels, runnerEntryCategory } from './raceEntry';
+import { entryCategoryLabels, isUnnamedFreeSlot, runnerEntryCategory } from './raceEntry';
 
 export type CheckInStatusFilter = 'all' | 'checked-in' | 'not-checked-in';
 
@@ -46,7 +46,7 @@ function runnerMatchesCheckInSearch(runner: RunnerProfile, normalizedQuery: stri
   if (!normalizedQuery) return true;
   if (normalizeCheckInBib(runner.bibNumber).includes(normalizedQuery)) return true;
   if (runner.chipId && normalizeCheckInBib(runner.chipId).includes(normalizedQuery)) return true;
-  if (runner.isFreeSlot) return false;
+  if (isUnnamedFreeSlot(runner)) return false;
   const haystacks = [
     runner.fullName || '',
     runner.teamName || '',
@@ -251,7 +251,7 @@ export function buildCheckInCsv(params: {
     for (const entry of group.entries) {
       const { runner, checkedIn, checkInRead } = entry;
       const entryCat = runnerEntryCategory(runner);
-      const runnerLabel = runner.isFreeSlot
+      const runnerLabel = isUnnamedFreeSlot(runner)
         ? `Free Slot #${runner.bibNumber}`
         : runner.fullName;
       rows.push(
@@ -261,7 +261,7 @@ export function buildCheckInCsv(params: {
           checkInRead?.timestamp || '',
           runner.bibNumber,
           runnerLabel,
-          runner.isFreeSlot ? 'Free Slot' : entryCategoryLabels[entryCat] || entryCat,
+          isUnnamedFreeSlot(runner) ? 'Free Slot' : entryCategoryLabels[entryCat] || entryCat,
           runner.chipId || '',
           runner.kitClaimedAt ? 'Yes' : 'No',
         ]

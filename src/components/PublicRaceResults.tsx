@@ -8,6 +8,7 @@ import { Select } from './ui/Select';
 import { subscribeLiveResultByRace } from '../lib/liveResultsStore';
 import { buildFinisherCertificateViewModel, downloadFinisherCertificate } from '../lib/finisherCertificate';
 import { formatPenaltyDuration, formatPenaltyNoticeLabel } from '../lib/penalties';
+import { isUnnamedFreeSlot } from '../lib/raceEntry';
 import { isRaceRegistrationOpen } from '../lib/raceRegistration';
 import { filterPublicLeaderboardByAgeCategory } from '../lib/rankingFolders';
 import { PublicDnfEntry, PublicLeaderboardEntry, PublicLiveResults, Race, RunnerResult } from '../types';
@@ -86,7 +87,7 @@ export default function PublicRaceResults({
     try {
       await downloadFinisherCertificate(race, entry, certificateResult(entry));
     } catch {
-      const who = entry.isFreeSlot ? `Bib #${entry.bibNumber}` : entry.fullName;
+      const who = isUnnamedFreeSlot(entry) ? `Bib #${entry.bibNumber}` : entry.fullName;
       setCertError(`Could not prepare the certificate for ${who}. Please try again.`);
     } finally {
       setDownloadingKey((curr) => (curr === entryKey ? null : curr));
@@ -107,7 +108,7 @@ export default function PublicRaceResults({
         totalCheckpoints: entry.totalCheckpoints,
       });
     } catch {
-      const who = entry.isFreeSlot ? `Bib #${entry.bibNumber}` : entry.fullName;
+      const who = isUnnamedFreeSlot(entry) ? `Bib #${entry.bibNumber}` : entry.fullName;
       setCertError(`Could not prepare the DNF certificate for ${who}. Please try again.`);
     } finally {
       setDownloadingKey((curr) => (curr === entryKey ? null : curr));
@@ -625,7 +626,7 @@ export default function PublicRaceResults({
                   {filteredDnfResults.map((entry) => {
                     const entryKey = `dnf_${entry.distance}_${entry.bibNumber}`;
                     const isDownloading = downloadingKey === entryKey;
-                    const participantLabel = entry.isFreeSlot ? `Bib ${entry.bibNumber}` : entry.fullName;
+                    const participantLabel = isUnnamedFreeSlot(entry) ? `Bib ${entry.bibNumber}` : entry.fullName;
                     return (
                       <div key={entryKey} className="px-3 py-2.5 flex items-center gap-2.5">
                         <span className="px-2 py-1 rounded bg-red-500/10 font-mono text-xs font-semibold tabular-nums text-red-700 dark:text-red-400 shrink-0">
@@ -675,7 +676,7 @@ export default function PublicRaceResults({
                 {filteredResults.map((entry) => {
                   const entryKey = `${entry.distance}_${entry.rank}_${entry.bibNumber}`;
                   const isDownloading = downloadingKey === entryKey;
-                  const finisherLabel = entry.isFreeSlot ? `Bib ${entry.bibNumber}` : entry.fullName;
+                  const finisherLabel = isUnnamedFreeSlot(entry) ? `Bib ${entry.bibNumber}` : entry.fullName;
                   const showingCategoryRank = categoryFilter !== 'all' && entry.categoryRank !== undefined;
                   const primaryRank = showingCategoryRank ? entry.categoryRank! : (entry.overallRank ?? entry.rank);
                   return (

@@ -23,10 +23,10 @@ import { db } from '../firebase';
 import { useAccess, useScopedRacesState } from '../lib/access';
 import { embeddableMapUrl, safeExternalUrl, youtubeEmbedUrl } from '../lib/liveBroadcast';
 import { formatClockTime, formatDateTime, formatRaceTime } from '../lib/preciseTime';
-import { MANDATORY_GEAR_PENALTY_LABEL } from '../lib/penalties';
 import GearPenaltyBadge from './ui/GearPenaltyBadge';
 import { SAFE_IFRAME_SANDBOX } from '../lib/security';
-import { runnerDivisionLabel } from '../lib/raceEntry';
+import { isUnnamedFreeSlot, runnerDivisionLabel } from '../lib/raceEntry';
+import { buildPublicLeaderboardEntry } from '../lib/liveResultsPayload';
 import { buildPublicRaceStats } from '../lib/publicLandingStats';
 import { hasAnyLiveWave } from '../lib/liveRankings';
 import { getRunnerCourseStatus } from '../lib/courseTracking';
@@ -97,7 +97,7 @@ function formatDisplayTimestamp(value?: string): string {
 }
 
 function runnerPublicName(profile?: RunnerProfile, bibNumber = ''): string {
-  if (profile?.isFreeSlot) return `Bib ${bibNumber}`;
+  if (isUnnamedFreeSlot(profile)) return `Bib ${bibNumber}`;
   return profile?.fullName || `Bib ${bibNumber}`;
 }
 
@@ -106,37 +106,7 @@ function buildPublicEntry(
   checkpoints: Race['checkpoints'],
   divisionOverride?: string,
 ): PublicLeaderboardEntry {
-  const labelById = new Map(checkpoints.map((cp) => [cp.id, cp.label]));
-  const splits = result.splits.map((split) => ({
-    checkpointId: split.checkpointId,
-    label: labelById.get(split.checkpointId) || split.checkpointId,
-    timestamp: split.timestamp,
-  }));
-  return {
-    bibNumber: result.bibNumber,
-    fullName: runnerPublicName(result.runnerProfile, result.bibNumber),
-    ...(result.runnerProfile?.isFreeSlot ? { isFreeSlot: true } : {}),
-    ...(result.runnerProfile && !result.runnerProfile.isFreeSlot ? { gender: result.runnerProfile.gender } : {}),
-    distance: divisionOverride ?? runnerDivisionLabel(result.runnerProfile),
-    rank: result.rank!,
-    overallRank: result.overallRank ?? result.rank,
-    ...(result.genderRank ? { genderRank: result.genderRank } : {}),
-    ...(result.categoryRank ? { categoryRank: result.categoryRank } : {}),
-    ...(result.categoryLabel ? { categoryLabel: result.categoryLabel } : {}),
-    ...(result.specialAgeAwards?.length ? { specialAgeAwards: result.specialAgeAwards } : {}),
-    ...(result.timingMethod ? { timingMethod: result.timingMethod } : {}),
-    ...(result.sequenceStartTime ? { sequenceStartTime: result.sequenceStartTime } : {}),
-    ...(result.chipTime ? { chipTime: result.chipTime } : {}),
-    ...(result.gunTime ? { gunTime: result.gunTime } : {}),
-    ...(result.rawFinishTime ? { rawFinishTime: result.rawFinishTime } : {}),
-    finishTime: result.finishTime!,
-    ...(result.penaltySeconds ? { penaltySeconds: result.penaltySeconds, penaltyLabel: result.penaltyLabel || MANDATORY_GEAR_PENALTY_LABEL } : {}),
-    ...(result.missingGearNote ? { missingGearNote: result.missingGearNote } : {}),
-    ...(splits.length > 0 ? { splits } : {}),
-    finishReviewRequired: !!result.finishReviewRequired,
-    ...(result.missingStartScan ? { missingStartScan: true } : {}),
-    ...(result.missingIntermediateLabels?.length ? { missingIntermediateLabels: result.missingIntermediateLabels } : {}),
-  };
+  return buildPublicLeaderboardEntry(result, divisionOverride, checkpoints);
 }
 
 function timingMethodLabel(method?: 'chip' | 'gun' | 'transition'): string {

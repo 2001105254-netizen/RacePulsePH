@@ -1,5 +1,5 @@
 import { PublicLeaderboardEntry, Race, RunnerResult } from '../types';
-import { entryCategoryLabels, runnerEntryCategory } from './raceEntry';
+import { entryCategoryLabels, isUnnamedFreeSlot, runnerEntryCategory } from './raceEntry';
 import { orderFemaleOverallResults } from './timing';
 
 export interface RankingSubcategory {
@@ -98,7 +98,7 @@ export function groupRankingFolders(
   for (const result of results) {
     if (result.rank === undefined) continue;
     const runner = result.runnerProfile;
-    if (!runner || runner.isFreeSlot || runnerEntryCategory(runner) !== 'solo') continue;
+    if (!runner || runnerEntryCategory(runner) !== 'solo') continue;
     const distance = runner.distance || 'Unknown';
     const list = soloByDistance.get(distance) ?? [];
     list.push(result);
@@ -135,7 +135,7 @@ export function groupRankingFolders(
     const runner = result.runnerProfile;
     if (term) {
       const searchableValues = [result.bibNumber, `Bib ${result.bibNumber}`];
-      if (runner && !runner.isFreeSlot) {
+      if (runner && !isUnnamedFreeSlot(runner)) {
         searchableValues.push(runner.fullName, ...(runner.teamMembers || []));
       }
       if (!searchableValues.some((value) => value.toLowerCase().includes(term))) continue;
@@ -144,8 +144,8 @@ export function groupRankingFolders(
     if (distanceFilter && distance !== distanceFilter) continue;
     if (ageCategoryFilter && result.categoryLabel !== ageCategoryFilter) continue;
     const entry = runnerEntryCategory(runner);
-    const divisionId = `${entry}${runner?.isFreeSlot ? '-free' : ''}`;
-    const divisionLabel = `${entryCategoryLabels[entry]}${runner?.isFreeSlot ? ' Free Slots' : ''}`;
+    const divisionId = entry;
+    const divisionLabel = entryCategoryLabels[entry];
     let folder = folders.get(distance);
     if (!folder) {
       folder = { distance, finisherCount: 0, subcategories: [] };
@@ -168,7 +168,7 @@ export function groupRankingFolders(
     };
     if (!ageCategoryFilter) {
       addResult(divisionId, `${divisionLabel} rankings`, 'overall');
-      if (entry === 'solo' && !runner?.isFreeSlot) {
+      if (entry === 'solo') {
         if (runner?.gender === 'male') {
           addResult(
             'solo-male-overall',
@@ -186,12 +186,11 @@ export function groupRankingFolders(
         }
       }
     }
-    // Only use official age places; team captains and anonymous slots do not
-    // qualify for the Solo age-category rankings.
-    if (entry === 'solo' && !runner?.isFreeSlot && result.categoryRank !== undefined && result.categoryLabel) {
+    // Only use official age places; team divisions do not qualify for Solo age-category rankings.
+    if (entry === 'solo' && result.categoryRank !== undefined && result.categoryLabel) {
       addResult(`${divisionId}-age-${result.categoryLabel}`, `${divisionLabel} · ${result.categoryLabel}`, 'age');
     }
-    if (!ageCategoryFilter && entry === 'solo' && !runner?.isFreeSlot) {
+    if (!ageCategoryFilter && entry === 'solo') {
       for (const award of result.specialAgeAwards || []) {
         addResult(`${divisionId}-special-${award}`, `${divisionLabel} · ${award}`, 'special');
       }

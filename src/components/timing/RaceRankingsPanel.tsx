@@ -21,7 +21,7 @@ import { evaluateCertificateEligibility } from '../../lib/finisherCertificate';
 import { buildBroadcastShortcutGuide, getDistanceLabelsForRace } from '../../lib/liveRankings';
 import { formatClockTime, formatElapsedTicks, formatRaceTime } from '../../lib/preciseTime';
 import { MANDATORY_GEAR_PENALTY_SECONDS, formatPenaltyDuration } from '../../lib/penalties';
-import { runnerDivisionLabel } from '../../lib/raceEntry';
+import { isUnnamedFreeSlot, runnerDivisionLabel } from '../../lib/raceEntry';
 import { getAvailableAgeCategoryLabels, groupRankingFolders } from '../../lib/rankingFolders';
 import { downloadRankingsCsv, generateRankingsReportPdf } from '../../lib/rankingsReport';
 import type { RunnerEditPersistPayload } from '../../lib/runnerEdit';
@@ -41,8 +41,10 @@ import {
 } from './timingConsoleHelpers';
 
 function runnerBasicMetaLabel(profile?: RunnerProfile): string | null {
-  if (!profile || profile.isFreeSlot) return null;
-  if (profile.ageNotProvided) return 'Age --';
+  if (!profile) return null;
+  if (profile.ageNotProvided) {
+    return isUnnamedFreeSlot(profile) ? `${profile.gender === 'female' ? 'F' : 'M'} • Free Slot` : 'Age --';
+  }
   return `${profile.gender === 'female' ? 'F' : 'M'} • ${profile.age}`;
 }
 
@@ -62,6 +64,9 @@ interface RaceRankingsPanelProps {
   onRestoreDequeued?: (entry: DequeuedFinisherRecord) => Promise<void>;
   onDismissDequeued?: (bibNumber: string) => void;
   onPersistRunnerEdit?: (payload: RunnerEditPersistPayload) => Promise<void>;
+  onRunnerEditSaved?: (
+    payload: RunnerEditPersistPayload,
+  ) => Promise<'live' | 'republished' | 'needs-republish'>;
 }
 
 export function RaceRankingsPanel({
@@ -80,6 +85,7 @@ export function RaceRankingsPanel({
   onRestoreDequeued,
   onDismissDequeued,
   onPersistRunnerEdit,
+  onRunnerEditSaved,
 }: RaceRankingsPanelProps) {
   const { can, authority } = useAccess();
   const { notify } = useFeedback();
@@ -171,7 +177,7 @@ export function RaceRankingsPanel({
 
   const renderEditRunnerButton = (result: RunnerResult, disabled = false) => {
     const profile = result.runnerProfile;
-    if (!canEditRunners || !profile || profile.isFreeSlot) return null;
+    if (!canEditRunners || !profile) return null;
     return (
       <button
         type="button"
@@ -230,7 +236,7 @@ export function RaceRankingsPanel({
   const matchesFinisherSearch = (bibNumber: string, profile?: RunnerProfile, fallbackName?: string): boolean => {
     if (!searchTerm) return true;
     const candidates = [bibNumber, `Bib ${bibNumber}`];
-    if (profile && !profile.isFreeSlot) {
+    if (profile && !isUnnamedFreeSlot(profile)) {
       candidates.push(profile.fullName, ...(profile.teamMembers || []));
     } else if (fallbackName) {
       candidates.push(fallbackName);
@@ -1150,14 +1156,21 @@ export function RaceRankingsPanel({
             titleId="edit-ranking-runner-title"
             descriptionId="edit-ranking-runner-desc"
             onPersistUpdate={onPersistRunnerEdit}
-            onSaved={({ summary }) => {
+            onSaved={async ({ summary, payload }) => {
+              const syncStatus = payload && onRunnerEditSaved
+                ? await onRunnerEditSaved(payload)
+                : race.completedAt
+                  ? 'needs-republish'
+                  : 'live';
               setEditingRunner(null);
               notify({
                 tone: 'success',
                 title: 'Runner details updated',
-                message: race.completedAt
-                  ? `${summary} Rankings updated. Use Republish Results if you want to update the public page.`
-                  : `${summary} Rankings and age categories updated automatically.`,
+                message: syncStatus === 'republished'
+                  ? `${summary} Rankings and public final results updated.`
+                  : syncStatus === 'needs-republish'
+                    ? `${summary} Rankings updated. Use Republish in the header to update the public page.`
+                    : `${summary} Rankings and age categories updated automatically.`,
               });
             }}
             onCancel={() => setEditingRunner(null)}

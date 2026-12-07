@@ -29,6 +29,24 @@ const LEADERBOARD_AGE_GROUPS = new Set(['all', 'u18', '18-29', '30-39', '40-49',
 const PROFILE_AGE_GROUPS = new Set(['unspecified', 'u18', '18-29', '30-39', '40-49', '50-59', '60-69', '70+']);
 const VALID_CLUB_ID_RE = /^[a-z0-9_-]{3,40}$/;
 const VALID_REQUEST_ID_RE = /^[a-zA-Z0-9-]{16,64}$/;
+const FREE_SLOT_PLACEHOLDER_RE =
+  /^(?:FREE\s+(?:(?:SOLO|DUO|TRIO|GROUP)\s+)?SLOTS?(?:\s+[-#]?\s*\S+)?|BIB\s+#?\S+)$/i;
+
+function isUnnamedFreeSlot(runner) {
+  if (!runner || runner.isFreeSlot !== true) return false;
+  const trimmed = String(runner.fullName || '').trim();
+  return !trimmed || FREE_SLOT_PLACEHOLDER_RE.test(trimmed);
+}
+
+function isSyntheticRunnerUid(uid) {
+  const value = String(uid || '');
+  return (
+    value.startsWith('import_') ||
+    value.startsWith('walkin_') ||
+    value.startsWith('slot_') ||
+    value.startsWith('free_')
+  );
+}
 
 function fail(message, status = 400) {
   throw Object.assign(new Error(message), { status });
@@ -1075,7 +1093,7 @@ async function syncOfficialRaceLeaderboards(
       seenRaceBib.add(bibNumber);
 
       const runnerDoc = runnersByRaceBib.get(`${raceId}__${bibNumber}`) || null;
-      if (runnerDoc?.isFreeSlot === true) continue;
+      if (isUnnamedFreeSlot(runnerDoc)) continue;
 
       const distanceLabel = String(entry.distance || runnerDoc?.distance || '').trim();
       const distanceKm = parseOfficialDistanceKm(distanceLabel, raceDistances);
@@ -1087,7 +1105,7 @@ async function syncOfficialRaceLeaderboards(
       const rawRunnerUid = String(runnerDoc?.uid || '').trim();
       const linkedUid =
         claimUid ||
-        (rawRunnerUid && !rawRunnerUid.startsWith('import_') ? rawRunnerUid : '');
+        (rawRunnerUid && !isSyntheticRunnerUid(rawRunnerUid) ? rawRunnerUid : '');
 
       let targetKey;
       if (linkedUid) {
