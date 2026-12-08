@@ -1,19 +1,23 @@
-import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, useTransition } from 'react';
+import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState, useTransition } from 'react';
 import { createPortal } from 'react-dom';
-import { collection, doc, onSnapshot, query, setDoc, updateDoc, where, writeBatch } from 'firebase/firestore';
+import { doc, setDoc, updateDoc, writeBatch } from 'firebase/firestore';
 import {
+  ArrowLeft,
   Award,
   BellRing,
   Camera,
   ClipboardList,
   Compass,
+  Eye,
   Flag,
   Home,
   Inbox,
   Map as MapIcon,
+  RefreshCw,
   Search,
   Trophy,
   User,
+  UserCheck,
   Users2,
   X,
 } from 'lucide-react';
@@ -23,22 +27,9 @@ import {
   acknowledgeSeenBadges,
   claimBadges,
   createDefaultAthleteProgression,
-  fetchEligibleBadges,
   normalizeAthleteProgression,
-  subscribeAthleteProgression,
-  subscribeBadgeCatalog,
-  subscribeUserBadges,
 } from '../lib/badges/client';
-import {
-  acknowledgeDevSeenBadgesFixture,
-  claimDevBadgesFixture,
-  E2E_BADGES_KEY,
-  readDevEligibleBadgeIdsFixture,
-  readDevProgressionFixture,
-  readDevSessionJson,
-  readDevUserBadgesFixture,
-} from '../lib/badges/e2eFixtures';
-import { selectNextToastBadge } from '../lib/badges/presets';
+import { selectNextToastBadge } from '../lib/badges/progression';
 import type { AthleteProgression, BadgeDefinition, UserBadgeAward } from '../lib/badges/types';
 import {
   hasCompletedAndroidGuide,
@@ -49,9 +40,14 @@ import {
   type AndroidGuideStepId,
 } from '../lib/androidGuide';
 import { isAndroidNativeApp, useAndroidBackHandler } from '../lib/capacitorAndroid';
+import { lazyWithRetry } from '../lib/lazyWithRetry';
 import { subscribeSharedLiveResults } from '../lib/liveResultsStore';
 import { claimRaceBib, claimableEntryLabel, parseRaceBibQr, previewRaceBibClaim, RaceBibClaimPreview } from '../lib/raceBibClaim';
-import { subscribeSharedRaces } from '../lib/racesStore';
+import { getSharedRacesSnapshot, subscribeSharedRaces } from '../lib/racesStore';
+import { getRunnerDataStore } from '../lib/runnerDataStore';
+import { filterVisibleRaces, isMysteryRace, isTestRace } from '../lib/raceModes';
+import { isRaceRegistrationOpen } from '../lib/raceRegistration';
+import { seedTestRaceRunner } from '../lib/testRaceSeed';
 import {
   buildFriendActivitySyncFingerprint,
   buildFriendDirectorySyncFingerprint,
@@ -72,7 +68,6 @@ import { resolveRunnerDesktopNavActiveKey } from '../lib/runnerRegistrationGuide
 import {
   deleteRecordedRun,
   loadRecordedRunTrackPoints,
-  subscribeMyRecordedRuns,
   updateRecordedRun,
   type CompleteRecordedRunResponse,
 } from '../lib/runs/communityRunsClient';
@@ -89,7 +84,6 @@ import type { EngravingRacePrefill } from './CustomerForm';
 import type { WorkspaceSwitchProps } from './DesktopSidebar';
 import { RunnerRemindersPanel, useRunnerReminders } from './RunnerReminderCenter';
 import WorkspaceShell from './WorkspaceShell';
-import AchievementUnlockToast from './runner/AchievementUnlockToast';
 import type { ExploreCourseRunTarget, ExploreMetrics } from './runner/RunnerExplorePanel';
 import RunnerHomePanel from './runner/RunnerHomePanel';
 import type {
@@ -116,16 +110,29 @@ import {
   type NavDirection,
 } from './ui/MotionPrimitives';
 
-const AccountPrivacyModal = lazy(() => import('./AccountPrivacyModal'));
-const CustomerForm = lazy(() => import('./CustomerForm'));
-const QrScannerModal = lazy(() => import('./QrScannerModal'));
-const AndroidOnboardingGuide = lazy(() => import('./runner/AndroidOnboardingGuide'));
-const RunnerExplorePanel = lazy(() => import('./runner/RunnerExplorePanel'));
-const RunnerInboxPanel = lazy(() => import('./runner/RunnerInboxPanel'));
-const RunnerRecordPanel = lazy(() => import('./runner/RunnerRecordPanel'));
-const RunnerYouHubPanel = lazy(() => import('./runner/RunnerYouHubPanel'));
-const RunnerRewindModal = lazy(() => import('./runner/RunnerRewindModal'));
-const ShareStoryCardDialog = lazy(() => import('./runner/ShareStoryCardDialog'));
+const accountPrivacyLazy = lazyWithRetry(() => import('./AccountPrivacyModal'));
+const customerFormLazy = lazyWithRetry(() => import('./CustomerForm'));
+const qrScannerLazy = lazyWithRetry(() => import('./QrScannerModal'));
+const androidGuideLazy = lazyWithRetry(() => import('./runner/AndroidOnboardingGuide'));
+const runnerExploreLazy = lazyWithRetry(() => import('./runner/RunnerExplorePanel'));
+const runnerInboxLazy = lazyWithRetry(() => import('./runner/RunnerInboxPanel'));
+const runnerRecordLazy = lazyWithRetry(() => import('./runner/RunnerRecordPanel'));
+const runnerYouHubLazy = lazyWithRetry(() => import('./runner/RunnerYouHubPanel'));
+const achievementToastLazy = lazyWithRetry(() => import('./runner/AchievementUnlockToast'));
+const runnerRewindLazy = lazyWithRetry(() => import('./runner/RunnerRewindModal'));
+const shareStoryCardLazy = lazyWithRetry(() => import('./runner/ShareStoryCardDialog'));
+
+const AccountPrivacyModal = accountPrivacyLazy.Component;
+const CustomerForm = customerFormLazy.Component;
+const QrScannerModal = qrScannerLazy.Component;
+const AndroidOnboardingGuide = androidGuideLazy.Component;
+const RunnerExplorePanel = runnerExploreLazy.Component;
+const RunnerInboxPanel = runnerInboxLazy.Component;
+const RunnerRecordPanel = runnerRecordLazy.Component;
+const RunnerYouHubPanel = runnerYouHubLazy.Component;
+const AchievementUnlockToast = achievementToastLazy.Component;
+const RunnerRewindModal = runnerRewindLazy.Component;
+const ShareStoryCardDialog = shareStoryCardLazy.Component;
 
 interface RunnerDashboardProps {
   profile: UserProfile;
@@ -134,6 +141,7 @@ interface RunnerDashboardProps {
   initialPersonalIntent?: PersonalNavigationIntent | null;
   onPersonalIntentHandled?: () => void;
   onOpenSocials?: () => void;
+  onReturnToOperations?: () => void;
   registerBeforeSwitchGuard?: (guard: (() => Promise<boolean>) | null) => void;
   workspaceSwitch?: WorkspaceSwitchProps;
   pendingApprovalNotice?: boolean;
@@ -164,7 +172,7 @@ function mergeAwardedBadges(
     );
   }
   return Array.from(byBadgeId.values()).sort((a, b) =>
-    b.earnedAt.localeCompare(a.earnedAt),
+    String(b.earnedAt || '').localeCompare(String(a.earnedAt || '')),
   );
 }
 
@@ -175,11 +183,13 @@ export default function RunnerDashboard({
   initialPersonalIntent,
   onPersonalIntentHandled,
   onOpenSocials,
+  onReturnToOperations,
   registerBeforeSwitchGuard,
   workspaceSwitch,
   pendingApprovalNotice,
 }: RunnerDashboardProps) {
-  const { can } = useAccess();
+  const { can, authority } = useAccess();
+  const isE2e = import.meta.env.DEV && profile.uid.startsWith('e2e-');
   const { confirm, notify } = useFeedback();
   const headerCtx = useWorkspaceHeader();
   const { isCompact, isSplitPane, isDesktop } = useRunnerViewport();
@@ -191,31 +201,67 @@ export default function RunnerDashboard({
       : 'light',
   );
 
-  const [runnerProfiles, setRunnerProfiles] = useState<RunnerProfile[] | undefined>(undefined);
-  const [sharedRaces, setSharedRaces] = useState<Race[]>([]);
-  const [racesLoaded, setRacesLoaded] = useState(false);
-  const [racesError, setRacesError] = useState<string | null>(null);
-  const [friendsCount, setFriendsCount] = useState(0);
-  const [friendsLoaded, setFriendsLoaded] = useState(false);
+  const [runnerProfiles, setRunnerProfiles] = useState<RunnerProfile[] | undefined>(() =>
+    isE2e ? undefined : getRunnerDataStore().getRunnerProfilesSnapshot(profile.uid).profiles,
+  );
+  const [sharedRaces, setSharedRaces] = useState<Race[]>(() => getSharedRacesSnapshot().races);
+  const [racesLoaded, setRacesLoaded] = useState<boolean>(() => getSharedRacesSnapshot().loaded);
+  const [racesError, setRacesError] = useState<string | null>(() => getSharedRacesSnapshot().error);
+  const [friendsCount, setFriendsCount] = useState<number>(() =>
+    isE2e ? 0 : getRunnerDataStore().getFriendshipsSnapshot(profile.uid).count,
+  );
+  const [friendsLoaded, setFriendsLoaded] = useState<boolean>(() =>
+    isE2e ? false : getRunnerDataStore().getFriendshipsSnapshot(profile.uid).loaded,
+  );
   const [, startUiTransition] = useTransition();
   const lastDirectorySyncFpRef = useRef<{ uid: string; fp: string } | null>(null);
   const lastActivitySyncFpRef = useRef<{ uid: string; fp: string } | null>(null);
 
-  const [incomingRequests, setIncomingRequests] = useState<InboxFriendRequestItem[]>([]);
-  const [raceInvites, setRaceInvites] = useState<InboxRaceInviteItem[]>([]);
-  const [friendProfilesByUid, setFriendProfilesByUid] = useState<Record<string, FriendProfile>>({});
-  const [friendActivitiesByUid, setFriendActivitiesByUid] = useState<Record<string, FriendActivity>>({});
-  const [recordedRuns, setRecordedRuns] = useState<RecordedRunSummary[]>([]);
-  const [recordedRunsLoaded, setRecordedRunsLoaded] = useState(false);
-  const [recordedRunsError, setRecordedRunsError] = useState<string | null>(null);
+  const [incomingRequests, setIncomingRequests] = useState<InboxFriendRequestItem[]>(() =>
+    isE2e ? [] : getRunnerDataStore().getIncomingRequestsSnapshot(profile.uid).items,
+  );
+  const [raceInvites, setRaceInvites] = useState<InboxRaceInviteItem[]>(() =>
+    isE2e ? [] : getRunnerDataStore().getRaceInvitesSnapshot(profile.uid).items,
+  );
+  const [friendProfilesByUid, setFriendProfilesByUid] = useState<Record<string, FriendProfile>>(() =>
+    isE2e ? {} : getRunnerDataStore().getFriendDetailsSnapshot(profile.uid).profilesByUid,
+  );
+  const [friendActivitiesByUid, setFriendActivitiesByUid] = useState<Record<string, FriendActivity>>(() =>
+    isE2e ? {} : getRunnerDataStore().getFriendDetailsSnapshot(profile.uid).activitiesByUid,
+  );
+  const [friendDetailsLoaded, setFriendDetailsLoaded] = useState<boolean>(() =>
+    isE2e ? false : getRunnerDataStore().getFriendDetailsSnapshot(profile.uid).loaded,
+  );
+  const [homeNeedsFriendDetails, setHomeNeedsFriendDetails] = useState(false);
+  const [recordedRuns, setRecordedRuns] = useState<RecordedRunSummary[]>(() =>
+    isE2e ? [] : getRunnerDataStore().getRecordedRunsSnapshot(profile.uid).runs,
+  );
+  const [recordedRunsLoaded, setRecordedRunsLoaded] = useState<boolean>(() =>
+    isE2e ? false : getRunnerDataStore().getRecordedRunsSnapshot(profile.uid).loaded,
+  );
+  const [recordedRunsError, setRecordedRunsError] = useState<string | null>(() =>
+    isE2e ? null : getRunnerDataStore().getRecordedRunsSnapshot(profile.uid).error,
+  );
   const [isRecordingRun, setIsRecordingRun] = useState(false);
-  const [badgeCatalog, setBadgeCatalog] = useState<BadgeDefinition[]>([]);
-  const [badgesLoaded, setBadgesLoaded] = useState(false);
-  const [badgesError, setBadgesError] = useState<string | null>(null);
-  const [userBadges, setUserBadges] = useState<UserBadgeAward[]>([]);
-  const [userBadgesLoaded, setUserBadgesLoaded] = useState(false);
+  const [badgeCatalog, setBadgeCatalog] = useState<BadgeDefinition[]>(() =>
+    isE2e ? [] : getRunnerDataStore().getBadgeCatalogSnapshot().badges,
+  );
+  const [badgesLoaded, setBadgesLoaded] = useState<boolean>(() =>
+    isE2e ? false : getRunnerDataStore().getBadgeCatalogSnapshot().loaded,
+  );
+  const [badgesError, setBadgesError] = useState<string | null>(() =>
+    isE2e ? null : getRunnerDataStore().getBadgeCatalogSnapshot().error,
+  );
+  const [userBadges, setUserBadges] = useState<UserBadgeAward[]>(() =>
+    isE2e ? [] : getRunnerDataStore().getUserBadgesSnapshot(profile.uid).awards,
+  );
+  const [userBadgesLoaded, setUserBadgesLoaded] = useState<boolean>(() =>
+    isE2e ? false : getRunnerDataStore().getUserBadgesSnapshot(profile.uid).loaded,
+  );
   const [athleteProgression, setAthleteProgression] = useState<AthleteProgression>(() =>
-    createDefaultAthleteProgression(profile.uid),
+    isE2e
+      ? createDefaultAthleteProgression(profile.uid)
+      : getRunnerDataStore().getAthleteProgressionState(profile.uid).progression,
   );
   const [eligibleBadgeIds, setEligibleBadgeIds] = useState<string[]>([]);
   const [claimingBadgeId, setClaimingBadgeId] = useState<string | null>(null);
@@ -305,6 +351,9 @@ export default function RunnerDashboard({
   const [androidGuideInitialStep, setAndroidGuideInitialStep] = useState<AndroidGuideStepId>('home');
   const [shareCardModel, setShareCardModel] = useState<StoryCardModel | null>(null);
   const [rewindOpen, setRewindOpen] = useState(false);
+  const [simulatedTestRaceId, setSimulatedTestRaceId] = useState<string | null>(null);
+  const [simViewMode, setSimViewMode] = useState<'runner' | 'visitor'>('runner');
+  const [reseedingTestRunner, setReseedingTestRunner] = useState(false);
   const autoLaunchedGuideUidRef = useRef<string | null>(null);
 
   useEffect(() => {
@@ -506,57 +555,46 @@ export default function RunnerDashboard({
         console.warn('[RunnerDashboard] Ignored invalid E2E recordedRuns fixture:', err);
       }
     }
-    setRecordedRunsLoaded(false);
-    setRecordedRunsError(null);
-    return subscribeMyRecordedRuns(profile.uid, (runs, loaded, error) => {
-      setRecordedRuns(runs);
-      setRecordedRunsLoaded(loaded);
-      setRecordedRunsError(error);
+    return getRunnerDataStore().subscribeRecordedRuns(profile.uid, (snap) => {
+      setRecordedRuns(snap.runs);
+      setRecordedRunsLoaded(snap.loaded);
+      setRecordedRunsError(snap.error);
     });
   }, [canRecord, profile.uid]);
 
   useEffect(() => {
     if (import.meta.env.DEV && profile.uid.startsWith('e2e-')) {
-      setBadgeCatalog(readDevSessionJson<BadgeDefinition>(E2E_BADGES_KEY) ?? []);
-      setBadgesLoaded(true);
-      setBadgesError(null);
-      setUserBadges(readDevUserBadgesFixture());
-      setUserBadgesLoaded(true);
-      setAthleteProgression(readDevProgressionFixture(profile.uid));
-      return undefined;
+      let cancelled = false;
+      void import('../lib/badges/e2eFixtures').then((fx) => {
+        if (cancelled) return;
+        setBadgeCatalog(fx.readDevSessionJson<BadgeDefinition>(fx.E2E_BADGES_KEY) ?? []);
+        setBadgesLoaded(true);
+        setBadgesError(null);
+        setUserBadges(fx.readDevUserBadgesFixture());
+        setUserBadgesLoaded(true);
+        setAthleteProgression(fx.readDevProgressionFixture(profile.uid));
+      });
+      return () => {
+        cancelled = true;
+      };
     }
 
-    setBadgeCatalog([]);
-    setBadgesLoaded(false);
-    setBadgesError(null);
-    setUserBadges([]);
-    setUserBadgesLoaded(false);
-    setAthleteProgression(createDefaultAthleteProgression(profile.uid));
+    const store = getRunnerDataStore();
+    const unsubCatalog = store.subscribeBadgeCatalog((snap) => {
+      setBadgeCatalog(snap.badges);
+      setBadgesLoaded(snap.loaded);
+      setBadgesError(snap.error);
+    });
 
-    const unsubCatalog = subscribeBadgeCatalog(
-      (snap) => {
-        setBadgeCatalog(snap.badges);
-        setBadgesLoaded(snap.loaded);
-        setBadgesError(snap.error);
-      },
-      { includeArchived: false },
-    );
-
-    const unsubUserBadges = subscribeUserBadges(profile.uid, (snap) => {
-      setUserBadges((prev) => {
-        const seenById = new Map(prev.map((item) => [item.badgeId, item.seenByUser]));
-        return snap.awards.map((award) => ({
-          ...award,
-          seenByUser: award.seenByUser || Boolean(seenById.get(award.badgeId)),
-        }));
-      });
+    const unsubUserBadges = store.subscribeUserBadges(profile.uid, (snap) => {
+      setUserBadges(snap.awards);
       setUserBadgesLoaded(snap.loaded);
       if (snap.error) {
         setBadgesError((prevErr) => prevErr ?? snap.error);
       }
     });
 
-    const unsubProgression = subscribeAthleteProgression(profile.uid, (snap) => {
+    const unsubProgression = store.subscribeAthleteProgression(profile.uid, (snap) => {
       setAthleteProgression(snap.progression);
     });
 
@@ -567,28 +605,43 @@ export default function RunnerDashboard({
     };
   }, [profile.uid]);
 
+  const earnedBadgeIdsKey = useMemo(
+    () => userBadges.map((item) => item.badgeId).sort().join(','),
+    [userBadges],
+  );
+  const shouldCheckEligibleBadges =
+    tab === 'you' && (youSection === 'badges' || youSection === 'overview');
+
   useEffect(() => {
     if (!profile.uid) {
       setEligibleBadgeIds([]);
       return;
     }
     if (import.meta.env.DEV && profile.uid.startsWith('e2e-')) {
-      const earnedSet = new Set(userBadges.map((item) => item.badgeId));
-      const catalogSet = new Set(badgeCatalog.map((item) => item.badgeId));
-      const eligible = readDevEligibleBadgeIdsFixture().filter(
-        (id) => !earnedSet.has(id) && (catalogSet.size === 0 || catalogSet.has(id)),
-      );
-      setEligibleBadgeIds(eligible);
-      return;
+      let cancelled = false;
+      void import('../lib/badges/e2eFixtures').then((fx) => {
+        if (cancelled) return;
+        const earnedSet = new Set(earnedBadgeIdsKey ? earnedBadgeIdsKey.split(',') : []);
+        const catalogSet = new Set(badgeCatalog.map((item) => item.badgeId));
+        const eligible = fx
+          .readDevEligibleBadgeIdsFixture()
+          .filter((id) => !earnedSet.has(id) && (catalogSet.size === 0 || catalogSet.has(id)));
+        setEligibleBadgeIds(eligible);
+      });
+      return () => {
+        cancelled = true;
+      };
     }
-    if (!badgesLoaded || !userBadgesLoaded) return;
+    if (!shouldCheckEligibleBadges || !badgesLoaded || !userBadgesLoaded) return;
 
     let cancelled = false;
-    void fetchEligibleBadges()
-      .then((res) => {
+    const fingerprint = `${profile.primaryClubId || ''}|${earnedBadgeIdsKey}`;
+    void getRunnerDataStore()
+      .fetchEligibleBadgesCached(profile.uid, fingerprint)
+      .then((eligibleIds) => {
         if (cancelled) return;
-        const earnedSet = new Set(userBadges.map((item) => item.badgeId));
-        setEligibleBadgeIds(res.eligibleBadgeIds.filter((id) => !earnedSet.has(id)));
+        const earnedSet = new Set(earnedBadgeIdsKey ? earnedBadgeIdsKey.split(',') : []);
+        setEligibleBadgeIds(eligibleIds.filter((id) => !earnedSet.has(id)));
       })
       .catch((err) => {
         console.warn('[RunnerDashboard] fetchEligibleBadges skipped or failed:', err);
@@ -596,7 +649,15 @@ export default function RunnerDashboard({
     return () => {
       cancelled = true;
     };
-  }, [profile.uid, profile.primaryClubId, badgesLoaded, userBadgesLoaded, badgeCatalog, userBadges]);
+  }, [
+    profile.uid,
+    profile.primaryClubId,
+    shouldCheckEligibleBadges,
+    badgesLoaded,
+    userBadgesLoaded,
+    earnedBadgeIdsKey,
+    badgeCatalog,
+  ]);
 
   const handleClaimBadge = useCallback(
     async (badgeId: string) => {
@@ -604,7 +665,8 @@ export default function RunnerDashboard({
       setClaimingBadgeId(badgeId);
       try {
         if (import.meta.env.DEV && profile.uid.startsWith('e2e-')) {
-          const outcome = claimDevBadgesFixture(
+          const fx = await import('../lib/badges/e2eFixtures');
+          const outcome = fx.claimDevBadgesFixture(
             badgeCatalog,
             [badgeId],
             profile.uid,
@@ -624,12 +686,19 @@ export default function RunnerDashboard({
           return;
         }
         const res = await claimBadges({ badgeId });
+        const store = getRunnerDataStore();
+        store.invalidateEligibleBadges(profile.uid);
         if (res.claimedBadges.length > 0) {
           setUserBadges((prev) => mergeAwardedBadges(prev, res.claimedBadges));
+          store.updateUserBadgesOptimistic(profile.uid, (prev) =>
+            mergeAwardedBadges(prev, res.claimedBadges),
+          );
         }
         setEligibleBadgeIds(res.eligibleBadgeIds.filter((id) => id !== badgeId));
         if (res.progression) {
-          setAthleteProgression(normalizeAthleteProgression(profile.uid, res.progression));
+          const normalized = normalizeAthleteProgression(profile.uid, res.progression);
+          setAthleteProgression(normalized);
+          store.setAthleteProgressionOptimistic(profile.uid, normalized);
         }
         const claimed = res.claimedBadges[0];
         notify({
@@ -657,7 +726,8 @@ export default function RunnerDashboard({
     setClaimingAllBadges(true);
     try {
       if (import.meta.env.DEV && profile.uid.startsWith('e2e-')) {
-        const outcome = claimDevBadgesFixture(
+        const fx = await import('../lib/badges/e2eFixtures');
+        const outcome = fx.claimDevBadgesFixture(
           badgeCatalog,
           eligibleBadgeIds,
           profile.uid,
@@ -674,13 +744,20 @@ export default function RunnerDashboard({
         return;
       }
       const res = await claimBadges({ claimAll: true });
+      const store = getRunnerDataStore();
+      store.invalidateEligibleBadges(profile.uid);
       if (res.claimedBadges.length > 0) {
         setUserBadges((prev) => mergeAwardedBadges(prev, res.claimedBadges));
+        store.updateUserBadgesOptimistic(profile.uid, (prev) =>
+          mergeAwardedBadges(prev, res.claimedBadges),
+        );
       }
       const claimedSet = new Set(res.claimedBadges.map((item) => item.badgeId));
       setEligibleBadgeIds(res.eligibleBadgeIds.filter((id) => !claimedSet.has(id)));
       if (res.progression) {
-        setAthleteProgression(normalizeAthleteProgression(profile.uid, res.progression));
+        const normalized = normalizeAthleteProgression(profile.uid, res.progression);
+        setAthleteProgression(normalized);
+        store.setAthleteProgressionOptimistic(profile.uid, normalized);
       }
       notify({
         tone: 'success',
@@ -714,183 +791,61 @@ export default function RunnerDashboard({
     });
   }, []);
 
-  // Incoming pending friend requests listener
+  // Incoming pending friend requests listener (warm-cached)
   useEffect(() => {
-    if (!canFriends) {
+    if (!canFriends || isE2e) {
       setIncomingRequests([]);
       return;
     }
-    return onSnapshot(
-      query(collection(db, 'friendRequests'), where('toUid', '==', profile.uid), where('status', '==', 'pending')),
-      (snapshot) => {
-        const items: InboxFriendRequestItem[] = [];
-        snapshot.forEach((docSnap) => {
-          const data = docSnap.data() as InboxFriendRequestItem & { status?: string };
-          if (data.status === 'pending') {
-            items.push({
-              fromUid: data.fromUid,
-              toUid: data.toUid,
-              fromUsername: data.fromUsername,
-              fromDisplayName: data.fromDisplayName,
-              createdAt: data.createdAt,
-            });
-          }
-        });
-        items.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
-        setIncomingRequests(items);
-      },
-      (error) => {
-        console.warn('[RunnerDashboard] friendRequests listener failed:', error);
-        setIncomingRequests([]);
-      },
-    );
-  }, [canFriends, profile.uid]);
+    return getRunnerDataStore().subscribeIncomingRequests(profile.uid, (snap) => {
+      setIncomingRequests(snap.items);
+    });
+  }, [canFriends, isE2e, profile.uid]);
 
-  // Incoming pending race invites listener
+  // Incoming pending race invites listener (warm-cached)
   useEffect(() => {
-    if (!canInvites) {
+    if (!canInvites || isE2e) {
       setRaceInvites([]);
       return;
     }
-    return onSnapshot(
-      query(collection(db, 'raceInvites'), where('toUid', '==', profile.uid), where('status', '==', 'pending')),
-      (snapshot) => {
-        const items: InboxRaceInviteItem[] = [];
-        snapshot.forEach((docSnap) => {
-          const data = docSnap.data() as InboxRaceInviteItem & { status?: string };
-          if (data.status === 'pending') {
-            items.push({
-              fromUid: data.fromUid,
-              toUid: data.toUid,
-              raceId: data.raceId,
-              raceName: data.raceName,
-              raceDate: data.raceDate,
-              fromDisplayName: data.fromDisplayName,
-              createdAt: data.createdAt,
-            });
-          }
-        });
-        items.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
-        setRaceInvites(items);
-      },
-      (error) => {
-        console.warn('[RunnerDashboard] raceInvites listener failed:', error);
-        setRaceInvites([]);
-      },
-    );
-  }, [canInvites, profile.uid]);
+    return getRunnerDataStore().subscribeRaceInvites(profile.uid, (snap) => {
+      setRaceInvites(snap.items);
+    });
+  }, [canInvites, isE2e, profile.uid]);
 
-  // Accepted friendships + per-friend profile/activity doc listeners (cleanly diffed with zero leaks)
+  // Lightweight friendships listener (count + friend UIDs only)
   useEffect(() => {
-    if (!canFriends) {
+    if (!canFriends || isE2e) {
       setFriendsCount(0);
       setFriendsLoaded(true);
-      setFriendProfilesByUid({});
-      setFriendActivitiesByUid({});
       return;
     }
+    return getRunnerDataStore().subscribeFriendships(profile.uid, (snap) => {
+      setFriendsCount(snap.count);
+      setFriendsLoaded(snap.loaded);
+    });
+  }, [canFriends, isE2e, profile.uid]);
 
-    setFriendsLoaded(false);
-    const perFriendUnsubs = new Map<string, () => void>();
+  const shouldSubscribeFriendDetails =
+    canFriends &&
+    !isE2e &&
+    ((tab === 'home' && homeNeedsFriendDetails) ||
+      tab === 'inbox' ||
+      (tab === 'you' && youSection === 'friends'));
 
-    const cleanupFriendListener = (friendUid: string) => {
-      const unsub = perFriendUnsubs.get(friendUid);
-      if (unsub) {
-        unsub();
-        perFriendUnsubs.delete(friendUid);
-      }
-      setFriendProfilesByUid((prev) => {
-        if (!(friendUid in prev)) return prev;
-        const next = { ...prev };
-        delete next[friendUid];
-        return next;
-      });
-      setFriendActivitiesByUid((prev) => {
-        if (!(friendUid in prev)) return prev;
-        const next = { ...prev };
-        delete next[friendUid];
-        return next;
-      });
-    };
+  // Lazy, microtask-batched per-friend profile & activity doc listeners
+  useEffect(() => {
+    if (!shouldSubscribeFriendDetails) return undefined;
+    return getRunnerDataStore().subscribeFriendDetails(profile.uid, (snap) => {
+      setFriendProfilesByUid(snap.profilesByUid);
+      setFriendActivitiesByUid(snap.activitiesByUid);
+      setFriendDetailsLoaded(snap.loaded);
+    });
+  }, [shouldSubscribeFriendDetails, profile.uid]);
 
-    const unsubFriendships = onSnapshot(
-      query(collection(db, 'friendships'), where('members', 'array-contains', profile.uid)),
-      (snapshot) => {
-        setFriendsCount(snapshot.size);
-
-        const activeFriendUids = new Set<string>();
-        snapshot.forEach((docSnap) => {
-          const data = docSnap.data() as FriendshipDoc;
-          const friendUid = data.fromUid === profile.uid ? data.toUid : data.fromUid;
-          if (friendUid && friendUid !== profile.uid) {
-            activeFriendUids.add(friendUid);
-          }
-        });
-
-        for (const existingUid of Array.from(perFriendUnsubs.keys())) {
-          if (!activeFriendUids.has(existingUid)) {
-            cleanupFriendListener(existingUid);
-          }
-        }
-
-        for (const friendUid of activeFriendUids) {
-          if (perFriendUnsubs.has(friendUid)) continue;
-          const unsubProfile = onSnapshot(
-            doc(db, 'friendProfiles', friendUid),
-            (profileSnap) => {
-              setFriendProfilesByUid((prev) => {
-                if (!profileSnap.exists()) {
-                  if (!(friendUid in prev)) return prev;
-                  const next = { ...prev };
-                  delete next[friendUid];
-                  return next;
-                }
-                return { ...prev, [friendUid]: profileSnap.data() as FriendProfile };
-              });
-            },
-            (error) => {
-              console.warn('[RunnerDashboard] friendProfiles listener failed:', error);
-            },
-          );
-          const unsubActivity = onSnapshot(
-            doc(db, 'friendActivities', friendUid),
-            (activitySnap) => {
-              setFriendActivitiesByUid((prev) => {
-                if (!activitySnap.exists()) {
-                  if (!(friendUid in prev)) return prev;
-                  const next = { ...prev };
-                  delete next[friendUid];
-                  return next;
-                }
-                return { ...prev, [friendUid]: activitySnap.data() as FriendActivity };
-              });
-            },
-            (error) => {
-              console.warn('[RunnerDashboard] friendActivities listener failed:', error);
-            },
-          );
-          perFriendUnsubs.set(friendUid, () => {
-            unsubProfile();
-            unsubActivity();
-          });
-        }
-        setFriendsLoaded(true);
-      },
-      (error) => {
-        console.warn('[RunnerDashboard] friendships listener failed:', error);
-        setFriendsCount(0);
-        setFriendsLoaded(true);
-      },
-    );
-
-    return () => {
-      unsubFriendships();
-      for (const unsub of perFriendUnsubs.values()) {
-        unsub();
-      }
-      perFriendUnsubs.clear();
-    };
-  }, [canFriends, profile.uid]);
+  const handleRequestFriendDetails = useCallback(() => {
+    setHomeNeedsFriendDetails(true);
+  }, []);
 
   useAndroidBackHandler(showProfile, () => setShowProfile(false));
   useAndroidBackHandler(alertsOpen, () => setAlertsOpen(false));
@@ -972,6 +927,14 @@ export default function RunnerDashboard({
     if (initialPersonalIntent.youSection) {
       setYouSection(initialPersonalIntent.youSection);
     }
+    if (initialPersonalIntent.simulateTestRaceId) {
+      setSimulatedTestRaceId(initialPersonalIntent.simulateTestRaceId);
+      setSimViewMode('runner');
+      if (initialPersonalIntent.tab === 'you' && initialPersonalIntent.raceId) {
+        setMyPassesFilter('all');
+        setRequestedPassRaceId(initialPersonalIntent.raceId);
+      }
+    }
     if (allowedTabs.includes(initialPersonalIntent.tab)) {
       void selectTab(initialPersonalIntent.tab);
     }
@@ -983,57 +946,59 @@ export default function RunnerDashboard({
       setRunnerProfiles([]);
       return;
     }
-    let directProfiles: RunnerProfile[] = [];
-    let claimedProfiles: RunnerProfile[] = [];
-    const publish = () => {
-      // In-app registrations win over QR claims for the same event.
-      const directRaceIds = new Set(directProfiles.map((item) => item.raceId));
-      setRunnerProfiles([...directProfiles, ...claimedProfiles.filter((item) => !directRaceIds.has(item.raceId))]);
-    };
-    const unsubscribeProfiles = onSnapshot(
-      query(collection(db, 'runners'), where('uid', '==', profile.uid)),
-      (snapshot) => {
-        directProfiles = snapshot.docs.map((docSnap) => docSnap.data() as RunnerProfile);
-        publish();
-      },
-      (err) => {
-        console.warn('Runner profiles listener failed:', err.message);
-        directProfiles = [];
-        publish();
-      },
-    );
-    const unsubscribeClaims = onSnapshot(
-      query(collection(db, 'runnerClaims'), where('uid', '==', profile.uid)),
-      (snapshot) => {
-        claimedProfiles = snapshot.docs
-          .map((docSnap) => docSnap.data()?.runner as RunnerProfile | undefined)
-          .filter((runner): runner is RunnerProfile => Boolean(runner));
-        publish();
-      },
-      (err) => {
-        console.warn('Runner bib claims listener failed:', err.message);
-        claimedProfiles = [];
-        publish();
-      },
-    );
-    return () => {
-      unsubscribeProfiles();
-      unsubscribeClaims();
-    };
-  }, [profile.uid, canAnyRunnerData]);
+    if (isE2e) {
+      setRunnerProfiles([]);
+      return;
+    }
+    return getRunnerDataStore().subscribeRunnerProfiles(profile.uid, (snap) => {
+      if (snap.loaded) {
+        setRunnerProfiles(snap.profiles ?? []);
+      }
+    });
+  }, [profile.uid, canAnyRunnerData, isE2e]);
+
+  const visibleRaces = useMemo(
+    () =>
+      filterVisibleRaces(sharedRaces, {
+        uid: profile.uid,
+        role: profile.role,
+        isSuperAdmin: authority,
+      }),
+    [sharedRaces, profile.uid, profile.role, authority],
+  );
+
+  const effectiveRunnerProfiles = useMemo(() => {
+    if (!runnerProfiles) return undefined;
+    if (!simulatedTestRaceId || simViewMode !== 'visitor') return runnerProfiles;
+    return runnerProfiles.filter((rp) => rp.raceId !== simulatedTestRaceId);
+  }, [runnerProfiles, simulatedTestRaceId, simViewMode]);
+
+  const simulatedTestRace = useMemo(
+    () => (simulatedTestRaceId ? visibleRaces.find((r) => r.id === simulatedTestRaceId) || null : null),
+    [simulatedTestRaceId, visibleRaces],
+  );
+
+  const simulatedTestRunner = useMemo(
+    () =>
+      simulatedTestRaceId && runnerProfiles
+        ? runnerProfiles.find((rp) => rp.raceId === simulatedTestRaceId) || null
+        : null,
+    [simulatedTestRaceId, runnerProfiles],
+  );
 
   const runnerRecentRaces = useMemo(() => {
     if (!runnerProfiles || !racesLoaded) return null;
-    const raceById = new Map(sharedRaces.map((r) => [r.id, r]));
+    const raceById = new Map(visibleRaces.map((r) => [r.id, r]));
     return [...runnerProfiles]
       .map((runner) => {
         const race = raceById.get(runner.raceId);
-        return race ? { raceId: race.id, raceName: race.name, date: race.date, distance: runner.distance } : null;
+        if (!race || isTestRace(race)) return null;
+        return { raceId: race.id, raceName: race.name, date: race.date, distance: runner.distance };
       })
       .filter((item): item is NonNullable<typeof item> => item !== null)
-      .sort((a, b) => b.date.localeCompare(a.date))
+      .sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')))
       .slice(0, 6);
-  }, [runnerProfiles, racesLoaded, sharedRaces]);
+  }, [runnerProfiles, racesLoaded, visibleRaces]);
 
   // Publish safe public friend card only when semantic identity fields actually changed
   useEffect(() => {
@@ -1139,7 +1104,7 @@ export default function RunnerDashboard({
     };
   }, [profile.uid, profile.displayName, profile.nickname, profile.photoURL, runnerRecentRaces]);
 
-  const { reminders, dismiss, notificationPermission, requestAlerts } = useRunnerReminders(runnerProfiles);
+  const { reminders, dismiss, notificationPermission, requestAlerts } = useRunnerReminders(effectiveRunnerProfiles);
 
   const inboxUnreadCount =
     countInboxUnreadTotal({
@@ -1326,13 +1291,16 @@ export default function RunnerDashboard({
 
   const handleDismissAchievementToast = useCallback(
     (award: UserBadgeAward) => {
-      setUserBadges((prev) =>
+      const markSeen = (prev: UserBadgeAward[]) =>
         prev.map((item) =>
           item.badgeId === award.badgeId ? { ...item, seenByUser: true } : item,
-        ),
-      );
+        );
+      setUserBadges(markSeen);
+      getRunnerDataStore().updateUserBadgesOptimistic(profile.uid, markSeen);
       if (import.meta.env.DEV && profile.uid.startsWith('e2e-')) {
-        acknowledgeDevSeenBadgesFixture([award.badgeId]);
+        void import('../lib/badges/e2eFixtures').then((fx) => {
+          fx.acknowledgeDevSeenBadgesFixture([award.badgeId]);
+        });
         return;
       }
       void acknowledgeSeenBadges([award.badgeId]).catch((err) => {
@@ -1344,18 +1312,25 @@ export default function RunnerDashboard({
 
   const handleRunSaved = useCallback(
     (savedRun: RecordedRunSummary, outcome?: CompleteRecordedRunResponse) => {
-      setRecordedRuns((prev) =>
+      const store = getRunnerDataStore();
+      const upsertRun = (prev: RecordedRunSummary[]) =>
         [savedRun, ...prev.filter((item) => item.runId !== savedRun.runId)].sort((a, b) =>
-          b.startedAt.localeCompare(a.startedAt),
-        ),
-      );
+          String(b.startedAt || '').localeCompare(String(a.startedAt || '')),
+        );
+      setRecordedRuns(upsertRun);
+      store.updateRecordedRunsOptimistic(profile.uid, upsertRun);
+      store.invalidateEligibleBadges(profile.uid);
       setRecordedRunsLoaded(true);
       setRecordedRunsError(null);
       if (outcome?.newlyAwardedBadges && outcome.newlyAwardedBadges.length > 0) {
-        setUserBadges((prev) => mergeAwardedBadges(prev, outcome.newlyAwardedBadges ?? []));
+        const awarded = outcome.newlyAwardedBadges;
+        setUserBadges((prev) => mergeAwardedBadges(prev, awarded));
+        store.updateUserBadgesOptimistic(profile.uid, (prev) => mergeAwardedBadges(prev, awarded));
       }
       if (outcome?.progression) {
-        setAthleteProgression(normalizeAthleteProgression(profile.uid, outcome.progression));
+        const normalized = normalizeAthleteProgression(profile.uid, outcome.progression);
+        setAthleteProgression(normalized);
+        store.setAthleteProgressionOptimistic(profile.uid, normalized);
       }
     },
     [profile.uid],
@@ -1366,7 +1341,10 @@ export default function RunnerDashboard({
       if (run.privacy === nextPrivacy) return;
       try {
         const updated = await updateRecordedRun({ runId: run.runId, privacy: nextPrivacy });
-        setRecordedRuns((prev) => prev.map((item) => (item.runId === updated.runId ? updated : item)));
+        const applyUpdate = (prev: RecordedRunSummary[]) =>
+          prev.map((item) => (item.runId === updated.runId ? updated : item));
+        setRecordedRuns(applyUpdate);
+        getRunnerDataStore().updateRecordedRunsOptimistic(profile.uid, applyUpdate);
         notify({
           tone: 'success',
           title: 'Run visibility updated',
@@ -1397,7 +1375,10 @@ export default function RunnerDashboard({
       if (!confirmed) return;
       try {
         await deleteRecordedRun(run.runId);
-        setRecordedRuns((prev) => prev.filter((item) => item.runId !== run.runId));
+        const removeRun = (prev: RecordedRunSummary[]) =>
+          prev.filter((item) => item.runId !== run.runId);
+        setRecordedRuns(removeRun);
+        getRunnerDataStore().updateRecordedRunsOptimistic(profile.uid, removeRun);
         notify({
           tone: 'info',
           title: 'Recorded run deleted',
@@ -1420,7 +1401,9 @@ export default function RunnerDashboard({
     async (nextBadgeIds: string[]) => {
       try {
         const res = await pinAthleteBadges(nextBadgeIds, profile.uid, athleteProgression);
-        setAthleteProgression(normalizeAthleteProgression(profile.uid, res.progression));
+        const normalized = normalizeAthleteProgression(profile.uid, res.progression);
+        setAthleteProgression(normalized);
+        getRunnerDataStore().setAthleteProgressionOptimistic(profile.uid, normalized);
         notify({
           tone: 'success',
           title: 'Trophy case updated',
@@ -1517,14 +1500,14 @@ export default function RunnerDashboard({
   );
 
   const registeredRaceIds = useMemo(
-    () => new Set((runnerProfiles || []).map((rp) => rp.raceId)),
-    [runnerProfiles],
+    () => new Set((effectiveRunnerProfiles || []).map((rp) => rp.raceId)),
+    [effectiveRunnerProfiles],
   );
   const todayStr = philippineTodayStr();
 
   const portfolioCounts = useMemo(
-    () => computeRunnerPortfolioCounts(runnerProfiles || [], sharedRaces, todayStr),
-    [runnerProfiles, sharedRaces, todayStr],
+    () => computeRunnerPortfolioCounts(effectiveRunnerProfiles || [], visibleRaces, todayStr),
+    [effectiveRunnerProfiles, visibleRaces, todayStr],
   );
 
   const navItems: WorkspaceNavItem[] = useMemo(
@@ -1547,6 +1530,9 @@ export default function RunnerDashboard({
               label: 'Events & Explore',
               shortLabel: 'Events',
               active: tab === 'explore',
+              onPreload: () => {
+                void runnerExploreLazy.preload().catch(() => {});
+              },
               onClick: () => {
                 if (tab !== 'explore') {
                   switchTabThen('explore', () => {
@@ -1566,6 +1552,9 @@ export default function RunnerDashboard({
               shortLabel: 'Map',
               emphasis: 'primary-record',
               active: tab === 'record',
+              onPreload: () => {
+                void runnerRecordLazy.preload().catch(() => {});
+              },
               onClick: () => selectTab('record'),
             };
           case 'inbox':
@@ -1576,6 +1565,9 @@ export default function RunnerDashboard({
               shortLabel: 'Inbox',
               badgeCount: inboxUnreadCount,
               active: tab === 'inbox',
+              onPreload: () => {
+                void runnerInboxLazy.preload().catch(() => {});
+              },
               onClick: () => selectTab('inbox'),
             };
           case 'you':
@@ -1585,6 +1577,9 @@ export default function RunnerDashboard({
               label: 'You',
               shortLabel: 'You',
               active: tab === 'you',
+              onPreload: () => {
+                void runnerYouHubLazy.preload().catch(() => {});
+              },
               onClick: () => selectTab('you'),
             };
         }
@@ -1618,6 +1613,9 @@ export default function RunnerDashboard({
         shortLabel: 'Events',
         countLabel: racesLoaded && portfolioCounts.openRaces > 0 ? portfolioCounts.openRaces : undefined,
         active: activeDesktopNavKey === 'events',
+        onPreload: () => {
+          void runnerExploreLazy.preload().catch(() => {});
+        },
         onClick: () =>
           switchTabThen('explore', () => {
             setExploreSection('races');
@@ -1631,6 +1629,9 @@ export default function RunnerDashboard({
         label: 'All Races',
         shortLabel: 'All Races',
         active: activeDesktopNavKey === 'all-races',
+        onPreload: () => {
+          void runnerExploreLazy.preload().catch(() => {});
+        },
         onClick: () =>
           switchTabThen('explore', () => {
             setExploreSection('races');
@@ -1649,6 +1650,9 @@ export default function RunnerDashboard({
         shortLabel: 'My Races',
         countLabel: portfolioCounts.totalPasses > 0 ? portfolioCounts.totalPasses : undefined,
         active: activeDesktopNavKey === 'my-races',
+        onPreload: () => {
+          void runnerYouHubLazy.preload().catch(() => {});
+        },
         onClick: () =>
           switchTabThen('you', () => {
             setMyPassesFilter('all');
@@ -1666,6 +1670,9 @@ export default function RunnerDashboard({
         shortLabel: 'Friends',
         countLabel: friendsCount > 0 ? friendsCount : undefined,
         active: activeDesktopNavKey === 'friends',
+        onPreload: () => {
+          void runnerYouHubLazy.preload().catch(() => {});
+        },
         onClick: () =>
           switchTabThen('you', () => {
             setYouSection('friends');
@@ -1681,6 +1688,9 @@ export default function RunnerDashboard({
         label: 'Engraving',
         shortLabel: 'Engraving',
         active: activeDesktopNavKey === 'engraving',
+        onPreload: () => {
+          void runnerYouHubLazy.preload().catch(() => {});
+        },
         onClick: () =>
           switchTabThen('you', () => {
             setYouSection('engraving');
@@ -1708,6 +1718,9 @@ export default function RunnerDashboard({
         label: 'Routes & Clubs',
         shortLabel: 'Routes',
         active: activeDesktopNavKey === 'routes-clubs',
+        onPreload: () => {
+          void runnerExploreLazy.preload().catch(() => {});
+        },
         onClick: () =>
           switchTabThen('explore', () => {
             setExploreSection('routes');
@@ -1724,6 +1737,9 @@ export default function RunnerDashboard({
         shortLabel: 'Map',
         emphasis: 'primary-record',
         active: activeDesktopNavKey === 'record',
+        onPreload: () => {
+          void runnerRecordLazy.preload().catch(() => {});
+        },
         onClick: () => selectTab('record'),
       });
     }
@@ -1737,6 +1753,9 @@ export default function RunnerDashboard({
         shortLabel: 'Inbox',
         badgeCount: inboxUnreadCount,
         active: activeDesktopNavKey === 'inbox',
+        onPreload: () => {
+          void runnerInboxLazy.preload().catch(() => {});
+        },
         onClick: () => selectTab('inbox'),
       });
     }
@@ -1749,6 +1768,9 @@ export default function RunnerDashboard({
         label: 'Profile & Badges',
         shortLabel: 'Profile',
         active: activeDesktopNavKey === 'profile-badges',
+        onPreload: () => {
+          void runnerYouHubLazy.preload().catch(() => {});
+        },
         onClick: () =>
           switchTabThen('you', () => {
             setYouSection('overview');
@@ -1795,7 +1817,7 @@ export default function RunnerDashboard({
       icon: <User className="w-4 h-4 text-red-400 shrink-0" aria-hidden="true" />,
     },
   };
-  const currentMeta = activeTabMeta[tab];
+  const currentMeta = activeTabMeta[tab] ?? activeTabMeta.home;
 
   // Active header search config per tab/sub-section
   const activeSearchConfig =
@@ -2247,16 +2269,183 @@ export default function RunnerDashboard({
       compactGutters
       onOpenProfile={() => setShowProfile(true)}
     >
-      {isDesktop && headerCtx?.leftSlotEl ? createPortal(headerLeftMarkup, headerCtx.leftSlotEl) : null}
-      {isDesktop && headerCtx?.rightSlotEl ? createPortal(headerRightMarkup, headerCtx.rightSlotEl) : null}
-      {!isDesktop && showCompactHeader && headerCtx?.leftSlotEl
+      {isDesktop && headerCtx?.leftSlotEl?.isConnected ? createPortal(headerLeftMarkup, headerCtx.leftSlotEl) : null}
+      {isDesktop && headerCtx?.rightSlotEl?.isConnected ? createPortal(headerRightMarkup, headerCtx.rightSlotEl) : null}
+      {!isDesktop && showCompactHeader && headerCtx?.leftSlotEl?.isConnected
         ? createPortal(mobileHeaderLeftMarkup, headerCtx.leftSlotEl)
         : null}
-      {!isDesktop && showCompactHeader && headerCtx?.rightSlotEl
+      {!isDesktop && showCompactHeader && headerCtx?.rightSlotEl?.isConnected
         ? createPortal(mobileHeaderRightMarkup, headerCtx.rightSlotEl)
         : null}
 
       <RunnerOfflineBanner online={online} />
+
+      {simulatedTestRace && (
+        <section
+          aria-label="Test Race Simulation controls"
+          className="shrink-0 mx-3 sm:mx-4 mt-2 rounded-2xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5"
+        >
+          <div className="min-w-0 flex items-center gap-2.5">
+            <span className="w-8 h-8 rounded-xl bg-amber-500/20 text-amber-800 dark:text-amber-300 flex items-center justify-center shrink-0">
+              <Eye className="w-4 h-4" aria-hidden="true" />
+            </span>
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-xs font-semibold uppercase tracking-wider text-amber-900 dark:text-amber-200">
+                  Test Race Simulation
+                </span>
+                {isMysteryRace(simulatedTestRace) && (
+                  <span className="inline-flex items-center px-2 py-0.5 rounded-md border border-violet-500/35 bg-violet-500/15 text-[11px] font-semibold text-violet-900 dark:text-violet-200">
+                    Mystery
+                  </span>
+                )}
+                <span className="inline-flex items-center px-2 py-0.5 rounded-md border border-amber-500/30 bg-[var(--surface-card)] text-[11px] font-mono font-semibold text-[var(--text-primary)]">
+                  {simViewMode === 'visitor'
+                    ? 'Unregistered view'
+                    : simulatedTestRunner
+                      ? `Bib #${simulatedTestRunner.bibNumber}`
+                      : 'No test runner'}
+                </span>
+              </div>
+              <p className="text-xs font-semibold text-[var(--text-primary)] truncate">
+                {simulatedTestRace.name}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            <div
+              role="group"
+              aria-label="Simulation perspective"
+              className="inline-flex rounded-xl border border-amber-500/35 bg-[var(--surface-card)] p-0.5"
+            >
+              <button
+                type="button"
+                aria-pressed={simViewMode === 'runner'}
+                onClick={() => setSimViewMode('runner')}
+                className={`min-h-10 px-2.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                  simViewMode === 'runner'
+                    ? 'bg-amber-600 text-white'
+                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                Test Runner
+              </button>
+              <button
+                type="button"
+                aria-pressed={simViewMode === 'visitor'}
+                onClick={() => setSimViewMode('visitor')}
+                className={`min-h-10 px-2.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                  simViewMode === 'visitor'
+                    ? 'bg-amber-600 text-white'
+                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                Unregistered View
+              </button>
+            </div>
+
+            {allowedTabs.includes('you') && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSimViewMode('runner');
+                  setMyPassesFilter('all');
+                  setRequestedPassRaceId(simulatedTestRace.id);
+                  setYouSection('passes');
+                  void selectTab('you');
+                }}
+                className="min-h-11 px-3 rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-primary)] cursor-pointer"
+              >
+                My Pass &amp; Bib
+              </button>
+            )}
+
+            {allowedTabs.includes('explore') && (
+              <button
+                type="button"
+                onClick={() => {
+                  setPendingDeepLinkAction('inspect');
+                  setPendingDeepLinkRaceId(simulatedTestRace.id);
+                  switchTabThen('explore', () => {
+                    setExploreSection('races');
+                    setExploreRacesFilter(
+                      isMysteryRace(simulatedTestRace) || !isRaceRegistrationOpen(simulatedTestRace, todayStr)
+                        ? 'all'
+                        : 'open',
+                    );
+                  });
+                }}
+                className="min-h-11 px-3 rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-primary)] cursor-pointer"
+              >
+                Event Card
+              </button>
+            )}
+
+            {!simulatedTestRunner && !isE2e && (
+              <button
+                type="button"
+                disabled={reseedingTestRunner}
+                onClick={async () => {
+                  setReseedingTestRunner(true);
+                  try {
+                    const res = await seedTestRaceRunner({
+                      race: simulatedTestRace,
+                      actorUid: profile.uid,
+                      actorDisplayName: profile.displayName,
+                    });
+                    notify({
+                      tone: 'success',
+                      title: 'Test Runner seeded',
+                      message: `Bib #${res.runner.bibNumber} is active on your account.`,
+                    });
+                  } catch (err) {
+                    notify({
+                      tone: 'error',
+                      title: 'Could not seed Test Runner',
+                      message: err instanceof Error && err.message ? err.message : 'Please try again.',
+                    });
+                  } finally {
+                    setReseedingTestRunner(false);
+                  }
+                }}
+                className="min-h-11 px-3 rounded-xl bg-amber-600 hover:bg-amber-500 text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-60 cursor-pointer"
+              >
+                {reseedingTestRunner ? (
+                  <RefreshCw className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                ) : (
+                  <UserCheck className="w-3.5 h-3.5" aria-hidden="true" />
+                )}
+                <span>Re-seed Test Runner</span>
+              </button>
+            )}
+
+            {onReturnToOperations && (
+              <button
+                type="button"
+                onClick={onReturnToOperations}
+                className="min-h-11 px-3 rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-primary)] inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Back to Operations</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => {
+                setSimulatedTestRaceId(null);
+                setSimViewMode('runner');
+              }}
+              aria-label="Exit test race simulation"
+              title="Exit simulation"
+              className="min-h-11 min-w-11 rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] hover:bg-[var(--surface-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center justify-center cursor-pointer"
+            >
+              <X className="w-4 h-4" aria-hidden="true" />
+            </button>
+          </div>
+        </section>
+      )}
 
       {/* Strictly one <h1> in the active DOM at every breakpoint */}
       {isDesktop ? (
@@ -2418,7 +2607,7 @@ export default function RunnerDashboard({
         </DialogSurface>
       )}
 
-      {runnerProfiles === undefined ? (
+      {effectiveRunnerProfiles === undefined ? (
         <RunnerQueueSkeleton rows={6} label="Loading runner portal" />
       ) : (
         <AnimatedTabView
@@ -2431,8 +2620,8 @@ export default function RunnerDashboard({
               <div className="w-full max-w-[1800px] mx-auto">
                 <RunnerHomePanel
                   profile={profile}
-                  runnerProfiles={runnerProfiles}
-                  races={sharedRaces}
+                  runnerProfiles={effectiveRunnerProfiles}
+                  races={visibleRaces}
                   racesLoaded={racesLoaded}
                   friendsCount={friendsCount}
                   friendFeed={friendFeed}
@@ -2447,7 +2636,8 @@ export default function RunnerDashboard({
                   canEngraving={canEngraving && allowedTabs.includes('you')}
                   canInvite={canInvites}
                   friendIdentity={{ username: profile.username, displayName: profile.nickname || profile.displayName }}
-                  sharedFriends={friendProfilesList}
+                  sharedFriends={friendDetailsLoaded ? friendProfilesList : undefined}
+                  onRequestFriendDetails={handleRequestFriendDetails}
                   onOpenSocials={onOpenSocials}
                   onOpenPass={
                     allowedTabs.includes('you')
@@ -2547,8 +2737,8 @@ export default function RunnerDashboard({
                 uid={profile.uid}
                 profile={profile}
                 friendIdentity={{ username: profile.username, displayName: profile.nickname || profile.displayName }}
-                sharedFriends={friendProfilesList}
-                runnerProfiles={runnerProfiles}
+                sharedFriends={friendDetailsLoaded ? friendProfilesList : undefined}
+                runnerProfiles={effectiveRunnerProfiles}
                 registeredRaceIds={registeredRaceIds}
                 initialShirtSize={profile.shirtSize}
                 profileRunClub={profile.runClub}
@@ -2584,7 +2774,7 @@ export default function RunnerDashboard({
                 onOpenRecord={allowedTabs.includes('record') ? () => void selectTab('record') : undefined}
                 onStartDm={allowedTabs.includes('inbox') ? handleStartDm : undefined}
                 athleteProgression={athleteProgression}
-                races={sharedRaces}
+                races={visibleRaces}
                 racesLoaded={racesLoaded}
                 racesError={racesError}
                 isDesktop={isDesktop}
@@ -2639,7 +2829,7 @@ export default function RunnerDashboard({
                 raceInvites={raceInvites}
                 reminders={reminders}
                 friends={friendProfilesList}
-                races={sharedRaces}
+                races={visibleRaces}
                 recordedRuns={recordedRuns}
                 badgeCatalog={badgeCatalog}
                 userBadges={userBadges}
@@ -2714,8 +2904,8 @@ export default function RunnerDashboard({
                 section={youSection}
                 onSectionChange={(next) => startUiTransition(() => setYouSection(next))}
                 profile={profile}
-                runnerProfiles={runnerProfiles}
-                races={sharedRaces}
+                runnerProfiles={effectiveRunnerProfiles}
+                races={visibleRaces}
                 racesLoaded={racesLoaded}
                 friendsCount={friendsCount}
                 canFriends={canFriends}
@@ -2783,7 +2973,7 @@ export default function RunnerDashboard({
                 desktopSearchRef={headerSearchRef}
                 onReplayAndroidGuide={handleReplayAndroidGuide}
                 sharedFriends={friendProfilesList}
-                sharedFriendsLoaded={friendsLoaded}
+                sharedFriendsLoaded={shouldSubscribeFriendDetails ? friendDetailsLoaded : friendsLoaded}
                 sharedActivities={friendActivitiesByUid}
                 sharedIncomingRequests={incomingRequests}
                 sharedRaceInvites={raceInvites}
@@ -2791,8 +2981,8 @@ export default function RunnerDashboard({
                   canEngraving ? (
                     <RunnerEngravingView
                       profile={profile}
-                      runnerProfiles={runnerProfiles}
-                      races={sharedRaces}
+                      runnerProfiles={effectiveRunnerProfiles}
+                      races={visibleRaces}
                       onBackToMyRaces={() => setYouSection('passes')}
                     />
                   ) : undefined
@@ -2823,13 +3013,17 @@ export default function RunnerDashboard({
         />
       )}
 
-      <AchievementUnlockToast
-        award={nextToastItem?.award ?? null}
-        badge={nextToastItem?.badge ?? null}
-        suppress={hintSuppressed || isRecordingRun}
-        onOpenBadges={() => switchTabThen('you', () => setYouSection('badges'))}
-        onDismiss={handleDismissAchievementToast}
-      />
+      {nextToastItem && (
+        <Suspense fallback={null}>
+          <AchievementUnlockToast
+            award={nextToastItem.award}
+            badge={nextToastItem.badge}
+            suppress={hintSuppressed || isRecordingRun}
+            onOpenBadges={() => switchTabThen('you', () => setYouSection('badges'))}
+            onDismiss={handleDismissAchievementToast}
+          />
+        </Suspense>
+      )}
 
       {showEventQrScanner && (
         <Suspense fallback={null}>

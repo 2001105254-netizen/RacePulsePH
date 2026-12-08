@@ -8,9 +8,8 @@ import {
   updateDoc,
   where,
 } from 'firebase/firestore';
-import { deleteObject, getDownloadURL, ref, uploadBytes } from 'firebase/storage';
 import { db } from '../../firebase';
-import { storage } from '../../firebaseStorage';
+import { loadFirebaseStorage } from '../lazyStorage';
 import type { FrameWindowRect } from './frameCompose';
 
 export interface FrameTemplate {
@@ -166,6 +165,7 @@ export async function uploadFrameTemplate(input: {
   const contentType = input.blob.type === 'image/webp' ? 'image/webp' : 'image/png';
   const ext = contentType === 'image/webp' ? 'webp' : 'png';
   const storagePath = `frame-assets/${input.uid}/${id}.${ext}`;
+  const { getDownloadURL, ref, storage, uploadBytes } = await loadFirebaseStorage();
   const storageRef = ref(storage, storagePath);
 
   let timer: ReturnType<typeof globalThis.setTimeout> | undefined;
@@ -249,6 +249,7 @@ export async function deleteFrameTemplate(
   await deleteDoc(doc(db, 'frameTemplates', frame.id));
   if (frame.storagePath) {
     try {
+      const { deleteObject, ref, storage } = await loadFirebaseStorage();
       await deleteObject(ref(storage, frame.storagePath));
     } catch {
       // Storage asset may already be cleaned up or lack delete permission; Firestore doc is removed.

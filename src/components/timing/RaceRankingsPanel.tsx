@@ -20,7 +20,13 @@ import { useAccess } from '../../lib/access';
 import { evaluateCertificateEligibility } from '../../lib/finisherCertificate';
 import { buildBroadcastShortcutGuide, getDistanceLabelsForRace } from '../../lib/liveRankings';
 import { formatClockTime, formatElapsedTicks, formatRaceTime } from '../../lib/preciseTime';
-import { MANDATORY_GEAR_PENALTY_SECONDS, formatPenaltyDuration } from '../../lib/penalties';
+import {
+  DEFAULT_MANDATORY_GEAR_PENALTY_MINUTES,
+  formatPenaltyDuration,
+  normalizePenaltyMinutes,
+  penaltyMinutesToSeconds,
+  penaltySecondsToMinutes,
+} from '../../lib/penalties';
 import { isUnnamedFreeSlot, runnerDivisionLabel } from '../../lib/raceEntry';
 import { FreeSlotName } from '../ui/FreeSlotName';
 import { getAvailableAgeCategoryLabels, groupRankingFolders } from '../../lib/rankingFolders';
@@ -59,7 +65,7 @@ interface RaceRankingsPanelProps {
   onDequeueFinisher?: (result: RunnerResult) => Promise<void>;
   onDisqualifyFinisher?: (result: RunnerResult, reason: string) => Promise<void>;
   onReinstateFinisher?: (result: RunnerResult) => Promise<void>;
-  onSetGearPenalty?: (result: RunnerResult, missingGearNote?: string) => Promise<void>;
+  onSetGearPenalty?: (result: RunnerResult, missingGearNote?: string, penaltyMinutes?: number) => Promise<void>;
   onClearGearPenalty?: (result: RunnerResult) => Promise<void>;
   onTogglePenaltyAffectsCutoff?: (enabled: boolean) => Promise<void>;
   onRestoreDequeued?: (entry: DequeuedFinisherRecord) => Promise<void>;
@@ -104,6 +110,7 @@ export function RaceRankingsPanel({
   const [dqReasonInput, setDqReasonInput] = useState(DQ_PRESET_REASONS[0]);
   const [dqReasonError, setDqReasonError] = useState('');
   const [gearPenaltyChecked, setGearPenaltyChecked] = useState(false);
+  const [gearPenaltyMinutes, setGearPenaltyMinutes] = useState(DEFAULT_MANDATORY_GEAR_PENALTY_MINUTES);
   const [gearPenaltyNote, setGearPenaltyNote] = useState('');
   const [savingCutoffToggle, setSavingCutoffToggle] = useState(false);
   const [cutoffToggleError, setCutoffToggleError] = useState('');
@@ -119,6 +126,7 @@ export function RaceRankingsPanel({
     setEditingRunner(null);
     setDqReasonError('');
     setGearPenaltyChecked(false);
+    setGearPenaltyMinutes(DEFAULT_MANDATORY_GEAR_PENALTY_MINUTES);
     setGearPenaltyNote('');
     setCutoffToggleError('');
   }, [race.id]);
@@ -276,6 +284,11 @@ export function RaceRankingsPanel({
   const openManageFinisher = (result: RunnerResult) => {
     setManagingFinisher(result);
     setGearPenaltyChecked(Boolean(result.penaltySeconds && result.penaltySeconds > 0));
+    setGearPenaltyMinutes(
+      result.penaltySeconds && result.penaltySeconds > 0
+        ? penaltySecondsToMinutes(result.penaltySeconds)
+        : DEFAULT_MANDATORY_GEAR_PENALTY_MINUTES,
+    );
     setGearPenaltyNote(result.missingGearNote || '');
     setDqReasonInput(result.missingIntermediateLabels?.length ? 'Missed checkpoint or course cut' : DQ_PRESET_REASONS[0]);
     setDqReasonError('');
@@ -286,7 +299,7 @@ export function RaceRankingsPanel({
     const target = managingFinisher;
     if (gearPenaltyChecked && onSetGearPenalty) {
       setManagingFinisher(null);
-      await onSetGearPenalty(target, gearPenaltyNote);
+      await onSetGearPenalty(target, gearPenaltyNote, normalizePenaltyMinutes(gearPenaltyMinutes));
       return;
     }
     if (!gearPenaltyChecked && onClearGearPenalty) {
@@ -994,14 +1007,17 @@ export function RaceRankingsPanel({
 
             {(onSetGearPenalty || onClearGearPenalty) && (() => {
               const currentlyPenalized = Boolean(managingFinisher.penaltySeconds && managingFinisher.penaltySeconds > 0);
-              const penaltyTicks = BigInt(MANDATORY_GEAR_PENALTY_SECONDS) * 10000000n;
+              const resolvedMinutes = normalizePenaltyMinutes(gearPenaltyMinutes);
+              const resolvedSeconds = penaltyMinutesToSeconds(resolvedMinutes);
+              const formattedPenalty = formatPenaltyDuration(resolvedSeconds);
+              const penaltyTicks = BigInt(resolvedSeconds) * 10000000n;
               const adjustedTicks = managingFinisher.rawFinishTicks !== undefined
                 ? managingFinisher.rawFinishTicks + penaltyTicks
                 : undefined;
               const previewText = gearPenaltyChecked
                 ? (adjustedTicks !== undefined && managingFinisher.rawFinishTime
-                    ? `Raw ${formatRaceTime(managingFinisher.rawFinishTime)} -> Official ${formatRaceTime(formatElapsedTicks(adjustedTicks))} (${formatPenaltyDuration(MANDATORY_GEAR_PENALTY_SECONDS)})`
-                    : `Official Time will include ${formatPenaltyDuration(MANDATORY_GEAR_PENALTY_SECONDS)} (Without Mandatory Gear).`)
+                    ? `Raw ${formatRaceTime(managingFinisher.rawFinishTime)} -> Official ${formatRaceTime(formatElapsedTicks(adjustedTicks))} (${formattedPenalty})`
+                    : `Official Time will include ${formattedPenalty} (Without Mandatory Gear).`)
                 : undefined;
               const cutoffWarning =
                 gearPenaltyChecked
@@ -1009,7 +1025,7 @@ export function RaceRankingsPanel({
                 && managingFinisher.cutoffMinutes
                 && adjustedTicks !== undefined
                 && adjustedTicks > BigInt(Math.round(managingFinisher.cutoffMinutes * 60)) * 10000000n
-                  ? `Cut-off rule is ON: adding +00:30:00 exceeds the ${managingFinisher.cutoffMinutes}-min category cut-off and marks this runner Over Cut-Off (DNF).`
+                  ? `Cut-off rule is ON: adding ${formattedPenalty} exceeds the ${managingFinisher.cutoffMinutes}-min category cut-off and marks this runner Over Cut-Off (DNF).`
                   : undefined;
               const canSaveGear = gearPenaltyChecked
                 ? Boolean(onSetGearPenalty)
@@ -1021,8 +1037,10 @@ export function RaceRankingsPanel({
                     idPrefix={`manage-finisher-${managingFinisher.bibNumber}`}
                     checked={gearPenaltyChecked}
                     note={gearPenaltyNote}
+                    penaltyMinutes={resolvedMinutes}
                     onCheckedChange={setGearPenaltyChecked}
                     onNoteChange={setGearPenaltyNote}
+                    onPenaltyMinutesChange={setGearPenaltyMinutes}
                     disabled={busyFinisherBib === managingFinisher.bibNumber}
                     previewText={previewText}
                     cutoffWarning={cutoffWarning}
@@ -1039,7 +1057,7 @@ export function RaceRankingsPanel({
                       }`}
                     >
                       {gearPenaltyChecked
-                        ? (currentlyPenalized ? 'Update Mandatory Gear Penalty (+30:00)' : 'Apply Mandatory Gear Penalty (+30:00)')
+                        ? (currentlyPenalized ? `Update Mandatory Gear Penalty (+${resolvedMinutes}:00)` : `Apply Mandatory Gear Penalty (+${resolvedMinutes}:00)`)
                         : 'Clear Mandatory Gear Penalty'}
                     </button>
                   )}

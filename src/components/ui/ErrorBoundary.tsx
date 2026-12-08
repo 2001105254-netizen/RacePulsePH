@@ -4,6 +4,10 @@ import { reportClientError } from '../../lib/telemetry/errorReporter';
 interface ErrorBoundaryProps {
   children: React.ReactNode;
   title?: string;
+  resetKey?: string | number;
+  onReset?: () => void;
+  secondaryActionLabel?: string;
+  onSecondaryAction?: () => void;
 }
 
 interface ErrorBoundaryState {
@@ -24,6 +28,12 @@ export default class ErrorBoundary extends React.Component<ErrorBoundaryProps, E
     return { hasError: true };
   }
 
+  componentDidUpdate(prevProps: ErrorBoundaryProps): void {
+    if (this.state.hasError && prevProps.resetKey !== this.props.resetKey) {
+      this.setState({ hasError: false });
+    }
+  }
+
   componentDidCatch(error: Error): void {
     console.error('RacePulsePH UI error boundary triggered:', error?.name || 'Error');
     void reportClientError({
@@ -33,6 +43,7 @@ export default class ErrorBoundary extends React.Component<ErrorBoundaryProps, E
   }
 
   private handleReset = (): void => {
+    this.props.onReset?.();
     this.setState({ hasError: false });
   };
 
@@ -54,14 +65,26 @@ export default class ErrorBoundary extends React.Component<ErrorBoundaryProps, E
               <button
                 type="button"
                 onClick={this.handleReset}
-                className="min-h-11 px-5 rounded-xl bg-red-700 hover:bg-red-600 text-sm font-semibold text-white transition-colors"
+                className="min-h-11 px-5 rounded-xl bg-red-700 hover:bg-red-600 text-sm font-semibold text-white transition-colors cursor-pointer"
               >
                 Try again
               </button>
+              {this.props.secondaryActionLabel && this.props.onSecondaryAction ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    this.setState({ hasError: false });
+                    this.props.onSecondaryAction?.();
+                  }}
+                  className="min-h-11 px-4 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] hover:bg-[var(--surface-hover)] text-sm font-semibold text-[var(--text-primary)] transition-colors cursor-pointer"
+                >
+                  {this.props.secondaryActionLabel}
+                </button>
+              ) : null}
               <button
                 type="button"
                 onClick={() => window.location.reload()}
-                className="min-h-11 px-4 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] text-sm font-semibold text-[var(--text-primary)] transition-colors"
+                className="min-h-11 px-4 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] hover:bg-[var(--surface-hover)] text-sm font-semibold text-[var(--text-primary)] transition-colors cursor-pointer"
               >
                 Reload page
               </button>

@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect } from 'react';
+import React, { useLayoutEffect } from 'react';
 import { m, useReducedMotion } from 'motion/react';
 import { useWorkspaceHeader } from '../lib/workspaceHeader';
 import { UserProfile } from '../types';
@@ -62,11 +62,6 @@ export default function WorkspaceShell({
   const setSplitViewportLocked = headerCtx?.setSplitViewportLocked;
 
   useLayoutEffect(() => {
-    setDesktopLocked?.(desktopLocked);
-    setSplitViewportLocked?.(splitLocked);
-  }, [desktopLocked, splitLocked, setDesktopLocked, setSplitViewportLocked]);
-
-  useEffect(() => {
     setDesktopLocked?.(desktopLocked);
     setSplitViewportLocked?.(splitLocked);
   }, [desktopLocked, splitLocked, setDesktopLocked, setSplitViewportLocked]);
@@ -200,6 +195,8 @@ export default function WorkspaceShell({
                   type="button"
                   data-tour-target={item.tourTarget || `nav-${item.key}`}
                   onClick={item.onClick}
+                  onMouseEnter={item.onPreload}
+                  onFocus={item.onPreload}
                   aria-label={ariaLabel}
                   aria-current={item.active ? 'page' : undefined}
                   title={item.label}

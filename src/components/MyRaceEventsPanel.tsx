@@ -1,6 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { collection, onSnapshot, query, where } from 'firebase/firestore';
 import {
   AlertTriangle,
   Award,
@@ -11,6 +10,7 @@ import {
   ChevronRight,
   Coins,
   ExternalLink,
+  Eye,
   Flag,
   LayoutGrid,
   Maximize2,
@@ -24,8 +24,13 @@ import {
   Users2,
   X,
 } from 'lucide-react';
-import { db } from '../firebase';
 import { useAccess, useScopedRacesState } from '../lib/access';
+import {
+  getSharedRaceChipReadsSnapshot,
+  getSharedRaceRunnersSnapshot,
+  subscribeSharedRaceChipReads,
+  subscribeSharedRaceRunners,
+} from '../lib/raceDataStore';
 import {
   buildEventViewerBundle,
   buildPortfolioComparison,
@@ -34,8 +39,6 @@ import {
 import { isRaceRegistrationOpen, philippineDate } from '../lib/raceRegistration';
 import { useWorkspaceHeader } from '../lib/workspaceHeader';
 import { ChipRead, Race, RunnerProfile } from '../types';
-import EventDataViewer from './EventDataViewer';
-import { DashboardScheduleCalendar } from './DashboardScheduleCalendar';
 import {
   BottomTelemetryDock,
   computeRowMicroMetrics,
@@ -44,7 +47,13 @@ import {
   TableRunnerMicroBar,
 } from './EventTelemetryPrimitives';
 import DialogSurface from './ui/DialogSurface';
-import { AnimatedMetricValue, ValueSkeleton } from './ui/MotionPrimitives';
+import { AnimatedMetricValue, ValueSkeleton, ViewLoadingSkeleton } from './ui/MotionPrimitives';
+
+const loadEventDataViewer = () => import('./EventDataViewer');
+const loadScheduleCalendar = () =>
+  import('./DashboardScheduleCalendar').then((mod) => ({ default: mod.DashboardScheduleCalendar }));
+const EventDataViewer = lazy(loadEventDataViewer);
+const DashboardScheduleCalendar = lazy(loadScheduleCalendar);
 
 const DESKTOP_QUERY = '(min-width: 1024px)';
 
@@ -68,11 +77,14 @@ export interface MyRaceEventsPanelProps {
   uid: string;
   onManageRace: (raceId: string) => void;
   onOpenTiming?: (raceId: string) => void;
+  onPreloadTiming?: () => void;
+  onOpenWaveSettings?: (raceId: string, waveKey: string) => void;
   onOpenEngraving?: (raceId: string) => void;
   onOpenRunners?: (raceId: string) => void;
   onOpenSetup?: (raceId: string) => void;
   onOpenLiveHub?: (raceId: string) => void;
   onCreateEvent?: () => void;
+  onSimulateRunnerPage?: (race: Race) => void;
 }
 
 type EventStatusFilter = 'all' | 'upcoming' | 'completed';
@@ -122,11 +134,14 @@ export function formatCurrencyPH(value: number): string {
 export default function MyRaceEventsPanel({
   onManageRace,
   onOpenTiming,
+  onPreloadTiming,
+  onOpenWaveSettings,
   onOpenEngraving,
   onOpenRunners,
   onOpenSetup,
   onOpenLiveHub,
   onCreateEvent,
+  onSimulateRunnerPage,
 }: MyRaceEventsPanelProps) {
   const { can } = useAccess();
   const { races, loading: racesLoading, error: racesError } = useScopedRacesState();
@@ -196,11 +211,29 @@ export default function MyRaceEventsPanel({
 
     let active = true;
     let flushRafId: number | null = null;
-    setRunnersLoading(true);
-    setSettledRaceIds(new Set());
     setRunnersWarning(null);
     const runnersByRaceMap = new Map<string, RunnerProfile[]>();
     const settledRaces = new Set<string>();
+    const initialMerged: RunnerProfile[] = [];
+
+    for (const raceId of raceIds) {
+      const warm = getSharedRaceRunnersSnapshot(raceId);
+      if (warm.loaded) {
+        runnersByRaceMap.set(raceId, warm.items);
+        settledRaces.add(raceId);
+        for (const item of warm.items) initialMerged.push(item);
+      }
+    }
+
+    if (settledRaces.size > 0) {
+      setRunners(initialMerged);
+      setSettledRaceIds(new Set(settledRaces));
+      setRunnersLoading(settledRaces.size < raceIds.length);
+    } else {
+      setRunners([]);
+      setSettledRaceIds(new Set());
+      setRunnersLoading(true);
+    }
 
     const flush = () => {
       flushRafId = null;
@@ -222,25 +255,23 @@ export default function MyRaceEventsPanel({
     };
 
     const unsubscribes = raceIds.map((raceId) =>
-      onSnapshot(
-        query(collection(db, 'runners'), where('raceId', '==', raceId)),
-        (snapshot) => {
-          const list: RunnerProfile[] = [];
-          snapshot.forEach((docSnap) => list.push(docSnap.data() as RunnerProfile));
-          runnersByRaceMap.set(raceId, list);
+      subscribeSharedRaceRunners(raceId, (snap) => {
+        if (snap.loaded) {
+          runnersByRaceMap.set(raceId, snap.items);
           settledRaces.add(raceId);
           scheduleFlush();
-        },
-        (err) => {
-          console.warn(`Runners listener failed for race ${raceId}:`, err.message);
+          return;
+        }
+        if (snap.error) {
+          console.warn(`Runners listener failed for race ${raceId}:`, snap.error);
           runnersByRaceMap.set(raceId, []);
           settledRaces.add(raceId);
           if (active) {
             setRunnersWarning('Some runner counts could not be loaded cleanly.');
           }
           scheduleFlush();
-        },
-      ),
+        }
+      }),
     );
 
     return () => {
@@ -259,9 +290,14 @@ export default function MyRaceEventsPanel({
       return;
     }
 
+    const warmReads = getSharedRaceChipReadsSnapshot(selectedRaceId);
+    if (warmReads.loaded) {
+      setSelectedRaceChipReads(warmReads.items);
+    }
+
     let active = true;
-    let initialCommitted = false;
-    let latestReads: ChipRead[] = [];
+    let initialCommitted = warmReads.loaded;
+    let latestReads: ChipRead[] = warmReads.loaded ? warmReads.items : [];
     let throttleTimerId: number | null = null;
     let rafId: number | null = null;
 
@@ -274,29 +310,26 @@ export default function MyRaceEventsPanel({
       });
     };
 
-    const unsubscribe = onSnapshot(
-      query(collection(db, 'chipReads'), where('raceId', '==', selectedRaceId)),
-      (snapshot) => {
-        const list: ChipRead[] = [];
-        snapshot.forEach((docSnap) => list.push(docSnap.data() as ChipRead));
-        latestReads = list;
-
-        if (!initialCommitted) {
-          initialCommitted = true;
-          commitReads();
-          return;
-        }
-        if (throttleTimerId === null) {
-          throttleTimerId = window.setTimeout(() => {
-            throttleTimerId = null;
-            commitReads();
-          }, 1000);
-        }
-      },
-      () => {
+    const unsubscribe = subscribeSharedRaceChipReads(selectedRaceId, (snap) => {
+      if (snap.error && !snap.loaded) {
         if (active) setSelectedRaceChipReads([]);
-      },
-    );
+        return;
+      }
+      if (!snap.loaded) return;
+      latestReads = snap.items;
+
+      if (!initialCommitted) {
+        initialCommitted = true;
+        commitReads();
+        return;
+      }
+      if (throttleTimerId === null) {
+        throttleTimerId = window.setTimeout(() => {
+          throttleTimerId = null;
+          commitReads();
+        }, 1000);
+      }
+    });
 
     return () => {
       active = false;
@@ -496,8 +529,8 @@ export default function MyRaceEventsPanel({
   const selectedTelemetry = selectedDockBundle?.telemetry ?? null;
 
   const portfolioComparison = useMemo(
-    () => buildPortfolioComparison(races, runnersByRace, todayStr),
-    [races, runnersByRace, todayStr],
+    () => (viewMode === 'viewer' ? buildPortfolioComparison(races, runnersByRace, todayStr) : []),
+    [viewMode, races, runnersByRace, todayStr],
   );
 
   const selectRace = (raceId: string) => {
@@ -725,6 +758,8 @@ export default function MyRaceEventsPanel({
       <button
         type="button"
         onClick={() => setViewMode((prev) => (prev === 'calendar' ? 'directory' : 'calendar'))}
+        onMouseEnter={() => { void loadScheduleCalendar(); }}
+        onFocus={() => { void loadScheduleCalendar(); }}
         aria-pressed={viewMode === 'calendar'}
         className={`min-h-11 px-3 rounded-lg border text-xs font-semibold inline-flex items-center gap-2 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-400 whitespace-nowrap ${
           viewMode === 'calendar'
@@ -740,6 +775,8 @@ export default function MyRaceEventsPanel({
         <button
           type="button"
           onClick={() => (viewMode === 'viewer' ? setViewMode('directory') : openDataViewer(safeViewerCategory))}
+          onMouseEnter={() => { void loadEventDataViewer(); }}
+          onFocus={() => { void loadEventDataViewer(); }}
           aria-pressed={viewMode === 'viewer'}
           disabled={races.length === 0 && viewMode === 'directory'}
           className={`min-h-11 px-3 rounded-lg border text-xs font-semibold inline-flex items-center gap-2 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-400 whitespace-nowrap disabled:opacity-40 ${
@@ -812,6 +849,8 @@ export default function MyRaceEventsPanel({
           <button
             type="button"
             onClick={() => handleLaunchTiming(race.id)}
+            onMouseEnter={onPreloadTiming}
+            onFocus={onPreloadTiming}
             title={`Open Timing console for ${race.name}`}
             aria-label={`Timing for ${race.name}`}
             className={timingBtnClass}
@@ -856,6 +895,18 @@ export default function MyRaceEventsPanel({
             <span className={labelClass}>Setup</span>
           </button>
         )}
+        {race.isTestRace && onSimulateRunnerPage && (
+          <button
+            type="button"
+            onClick={() => onSimulateRunnerPage(race)}
+            title={`Simulate Runner Page for ${race.name}`}
+            aria-label={`Simulate Runner Page for ${race.name}`}
+            className={btnClass}
+          >
+            <Eye className={iconClass} aria-hidden="true" />
+            <span className={labelClass}>Simulate</span>
+          </button>
+        )}
       </div>
     );
   };
@@ -889,6 +940,8 @@ export default function MyRaceEventsPanel({
                 <button
                   type="button"
                   onClick={() => setViewMode('calendar')}
+                  onMouseEnter={() => { void loadScheduleCalendar(); }}
+                  onFocus={() => { void loadScheduleCalendar(); }}
                   className="min-h-11 px-4 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-primary)] inline-flex items-center gap-2"
                 >
                   <Calendar className="w-4 h-4 text-red-700 dark:text-red-400 shrink-0" aria-hidden="true" />
@@ -898,6 +951,8 @@ export default function MyRaceEventsPanel({
                   <button
                     type="button"
                     onClick={() => openDataViewer(safeViewerCategory)}
+                    onMouseEnter={() => { void loadEventDataViewer(); }}
+                    onFocus={() => { void loadEventDataViewer(); }}
                     disabled={races.length === 0}
                     className="min-h-11 px-4 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-primary)] inline-flex items-center gap-2 disabled:opacity-40"
                   >
@@ -988,39 +1043,47 @@ export default function MyRaceEventsPanel({
       )}
 
       {viewMode === 'calendar' ? (
-        <DashboardScheduleCalendar
-          races={races}
-          runnerCountByRaceId={Object.fromEntries(eventRows.map((row) => [row.race.id, row.runnerCount]))}
-          onSelectRace={selectRace}
-          onOpenTiming={canViewTiming ? handleLaunchTiming : undefined}
-          onOpenSetup={canEditRace && onOpenSetup ? handleLaunchSetup : undefined}
-          onOpenLiveHub={onOpenLiveHub ? handleLaunchLiveHub : undefined}
-        />
+        <Suspense fallback={<ViewLoadingSkeleton label="Loading race schedule calendar" />}>
+          <DashboardScheduleCalendar
+            races={races}
+            runnerCountByRaceId={Object.fromEntries(eventRows.map((row) => [row.race.id, row.runnerCount]))}
+            onSelectRace={selectRace}
+            onOpenTiming={canViewTiming ? handleLaunchTiming : undefined}
+            onOpenWaveSettings={canViewTiming && onOpenWaveSettings ? (raceId, waveKey) => {
+              selectRace(raceId);
+              onOpenWaveSettings(raceId, waveKey);
+            } : undefined}
+            onOpenSetup={canEditRace && onOpenSetup ? handleLaunchSetup : undefined}
+            onOpenLiveHub={onOpenLiveHub ? handleLaunchLiveHub : undefined}
+          />
+        </Suspense>
       ) : viewMode === 'viewer' && canViewAnalytics ? (
-        <EventDataViewer
-          races={sortedViewerRaces}
-          selectedRaceId={activeViewerEvent?.race.id || selectedRaceId}
-          onSelectRace={selectRace}
-          onStepRace={stepViewerEvent}
-          bundle={selectedViewerBundle}
-          portfolio={portfolioComparison}
-          category={safeViewerCategory}
-          onCategoryChange={(next) =>
-            setViewerCategory(next === 'financial' && !canViewRevenue ? 'performance' : next)
-          }
-          distanceFilter={viewerDistanceFilter}
-          onDistanceFilterChange={setViewerDistanceFilter}
-          canViewRoster={canViewRoster}
-          canViewRevenue={canViewRevenue}
-          canViewTiming={canViewTiming}
-          canExportRoster={canExportRoster}
-          canExportResults={canExportResults}
-          canEditRace={canEditRace}
-          onClose={() => setViewMode('directory')}
-          onOpenTiming={canViewTiming ? handleLaunchTiming : undefined}
-          onOpenRunners={canViewRoster && onOpenRunners ? handleLaunchRunners : undefined}
-          onOpenSetup={canEditRace && onOpenSetup ? handleLaunchSetup : undefined}
-        />
+        <Suspense fallback={<ViewLoadingSkeleton label="Loading race analytics" />}>
+          <EventDataViewer
+            races={sortedViewerRaces}
+            selectedRaceId={activeViewerEvent?.race.id || selectedRaceId}
+            onSelectRace={selectRace}
+            onStepRace={stepViewerEvent}
+            bundle={selectedViewerBundle}
+            portfolio={portfolioComparison}
+            category={safeViewerCategory}
+            onCategoryChange={(next) =>
+              setViewerCategory(next === 'financial' && !canViewRevenue ? 'performance' : next)
+            }
+            distanceFilter={viewerDistanceFilter}
+            onDistanceFilterChange={setViewerDistanceFilter}
+            canViewRoster={canViewRoster}
+            canViewRevenue={canViewRevenue}
+            canViewTiming={canViewTiming}
+            canExportRoster={canExportRoster}
+            canExportResults={canExportResults}
+            canEditRace={canEditRace}
+            onClose={() => setViewMode('directory')}
+            onOpenTiming={canViewTiming ? handleLaunchTiming : undefined}
+            onOpenRunners={canViewRoster && onOpenRunners ? handleLaunchRunners : undefined}
+            onOpenSetup={canEditRace && onOpenSetup ? handleLaunchSetup : undefined}
+          />
+        </Suspense>
       ) : (
         <>
           {/* Portfolio Telemetry Ribbon (48px desktop strip matching Engraving v2.0 ISO 11064-5 ribbon) */}
@@ -1437,9 +1500,19 @@ export default function MyRaceEventsPanel({
                                 type="button"
                                 onClick={() => selectRace(row.race.id)}
                                 aria-pressed={isSelected}
-                                className="flex items-center min-h-11 w-full text-left font-display font-semibold text-sm leading-tight text-[var(--text-primary)] truncate hover:text-red-700 dark:hover:text-red-400 focus-visible:outline-none focus-visible:underline"
+                                className="flex items-center gap-1.5 min-h-11 w-full text-left font-display font-semibold text-sm leading-tight text-[var(--text-primary)] truncate hover:text-red-700 dark:hover:text-red-400 focus-visible:outline-none focus-visible:underline"
                               >
                                 <span className="truncate">{row.race.name}</span>
+                                {row.race.isMysteryRace && (
+                                  <span className="shrink-0 inline-flex items-center px-1.5 py-0.5 rounded border border-violet-500/35 bg-violet-500/10 text-[10px] font-semibold text-violet-800 dark:text-violet-300">
+                                    Mystery
+                                  </span>
+                                )}
+                                {row.race.isTestRace && (
+                                  <span className="shrink-0 inline-flex items-center px-1.5 py-0.5 rounded border border-amber-500/35 bg-amber-500/10 text-[10px] font-semibold text-amber-800 dark:text-amber-300">
+                                    Test
+                                  </span>
+                                )}
                               </button>
                               <div className="text-xs text-[var(--text-secondary)] truncate leading-tight mt-1">
                                 {distSummary || 'No distances configured'}
@@ -1557,6 +1630,16 @@ export default function MyRaceEventsPanel({
                     <span className="text-xs font-semibold text-[var(--text-secondary)]">
                       Reg: {selectedEvent.registrationOpen ? 'Open' : 'Closed'}
                     </span>
+                    {selectedEvent.race.isMysteryRace && (
+                      <span className="inline-flex items-center px-2 py-0.5 rounded-full border border-violet-500/35 bg-violet-500/10 text-xs font-semibold text-violet-800 dark:text-violet-300">
+                        Mystery
+                      </span>
+                    )}
+                    {selectedEvent.race.isTestRace && (
+                      <span className="inline-flex items-center px-2 py-0.5 rounded-full border border-amber-500/35 bg-amber-500/10 text-xs font-semibold text-amber-800 dark:text-amber-300">
+                        Test Race
+                      </span>
+                    )}
                   </div>
                   <h2 className="text-base font-display font-semibold text-[var(--text-primary)] truncate mt-1">
                     {selectedEvent.race.name}
@@ -1747,6 +1830,8 @@ export default function MyRaceEventsPanel({
                     <button
                       type="button"
                       onClick={() => handleLaunchTiming(selectedEvent.race.id)}
+                      onMouseEnter={onPreloadTiming}
+                      onFocus={onPreloadTiming}
                       className="min-h-11 px-3 rounded-xl bg-red-700 hover:bg-red-600 text-white text-xs font-semibold inline-flex items-center justify-center gap-2 transition-colors col-span-2"
                     >
                       <Timer className="w-4 h-4 shrink-0" aria-hidden="true" />
@@ -1807,6 +1892,17 @@ export default function MyRaceEventsPanel({
                     >
                       <Tv className="w-4 h-4 text-red-700 dark:text-red-400 shrink-0" aria-hidden="true" />
                       <span>Live Hub</span>
+                    </button>
+                  )}
+
+                  {selectedEvent.race.isTestRace && onSimulateRunnerPage && (
+                    <button
+                      type="button"
+                      onClick={() => onSimulateRunnerPage(selectedEvent.race)}
+                      className="min-h-11 px-3 rounded-xl border border-amber-500/35 bg-amber-500/10 hover:bg-amber-500/20 text-xs font-semibold text-amber-800 dark:text-amber-300 inline-flex items-center justify-center gap-2 transition-colors col-span-2"
+                    >
+                      <Eye className="w-4 h-4 shrink-0" aria-hidden="true" />
+                      <span>Simulate Runner Page</span>
                     </button>
                   )}
                 </div>

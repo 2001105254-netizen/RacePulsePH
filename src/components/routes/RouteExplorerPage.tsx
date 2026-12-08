@@ -37,6 +37,7 @@ import {
 import { SOCIAL_VISIBILITY_META } from '../../lib/social/mediaValidation';
 import type { RouteSnapPin } from '../../lib/social/types';
 import { subscribeSharedRaces } from '../../lib/racesStore';
+import { filterPublicRaces } from '../../lib/raceModes';
 import { locateAtChainage } from '../../lib/routes/anchoring';
 import { buildCourseAnalytics } from '../../lib/routes/courseAnalytics';
 import {
@@ -222,7 +223,7 @@ export default function RouteExplorerPage({
       void ensureDemoCoursesSeeded();
     }
     const unsubRaces = subscribeSharedRaces((list) => {
-      setRaces(list);
+      setRaces(filterPublicRaces(list));
     });
     const unsubCatalog = subscribePublishedCatalog((entries) => {
       setCatalog(entries);

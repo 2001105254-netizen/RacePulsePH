@@ -20,6 +20,7 @@ export interface PersonalNavigationIntent {
   raceId?: string;
   youSection?: YouSection;
   dmTargetUid?: string;
+  simulateTestRaceId?: string;
 }
 
 export function hasNonSocialPersonalCapability(can: (action: string) => boolean): boolean {

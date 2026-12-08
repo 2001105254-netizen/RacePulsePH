@@ -2,11 +2,8 @@ import type { CSSProperties } from 'react';
 import { HelpCircle } from 'lucide-react';
 import '../../styles/badges.css';
 import { isSafeBadgeArtworkUrl } from '../../lib/badges/client';
-import {
-  BADGE_TIER_META,
-  getBadgeEmblemPreset,
-  sanitizeHexColor,
-} from '../../lib/badges/presets';
+import { getBadgeEmblemPreset } from '../../lib/badges/emblems';
+import { BADGE_TIER_META, sanitizeHexColor } from '../../lib/badges/progression';
 import type {
   BadgeDefinition,
   SvgColorToken,

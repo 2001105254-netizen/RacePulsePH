@@ -1,16 +1,17 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronDown, PlayCircle, Radio, Timer } from 'lucide-react';
-import { buildWaveClockEntries, type WaveClockEntry } from '../../lib/gunStartClock';
+import { buildWaveClockEntries, dedupeWaveClockRunnerStubs, selectHeaderWaveClocks, type WaveClockEntry } from '../../lib/gunStartClock';
 import { formatClockTime } from '../../lib/preciseTime';
 import type { Race, RunnerProfile } from '../../types';
 import { trimLiveSubMs, useNow } from './timingConsoleHelpers';
 
 export interface GunStartHeaderIndicatorProps {
-  race: Pick<Race, 'distances' | 'gunStartTime' | 'waveStartTimes' | 'completedAt'>;
+  race: Pick<Race, 'distances' | 'gunStartTime' | 'waveStartTimes' | 'waveTimingSettings' | 'completedAt'>;
   runners: Pick<RunnerProfile, 'distance' | 'entryCategory'>[];
   variant: 'header' | 'card';
   autoArmEnabled?: boolean;
   canStartWave?: boolean;
+  nowMsOverride?: number;
   onOpenRaceStart?: () => void;
   onQuickStartWave?: (waveKey: string) => void;
 }
@@ -21,16 +22,29 @@ export function GunStartHeaderIndicator({
   variant,
   autoArmEnabled = false,
   canStartWave = false,
+  nowMsOverride,
   onOpenRaceStart,
   onQuickStartWave,
 }: GunStartHeaderIndicatorProps) {
-  const nowMs = useNow(250);
   const [open, setOpen] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
+  const hasActiveOrScheduledClock = Boolean(
+    !race.completedAt
+    && (race.gunStartTime
+      || Object.keys(race.waveStartTimes || {}).length > 0
+      || Object.keys(race.waveTimingSettings || {}).length > 0),
+  );
+  const liveNowMs = useNow(1000, nowMsOverride === undefined && (hasActiveOrScheduledClock || open));
+  const nowMs = nowMsOverride ?? liveNowMs;
 
+  const runnerWaveStubs = useMemo(() => dedupeWaveClockRunnerStubs(runners), [runners]);
   const entries = useMemo(
-    () => buildWaveClockEntries({ race, runners, nowMs }),
-    [race, runners, nowMs],
+    () => buildWaveClockEntries({ race, runners: runnerWaveStubs, nowMs }),
+    [race, runnerWaveStubs, nowMs],
+  );
+  const { visible: headerEntries, overflowCount: headerOverflowCount } = useMemo(
+    () => selectHeaderWaveClocks(entries, 2),
+    [entries],
   );
 
   const liveCount = entries.filter((e) => e.status === 'live').length;
@@ -95,7 +109,10 @@ export function GunStartHeaderIndicator({
                       : 'border-[var(--border-default)] bg-[var(--surface-inset)]'
                 }`}
               >
-                <span className="text-xs font-semibold text-[var(--text-primary)] truncate">{entry.label}</span>
+                <span className="text-xs font-semibold text-[var(--text-primary)] truncate">
+                  {entry.label}
+                  {entry.readinessPhase === 'PRE_START_READY' ? ' · READY' : ''}
+                </span>
                 <span
                   className={`font-mono text-xs font-semibold shrink-0 ${
                     entry.status === 'live'
@@ -147,19 +164,28 @@ export function GunStartHeaderIndicator({
           <span className="font-mono text-xs font-semibold text-white tabular-nums">Clock {wallClock}</span>
         ) : (
           <div className="flex items-center gap-1.5">
-            {entries.slice(0, 4).map((entry) => (
+            {headerEntries.map((entry, idx) => (
               <span
                 key={entry.key}
-                className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-xs font-mono font-semibold tabular-nums whitespace-nowrap ${pillStyle(entry)}`}
+                className={`${idx === 1 ? 'hidden 2xl:inline-flex' : 'inline-flex'} items-center gap-1.5 rounded-lg border px-2 py-1 text-xs font-mono font-semibold tabular-nums whitespace-nowrap ${pillStyle(entry)}`}
               >
                 <span className="font-sans text-white/95">{entry.label}</span>
                 <span>{entry.displayClock}</span>
               </span>
             ))}
-            {entries.length > 4 && (
-              <span className="text-xs font-mono font-semibold text-white/75 px-1">
-                +{entries.length - 4}
-              </span>
+            {(headerOverflowCount > 0 || entries.length > 1) && (
+              <>
+                {entries.length > 1 && (
+                  <span className="inline 2xl:hidden text-xs font-mono font-semibold text-white/75 px-1 tabular-nums">
+                    +{entries.length - 1}
+                  </span>
+                )}
+                {headerOverflowCount > 0 && (
+                  <span className="hidden 2xl:inline text-xs font-mono font-semibold text-white/75 px-1 tabular-nums">
+                    +{headerOverflowCount}
+                  </span>
+                )}
+              </>
             )}
           </div>
         )}
@@ -211,7 +237,14 @@ export function GunStartHeaderIndicator({
                   className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] px-3 py-2 flex items-center justify-between gap-2"
                 >
                   <div className="min-w-0">
-                    <p className="text-xs font-semibold text-[var(--text-primary)] truncate">{entry.label}</p>
+                    <p className="text-xs font-semibold text-[var(--text-primary)] truncate">
+                      {entry.label}
+                      {entry.readinessPhase === 'PRE_START_READY' && (
+                        <span className="ml-1.5 text-xs font-mono px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-700 dark:text-sky-300">
+                          READY
+                        </span>
+                      )}
+                    </p>
                     <p className="text-xs font-mono text-[var(--text-secondary)] tabular-nums">
                       {entry.startTime ? `Gun ${formatClockTime(entry.startTime).slice(0, 8)}` : 'Not started'}
                     </p>

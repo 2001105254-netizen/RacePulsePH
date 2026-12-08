@@ -1,6 +1,5 @@
 const admin = require('firebase-admin');
 const { onRequest } = require('firebase-functions/v2/https');
-const { createRouteService } = require('./route-service');
 const {
   applyApiSecurityHeaders,
   enforceRateLimit,
@@ -12,6 +11,14 @@ const {
   stripPrototypePollution,
   verifyAppCheckRequest,
 } = require('./request-guard');
+
+let cachedCreateRouteService = null;
+function getCreateRouteService() {
+  if (!cachedCreateRouteService) {
+    cachedCreateRouteService = require('./route-service').createRouteService;
+  }
+  return cachedCreateRouteService;
+}
 
 const ROUTE_MUTATION_PATHS = new Set([
   '/create-preset',
@@ -79,7 +86,7 @@ function createRouteApp({ admin: adminClient, db, storage = null, appCheckMode }
       );
 
       const resolvedStorage = storage ?? (typeof adminClient.storage === 'function' ? adminClient.storage() : null);
-      return res.json(await createRouteService(db, resolvedStorage).execute(identity.uid, routePath, cleanBody));
+      return res.json(await getCreateRouteService()(db, resolvedStorage).execute(identity.uid, routePath, cleanBody));
     } catch (error) {
       const status = error && typeof error.status === 'number' && error.status >= 400 && error.status < 600 ? error.status : 500;
       const retryAfter = Number(error?.retryAfter) || 0;
@@ -101,14 +108,25 @@ function createRouteApp({ admin: adminClient, db, storage = null, appCheckMode }
   };
 }
 
+let cachedRouteHandler = null;
+function getRouteHandler() {
+  if (!cachedRouteHandler) {
+    cachedRouteHandler = createRouteApp({ admin, db: admin.firestore() });
+  }
+  return cachedRouteHandler;
+}
+
 exports.createRouteApp = createRouteApp;
 exports.routeApi = onRequest(
   {
     region: 'asia-southeast1',
-    maxInstances: 20,
+    memory: '512MiB',
+    cpu: 1,
+    minInstances: 0,
+    maxInstances: 40,
     concurrency: 80,
     timeoutSeconds: 60,
     cors: getRouteCorsOrigins(),
   },
-  (req, res) => createRouteApp({ admin, db: admin.firestore() })(req, res),
+  (req, res) => getRouteHandler()(req, res),
 );

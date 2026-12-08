@@ -8,7 +8,8 @@ import { WorkspaceHeaderProvider, useWorkspaceHeader } from '../../src/lib/works
 import FeedbackProvider from '../../src/components/ui/FeedbackProvider';
 import WorkspaceShell from '../../src/components/WorkspaceShell';
 import type { WorkspaceNavItem } from '../../src/components/BottomNav';
-import { AnimatedTabView } from '../../src/components/ui/MotionPrimitives';
+import { AnimatedTabView, ViewLoadingSkeleton } from '../../src/components/ui/MotionPrimitives';
+import TopPulseLoadingBar from '../../src/components/ui/TopPulseLoadingBar';
 import { TimingConsoleForRace } from '../../src/components/TimingConsole';
 import { DashboardScheduleCalendar } from '../../src/components/DashboardScheduleCalendar';
 import type { ChipRead, Race, RunnerProfile, UserProfile } from '../../src/types';
@@ -33,6 +34,11 @@ const requestedView = params.get('view');
 const requestedMode = params.get('mode') as TimingMode | null;
 const initialMode: TimingMode = requestedMode && VALID_MODES.includes(requestedMode) ? requestedMode : 'record';
 const isLiveMode = params.get('live') === '1';
+const demoSkeleton = params.get('demoSkeleton') === '1';
+const demoProgressRaw = params.get('demoProgress');
+const demoProgress = demoProgressRaw !== null && Number.isFinite(Number(demoProgressRaw))
+  ? Number(demoProgressRaw)
+  : null;
 
 const syntheticProfile: UserProfile = {
   uid: 'fixture-superadmin',
@@ -236,6 +242,7 @@ function TimingFixtureShell() {
         desktopLocked ? 'lg:h-svh lg:h-dvh lg:overflow-hidden' : ''
       } ${splitViewportLocked ? 'h-svh h-dvh overflow-hidden' : ''}`}
     >
+      <TopPulseLoadingBar overridePercent={demoProgress} />
       <header className="relative z-40 brand-nav shrink-0">
         <div className="w-full pl-[max(0.75rem,var(--rp-safe-left))] pr-[max(0.75rem,var(--rp-safe-right))] sm:px-4 xl:px-6 min-h-[48px] py-[2px] min-[600px]:min-h-[56px] min-[600px]:py-1 lg:min-h-[64px] lg:py-[8px] landing-header-row min-w-0 flex items-center justify-between gap-[8px] sm:gap-[12px]">
           <div className="flex items-center gap-[8px] min-w-0 flex-1">
@@ -319,7 +326,9 @@ function TimingFixtureShell() {
               </div>
             </div>
 
-            {requestedView === 'calendar' ? (
+            {demoSkeleton ? (
+              <ViewLoadingSkeleton label="Loading race timing" compact />
+            ) : requestedView === 'calendar' ? (
               <DashboardScheduleCalendar
                 races={[
                   liveRace,

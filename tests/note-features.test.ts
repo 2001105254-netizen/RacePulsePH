@@ -1,6 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { buildCalendarMonthGrid } from '../src/lib/scheduleCalendar';
+import {
+  buildCalendarMonthGrid,
+  buildCalendarWeekDays,
+  buildRaceDayAgendaGroups,
+  buildRaceScheduleBlocks,
+} from '../src/lib/scheduleCalendar';
+import { buildRunnerEditDraft, buildRunnerEditUpdate } from '../src/lib/runnerEdit';
 import { formatFreeSlotDisplayName, parseFreeSlotNames } from '../src/lib/raceEntry';
 import { buildAdaptiveQualityLadder, choosePreferredImageMime, computeContainDimensions, computeCoverCrop } from '../src/lib/image';
 import { computeResults } from '../src/lib/timing';
@@ -260,4 +266,69 @@ test('Note 6: Per-distance wave auto-arm arms Start at T-lead and auto-arms Fini
     }),
     false,
   );
+});
+
+test('Step 6: Calendar Week/Agenda views, color-coded blocks, and Free-slot edit validation', () => {
+  const race = {
+    id: 'r_cal',
+    name: 'Bukidnon 21K',
+    date: '2026-12-09',
+    distances: [{ id: 'd21', label: '21K', km: 21, price: 1500, cutoffMinutes: 240 }],
+    checkpoints: [{ id: 'c1', label: 'Kit Check-In', order: 0, type: 'checkin' }],
+    waveStartTimes: { '21K Solo': '2026-12-09T05:30:00.000Z' },
+    createdBy: 'u1',
+    createdAt: '2026-11-01T00:00:00Z',
+  } as unknown as Race;
+
+  const blocks = buildRaceScheduleBlocks([race]);
+  assert.ok(blocks.some((b) => b.kind === 'race-day'));
+  assert.ok(blocks.some((b) => b.kind === 'checkin-window'));
+  const waveBlock = blocks.find((b) => b.kind === 'wave-start');
+  assert.ok(waveBlock);
+  assert.equal(waveBlock?.waveKey, '21K Solo');
+  assert.ok(blocks.some((b) => b.kind === 'course-cutoff' && b.cutoffMinutes === 240));
+
+  const week = buildCalendarWeekDays('2026-12-09', [race], '2026-12-09');
+  assert.equal(week.length, 7);
+  const wed = week.find((c) => c.dateKey === '2026-12-09');
+  assert.ok(wed && wed.races.length === 1 && wed.blocks.length >= 4);
+
+  const agenda = buildRaceDayAgendaGroups([race], '2026-12-01');
+  assert.equal(agenda.length, 1);
+  assert.equal(agenda[0].dateKey, '2026-12-09');
+
+  const freeRunner: RunnerProfile = {
+    uid: 'free_1',
+    raceId: 'r_cal',
+    fullName: 'Juan Dela Cruz',
+    bibNumber: '21-001',
+    distance: '21K',
+    entryCategory: 'solo',
+    gender: 'male',
+    age: 28,
+    isFreeSlot: true,
+    createdAt: '2026-12-01T00:00:00Z',
+  };
+  const draft = buildRunnerEditDraft(freeRunner, race);
+  const badEdit = buildRunnerEditUpdate({
+    runner: freeRunner,
+    race,
+    runnerProfiles: [freeRunner],
+    hasTimingReads: false,
+    canEditProfile: true,
+    canEditBib: true,
+    draft: { ...draft, fullName: 'FREE SOLO SLOT' },
+  });
+  assert.equal(badEdit.ok, false);
+
+  const goodEdit = buildRunnerEditUpdate({
+    runner: freeRunner,
+    race,
+    runnerProfiles: [freeRunner],
+    hasTimingReads: false,
+    canEditProfile: true,
+    canEditBib: true,
+    draft: { ...draft, fullName: 'Maria Clara' },
+  });
+  assert.equal(goodEdit.ok, true);
 });

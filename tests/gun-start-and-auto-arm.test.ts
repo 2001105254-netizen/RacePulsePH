@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildWaveClockEntries, deriveEffectiveGunStartTime, formatCountdownClock } from '../src/lib/gunStartClock';
+import { buildWaveClockEntries, deriveEffectiveGunStartTime, formatCountdownClock, selectHeaderWaveClocks } from '../src/lib/gunStartClock';
 import { DEFAULT_RFID_AUTO_ARM_LEAD_MS, evaluateAutoArmSchedule, makeAutoArmTriggerKey } from '../src/lib/rfidAutoArm';
 import type { Race, RunnerProfile } from '../src/types';
 
@@ -115,4 +115,33 @@ test('evaluateAutoArmSchedule triggers RFID arming exactly 5 seconds ahead of Gu
     triggeredKeys: new Set<string>(),
   });
   assert.equal(oldWave.dueWave, undefined);
+});
+
+test('selectHeaderWaveClocks prioritizes live then soonest scheduled then standby waves with overflow count', () => {
+  const empty = selectHeaderWaveClocks([], 2);
+  assert.deepEqual(empty, { visible: [], overflowCount: 0 });
+
+  const race: Pick<Race, 'distances' | 'gunStartTime' | 'waveStartTimes'> = {
+    distances: [
+      { id: 'd5', km: 5, label: '5K', price: 700 },
+      { id: 'd10', km: 10, label: '10K', price: 1000 },
+      { id: 'd21', km: 21, label: '21K', price: 1500 },
+      { id: 'd42', km: 42, label: '42K', price: 2200 },
+    ],
+    waveStartTimes: {
+      '42K Solo': '2026-12-06T04:00:00.000Z',
+      '21K Solo': '2026-12-06T06:15:00.000Z',
+      '10K Solo': '2026-12-06T06:03:00.000Z',
+    },
+  };
+  const nowMs = Date.parse('2026-12-06T06:00:00.000Z');
+  const entries = buildWaveClockEntries({ race, nowMs });
+
+  const top2 = selectHeaderWaveClocks(entries, 2);
+  assert.deepEqual(top2.visible.map((e) => e.label), ['42K', '10K']);
+  assert.equal(top2.overflowCount, 2);
+
+  const top1 = selectHeaderWaveClocks(entries, 1);
+  assert.deepEqual(top1.visible.map((e) => e.label), ['42K']);
+  assert.equal(top1.overflowCount, 3);
 });

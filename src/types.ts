@@ -119,16 +119,56 @@ export interface RaceDistance {
   km: number;
   label: string; // auto-derived, e.g. "5K", "21K"
   price: number; // registration fee in pesos, set independently per distance
+  // Non-sensitive flag indicating at least one active fixed-peso coupon exists
+  // in races/{raceId}/coupons for this distance (codes stay private).
+  hasCoupons?: boolean;
+  // Optional scheduled start/finish wall-clock times in 24h "HH:mm" format.
+  startTime?: string;
+  finishTime?: string;
   // Optional final category cut-off in minutes from wave gun start.
   cutoffMinutes?: number;
 }
 
+export interface RaceDistanceCoupon {
+  id: string;
+  raceId: string;
+  distanceId: string;
+  distanceLabel: string;
+  code: string;
+  discountCentavos: number;
+  discountAmount: number;
+  active: boolean;
+  maxUses: number | null;
+  usedCount: number;
+  expiresAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface WaveTimingSettings {
+  preStartLeadMinutes?: number;
   autoArmStartRfid: boolean;
   autoArmLeadSeconds: number;
   lateStartWindowMinutes: number;
   autoArmFinishAfterLateWindow: boolean;
+  minExpectedFinishMinutes?: number;
 }
+
+export interface WaveTimingConfig {
+  waveId: string; // e.g., "15k-solo"
+  distanceLabel: string; // e.g., "15K Solo"
+  scheduledGunTimeIso: string; // ISO-8601 timestamp
+  preStartLeadMs: number; // Pre-start readiness alert window
+  autoArmRfidStart: boolean; // Toggle automatic Start RFID arming
+  rfidAutoArmLeadMs: number; // Replaces global DEFAULT_RFID_AUTO_ARM_LEAD_MS
+  lateFlagThresholdMs: number; // Default: 600_000 (10 minutes)
+  autoArmFinishAfterLate: boolean;
+  minExpectedFinishMs?: number; // Safety floor against accidental early finish scans
+}
+
+export type WaveReadinessPhase = 'STANDBY' | 'PRE_START_READY' | 'START_WINDOW_OPEN' | 'FINISH_ARMED';
+
+export type SequenceAnomalyCode = 'MISSING_CHECKIN' | 'LATE_NO_START' | 'OUT_OF_SEQUENCE';
 
 export interface MandatoryGearPenalty {
   penaltySeconds: number;
@@ -279,6 +319,12 @@ export interface Race {
   // distance and gender. These never replace normal age-category standings.
   youngestRunnerAwardEnabled?: boolean;
   oldestRunnerAwardEnabled?: boolean;
+  // Teaser mode: renders as a Mystery Race card with masked poster and hidden
+  // distances, inclusions, and route. Registration stays locked until disabled.
+  isMysteryRace?: boolean;
+  // Private runner-page simulator mode: visible only to creator, assigned
+  // organizer team, and Super Admins; excluded from public stats and badges.
+  isTestRace?: boolean;
 }
 
 export interface PublicLeaderboardSplit {
@@ -537,6 +583,8 @@ export interface RunnerProfile {
   // A pre-created, anonymous race-day place. It uses a normal unique bib but
   // must never be placed in a gender/age category.
   isFreeSlot?: boolean;
+  // Seeded test participant created automatically for Test Race simulation.
+  isTestRunner?: boolean;
   // Stored on the race registration (not the public leaderboard) so the race
   // organizer has the correct emergency contact for this specific event.
   emergencyContactName?: string;
@@ -547,6 +595,12 @@ export interface RunnerProfile {
   paymentId?: string;
   paymentMethod?: string;
   paymentAmount?: number;
+  amountCentavos?: number;
+  couponCode?: string;
+  originalAmount?: number;
+  originalAmountCentavos?: number;
+  discountAmount?: number;
+  discountCentavos?: number;
   // Required for a manual GCash/bank/cash-transfer reservation. The organizer
   // checks this against the actual payment dashboard before confirming paid.
   paymentReference?: string;

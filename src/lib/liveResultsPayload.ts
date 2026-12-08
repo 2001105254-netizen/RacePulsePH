@@ -14,6 +14,9 @@ import { buildPublicRaceStats } from './publicLandingStats';
 import { isUnnamedFreeSlot, runnerDivisionLabel, runnerEntryCategory } from './raceEntry';
 import { getCheckpointsByType } from './timing';
 
+const DISTANCE_COLLATOR = new Intl.Collator(undefined, { numeric: true });
+const UTF8_ENCODER = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
+
 function normalizeBib(value: string): string {
   return value.trim().toUpperCase();
 }
@@ -32,9 +35,10 @@ export function buildPublicLeaderboardEntry(
   result: RunnerResult,
   divisionOverride?: string,
   checkpoints?: Race['checkpoints'],
+  precomputedLabelById?: Map<string, string> | null,
 ): PublicLeaderboardEntry {
   const unnamedFreeSlot = isUnnamedFreeSlot(result.runnerProfile);
-  const labelById = checkpoints ? new Map(checkpoints.map((cp) => [cp.id, cp.label])) : null;
+  const labelById = precomputedLabelById ?? (checkpoints ? new Map(checkpoints.map((cp) => [cp.id, cp.label])) : null);
   const splits: PublicLeaderboardSplit[] = labelById
     ? result.splits.map((split) => ({
         checkpointId: split.checkpointId,
@@ -73,13 +77,14 @@ export function buildPublicLeaders(
   results: RunnerResult[],
   checkpoints?: Race['checkpoints'],
 ): PublicLeaderboardEntry[] {
+  const labelById = checkpoints ? new Map(checkpoints.map((cp) => [cp.id, cp.label])) : null;
   const byDivision = new Map<string, PublicLeaderboardEntry[]>();
   for (const result of results) {
     if (!result.finishTime || !result.rank) continue;
     const division = runnerDivisionLabel(result.runnerProfile);
     const list = byDivision.get(division) ?? [];
     if (list.length >= 5) continue;
-    list.push(buildPublicLeaderboardEntry(result, division, checkpoints));
+    list.push(buildPublicLeaderboardEntry(result, division, checkpoints, labelById));
     byDivision.set(division, list);
   }
   return Array.from(byDivision.values()).flat();
@@ -89,10 +94,11 @@ export function buildPublicOfficialResults(
   results: RunnerResult[],
   checkpoints?: Race['checkpoints'],
 ): PublicLeaderboardEntry[] {
+  const labelById = checkpoints ? new Map(checkpoints.map((cp) => [cp.id, cp.label])) : null;
   return results
     .filter((result) => result.finishTime && result.rank)
-    .map((result) => buildPublicLeaderboardEntry(result, undefined, checkpoints))
-    .sort((a, b) => a.distance.localeCompare(b.distance, undefined, { numeric: true }) || a.rank - b.rank);
+    .map((result) => buildPublicLeaderboardEntry(result, undefined, checkpoints, labelById))
+    .sort((a, b) => DISTANCE_COLLATOR.compare(a.distance, b.distance) || a.rank - b.rank);
 }
 
 export function buildPublicDnfEntries(
@@ -123,14 +129,13 @@ export function buildPublicDnfEntries(
       };
     })
     .filter((entry): entry is PublicDnfEntry => entry !== null)
-    .sort((a, b) => a.distance.localeCompare(b.distance, undefined, { numeric: true }) || a.bibNumber.localeCompare(b.bibNumber));
+    .sort((a, b) => DISTANCE_COLLATOR.compare(a.distance, b.distance) || a.bibNumber.localeCompare(b.bibNumber));
 }
 
 export function fitLiveResultsPayload(initial: PublicLiveResults): PublicLiveResults {
-  const encoder = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
   const measureBytes = (obj: PublicLiveResults) => {
     const json = JSON.stringify(obj);
-    return encoder ? encoder.encode(json).length : json.length;
+    return UTF8_ENCODER ? UTF8_ENCODER.encode(json).length : json.length;
   };
   let next: PublicLiveResults = {
     ...initial,
@@ -220,6 +225,7 @@ export function buildPublicLiveResultsSnapshot(params: {
     chipReads,
     completed,
     canPublishTiming,
+    precomputedResults: results,
   });
 
   return fitLiveResultsPayload({

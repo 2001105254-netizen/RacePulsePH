@@ -3,8 +3,28 @@ import type {
   AthleteRankTitle,
   PinnedBadgeSnapshot,
 } from '../badges/types';
-import { readDevSessionJson, writeDevSessionJson } from '../clubs/e2eFixtures';
 import { createCommunityRequestId, postCommunityApiJson } from '../runs/communityRunsClient';
+
+function readDevSessionJson<T>(key: string): T[] | null {
+  if (!import.meta.env.DEV || typeof window === 'undefined') return null;
+  try {
+    const raw = window.sessionStorage.getItem(key);
+    if (raw === null) return null;
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as T[]) : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeDevSessionJson<T>(key: string, items: T[]): void {
+  if (!import.meta.env.DEV || typeof window === 'undefined') return;
+  try {
+    window.sessionStorage.setItem(key, JSON.stringify(items));
+  } catch {
+    // Ignore storage quota errors in dev fixtures.
+  }
+}
 
 export type LeaderboardBoardMode =
   | 'fastest_km'

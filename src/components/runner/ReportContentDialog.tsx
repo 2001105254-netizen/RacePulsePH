@@ -4,11 +4,6 @@ import { createCommunityRequestId } from '../../lib/runs/communityRunsClient';
 import { submitContentReport } from '../../lib/social/client';
 import { REPORT_REASONS, REPORT_REASON_META } from '../../lib/social/mediaValidation';
 import type { ContentReportReason, ContentReportRecord, ContentReportTargetType } from '../../lib/social/types';
-import {
-  E2E_CONTENT_REPORTS_KEY,
-  readDevSessionJson,
-  submitDevReportFixture,
-} from '../../lib/clubs/e2eFixtures';
 import DialogSurface from '../ui/DialogSurface';
 import { useFeedback } from '../ui/FeedbackProvider';
 import { Select, type SelectOption } from '../ui/Select';
@@ -74,8 +69,9 @@ export default function ReportContentDialog({
     try {
       const reportId = `rep_${createCommunityRequestId().replace(/-/g, '').slice(0, 20)}`;
       if (isE2e) {
-        const existing = readDevSessionJson<ContentReportRecord>(E2E_CONTENT_REPORTS_KEY) ?? [];
-        submitDevReportFixture(existing, {
+        const fx = await import('../../lib/clubs/e2eFixtures');
+        const existing = fx.readDevSessionJson<ContentReportRecord>(fx.E2E_CONTENT_REPORTS_KEY) ?? [];
+        fx.submitDevReportFixture(existing, {
           reportId,
           reporterUid: actorUid,
           targetType,

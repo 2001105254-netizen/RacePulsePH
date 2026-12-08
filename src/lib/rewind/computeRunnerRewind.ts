@@ -1,4 +1,4 @@
-import { computeRunXpBreakdown } from '../badges/presets';
+import { computeRunXpBreakdown } from '../badges/progression';
 import type {
   AthleteProgression,
   AthleteRankTitle,

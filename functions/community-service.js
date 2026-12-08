@@ -2,22 +2,48 @@
 
 const crypto = require('node:crypto');
 const policy = require('./access-policy');
-const { validateAndVerifyRecordedRun } = require('./run-math');
-const {
-  applyRunProgressionInTx,
-  createBadgeService,
-  getRunProgressionRefs,
-  prepareRunProgressionContext,
-} = require('./badge-service');
-const { createClubService } = require('./club-service');
-const { createSocialService } = require('./social-service');
-const { createInboxService } = require('./inbox-service');
-const {
-  buildPublicPrestigeFields,
-  createLeaderboardService,
-  mergeRunIntoLeaderboardDoc,
-  recomputeUserLeaderboardProfile,
-} = require('./leaderboard-service');
+
+let cachedRunMath = null;
+let cachedBadgeMod = null;
+let cachedClubMod = null;
+let cachedSocialMod = null;
+let cachedInboxMod = null;
+let cachedLeaderboardMod = null;
+
+function getRunMath() {
+  if (!cachedRunMath) cachedRunMath = require('./run-math');
+  return cachedRunMath;
+}
+function getBadgeMod() {
+  if (!cachedBadgeMod) cachedBadgeMod = require('./badge-service');
+  return cachedBadgeMod;
+}
+function getClubMod() {
+  if (!cachedClubMod) cachedClubMod = require('./club-service');
+  return cachedClubMod;
+}
+function getSocialMod() {
+  if (!cachedSocialMod) cachedSocialMod = require('./social-service');
+  return cachedSocialMod;
+}
+function getInboxMod() {
+  if (!cachedInboxMod) cachedInboxMod = require('./inbox-service');
+  return cachedInboxMod;
+}
+function getLeaderboardMod() {
+  if (!cachedLeaderboardMod) cachedLeaderboardMod = require('./leaderboard-service');
+  return cachedLeaderboardMod;
+}
+
+const COMMUNITY_READ_ONLY_PATHS = new Set([
+  '/badges/eligible',
+  '/clubs/leaderboard',
+  '/leaderboard/query',
+  '/social/feed',
+  '/social/post/comments',
+  '/social/snaps',
+  '/media/sign',
+]);
 
 const VALID_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 const VALID_REQUEST_ID_RE = /^[a-zA-Z0-9-]{16,64}$/;
@@ -84,11 +110,18 @@ function buildUpdatedOnboardingSteps(userData) {
 function createCommunityService(db, storage = null, options = {}) {
   const userRef = (uid) => db.doc(`users/${uid}`);
   const accessRef = (uid) => db.doc(`userAccess/${uid}`);
-  const badgeService = createBadgeService(db, storage, options);
-  const clubService = createClubService(db, storage, options);
-  const socialService = createSocialService(db, storage, options);
-  const inboxService = createInboxService(db);
-  const leaderboardService = createLeaderboardService(db, options);
+  let badgeService = null;
+  let clubService = null;
+  let socialService = null;
+  let inboxService = null;
+  let leaderboardService = null;
+
+  const getBadgeService = () => (badgeService ||= getBadgeMod().createBadgeService(db, storage, options));
+  const getClubService = () => (clubService ||= getClubMod().createClubService(db, storage, options));
+  const getSocialService = () => (socialService ||= getSocialMod().createSocialService(db, storage, options));
+  const getInboxService = () => (inboxService ||= getInboxMod().createInboxService(db));
+  const getLeaderboardService = () =>
+    (leaderboardService ||= getLeaderboardMod().createLeaderboardService(db, options));
   const getNowIso = () =>
     typeof options?.now === 'function' ? options.now() : new Date().toISOString();
 
@@ -119,8 +152,9 @@ function createCommunityService(db, storage = null, options = {}) {
 
     const requestId = input?.requestId;
     const now = getNowIso();
+    const isReadOnlyPath = COMMUNITY_READ_ONLY_PATHS.has(path);
     const hasValidRequestId =
-      typeof requestId === 'string' && VALID_REQUEST_ID_RE.test(requestId);
+      !isReadOnlyPath && typeof requestId === 'string' && VALID_REQUEST_ID_RE.test(requestId);
     const sharedArgs = {
       db,
       storage,
@@ -132,15 +166,15 @@ function createCommunityService(db, storage = null, options = {}) {
       idempRef: hasValidRequestId
         ? db.doc(`communityIdempotency/${actorUid}_${requestId}`)
         : null,
-      reqDigest: computeHash({ path, input }),
+      reqDigest: isReadOnlyPath ? null : computeHash({ path, input }),
       now,
     };
 
     if (typeof path === 'string' && path.startsWith('/badges/')) {
-      return badgeService.execute(sharedArgs);
+      return getBadgeService().execute(sharedArgs);
     }
     if (typeof path === 'string' && path.startsWith('/clubs/')) {
-      return clubService.execute(sharedArgs);
+      return getClubService().execute(sharedArgs);
     }
     if (
       typeof path === 'string' &&
@@ -148,13 +182,13 @@ function createCommunityService(db, storage = null, options = {}) {
         path.startsWith('/moderation/') ||
         path === '/media/sign')
     ) {
-      return socialService.execute(sharedArgs);
+      return getSocialService().execute(sharedArgs);
     }
     if (typeof path === 'string' && path.startsWith('/inbox/')) {
-      return inboxService.execute(sharedArgs);
+      return getInboxService().execute(sharedArgs);
     }
     if (typeof path === 'string' && path.startsWith('/leaderboard/')) {
-      return leaderboardService.execute(sharedArgs);
+      return getLeaderboardService().execute(sharedArgs);
     }
 
     if (!policy.can(actor, actorAccess, 'personal.record')) {
@@ -169,6 +203,13 @@ function createCommunityService(db, storage = null, options = {}) {
     const idempRef = db.doc(`communityIdempotency/${actorUid}_${requestId}`);
 
     if (path === '/runs/complete') {
+      const { validateAndVerifyRecordedRun } = getRunMath();
+      const {
+        applyRunProgressionInTx,
+        getRunProgressionRefs,
+        prepareRunProgressionContext,
+      } = getBadgeMod();
+      const { buildPublicPrestigeFields, mergeRunIntoLeaderboardDoc } = getLeaderboardMod();
       const summary = validateAndVerifyRecordedRun({
         input,
         actorUid,
@@ -350,7 +391,7 @@ function createCommunityService(db, storage = null, options = {}) {
         };
       });
       if (!outcome.replayed && outcome.privacyChanged) {
-        await recomputeUserLeaderboardProfile(db, actorUid, now);
+        await getLeaderboardMod().recomputeUserLeaderboardProfile(db, actorUid, now);
       }
       return outcome.response;
     }
@@ -381,7 +422,7 @@ function createCommunityService(db, storage = null, options = {}) {
       });
 
       if (!outcome.replayed) {
-        await recomputeUserLeaderboardProfile(db, actorUid, now);
+        await getLeaderboardMod().recomputeUserLeaderboardProfile(db, actorUid, now);
         if (outcome.trackStoragePath) {
           await deleteStorageTrackBestEffort(actorUid, outcome.trackStoragePath);
         }

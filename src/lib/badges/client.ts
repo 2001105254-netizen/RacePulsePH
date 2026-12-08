@@ -6,15 +6,14 @@ import {
   query,
   where,
 } from 'firebase/firestore';
-import { getDownloadURL, ref, uploadBytes } from 'firebase/storage';
 import { db } from '../../firebase';
-import { storage } from '../../firebaseStorage';
+import { loadFirebaseStorage } from '../lazyStorage';
 import {
   CommunityRunApiError,
   createCommunityRequestId,
   postCommunityApiJson,
 } from '../runs/communityRunsClient';
-import { computeLevelFromXp } from './presets';
+import { computeLevelFromXp } from './progression';
 import type {
   AthleteProgression,
   BadgeAnimationEffect,
@@ -278,6 +277,7 @@ export async function uploadBadgeArtwork(
     validation.safeFilename.split('.').pop()?.toLowerCase() || 'png',
   );
   const artworkStoragePath = buildBadgeAssetStoragePath(uid, badgeId, stampedName);
+  const { getDownloadURL, ref, storage, uploadBytes } = await loadFirebaseStorage();
   const storageRef = ref(storage, artworkStoragePath);
 
   let timer: ReturnType<typeof globalThis.setTimeout> | undefined;

@@ -14,6 +14,7 @@ import {
   X,
 } from 'lucide-react';
 import { authenticatedFetch } from '../../lib/access';
+import { startLoadingTask, updateLoadingTask } from '../../lib/loadingProgress';
 import { formatClockTime } from '../../lib/preciseTime';
 import { assertSafeImportFile } from '../../lib/security';
 import {
@@ -33,13 +34,16 @@ import type { UnmatchedRfidEntry } from './UnmatchedChipsPanel';
 
 export interface StationSpoolSummary {
   available: boolean;
+  raceId?: string;
   spoolCount: number;
   deadLetterCount: number;
   totalCount: number;
+  transferredCount?: number;
   malformedLines: number;
   fileBytes: number;
   serverWalCount: number;
   spoolDirLabel: string;
+  snapshotSignature?: string;
 }
 
 export interface SpoolImportModalProps {
@@ -47,6 +51,7 @@ export interface SpoolImportModalProps {
   checkpoints: Checkpoint[];
   initialCheckpointId: string;
   runners: RunnerProfile[];
+  raceRunnerEpcs?: string[];
   existingChipReads: ChipRead[];
   recordedBy: string;
   isRaceCompleted: boolean;
@@ -59,6 +64,7 @@ export interface SpoolImportModalProps {
   onReopenTiming: () => Promise<void>;
   onCommitSpoolImport: (records: ChipRead[], unmatchedEntries: UnmatchedRfidEntry[]) => number;
   onRetryDatabaseSync: () => Promise<void>;
+  onTransferDrainComplete?: (eventIds?: string[]) => Promise<void> | void;
   onClose: () => void;
 }
 
@@ -78,6 +84,7 @@ export default function SpoolImportModal({
   checkpoints,
   initialCheckpointId,
   runners,
+  raceRunnerEpcs = [],
   existingChipReads,
   recordedBy,
   isRaceCompleted,
@@ -90,12 +97,15 @@ export default function SpoolImportModal({
   onReopenTiming,
   onCommitSpoolImport,
   onRetryDatabaseSync,
+  onTransferDrainComplete,
   onClose,
 }: SpoolImportModalProps) {
   const titleId = useId();
   const descId = useId();
   const fileInputRef = useRef<HTMLInputElement>(null);
   const autoLoadedRef = useRef(false);
+  const loadedFromStationRef = useRef(false);
+  const ackedDrainKeyRef = useRef<string>('');
 
   const orderedCheckpoints = useMemo(
     () => [...checkpoints].sort((a, b) => a.order - b.order),
@@ -168,6 +178,10 @@ export default function SpoolImportModal({
     setLoadError('');
     setLoadProgressPct(0);
     setLoadProgressText('Connecting to Timing Station spool (read-only)...');
+    const finishSpoolProgress = startLoadingTask('spool:transfer', {
+      label: 'Transferring queued station scans',
+      progress: null,
+    });
     try {
       const collected: SpoolRawEvent[] = [];
       const seenIds = new Set<string>();
@@ -208,10 +222,24 @@ export default function SpoolImportModal({
 
       while (spoolHasMore && spoolPage < 100) {
         spoolPage += 1;
-        const res = await authenticatedFetch(
-          `/api/bridge/spool/events?raceId=${encodeURIComponent(race.id)}&offset=${spoolOffset}&limit=${TRANSFER_PAGE_LIMIT}&includeDeadLetter=1`,
-          { cache: 'no-store' },
-        );
+        let res = await authenticatedFetch('/api/bridge/spool/events', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          cache: 'no-store',
+          body: JSON.stringify({
+            raceId: race.id,
+            epcs: raceRunnerEpcs,
+            offset: spoolOffset,
+            limit: TRANSFER_PAGE_LIMIT,
+            includeDeadLetter: true,
+          }),
+        });
+        if (res.status === 404 || res.status === 405) {
+          res = await authenticatedFetch(
+            `/api/bridge/spool/events?raceId=${encodeURIComponent(race.id)}&offset=${spoolOffset}&limit=${TRANSFER_PAGE_LIMIT}&includeDeadLetter=1`,
+            { cache: 'no-store' },
+          );
+        }
         const ct = res.headers.get('content-type') || '';
         if (res.status === 401 || res.status === 403) {
           throw new Error('Sign in with timing access for this race to transfer queued scans.');
@@ -237,10 +265,20 @@ export default function SpoolImportModal({
         appendRawItems(rawPage);
 
         const loadedSoFar = collected.length;
-        const pct = spoolTotalExpected > 0
-          ? Math.min(95, Math.round((loadedSoFar / spoolTotalExpected) * 100))
+        const fraction = spoolTotalExpected > 0
+          ? Math.min(0.95, loadedSoFar / spoolTotalExpected)
+          : null;
+        const pct = fraction !== null
+          ? Math.round(fraction * 100)
           : null;
         setLoadProgressPct(pct);
+        if (fraction !== null) {
+          updateLoadingTask(
+            'spool:transfer',
+            fraction,
+            `Transferring ${loadedSoFar.toLocaleString()} / ${spoolTotalExpected.toLocaleString()} scans`,
+          );
+        }
         setLoadProgressText(
           spoolTotalExpected > 0
             ? `Transferring ${loadedSoFar.toLocaleString()} / ${spoolTotalExpected.toLocaleString()} scans from Timing Station (spool kept intact)...`
@@ -292,6 +330,8 @@ export default function SpoolImportModal({
       }
 
       setLoadProgressPct(100);
+      loadedFromStationRef.current = true;
+      ackedDrainKeyRef.current = '';
       applyParsedSummary(
         {
           events: collected,
@@ -314,11 +354,12 @@ export default function SpoolImportModal({
           : 'Could not reach the connected Timing Station server. Choose spool.ndjson below instead.',
       );
     } finally {
+      finishSpoolProgress();
       setLoadingSource(false);
       setLoadProgressText('');
       setLoadProgressPct(null);
     }
-  }, [applyParsedSummary, race.id, race.name, stationSpoolSummary?.totalCount]);
+  }, [applyParsedSummary, race.id, race.name, raceRunnerEpcs, stationSpoolSummary?.totalCount]);
 
   useEffect(() => {
     if (!autoLoadFromStation || autoLoadedRef.current) return;
@@ -360,6 +401,7 @@ export default function SpoolImportModal({
 
       setLoadProgressText('Parsing raw RFID sightings without modifying source files...');
       await new Promise((resolve) => window.setTimeout(resolve, 16));
+      loadedFromStationRef.current = false;
       const summary = parseSpoolContent(chunks.join('\n'));
       const label = files.length === 1
         ? files[0].name
@@ -434,6 +476,41 @@ export default function SpoolImportModal({
   const committedSyncedCount = committedBatch
     ? Math.max(0, committedBatch.total - committedRemainingCount)
     : 0;
+
+  useEffect(() => {
+    if (!onTransferDrainComplete) return;
+    if (committedBatch && committedRemainingCount === 0 && !queueError) {
+      const ackKey = `committed:${committedBatch.committedAt}:${committedBatch.total}`;
+      if (ackedDrainKeyRef.current !== ackKey) {
+        ackedDrainKeyRef.current = ackKey;
+        const ids = parsedSpool?.events.map((ev) => ev.id);
+        void onTransferDrainComplete(ids);
+      }
+      return;
+    }
+    if (
+      loadedFromStationRef.current
+      && parsedSpool
+      && parsedSpool.events.length > 0
+      && plan
+      && plan.recordsToSave.length === 0
+      && plan.alreadyRecordedCount > 0
+    ) {
+      const ackKey = `already:${race.id}:${parsedSpool.events.length}:${plan.alreadyRecordedCount}`;
+      if (ackedDrainKeyRef.current !== ackKey) {
+        ackedDrainKeyRef.current = ackKey;
+        void onTransferDrainComplete(parsedSpool.events.map((ev) => ev.id));
+      }
+    }
+  }, [
+    committedBatch,
+    committedRemainingCount,
+    onTransferDrainComplete,
+    parsedSpool,
+    plan,
+    queueError,
+    race.id,
+  ]);
 
   const toggleAntenna = (ant: number) => {
     setSelectedAntennas((prev) =>

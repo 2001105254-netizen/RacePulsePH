@@ -1,4 +1,5 @@
 import type { RoutePhotoAsset } from './types';
+import { compressImageInWorker } from '../image';
 
 export const MAX_LANDMARK_IMAGE_BYTES = 8 * 1024 * 1024;
 export const MAX_LANDMARK_MEGAPIXELS = 24_000_000;
@@ -90,8 +91,16 @@ export async function processLandmarkPhotoFile(
       throw new Error('Image dimensions exceed the 24 megapixel processing limit.');
     }
 
-    const thumb = resizeCanvasToDataUrl(img, 320, 0.78);
-    const detail = resizeCanvasToDataUrl(img, 1280, 0.84);
+    const thumb = await compressImageInWorker(file, {
+      maxWidthOrHeight: 320,
+      quality: 0.82,
+      preserveTransparency: false,
+    }).catch(() => resizeCanvasToDataUrl(img, 320, 0.78));
+    const detail = await compressImageInWorker(file, {
+      maxWidthOrHeight: 1920,
+      quality: 0.85,
+      preserveTransparency: false,
+    }).catch(() => resizeCanvasToDataUrl(img, 1280, 0.84));
     const sha256 = await computeSha256Hex(detail.dataUrl);
 
     return {

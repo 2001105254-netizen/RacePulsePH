@@ -5,6 +5,8 @@ import { subscribeSharedLiveResults } from '../lib/liveResultsStore';
 import { parseDistanceAndEntryCategory } from '../lib/publicLandingStats';
 import { entryCategoryLabels, isUnnamedFreeSlot } from '../lib/raceEntry';
 import { isRaceRegistrationOpen, philippineDate } from '../lib/raceRegistration';
+import { filterPublicRaces, isMysteryRace } from '../lib/raceModes';
+import { MysteryRaceArtwork } from './ui/MysteryRaceArtwork';
 import type { PublicLeaderboardEntry, PublicLiveResults, Race, RunnerResult } from '../types';
 import {
   ArrowRight,
@@ -23,8 +25,6 @@ import {
   UserPlus,
   X,
 } from 'lucide-react';
-import PublicAgeStatsSection from './PublicAgeStatsSection';
-import PodiumPulseReel from './PodiumPulseReel';
 import { Badge } from './ui/badge';
 import { Button } from './ui/button';
 import { Card, CardContent } from './ui/card';
@@ -56,6 +56,8 @@ const PublicLiveRaceHub = lazy(() => import('./PublicLiveRaceHub'));
 const PublicRaceResults = lazy(() => import('./PublicRaceResults'));
 const RaceFramesCard = lazy(() => import('./frames/RaceFramesCard'));
 const RouteMap3D = lazy(() => import('./RouteMap3D'));
+const PublicAgeStatsSection = lazy(() => import('./PublicAgeStatsSection'));
+const PodiumPulseReel = lazy(() => import('./PodiumPulseReel'));
 
 interface PublicRaceLandingProps {
   onRegister: (raceId?: string) => void;
@@ -253,7 +255,7 @@ export default function PublicRaceLanding({
         return;
       }
       if (!loaded) return;
-      const list = [...rawList].sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
+      const list = filterPublicRaces(rawList).sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
       setRaces(list);
       setLoadState('ready');
     });
@@ -311,6 +313,7 @@ export default function PublicRaceLanding({
   const availableDistances = useMemo(() => {
     const set = new Set<string>();
     races.forEach((race) => {
+      if (isMysteryRace(race)) return;
       (race.distances || []).forEach((d) => {
         if (d.label) set.add(d.label.trim().toUpperCase());
       });
@@ -326,16 +329,17 @@ export default function PublicRaceLanding({
   const filteredRaces = useMemo(() => {
     const query = searchQuery.trim().toLowerCase();
     return currentTabRaces.filter((race) => {
+      const mystery = isMysteryRace(race);
       const matchesSearch =
         !query ||
         race.name.toLowerCase().includes(query) ||
         race.date.includes(query) ||
         formatReadableRaceDate(race.date).toLowerCase().includes(query) ||
-        (race.distances || []).some((d) => d.label.toLowerCase().includes(query));
+        (!mystery && (race.distances || []).some((d) => d.label.toLowerCase().includes(query)));
 
       const matchesDistance =
         selectedDistanceFilter === 'all' ||
-        (race.distances || []).some((d) => d.label.trim().toUpperCase() === selectedDistanceFilter);
+        (!mystery && (race.distances || []).some((d) => d.label.trim().toUpperCase() === selectedDistanceFilter));
 
       return matchesSearch && matchesDistance;
     });
@@ -352,6 +356,7 @@ export default function PublicRaceLanding({
     const list: FinisherBibMatch[] = [];
     const sortedRaces = [...races].sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
     for (const race of sortedRaces) {
+      if (isMysteryRace(race)) continue;
       const raceHasStarted = Object.keys(race.waveStartTimes || {}).length > 0 || !!race.gunStartTime;
       const resultsArePublic = !!race.completedAt || raceHasStarted;
       if (!resultsArePublic) continue;
@@ -854,6 +859,7 @@ export default function PublicRaceLanding({
         {/* Featured Upcoming 16:9 Race Poster Carousel (or clean fallback banner) */}
         {loadState === 'ready' && featuredRaces.length > 0 ? (() => {
           const activeFeaturedRace = featuredRaces[activeSlide] ?? featuredRaces[0];
+          const featuredMystery = isMysteryRace(activeFeaturedRace);
           const regOpen = isRaceRegistrationOpen(activeFeaturedRace, today);
           const scheduleNote = formatRaceScheduleNote(activeFeaturedRace, today);
           const cardTextInitial =
@@ -905,7 +911,9 @@ export default function PublicRaceLanding({
                       exit="exit"
                       className="absolute inset-0 w-full h-full will-change-transform [backface-visibility:hidden]"
                     >
-                      {activeFeaturedRace.posterImage ? (
+                      {featuredMystery ? (
+                        <MysteryRaceArtwork raceName={activeFeaturedRace.name} />
+                      ) : activeFeaturedRace.posterImage ? (
                         <button
                           type="button"
                           onClick={() => setLightboxRace(activeFeaturedRace)}
@@ -951,11 +959,20 @@ export default function PublicRaceLanding({
                         }}
                         className="flex flex-wrap items-center gap-2"
                       >
-                        {activeFeaturedRace.liveBroadcastEnabled && <Badge variant="live">Live timing</Badge>}
-                        <Badge variant={regOpen ? 'success' : 'muted'}>
-                          {regOpen && <TimingChipDot />}
-                          <span>{regOpen ? 'Registration open' : 'Registration closed'}</span>
-                        </Badge>
+                        {activeFeaturedRace.liveBroadcastEnabled && !featuredMystery && <Badge variant="live">Live timing</Badge>}
+                        {featuredMystery ? (
+                          <>
+                            <Badge variant="outline" className="border-violet-500/40 bg-violet-500/10 text-violet-800 dark:text-violet-300">
+                              Mystery Race
+                            </Badge>
+                            <Badge variant="muted">Registration locked</Badge>
+                          </>
+                        ) : (
+                          <Badge variant={regOpen ? 'success' : 'muted'}>
+                            {regOpen && <TimingChipDot />}
+                            <span>{regOpen ? 'Registration open' : 'Registration closed'}</span>
+                          </Badge>
+                        )}
                       </m.div>
 
                       <m.div
@@ -994,24 +1011,32 @@ export default function PublicRaceLanding({
                         }}
                         className="space-y-3 min-w-0"
                       >
-                        {(activeFeaturedRace.distances || []).length > 0 && (
-                          <div className="flex flex-wrap gap-2">
-                            {activeFeaturedRace.distances.map((d) => (
-                              <span
-                                key={`featured_${activeFeaturedRace.id}_${d.id}`}
-                                className="inline-flex items-center rounded-lg border border-[var(--border-default)] bg-[var(--surface-inset)] px-2.5 py-1 font-mono text-xs font-semibold text-[var(--text-primary)]"
-                              >
-                                {d.label}
-                                {d.price > 0 ? ` · ₱${d.price.toLocaleString('en-PH')}` : ' · Free'}
-                              </span>
-                            ))}
-                          </div>
-                        )}
-
-                        {(activeFeaturedRace.inclusions || []).length > 0 && (
-                          <p className="type-caption text-[var(--text-secondary)] line-clamp-3">
-                            Kit includes: {activeFeaturedRace.inclusions.join(', ')}
+                        {featuredMystery ? (
+                          <p className="type-caption text-[var(--text-secondary)]">
+                            Distances, route, and kit inclusions stay hidden until reveal.
                           </p>
+                        ) : (
+                          <>
+                            {(activeFeaturedRace.distances || []).length > 0 && (
+                              <div className="flex flex-wrap gap-2">
+                                {activeFeaturedRace.distances.map((d) => (
+                                  <span
+                                    key={`featured_${activeFeaturedRace.id}_${d.id}`}
+                                    className="inline-flex items-center rounded-lg border border-[var(--border-default)] bg-[var(--surface-inset)] px-2.5 py-1 font-mono text-xs font-semibold text-[var(--text-primary)]"
+                                  >
+                                    {d.label}
+                                    {d.price > 0 ? ` · ₱${d.price.toLocaleString('en-PH')}` : ' · Free'}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+
+                            {(activeFeaturedRace.inclusions || []).length > 0 && (
+                              <p className="type-caption text-[var(--text-secondary)] line-clamp-3">
+                                Kit includes: {activeFeaturedRace.inclusions.join(', ')}
+                              </p>
+                            )}
+                          </>
                         )}
                       </m.div>
                     </div>
@@ -1026,7 +1051,7 @@ export default function PublicRaceLanding({
                       }}
                       className="flex flex-wrap items-center gap-2 pt-2 border-t border-[var(--border-subtle)]"
                     >
-                      {activeFeaturedRace.posterImage && (
+                      {!featuredMystery && activeFeaturedRace.posterImage && (
                         <Button
                           type="button"
                           variant="outline"
@@ -1039,14 +1064,14 @@ export default function PublicRaceLanding({
                       )}
                       <Button
                         type="button"
-                        variant={regOpen ? 'outline' : 'default'}
+                        variant={regOpen && !featuredMystery ? 'outline' : 'default'}
                         size="default"
                         onClick={() => handleSelectRace(activeFeaturedRace.id)}
                       >
                         <span>View details</span>
                         <ArrowRight className="w-4 h-4" aria-hidden="true" />
                       </Button>
-                      {regOpen && (
+                      {regOpen && !featuredMystery && (
                         <Button type="button" size="default" onClick={() => onRegister(activeFeaturedRace.id)}>
                           <UserPlus className="w-4 h-4" aria-hidden="true" />
                           <span>Register</span>
@@ -1159,11 +1184,13 @@ export default function PublicRaceLanding({
       {/* ============================================================
           SECTION 2: PODIUM HIGHLIGHTS (Inserted directly above Upcoming races)
           ============================================================ */}
-      <PodiumPulseReel
-        searchFocused={searchQuery.trim().length > 0 || bibQuery.trim().length > 0}
-        onViewLeaderboard={handleViewHighlightLeaderboard}
-        staticCompanion={podiumStaticCompanion}
-      />
+      <Suspense fallback={null}>
+        <PodiumPulseReel
+          searchFocused={searchQuery.trim().length > 0 || bibQuery.trim().length > 0}
+          onViewLeaderboard={handleViewHighlightLeaderboard}
+          staticCompanion={podiumStaticCompanion}
+        />
+      </Suspense>
 
       {/* ============================================================
           SECTION 3: UPCOMING & COMPLETED RACES CATALOG
@@ -1299,10 +1326,11 @@ export default function PublicRaceLanding({
               <ul className="grid grid-cols-1 md:grid-cols-2 gap-6">
                 {filteredRaces.map((race, index) => {
                   const isSelected = race.id === selectedRaceId;
+                  const mystery = isMysteryRace(race);
                   const regOpen = isRaceRegistrationOpen(race, today);
-                  const isLive = !!race.liveBroadcastEnabled;
+                  const isLive = !!race.liveBroadcastEnabled && !mystery;
                   const isCompleted = !!race.completedAt || race.date < today;
-                  const isTrail = isTrailRace(race);
+                  const isTrail = !mystery && isTrailRace(race);
                   const scheduleNote = formatRaceScheduleNote(race, today);
                   const finisherCount = resultsByRaceId[race.id]?.officialResults?.length || 0;
                   const isStaggered = index < 8 && !prefersReducedMotion;
@@ -1333,7 +1361,16 @@ export default function PublicRaceLanding({
                         <div className="min-w-0">
                           {/* Native 16:9 Race Poster Stage (Zero overlaid text or badges) */}
                           <div className="aspect-video w-full bg-[var(--surface-inset)] border-b border-[var(--border-default)] overflow-hidden">
-                            {race.posterImage ? (
+                            {mystery ? (
+                              <button
+                                type="button"
+                                onClick={() => handleSelectRace(race.id)}
+                                aria-label={`View mystery details for ${race.name}`}
+                                className="block w-full h-full cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-red-500"
+                              >
+                                <MysteryRaceArtwork raceName={race.name} compact />
+                              </button>
+                            ) : race.posterImage ? (
                               <button
                                 type="button"
                                 onClick={() => setLightboxRace(race)}
@@ -1369,10 +1406,17 @@ export default function PublicRaceLanding({
 
                             <div className="relative z-10 flex flex-wrap items-center gap-2">
                               {isLive && <Badge variant="live">Live timing</Badge>}
+                              {mystery && (
+                                <Badge variant="outline" className="border-violet-500/40 bg-violet-500/10 text-violet-800 dark:text-violet-300">
+                                  Mystery Race
+                                </Badge>
+                              )}
                               {isCompleted ? (
                                 <Badge variant="secondary">
-                                  {finisherCount > 0 ? `Completed · ${finisherCount} finishers` : 'Completed'}
+                                  {finisherCount > 0 && !mystery ? `Completed · ${finisherCount} finishers` : 'Completed'}
                                 </Badge>
+                              ) : mystery ? (
+                                <Badge variant="muted">Coming soon</Badge>
                               ) : regOpen ? (
                                 <Badge variant="success">
                                   <TimingChipDot />
@@ -1396,28 +1440,36 @@ export default function PublicRaceLanding({
                               </p>
                             </div>
 
-                            {(race.distances || []).length > 0 && (
-                              <div className="relative z-10 flex flex-wrap gap-2">
-                                {race.distances.map((d) => (
-                                  <span
-                                    key={d.id}
-                                    className="inline-flex items-center rounded-lg border border-[var(--border-default)] bg-[var(--surface-inset)] font-mono text-xs font-semibold overflow-hidden"
-                                  >
-                                    <span className="px-2.5 py-1 bg-red-700/10 dark:bg-red-500/15 text-red-700 dark:text-red-400 border-r border-[var(--border-default)]">
-                                      {d.label}
-                                    </span>
-                                    <span className="px-2.5 py-1 text-[var(--text-primary)]">
-                                      {d.price > 0 ? `₱${d.price.toLocaleString('en-PH')}` : 'Free'}
-                                    </span>
-                                  </span>
-                                ))}
-                              </div>
-                            )}
-
-                            {(race.inclusions || []).length > 0 && (
-                              <p className="relative z-10 type-caption text-[var(--text-secondary)] line-clamp-2">
-                                Kit includes: {race.inclusions.join(', ')}
+                            {mystery ? (
+                              <p className="relative z-10 type-caption text-[var(--text-secondary)]">
+                                Distances, route, and kit inclusions stay hidden until reveal.
                               </p>
+                            ) : (
+                              <>
+                                {(race.distances || []).length > 0 && (
+                                  <div className="relative z-10 flex flex-wrap gap-2">
+                                    {race.distances.map((d) => (
+                                      <span
+                                        key={d.id}
+                                        className="inline-flex items-center rounded-lg border border-[var(--border-default)] bg-[var(--surface-inset)] font-mono text-xs font-semibold overflow-hidden"
+                                      >
+                                        <span className="px-2.5 py-1 bg-red-700/10 dark:bg-red-500/15 text-red-700 dark:text-red-400 border-r border-[var(--border-default)]">
+                                          {d.label}
+                                        </span>
+                                        <span className="px-2.5 py-1 text-[var(--text-primary)]">
+                                          {d.price > 0 ? `₱${d.price.toLocaleString('en-PH')}` : 'Free'}
+                                        </span>
+                                      </span>
+                                    ))}
+                                  </div>
+                                )}
+
+                                {(race.inclusions || []).length > 0 && (
+                                  <p className="relative z-10 type-caption text-[var(--text-secondary)] line-clamp-2">
+                                    Kit includes: {race.inclusions.join(', ')}
+                                  </p>
+                                )}
+                              </>
                             )}
                           </CardContent>
                         </div>
@@ -1431,10 +1483,10 @@ export default function PublicRaceLanding({
                             onClick={() => handleSelectRace(race.id)}
                             className="min-h-11 flex-1 justify-between px-4"
                           >
-                            <span>{isCompleted ? 'Official results' : 'View details'}</span>
+                            <span>{mystery ? 'View teaser' : isCompleted ? 'Official results' : 'View details'}</span>
                             <ArrowRight className="w-4 h-4" aria-hidden="true" />
                           </Button>
-                          {!isCompleted && regOpen && (
+                          {!isCompleted && regOpen && !mystery && (
                             <Button
                               type="button"
                               size="default"
@@ -1901,15 +1953,17 @@ export default function PublicRaceLanding({
       {/* ============================================================
           SECTION 3: AGE-CATEGORY STATISTICS
           ============================================================ */}
-      <PublicAgeStatsSection
-        races={races}
-        resultsByRaceId={resultsByRaceId}
-        loadState={loadState}
-        resultsLoadState={resultsLoadState}
-      />
+      <Suspense fallback={null}>
+        <PublicAgeStatsSection
+          races={races}
+          resultsByRaceId={resultsByRaceId}
+          loadState={loadState}
+          resultsLoadState={resultsLoadState}
+        />
+      </Suspense>
 
       {/* Full-Resolution Uncropped Race Poster Lightbox (Android back handled by DialogSurface) */}
-      {lightboxRace && lightboxRace.posterImage && (
+      {lightboxRace && !isMysteryRace(lightboxRace) && lightboxRace.posterImage && (
         <DialogSurface
           variant="sheet"
           dismissOnBackdropClick

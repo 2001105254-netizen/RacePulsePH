@@ -3,7 +3,7 @@ import { Award, ChevronRight, X } from 'lucide-react';
 import {
   BADGE_TIER_META,
   formatAchievementToastAnnouncement,
-} from '../../lib/badges/presets';
+} from '../../lib/badges/progression';
 import type { BadgeDefinition, UserBadgeAward } from '../../lib/badges/types';
 import BadgeArtwork from '../badges/BadgeArtwork';
 import { supportsNativePopover } from './RunnerOnboardingHint';

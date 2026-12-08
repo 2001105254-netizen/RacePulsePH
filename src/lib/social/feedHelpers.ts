@@ -1,10 +1,25 @@
+import { SOCIAL_VISIBILITY_META } from './mediaValidation';
 import type {
   RouteSnapPin,
+  SocialMediaItem,
   SocialPostRecord,
   SocialVisibility,
 } from './types';
 
 export type RouteSnapFilterScope = 'off' | SocialVisibility;
+
+const SAME_YEAR_DATE_FORMATTER = new Intl.DateTimeFormat('en-US', {
+  month: 'short',
+  day: 'numeric',
+  timeZone: 'UTC',
+});
+
+const FULL_DATE_FORMATTER = new Intl.DateTimeFormat('en-US', {
+  month: 'short',
+  day: 'numeric',
+  year: 'numeric',
+  timeZone: 'UTC',
+});
 
 export function canRepostSocialPost(
   post: Pick<SocialPostRecord, 'visibility' | 'deletedAt' | 'hiddenByModeration'> | null | undefined,
@@ -12,6 +27,13 @@ export function canRepostSocialPost(
   if (!post) return false;
   if (post.deletedAt || post.hiddenByModeration === true) return false;
   return post.visibility === 'public';
+}
+
+export function getSocialVisibilityLabel(visibility: unknown): string {
+  if (typeof visibility === 'string' && visibility in SOCIAL_VISIBILITY_META) {
+    return SOCIAL_VISIBILITY_META[visibility as SocialVisibility].label;
+  }
+  return SOCIAL_VISIBILITY_META.public.label;
 }
 
 export function formatSocialPostTimestamp(
@@ -31,12 +53,41 @@ export function formatSocialPostTimestamp(
   const d = new Date(parsedMs);
   const nowDate = new Date(nowMs);
   const sameYear = d.getUTCFullYear() === nowDate.getUTCFullYear();
-  return new Intl.DateTimeFormat('en-US', {
-    month: 'short',
-    day: 'numeric',
-    timeZone: 'UTC',
-    ...(sameYear ? {} : { year: 'numeric' }),
-  }).format(d);
+  return sameYear ? SAME_YEAR_DATE_FORMATTER.format(d) : FULL_DATE_FORMATTER.format(d);
+}
+
+export function formatSocialPostDisplayDate(
+  createdAt: unknown,
+  nowMs = Date.now(),
+): string {
+  if (typeof createdAt !== 'string') return 'Recently';
+  const trimmed = createdAt.trim();
+  if (!trimmed) return 'Recently';
+  return formatSocialPostTimestamp(trimmed, nowMs) || trimmed.slice(0, 10);
+}
+
+export function getSafePostMediaItems(
+  post: Pick<Partial<SocialPostRecord>, 'mediaItems'> | null | undefined,
+): SocialMediaItem[] {
+  if (!post || !Array.isArray(post.mediaItems)) return [];
+  return post.mediaItems.filter((item): item is SocialMediaItem => Boolean(item && typeof item === 'object'));
+}
+
+export function isVideoMediaItem(postMediaType: unknown, itemMimeType: unknown): boolean {
+  if (postMediaType === 'video') return true;
+  return typeof itemMimeType === 'string' && itemMimeType.startsWith('video/');
+}
+
+export function extractLikedPostIdsFromPosts(
+  posts: readonly SocialPostRecord[],
+): Set<string> {
+  const liked = new Set<string>();
+  for (const post of posts) {
+    if (post?.postId && post.viewerReaction) {
+      liked.add(post.postId);
+    }
+  }
+  return liked;
 }
 
 export function collectUnsignedMediaPaths(

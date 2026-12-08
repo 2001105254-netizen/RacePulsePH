@@ -1,5 +1,6 @@
-import { type ReactNode, useEffect, useRef, useState } from 'react';
+import { type ReactNode, useEffect, useId, useRef, useState } from 'react';
 import { m, useReducedMotion, type Variants } from 'motion/react';
+import { useTrackLoadingTask } from '../../lib/loadingProgress';
 
 export type NavDirection = 'forward' | 'back';
 
@@ -360,24 +361,36 @@ export function ResultsSkeletonList({ rows = 5 }: { rows?: number }) {
 export function ViewLoadingSkeleton({
   label = 'Loading view',
   compact = false,
+  className = '',
 }: {
   label?: string;
   compact?: boolean;
+  className?: string;
 }) {
+  const skeletonId = useId();
+  useTrackLoadingTask(true, `view-skeleton:${skeletonId}`, label);
+
   return (
     <div
       role="status"
       aria-busy="true"
       aria-label={label}
-      className={compact ? 'w-full space-y-4 py-2' : 'w-full max-w-5xl mx-auto px-4 sm:px-6 py-6 sm:py-8 space-y-5 flex-grow'}
+      className={`${
+        compact
+          ? 'w-full px-4 sm:px-6 py-4 space-y-4'
+          : 'w-full max-w-5xl mx-auto px-4 sm:px-6 py-6 sm:py-8 space-y-5 flex-grow'
+      } ${className}`.trim()}
     >
-      <div className="relative overflow-hidden rounded-[var(--radius-panel)] border border-[var(--border-default)] bg-[var(--surface-card)] p-5 sm:p-6 space-y-3">
+      <div
+        aria-hidden="true"
+        className="relative overflow-hidden rounded-[var(--radius-panel)] border border-[var(--border-default)] bg-[var(--surface-card)] p-5 sm:p-6 space-y-3"
+      >
         <ShimmerSweep />
         <div className="h-3 w-28 rounded bg-[var(--surface-inset)]" />
         <div className="h-6 w-56 max-w-full rounded bg-[var(--surface-inset)]" />
         <div className="h-3.5 w-80 max-w-full rounded bg-[var(--surface-inset)]" />
       </div>
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+      <div aria-hidden="true" className="grid grid-cols-1 md:grid-cols-2 gap-4">
         {[0, 1].map((idx) => (
           <div
             key={idx}

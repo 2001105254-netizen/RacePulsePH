@@ -690,3 +690,74 @@ test('highlight enum allowlists and photo bounds match firestore.rules isValidHi
     'https://firebasestorage.googleapis.com/v0/b/test/o/a.jpg?alt=media',
   );
 });
+
+test('buildRunnerDirectory excludes isTestRace events and their runners/liveResults', () => {
+  const dir = buildRunnerDirectory({
+    races: [
+      {
+        id: 'race_public',
+        name: 'Public 5K',
+        date: '2026-11-10',
+        checkpoints: [],
+        ageCategories: [],
+        distances: [{ id: 'd5', km: 5, price: 500, label: '5K' }],
+        inclusions: [],
+        createdBy: 'org_1',
+        createdAt: '2026-11-01T00:00:00Z',
+      },
+      {
+        id: 'race_test_sim',
+        name: 'Sandbox Test Race',
+        date: '2026-11-12',
+        checkpoints: [],
+        ageCategories: [],
+        distances: [{ id: 'd10', km: 10, price: 0, label: '10K' }],
+        inclusions: [],
+        createdBy: 'org_1',
+        createdAt: '2026-11-01T00:00:00Z',
+        isTestRace: true,
+      },
+    ],
+    runners: [
+      {
+        uid: 'u_pub',
+        raceId: 'race_public',
+        fullName: 'Juan Dela Cruz',
+        bibNumber: '5-001',
+        distance: '5K',
+        gender: 'male',
+        age: 28,
+        createdAt: '2026-11-01T00:00:00Z',
+      },
+      {
+        uid: 'u_test',
+        raceId: 'race_test_sim',
+        fullName: 'Sandbox Test Runner',
+        bibNumber: '10-001',
+        distance: '10K',
+        gender: 'male',
+        age: 25,
+        isTestRunner: true,
+        createdAt: '2026-11-01T00:00:00Z',
+      },
+    ],
+    liveResultsByRace: {
+      race_test_sim: {
+        raceId: 'race_test_sim',
+        raceName: 'Sandbox Test Race',
+        updatedAt: '2026-11-12T08:00:00Z',
+        status: 'completed',
+        totalRegistered: 1,
+        totalStarted: 1,
+        totalFinished: 1,
+        leaders: [],
+        officialResults: [
+          { bibNumber: '10-001', fullName: 'Sandbox Test Runner', distance: '10K', rank: 1, finishTime: '00:45:00' },
+        ],
+      },
+    },
+  });
+
+  assert.equal(dir.some((r) => r.entries.some((e) => e.raceId === 'race_test_sim')), false);
+  assert.equal(dir.some((r) => r.entries.some((e) => e.raceId === 'race_public')), true);
+});

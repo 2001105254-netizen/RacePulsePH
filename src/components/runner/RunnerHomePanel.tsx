@@ -1,4 +1,4 @@
-import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
+import React, { memo, Suspense, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { doc, updateDoc } from 'firebase/firestore';
 import {
   ArrowRight,
@@ -23,6 +23,7 @@ import {
 import { db } from '../../firebase';
 import type { AthleteProgression } from '../../lib/badges/types';
 import { isRaceRegistrationOpen } from '../../lib/raceRegistration';
+import { isMysteryRace, isTestRace } from '../../lib/raceModes';
 import {
   computeRegistrationCountdown,
   summarizeRacePaymentMode,
@@ -48,9 +49,12 @@ import {
   TopographicContoursSvg,
   isTrailRace,
 } from '../ui/KineticTelemetry';
-import InviteFriendSheet from './InviteFriendSheet';
+import { lazyWithRetry } from '../../lib/lazyWithRetry';
 import { RunnerQueueSkeleton } from './RunnerMobilePrimitives';
 import { formatFeeRangePH, philippineTodayStr, sortedRaceDistances } from './runnerUtils';
+
+const inviteFriendSheetLazy = lazyWithRetry(() => import('./InviteFriendSheet'));
+const InviteFriendSheet = inviteFriendSheetLazy.Component;
 
 export interface RunnerHomePanelProps {
   profile: UserProfile;
@@ -71,6 +75,7 @@ export interface RunnerHomePanelProps {
   canInvite?: boolean;
   friendIdentity?: { username?: string; displayName: string };
   sharedFriends?: FriendProfile[];
+  onRequestFriendDetails?: () => void;
   onOpenSocials?: () => void;
   onOpenPass?: (raceId: string) => void;
   onOpenExplore?: (section?: ExploreSection, filter?: ExploreRacesFilter, raceId?: string) => void;
@@ -96,7 +101,7 @@ function readStarterTrailDismissed(uid: string): boolean {
   }
 }
 
-export default function RunnerHomePanel({
+const RunnerHomePanel = memo(function RunnerHomePanel({
   profile,
   runnerProfiles,
   races,
@@ -115,6 +120,7 @@ export default function RunnerHomePanel({
   canInvite = false,
   friendIdentity,
   sharedFriends,
+  onRequestFriendDetails,
   onOpenSocials,
   onOpenPass,
   onOpenExplore,
@@ -143,6 +149,12 @@ export default function RunnerHomePanel({
   useEffect(() => {
     setTrailDismissed(readStarterTrailDismissed(profile.uid));
   }, [profile.uid]);
+
+  useEffect(() => {
+    if (feedTab === 'following') {
+      onRequestFriendDetails?.();
+    }
+  }, [feedTab, onRequestFriendDetails]);
 
   useEffect(() => {
     if (prevFeedTabRef.current === feedTab) return;
@@ -179,7 +191,11 @@ export default function RunnerHomePanel({
     () =>
       races
         .filter((race) => isRaceRegistrationOpen(race, todayStr))
-        .sort((a, b) => a.date.localeCompare(b.date) || a.name.localeCompare(b.name)),
+        .sort(
+          (a, b) =>
+            String(a.date || '').localeCompare(String(b.date || '')) ||
+            String(a.name || '').localeCompare(String(b.name || '')),
+        ),
     [races, todayStr],
   );
 
@@ -669,6 +685,11 @@ export default function RunnerHomePanel({
                               {countdown.label}
                             </span>
                           )}
+                            {isTestRace(featuredEvent) && (
+                              <span className="inline-flex items-center px-2 py-0.5 rounded-md border border-amber-500/35 bg-amber-500/10 text-xs font-semibold text-amber-800 dark:text-amber-300">
+                                Test Race
+                              </span>
+                            )}
                           <span className="inline-flex items-center px-2 py-0.5 rounded-md border border-[var(--border-default)] bg-[var(--surface-inset)] text-xs font-semibold text-[var(--text-secondary)]">
                             {paymentSummary.badgeLabel}
                           </span>
@@ -768,6 +789,11 @@ export default function RunnerHomePanel({
                                 {!isJoined && <TimingChipDot />}
                                 <span>{isJoined ? 'Joined' : 'Open Now'}</span>
                               </span>
+                              {isTestRace(race) && (
+                                <span className="inline-flex items-center px-2 py-0.5 rounded-md border border-amber-500/35 bg-amber-500/10 text-xs font-semibold text-amber-800 dark:text-amber-300">
+                                  Test
+                                </span>
+                              )}
                               {countdown && (
                                 <span className="inline-flex items-center px-2 py-0.5 rounded-md border border-[var(--border-default)] bg-[var(--surface-inset)] text-xs font-mono font-semibold tabular-nums text-[var(--text-secondary)]">
                                   {countdown.label}
@@ -1042,7 +1068,7 @@ export default function RunnerHomePanel({
                 {(
                   [
                     { key: 'discover', label: 'Upcoming Schedule', count: racesLoaded ? calendarScheduleRaces.length : undefined },
-                    { key: 'following', label: 'Following', count: friendFeed.length },
+                    { key: 'following', label: 'Following', count: friendFeed.length > 0 ? friendFeed.length : friendsCount },
                   ] as const
                 ).map((item) => {
                   const active = feedTab === item.key;
@@ -1121,6 +1147,8 @@ export default function RunnerHomePanel({
                 ) : (
                   <div className="divide-y divide-[var(--border-subtle)] -mx-3 sm:-mx-4 -my-3 sm:-my-4">
                     {calendarScheduleRaces.slice(0, 6).map((race) => {
+                      const mystery = isMysteryRace(race);
+                      const testRace = isTestRace(race);
                       const isOpen = isRaceRegistrationOpen(race, todayStr);
                       const isJoined = registeredRaceIds.has(race.id);
                       const dists = sortedRaceDistances(race);
@@ -1134,6 +1162,16 @@ export default function RunnerHomePanel({
                               <p className="text-sm font-semibold text-[var(--text-primary)] truncate">
                                 {race.name}
                               </p>
+                              {mystery && (
+                                <span className="inline-flex items-center px-2 py-0.5 rounded-md border border-violet-500/35 bg-violet-500/10 text-xs font-semibold text-violet-800 dark:text-violet-300">
+                                  Mystery Race
+                                </span>
+                              )}
+                              {testRace && (
+                                <span className="inline-flex items-center px-2 py-0.5 rounded-md border border-amber-500/35 bg-amber-500/10 text-xs font-semibold text-amber-800 dark:text-amber-300">
+                                  Test
+                                </span>
+                              )}
                               <span
                                 className={`inline-flex items-center px-2 py-0.5 rounded-md border text-xs font-semibold ${
                                   isJoined
@@ -1143,16 +1181,18 @@ export default function RunnerHomePanel({
                                       : 'bg-[var(--surface-inset)] border-[var(--border-default)] text-[var(--text-secondary)]'
                                 }`}
                               >
-                                {isJoined ? 'Registered' : isOpen ? 'Open' : 'Upcoming'}
+                                {isJoined ? 'Registered' : mystery ? 'Locked' : isOpen ? 'Open' : 'Upcoming'}
                               </span>
                             </div>
                             <p className="text-xs font-mono text-[var(--text-secondary)] tabular-nums truncate mt-0.5">
-                              {race.date} · {dists.map((d) => d.label).join(' / ') || 'Open'} · {formatFeeRangePH(dists)}
+                              {mystery
+                                ? `${race.date} · Mystery Race · Details reveal soon`
+                                : `${race.date} · ${dists.map((d) => d.label).join(' / ') || 'Open'} · ${formatFeeRangePH(dists)}`}
                             </p>
                           </div>
 
                           <div className="flex items-center gap-2 shrink-0">
-                            {isOpen && canRegister ? (
+                            {isOpen && canRegister && !mystery ? (
                               <button
                                 type="button"
                                 onClick={() => openRaceRegistration(race.id)}
@@ -1302,16 +1342,22 @@ export default function RunnerHomePanel({
           </section>
         </div>
       </div>
-      <InviteFriendSheet
-        open={Boolean(inviteModalRace)}
-        race={inviteModalRace}
-        uid={profile.uid}
-        senderName={friendIdentity?.displayName || profile.nickname || profile.displayName || 'A runner friend'}
-        hasUsername={Boolean(friendIdentity?.username ?? profile.username)}
-        canInvite={canInvite}
-        sharedFriends={sharedFriends}
-        onClose={() => setInviteModalRace(null)}
-      />
+      {inviteModalRace && (
+        <Suspense fallback={null}>
+          <InviteFriendSheet
+            open
+            race={inviteModalRace}
+            uid={profile.uid}
+            senderName={friendIdentity?.displayName || profile.nickname || profile.displayName || 'A runner friend'}
+            hasUsername={Boolean(friendIdentity?.username ?? profile.username)}
+            canInvite={canInvite}
+            sharedFriends={sharedFriends}
+            onClose={() => setInviteModalRace(null)}
+          />
+        </Suspense>
+      )}
     </div>
   );
-}
+});
+
+export default RunnerHomePanel;

@@ -1,8 +1,15 @@
 const crypto = require('node:crypto');
 const admin = require('firebase-admin');
-const nodemailer = require('nodemailer');
 const { onRequest } = require('firebase-functions/v2/https');
 const { defineSecret, defineString } = require('firebase-functions/params');
+
+let cachedNodemailer = null;
+function getNodemailer() {
+  if (!cachedNodemailer) {
+    cachedNodemailer = require('nodemailer');
+  }
+  return cachedNodemailer;
+}
 const { createAccountSecurity, AccountError } = require('./account-security');
 const { accountMessage } = require('./account-email');
 const { searchRunnerDirectory } = require('./friend-search');
@@ -520,7 +527,7 @@ function createAccountApp({
       const service = createAccountSecurity({
         db, auth, secret,
         sendCode: async ({ email, name, purpose, code }) => {
-          const transporter = nodemailer.createTransport({
+          const transporter = getNodemailer().createTransport({
             host: 'smtp.gmail.com', port: 465, secure: true,
             auth: { user: getSmtpUser(), pass: getSmtpPassword().replace(/\s/g, '') },
             connectionTimeout: 15000, greetingTimeout: 15000, socketTimeout: 30000,
@@ -562,22 +569,31 @@ function createAccountApp({
   };
 }
 
-const accountHandler = createAccountApp({
-  admin,
-  getCodeSecret: () => codeSecret.value(),
-  getSmtpPassword: () => smtpPassword.value(),
-  getSmtpUser: () => smtpUser.value(),
-  getAppOrigin: () => appOrigin.value(),
-});
+let cachedAccountHandler = null;
+function getAccountHandler() {
+  if (!cachedAccountHandler) {
+    cachedAccountHandler = createAccountApp({
+      admin,
+      getCodeSecret: () => codeSecret.value(),
+      getSmtpPassword: () => smtpPassword.value(),
+      getSmtpUser: () => smtpUser.value(),
+      getAppOrigin: () => appOrigin.value(),
+    });
+  }
+  return cachedAccountHandler;
+}
 
 exports.accountApi = onRequest({
   region: 'asia-southeast1',
-  secrets: [smtpPassword, codeSecret],
-  cors: getAccountCorsOrigins(),
-  maxInstances: 10,
+  memory: '512MiB',
+  cpu: 1,
+  minInstances: 1,
+  maxInstances: 40,
   concurrency: 80,
   timeoutSeconds: 60,
-}, accountHandler);
+  secrets: [smtpPassword, codeSecret],
+  cors: getAccountCorsOrigins(),
+}, (req, res) => getAccountHandler()(req, res));
 
 exports.createAccountApp = createAccountApp;
 exports.createUnsubscribeToken = createUnsubscribeToken;

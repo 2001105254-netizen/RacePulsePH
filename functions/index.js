@@ -9,7 +9,6 @@
 const admin = require('firebase-admin');
 const { onRequest } = require('firebase-functions/v2/https');
 const { defineSecret, defineString } = require('firebase-functions/params');
-const { createPaymentsApp } = require('./payments-service');
 
 admin.initializeApp();
 exports.accountApi = require('./auth-api').accountApi;
@@ -19,27 +18,36 @@ exports.communityApi = require('./community-api').communityApi;
 const storageTelemetry = require('./storage-telemetry');
 exports.onStorageObjectFinalized = storageTelemetry.onStorageObjectFinalized;
 exports.onStorageObjectDeleted = storageTelemetry.onStorageObjectDeleted;
-const db = admin.firestore();
 
 const paymongoSecretKey = defineSecret('PAYMONGO_SECRET_KEY');
 const paymongoWebhookSecret = defineSecret('PAYMONGO_WEBHOOK_SECRET');
 const appUrl = defineString('PAYMENTS_APP_URL', { default: 'https://racepulseph.web.app' });
 
-const paymentsHandler = createPaymentsApp({
-  admin,
-  db,
-  getPaymongoSecretKey: () => paymongoSecretKey.value(),
-  getPaymongoWebhookSecret: () => paymongoWebhookSecret.value(),
-  getAppUrl: () => appUrl.value(),
-});
+let cachedPaymentsHandler = null;
+function getPaymentsHandler() {
+  if (!cachedPaymentsHandler) {
+    const { createPaymentsApp } = require('./payments-service');
+    cachedPaymentsHandler = createPaymentsApp({
+      admin,
+      db: admin.firestore(),
+      getPaymongoSecretKey: () => paymongoSecretKey.value(),
+      getPaymongoWebhookSecret: () => paymongoWebhookSecret.value(),
+      getAppUrl: () => appUrl.value(),
+    });
+  }
+  return cachedPaymentsHandler;
+}
 
 exports.paymentsApi = onRequest(
   {
     region: 'asia-southeast1',
-    maxInstances: 20,
+    memory: '512MiB',
+    cpu: 1,
+    minInstances: 0,
+    maxInstances: 40,
     concurrency: 80,
     timeoutSeconds: 30,
     secrets: [paymongoSecretKey, paymongoWebhookSecret],
   },
-  paymentsHandler,
+  (req, res) => getPaymentsHandler()(req, res),
 );

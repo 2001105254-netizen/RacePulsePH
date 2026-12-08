@@ -3,8 +3,12 @@ import { onIdTokenChanged, User } from 'firebase/auth';
 import { doc, onSnapshot } from 'firebase/firestore';
 import { AnimatePresence, LazyMotion, LayoutGroup, MotionConfig, domMax, m } from 'motion/react';
 import { auth, db, signOutUser } from './firebase';
+import { warmSharedLiveResults } from './lib/liveResultsStore';
+import { warmSharedRaces } from './lib/racesStore';
+import { clearUserAccessCache, warmUserAccess } from './lib/userAccessStore';
+import { clearSharedRaceDataCache } from './lib/raceDataStore';
+import { runSessionCleanup } from './lib/sessionCleanup';
 import ErrorBoundary from './components/ui/ErrorBoundary';
-import PublicRaceLanding from './components/PublicRaceLanding';
 import CookieConsentBanner from './components/CookieConsentBanner';
 import { LEGAL_CONFIG, LEGAL_DOCUMENTS, type LegalDocKey } from './lib/legalConfig';
 import {
@@ -28,10 +32,26 @@ import { WorkspaceHeaderProvider, useWorkspaceHeader } from './lib/workspaceHead
 import { UserProfile } from './types';
 import { Sun, Moon, LogIn, UserPlus, ArrowLeft, ChevronUp, Compass, Menu, Check } from 'lucide-react';
 import { EMIL_EASE, KINETIC_SPRING, ViewLoadingSkeleton, type NavDirection } from './components/ui/MotionPrimitives';
+import TopPulseLoadingBar from './components/ui/TopPulseLoadingBar';
+import { useTrackLoadingTask } from './lib/loadingProgress';
 import { PulseDivider, RedTribalPatternBackdrop } from './components/ui/KineticTelemetry';
 
 // Lazy-load signed-in workspaces and authentication screens so public landing
 // visitors do not download admin/operator consoles, QR scanners, or spreadsheet libraries.
+const loadPublicRaceLanding = () => import('./components/PublicRaceLanding');
+if (typeof window !== 'undefined') {
+  try {
+    const pathname = normalizedPathname();
+    const signedInHint = window.localStorage.getItem('racepulse_signed_in_hint') === '1';
+    const guestRoute = guestScreenFromLocation();
+    if (!signedInHint && pathname === '/' && guestRoute === 'landing') {
+      void loadPublicRaceLanding().catch(() => {});
+    }
+  } catch {
+    // Ignore storage access errors during startup prefetch.
+  }
+}
+const PublicRaceLanding = lazy(loadPublicRaceLanding);
 const AuthGate = lazy(() => import('./components/AuthGate'));
 const PublicLegalPage = lazy(() =>
   import('./components/PublicInfoPages').then((mod) => ({ default: mod.PublicLegalPage }))
@@ -40,11 +60,13 @@ const PublicNotFoundView = lazy(() =>
   import('./components/PublicInfoPages').then((mod) => ({ default: mod.PublicNotFoundView }))
 );
 const UnsubscribePage = lazy(() => import('./components/UnsubscribePage'));
+const loadAuthorizedSessionModules = () =>
+  Promise.all([import('./lib/access'), import('./components/AuthorizedWorkspace')]);
+const preloadRunnerDashboard = () => import('./components/RunnerDashboard');
+const preloadAdminDashboard = () => import('./components/AdminDashboard');
+
 const AuthorizedSession = lazy(async () => {
-  const [{ AccessProvider }, { default: AuthorizedWorkspace }] = await Promise.all([
-    import('./lib/access'),
-    import('./components/AuthorizedWorkspace'),
-  ]);
+  const [{ AccessProvider }, { default: AuthorizedWorkspace }] = await loadAuthorizedSessionModules();
   return {
     default: function LazyAuthorizedSession({
       profile,
@@ -734,6 +756,15 @@ function AppContent() {
   };
 
   useEffect(() => {
+    if (!routeMatch && guestScreen === 'landing') {
+      warmSharedRaces();
+      warmSharedLiveResults();
+    }
+    // Warm public catalog snapshots once at initial landing mount without re-running on route shifts.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
     // Watchdog: if onIdTokenChanged fails to settle within 12s, surface retry UI instead of trapping or dropping session.
     const initialAuthTimer = window.setTimeout(() => {
       setAuthError((prev) => (authUser === undefined ? true : prev));
@@ -761,6 +792,14 @@ function AppContent() {
         setAuthUser(user);
         setEmailVerified(nextEmailVerified);
         if (user) {
+          if (typeof window !== 'undefined') {
+            try { window.localStorage.setItem('racepulse_signed_in_hint', '1'); } catch { /* ignore */ }
+          }
+          if (nextEmailVerified) {
+            warmUserAccess(user.uid);
+            warmSharedRaces();
+            void loadAuthorizedSessionModules().catch(() => {});
+          }
           setProfile((current) =>
             resolveNextProfileOnAuthTokenChange({
               previousUid: prevUid,
@@ -796,7 +835,13 @@ function AppContent() {
             setProfile(e2e);
             return;
           }
+          if (typeof window !== 'undefined') {
+            try { window.localStorage.removeItem('racepulse_signed_in_hint'); } catch { /* ignore */ }
+          }
           const registrationRaceId = registrationRaceIdFromUrl();
+          clearUserAccessCache();
+          clearSharedRaceDataCache();
+          runSessionCleanup();
           setProfile(null);
           setGuestScreen(guestScreenFromLocation());
           setPendingRaceId(registrationRaceId);
@@ -871,7 +916,17 @@ function AppContent() {
         resolved = true;
         window.clearTimeout(fallbackTimer);
         setProfileError(false);
-        setProfile(docSnap.exists() ? (docSnap.data() as UserProfile) : null);
+        const nextProfile = docSnap.exists() ? (docSnap.data() as UserProfile) : null;
+        if (nextProfile?.role === 'runner') {
+          void preloadRunnerDashboard().catch(() => {});
+        } else if (
+          nextProfile?.role === 'admin' ||
+          nextProfile?.role === 'superadmin' ||
+          nextProfile?.role === 'organizer'
+        ) {
+          void preloadAdminDashboard().catch(() => {});
+        }
+        setProfile(nextProfile);
       },
       (err) => {
         resolved = true;
@@ -935,8 +990,11 @@ function AppContent() {
   }, [authUser, profile, guestScreen, activeRaceTitle, signedInUtilityView]);
 
   const isImmediateGuest = isImmediateGuestRoute(guestScreen);
-  const stillLoading =
-    (!isImmediateGuest && authUser === undefined) || (!!authUser && emailVerified && profile === undefined);
+  const authPending = !isImmediateGuest && authUser === undefined;
+  const profilePending = Boolean(authUser && emailVerified && profile === undefined);
+  useTrackLoadingTask(authPending, 'app:auth', 'Checking session');
+  useTrackLoadingTask(profilePending, 'app:profile', 'Loading account profile');
+  const stillLoading = authPending || profilePending;
 
   const suspenseFallback = <ViewLoadingSkeleton label="Loading RacePulsePH view" />;
   const signedInPriority = resolveSignedInViewPriority({
@@ -1079,13 +1137,15 @@ function AppContent() {
       );
     } else if (guestScreen === 'landing') {
       content = (
-        <PublicRaceLanding
-          revealed
-          onActiveRaceTitle={setActiveRaceTitle}
-          onRegister={(raceId) => {
-            navigateGuest('signup', { raceId: raceId || null, lockRunner: true });
-          }}
-        />
+        <Suspense fallback={suspenseFallback}>
+          <PublicRaceLanding
+            revealed
+            onActiveRaceTitle={setActiveRaceTitle}
+            onRegister={(raceId) => {
+              navigateGuest('signup', { raceId: raceId || null, lockRunner: true });
+            }}
+          />
+        </Suspense>
       );
     } else if (
       guestScreen === 'privacy' ||
@@ -1200,6 +1260,7 @@ function AppContent() {
           <a href="#main-content" className="skip-link">
             Skip to main content
           </a>
+          <TopPulseLoadingBar />
 
           {/* Global Navigation - persistent charcoal brand bar on desktop; flows naturally on phone & short landscape screens */}
           <header

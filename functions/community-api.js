@@ -2,7 +2,6 @@
 
 const admin = require('firebase-admin');
 const { onRequest } = require('firebase-functions/v2/https');
-const { createCommunityService } = require('./community-service');
 const {
   applyApiSecurityHeaders,
   enforceRateLimit,
@@ -14,6 +13,14 @@ const {
   stripPrototypePollution,
   verifyAppCheckRequest,
 } = require('./request-guard');
+
+let cachedCreateCommunityService = null;
+function getCreateCommunityService() {
+  if (!cachedCreateCommunityService) {
+    cachedCreateCommunityService = require('./community-service').createCommunityService;
+  }
+  return cachedCreateCommunityService;
+}
 
 const MAX_COMMUNITY_BODY_BYTES = Math.floor(2.5 * 1024 * 1024);
 
@@ -79,9 +86,10 @@ const COMMUNITY_READ_PATHS = new Set([
 function exceedsMaxJsonBytes(req, maxBytes = MAX_COMMUNITY_BODY_BYTES) {
   if (req.rawBody !== undefined && req.rawBody !== null) {
     if (Buffer.isBuffer(req.rawBody)) {
-      if (req.rawBody.length > maxBytes) return true;
-    } else if (typeof req.rawBody === 'string') {
-      if (Buffer.byteLength(req.rawBody, 'utf8') > maxBytes) return true;
+      return req.rawBody.length > maxBytes;
+    }
+    if (typeof req.rawBody === 'string') {
+      return Buffer.byteLength(req.rawBody, 'utf8') > maxBytes;
     }
   }
   if (req.body && typeof req.body === 'object') {
@@ -97,6 +105,16 @@ function exceedsMaxJsonBytes(req, maxBytes = MAX_COMMUNITY_BODY_BYTES) {
 }
 
 function createCommunityApp({ admin: adminClient, db, storage = null, appCheckMode } = {}) {
+  let cachedService = null;
+  let cachedStorageRef = undefined;
+  const getServiceInstance = (resolvedStorage) => {
+    if (!cachedService || cachedStorageRef !== resolvedStorage) {
+      cachedStorageRef = resolvedStorage;
+      cachedService = getCreateCommunityService()(db, resolvedStorage);
+    }
+    return cachedService;
+  };
+
   return async (req, res) => {
     applyApiSecurityHeaders(res);
     const requestId = resolveRequestId(req, res);
@@ -173,7 +191,7 @@ function createCommunityApp({ admin: adminClient, db, storage = null, appCheckMo
       const resolvedStorage =
         storage ?? (typeof adminClient.storage === 'function' ? adminClient.storage() : null);
       return res.json(
-        await createCommunityService(db, resolvedStorage).execute(identity.uid, routePath, cleanBody),
+        await getServiceInstance(resolvedStorage).execute(identity.uid, routePath, cleanBody),
       );
     } catch (error) {
       const status =
@@ -205,14 +223,25 @@ function createCommunityApp({ admin: adminClient, db, storage = null, appCheckMo
   };
 }
 
+let cachedCommunityHandler = null;
+function getCommunityHandler() {
+  if (!cachedCommunityHandler) {
+    cachedCommunityHandler = createCommunityApp({ admin, db: admin.firestore() });
+  }
+  return cachedCommunityHandler;
+}
+
 exports.createCommunityApp = createCommunityApp;
 exports.communityApi = onRequest(
   {
     region: 'asia-southeast1',
-    maxInstances: 20,
+    memory: '512MiB',
+    cpu: 1,
+    minInstances: 1,
+    maxInstances: 60,
     concurrency: 80,
     timeoutSeconds: 60,
     cors: getDefaultAllowedOrigins(),
   },
-  (req, res) => createCommunityApp({ admin, db: admin.firestore() })(req, res),
+  (req, res) => getCommunityHandler()(req, res),
 );

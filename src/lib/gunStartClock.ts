@@ -1,6 +1,7 @@
 import { runnerEntryCategory, runnerWaveLabel } from './raceEntry';
+import { resolveWaveReadinessPhase, resolveWaveTimingSettings } from './rfidAutoArm';
 import { getWaveStartTime } from './timing';
-import type { Race, RaceEntryCategory, RunnerProfile } from '../types';
+import type { Race, RaceEntryCategory, RunnerProfile, WaveReadinessPhase } from '../types';
 
 export type WaveClockStatus = 'live' | 'scheduled' | 'standby';
 
@@ -13,6 +14,7 @@ export interface WaveClockEntry {
   startTime?: string;
   startMs?: number;
   status: WaveClockStatus;
+  readinessPhase?: WaveReadinessPhase;
   deltaMs: number;
   displayClock: string;
 }
@@ -80,7 +82,7 @@ function extractEntryCategory(waveKey: string): RaceEntryCategory | undefined {
 }
 
 export function buildWaveClockEntries(params: {
-  race: Pick<Race, 'distances' | 'gunStartTime' | 'waveStartTimes'>;
+  race: Pick<Race, 'distances' | 'gunStartTime' | 'waveStartTimes' | 'waveTimingSettings'>;
   runners?: Pick<RunnerProfile, 'distance' | 'entryCategory'>[];
   nowMs?: number;
 }): WaveClockEntry[] {
@@ -169,10 +171,13 @@ export function buildWaveClockEntries(params: {
       const resolvedStart = getWaveStartTime(race, seed.distance, seed.entryCategory);
       const startMs = resolvedStart ? Date.parse(resolvedStart) : Number.NaN;
       const hasValidStart = Number.isFinite(startMs);
+      const settings = resolveWaveTimingSettings(race, seed.waveKey);
+      const readinessPhase = resolveWaveReadinessPhase(resolvedStart, settings, nowMs);
       if (!hasValidStart) {
         return {
           ...seed,
           status: 'standby',
+          readinessPhase,
           deltaMs: 0,
           displayClock: 'Standby',
         };
@@ -184,6 +189,7 @@ export function buildWaveClockEntries(params: {
           startTime: resolvedStart,
           startMs,
           status: 'scheduled',
+          readinessPhase,
           deltaMs: remaining,
           displayClock: formatCountdownClock(remaining),
         };
@@ -194,6 +200,7 @@ export function buildWaveClockEntries(params: {
         startTime: resolvedStart,
         startMs,
         status: 'live',
+        readinessPhase,
         deltaMs: elapsed,
         displayClock: formatElapsedHms(elapsed),
       };
@@ -208,4 +215,52 @@ export function buildWaveClockEntries(params: {
 
 export function normalizeWaveKeyForRunner(runner: Pick<RunnerProfile, 'distance' | 'entryCategory'>): string {
   return runnerWaveLabel(runner);
+}
+
+/** Keeps at most one lightweight stub per unique (distance, entryCategory) wave for 1,000+ runner races. */
+export function dedupeWaveClockRunnerStubs(
+  runners: readonly Pick<RunnerProfile, 'distance' | 'entryCategory'>[],
+): Array<Pick<RunnerProfile, 'distance' | 'entryCategory'>> {
+  if (runners.length === 0) return [];
+  const seen = new Set<string>();
+  const stubs: Array<Pick<RunnerProfile, 'distance' | 'entryCategory'>> = [];
+  for (const runner of runners) {
+    const dist = (runner.distance || '').trim();
+    if (!dist) continue;
+    const cat = runnerEntryCategory(runner);
+    const key = `${dist}|${cat}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    stubs.push({ distance: dist, entryCategory: cat });
+  }
+  return stubs;
+}
+
+const HEADER_CLOCK_PRIORITY: Record<WaveClockStatus, number> = {
+  live: 0,
+  scheduled: 1,
+  standby: 2,
+};
+
+export function selectHeaderWaveClocks(
+  entries: readonly WaveClockEntry[],
+  maxVisible = 2,
+): { visible: WaveClockEntry[]; overflowCount: number } {
+  if (entries.length === 0) {
+    return { visible: [], overflowCount: 0 };
+  }
+  const safeCap = Math.max(0, Math.floor(maxVisible));
+  const sorted = [...entries].sort((a, b) => {
+    const rankDiff = HEADER_CLOCK_PRIORITY[a.status] - HEADER_CLOCK_PRIORITY[b.status];
+    if (rankDiff !== 0) return rankDiff;
+    if (a.status === 'scheduled' && b.status === 'scheduled') {
+      return a.deltaMs - b.deltaMs;
+    }
+    return 0;
+  });
+  const visible = sorted.slice(0, safeCap);
+  return {
+    visible,
+    overflowCount: Math.max(0, entries.length - visible.length),
+  };
 }

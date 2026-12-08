@@ -11,9 +11,11 @@ import { formatPenaltyDuration, formatPenaltyNoticeLabel } from '../lib/penaltie
 import { isUnnamedFreeSlot } from '../lib/raceEntry';
 import { FreeSlotName } from './ui/FreeSlotName';
 import { isRaceRegistrationOpen } from '../lib/raceRegistration';
+import { isMysteryRace } from '../lib/raceModes';
+import { MysteryRaceDetailsNotice } from './ui/MysteryRaceArtwork';
 import { filterPublicLeaderboardByAgeCategory } from '../lib/rankingFolders';
 import { PublicDnfEntry, PublicLeaderboardEntry, PublicLiveResults, Race, RunnerResult } from '../types';
-import EventCourseRunnerPanel from './routes/EventCourseRunnerPanel';
+import EventCourseRunnerPanel from './routes/LazyEventCourseRunnerPanel';
 
 interface PublicRaceResultsProps {
   race: Race;
@@ -218,6 +220,7 @@ export default function PublicRaceResults({
     });
   }, [distance, dnfResults, search]);
   const registrationOpen = isRaceRegistrationOpen(race);
+  const mystery = isMysteryRace(race);
   const verifiedFinisher = useMemo(() => {
     if (!selectedBib) return null;
     const key = selectedBib.trim().toLowerCase();
@@ -247,20 +250,30 @@ export default function PublicRaceResults({
           <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
             <div className="min-w-0">
               <p className="font-display text-base sm:text-lg font-semibold tracking-tight text-[var(--text-primary)]">
-                {resultsArePublic ? 'Official leaderboard & finisher certificates' : 'Event schedule, distances & route preview'}
+                {mystery
+                  ? 'Mystery race teaser'
+                  : resultsArePublic
+                    ? 'Official leaderboard & finisher certificates'
+                    : 'Event schedule, distances & route preview'}
               </p>
               <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-2">
                 <p className="flex items-center gap-2 text-xs text-[var(--text-secondary)]">
                   <Calendar className="w-3.5 h-3.5 text-red-700 dark:text-red-400" aria-hidden="true" />
                   <span>{race.date}</span>
                 </p>
-                <span className="inline-flex items-center gap-2 rounded-lg border border-emerald-700/30 bg-emerald-700/10 px-3 py-1 text-xs font-semibold text-emerald-800 dark:border-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-300">
-                  <Trophy className="w-3.5 h-3.5" aria-hidden="true" />{' '}
-                  {resultsArePublic ? 'Official results' : registrationOpen ? 'Registration open' : 'Upcoming event'}
-                </span>
+                {mystery ? (
+                  <span className="inline-flex items-center gap-2 rounded-lg border border-violet-500/30 bg-violet-500/10 px-3 py-1 text-xs font-semibold text-violet-800 dark:text-violet-300">
+                    Mystery Race
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center gap-2 rounded-lg border border-emerald-700/30 bg-emerald-700/10 px-3 py-1 text-xs font-semibold text-emerald-800 dark:border-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-300">
+                    <Trophy className="w-3.5 h-3.5" aria-hidden="true" />{' '}
+                    {resultsArePublic ? 'Official results' : registrationOpen ? 'Registration open' : 'Upcoming event'}
+                  </span>
+                )}
               </div>
             </div>
-            {registrationOpen && (
+            {registrationOpen && !mystery && (
               <button
                 type="button"
                 onClick={() => onRegister(race.id)}
@@ -274,6 +287,10 @@ export default function PublicRaceResults({
       )}
 
       <div className={embedded ? 'space-y-3' : 'p-3 sm:p-5 space-y-4'}>
+        {mystery ? (
+          <MysteryRaceDetailsNotice />
+        ) : (
+          <>
         {!hideCoursePreview && (
           <EventCourseRunnerPanel race={race} preferredDistance={distance !== 'all' ? distance : undefined} />
         )}
@@ -730,6 +747,8 @@ export default function PublicRaceResults({
                 })}
               </div>
             )}
+          </>
+        )}
           </>
         )}
       </div>

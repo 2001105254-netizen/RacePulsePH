@@ -1,7 +1,8 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState, useTransition } from 'react';
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState, useTransition } from 'react';
 import { LayoutGroup } from 'motion/react';
 import { signOutUser } from '../firebase';
 import { useAccess } from '../lib/access';
+import { lazyWithRetry } from '../lib/lazyWithRetry';
 import { usePresenceHeartbeat } from '../lib/telemetry/client';
 import { useWorkspaceHeader } from '../lib/workspaceHeader';
 import {
@@ -15,28 +16,35 @@ import {
 } from '../lib/workspaceModes';
 import { UserProfile } from '../types';
 import type { WorkspaceSwitchProps } from './DesktopSidebar';
+import ErrorBoundary from './ui/ErrorBoundary';
 import { ViewLoadingSkeleton, type NavDirection } from './ui/MotionPrimitives';
 
-const loadAdminDashboard = () => import('./AdminDashboard');
-const loadRunnerDashboard = () => import('./RunnerDashboard');
-const loadSocialsDashboard = () => import('./SocialsDashboard');
+const adminLazy = lazyWithRetry(() => import('./AdminDashboard'));
+const runnerLazy = lazyWithRetry(() => import('./RunnerDashboard'));
+const socialsLazy = lazyWithRetry(() => import('./SocialsDashboard'));
 
-const AdminDashboard = lazy(loadAdminDashboard);
-const RunnerDashboard = lazy(loadRunnerDashboard);
-const SocialsDashboard = lazy(loadSocialsDashboard);
+const AdminDashboard = adminLazy.Component;
+const RunnerDashboard = runnerLazy.Component;
+const SocialsDashboard = socialsLazy.Component;
+
+const WORKSPACE_LABELS: Record<WorkspaceMode, string> = {
+  operations: 'Operations',
+  personal: 'My Participation',
+  socials: 'Socials',
+};
 
 const prefetchedModes = new Set<WorkspaceMode>();
 
 function prefetchWorkspaceMode(mode: WorkspaceMode) {
   if (prefetchedModes.has(mode)) return;
   prefetchedModes.add(mode);
-  const loader =
+  const handle =
     mode === 'operations'
-      ? loadAdminDashboard
+      ? adminLazy
       : mode === 'socials'
-        ? loadSocialsDashboard
-        : loadRunnerDashboard;
-  void loader().catch(() => {
+        ? socialsLazy
+        : runnerLazy;
+  void handle.preload().catch(() => {
     prefetchedModes.delete(mode);
   });
 }
@@ -67,10 +75,14 @@ export default function AuthorizedWorkspace({
 }) {
   const access = useAccess();
   const operations = access.authority || OPERATION_ACTIONS.some(access.can);
-  const availableModes = resolveAvailableWorkspaceModes({
-    operations,
-    can: access.can,
-  });
+  const availableModes = useMemo(
+    () =>
+      resolveAvailableWorkspaceModes({
+        operations,
+        can: access.can,
+      }),
+    [operations, access.can],
+  );
 
   const hasPaymentReturn =
     typeof window !== 'undefined' && Boolean(new URLSearchParams(window.location.search).get('payment'));
@@ -186,6 +198,52 @@ export default function AuthorizedWorkspace({
     [availableModes, selectWorkspace],
   );
 
+  const handlePersonalIntentHandled = useCallback(() => {
+    setPersonalIntent(null);
+  }, []);
+
+  const handleOpenSocials = useCallback(() => {
+    void selectWorkspace('socials');
+  }, [selectWorkspace]);
+
+  const handleReturnToOperations = useCallback(() => {
+    void selectWorkspace('operations');
+  }, [selectWorkspace]);
+
+  const handleWorkspaceSwitchSelect = useCallback(
+    (next: WorkspaceMode) => {
+      void selectWorkspace(next);
+    },
+    [selectWorkspace],
+  );
+
+  const hasPersonal = availableModes.includes('personal');
+  const hasSocials = availableModes.includes('socials');
+  const hasOperations = availableModes.includes('operations');
+
+  const workspaceSwitch = useMemo<WorkspaceSwitchProps | undefined>(() => {
+    if (!workspace || availableModes.length < 2) return undefined;
+    return {
+      current: workspace,
+      available: availableModes,
+      onSelect: handleWorkspaceSwitchSelect,
+      onPreload: prefetchWorkspaceMode,
+      pendingMode: isSwitchingWorkspace ? pendingMode : null,
+      transitionKey: `${access.version}:${workspace}`,
+      direction: workspaceDirection,
+      animateContent: transitionSeq > 0,
+    };
+  }, [
+    access.version,
+    availableModes,
+    handleWorkspaceSwitchSelect,
+    isSwitchingWorkspace,
+    pendingMode,
+    transitionSeq,
+    workspace,
+    workspaceDirection,
+  ]);
+
   usePresenceHeartbeat(
     profile,
     workspace ? resolveWorkspacePresenceMode(workspace) : 'personal',
@@ -207,59 +265,63 @@ export default function AuthorizedWorkspace({
     );
   }
 
-  const workspaceSwitch: WorkspaceSwitchProps | undefined =
-    availableModes.length >= 2
-      ? {
-          current: workspace,
-          available: availableModes,
-          onSelect: (next) => {
-            void selectWorkspace(next);
-          },
-          onPreload: prefetchWorkspaceMode,
-          pendingMode: isSwitchingWorkspace ? pendingMode : null,
-          transitionKey: `${access.version}:${workspace}`,
-          direction: workspaceDirection,
-          animateContent: transitionSeq > 0,
-        }
-      : undefined;
   const pendingApprovalNotice = profile.role === 'organizer' && !profile.approved;
+  const fallbackWorkspace = availableModes.find((mode) => mode !== workspace);
+  const activeWorkspaceLabel = WORKSPACE_LABELS[workspace];
+  const resetActiveLazy = () => {
+    if (workspace === 'operations') adminLazy.reset();
+    else if (workspace === 'socials') socialsLazy.reset();
+    else runnerLazy.reset();
+  };
 
   return (
     <LayoutGroup id="racepulse-workspace-shell">
-      <Suspense fallback={<ViewLoadingSkeleton label="Loading workspace" />}>
-        {workspace === 'operations' ? (
-          <AdminDashboard
-            profile={profile}
-            workspaceSwitch={workspaceSwitch}
-            pendingApprovalNotice={pendingApprovalNotice}
-          />
-        ) : workspace === 'socials' ? (
-          <SocialsDashboard
-            profile={profile}
-            workspaceSwitch={workspaceSwitch}
-            pendingApprovalNotice={pendingApprovalNotice}
-            onOpenPersonalTarget={availableModes.includes('personal') ? openPersonalTarget : undefined}
-          />
-        ) : (
-          <RunnerDashboard
-            profile={profile}
-            initialRaceId={raceId}
-            onInitialRaceHandled={onRaceHandled}
-            initialPersonalIntent={personalIntent}
-            onPersonalIntentHandled={() => setPersonalIntent(null)}
-            onOpenSocials={
-              availableModes.includes('socials')
-                ? () => {
-                    void selectWorkspace('socials');
-                  }
-                : undefined
-            }
-            registerBeforeSwitchGuard={registerBeforeSwitchGuard}
-            workspaceSwitch={workspaceSwitch}
-            pendingApprovalNotice={pendingApprovalNotice}
-          />
-        )}
-      </Suspense>
+      <ErrorBoundary
+        resetKey={`${access.version}:${workspace}`}
+        title={`${activeWorkspaceLabel} encountered an unexpected error`}
+        onReset={resetActiveLazy}
+        secondaryActionLabel={
+          fallbackWorkspace ? `Switch to ${WORKSPACE_LABELS[fallbackWorkspace]}` : undefined
+        }
+        onSecondaryAction={
+          fallbackWorkspace
+            ? () => {
+                void selectWorkspace(fallbackWorkspace);
+              }
+            : undefined
+        }
+      >
+        <Suspense fallback={<ViewLoadingSkeleton label={`Loading ${activeWorkspaceLabel.toLowerCase()}`} />}>
+          {workspace === 'operations' ? (
+            <AdminDashboard
+              profile={profile}
+              workspaceSwitch={workspaceSwitch}
+              pendingApprovalNotice={pendingApprovalNotice}
+              onOpenPersonalTarget={hasPersonal ? openPersonalTarget : undefined}
+            />
+          ) : workspace === 'socials' ? (
+            <SocialsDashboard
+              profile={profile}
+              workspaceSwitch={workspaceSwitch}
+              pendingApprovalNotice={pendingApprovalNotice}
+              onOpenPersonalTarget={hasPersonal ? openPersonalTarget : undefined}
+            />
+          ) : (
+            <RunnerDashboard
+              profile={profile}
+              initialRaceId={raceId}
+              onInitialRaceHandled={onRaceHandled}
+              initialPersonalIntent={personalIntent}
+              onPersonalIntentHandled={handlePersonalIntentHandled}
+              onOpenSocials={hasSocials ? handleOpenSocials : undefined}
+              onReturnToOperations={hasOperations ? handleReturnToOperations : undefined}
+              registerBeforeSwitchGuard={registerBeforeSwitchGuard}
+              workspaceSwitch={workspaceSwitch}
+              pendingApprovalNotice={pendingApprovalNotice}
+            />
+          )}
+        </Suspense>
+      </ErrorBoundary>
     </LayoutGroup>
   );
 }

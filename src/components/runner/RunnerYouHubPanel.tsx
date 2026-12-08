@@ -18,11 +18,10 @@ import {
   Sparkles,
   Trash2,
   Trophy,
-  User,
   Users2,
   X,
 } from 'lucide-react';
-import { buildAwardFallbackBadge, computeLevelXpWindow } from '../../lib/badges/presets';
+import { buildAwardFallbackBadge, computeLevelXpWindow } from '../../lib/badges/progression';
 import type { AthleteProgression, BadgeDefinition, UserBadgeAward } from '../../lib/badges/types';
 import { computeRunnerPortfolioCounts, type YouSection } from '../../lib/runnerShell';
 import { formatDuration, formatPace, PRIVACY_OPTIONS } from '../../lib/runs/runLiveHelpers';

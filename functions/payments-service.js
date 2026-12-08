@@ -3,6 +3,13 @@
 const crypto = require('node:crypto');
 const defaultAccessPolicy = require('./access-policy');
 const {
+  computeFixedCouponTotals,
+  couponDocId,
+  evaluateCouponForDistance,
+  normalizeCouponCode,
+  pesosToCentavos,
+} = require('./coupon-engine');
+const {
   applyApiSecurityHeaders,
   assertHumanFormSignals,
   enforceRateLimit,
@@ -126,6 +133,47 @@ function publicPayment(payment) {
     amount: payment.amount / 100,
     status: payment.status,
     ...(payment.registrationId ? { registrationId: payment.registrationId } : {}),
+    ...(payment.couponCode ? { couponCode: payment.couponCode } : {}),
+    ...(Number.isInteger(payment.originalAmountCentavos) ? { originalAmount: payment.originalAmountCentavos / 100 } : {}),
+    ...(Number.isInteger(payment.discountCentavos) ? { discountAmount: payment.discountCentavos / 100 } : {}),
+  };
+}
+
+function buildRunnerRecord({
+  uid,
+  raceId,
+  registration,
+  bibNumber,
+  createdAt,
+  paymentFields,
+}) {
+  return {
+    uid,
+    raceId,
+    fullName: registration.fullName,
+    ...(registration.firstName ? { firstName: registration.firstName } : {}),
+    ...(registration.middleInitial ? { middleInitial: registration.middleInitial } : {}),
+    ...(registration.lastName ? { lastName: registration.lastName } : {}),
+    bibNumber,
+    distance: registration.distance,
+    entryCategory: registration.entryCategory,
+    gender: registration.gender,
+    age: registration.age,
+    emergencyContactName: registration.emergencyContactName,
+    emergencyContactPhone: registration.emergencyContactPhone,
+    ...(registration.shirtSize ? { shirtSize: registration.shirtSize } : {}),
+    ...(registration.teamName ? { teamName: registration.teamName, teamMembers: registration.teamMembers } : {}),
+    ...(registration.parentalConsentConfirmed
+      ? {
+          parentalConsentConfirmed: true,
+          parentalGuardianName: String(registration.parentalGuardianName || '').toUpperCase(),
+          parentalGuardianRelationship: String(registration.parentalGuardianRelationship || '').toUpperCase(),
+        }
+      : {}),
+    ...(registration.termsAcceptedAt ? { termsAcceptedAt: registration.termsAcceptedAt } : {}),
+    ...(typeof registration.marketingOptIn === 'boolean' ? { marketingOptIn: registration.marketingOptIn } : {}),
+    ...paymentFields,
+    createdAt,
   };
 }
 
@@ -229,9 +277,109 @@ function createPaymentsApp({
     return crypto.timingSafeEqual(Buffer.from(candidate), Buffer.from(expected));
   }
 
+  async function previewCoupon(request, response) {
+    let decoded;
+    let raceId;
+    let distanceLabel;
+    let couponCode;
+    try {
+      await verifyAppCheckRequest(request, { admin, mode: appCheckMode });
+      decoded = await requireUser(request, 'personal.register');
+      const clientIp = extractClientIp(request);
+      const secret = getRateLimitSecret();
+      await Promise.all([
+        enforceRateLimit({
+          db,
+          secret,
+          namespace: 'pay_cpn_u',
+          identifier: decoded.uid,
+          limit: 20,
+          windowMs: 10 * 60 * 1000,
+          message: 'Too many coupon checks. Please wait a moment before trying another code.',
+          memoryOnly: true,
+          now,
+        }),
+        enforceRateLimit({
+          db,
+          secret,
+          namespace: 'pay_cpn_i',
+          identifier: clientIp,
+          limit: 60,
+          windowMs: 60 * 60 * 1000,
+          message: 'Too many coupon checks from this network. Please try again later.',
+          memoryOnly: true,
+          now,
+        }),
+      ]);
+      raceId = safeText(request.body?.raceId, 64, 'Race');
+      distanceLabel = safeText(request.body?.distance, 40, 'Distance');
+      const rawCode = safeText(request.body?.couponCode, 40, 'Coupon code');
+      couponCode = normalizeCouponCode(rawCode);
+      if (!couponCode) {
+        throw new HttpError(400, 'Enter a valid coupon code (3 to 32 letters, numbers, hyphens, or underscores).', 0, 'coupon_invalid');
+      }
+    } catch (error) {
+      if (error instanceof GuardError || error instanceof HttpError) {
+        return sendGuardError(response, error);
+      }
+      console.error('Coupon preview precheck failed', { code: error?.code || 'internal' });
+      return sendJson(response, 500, { error: 'Unable to verify this coupon right now. Please try again.' });
+    }
+
+    try {
+      const docId = couponDocId(distanceLabel, couponCode);
+      const [raceSnapshot, couponSnapshot] = await Promise.all([
+        db.doc(`races/${raceId}`).get(),
+        db.doc(`races/${raceId}/coupons/${docId}`).get(),
+      ]);
+      if (!raceSnapshot.exists) {
+        throw new HttpError(400, 'This race is no longer available.');
+      }
+      const race = raceSnapshot.data();
+      if (
+        race.registrationOpen === false ||
+        race.isMysteryRace === true ||
+        (!race.onlinePaymentEnabled && !race.manualPaymentEnabled)
+      ) {
+        throw new HttpError(400, 'Discounts are not open for this race.');
+      }
+      if (race.registrationCloseDate && race.registrationCloseDate < manilaDateToday(now())) {
+        throw new HttpError(400, 'Registration for this race has closed.');
+      }
+      const distance = (race.distances || []).find((item) => item.label === distanceLabel);
+      const originalCentavos = distance ? pesosToCentavos(distance.price) : null;
+      if (!distance || originalCentavos === null || originalCentavos <= 0) {
+        throw new HttpError(400, 'Choose a paid race distance configured by the organizer.');
+      }
+      const evaluated = evaluateCouponForDistance({
+        coupon: couponSnapshot.exists ? couponSnapshot.data() : null,
+        distanceLabel,
+        originalCentavos,
+        todayManila: manilaDateToday(now()),
+        isOnlinePayment: Boolean(race.onlinePaymentEnabled),
+      });
+      if (!evaluated.ok) {
+        throw new HttpError(evaluated.status, evaluated.message, 0, evaluated.code);
+      }
+      return sendJson(response, 200, {
+        valid: true,
+        code: evaluated.code,
+        distance: distanceLabel,
+        ...evaluated.totals,
+      });
+    } catch (error) {
+      if (error instanceof HttpError || error instanceof GuardError) {
+        return sendGuardError(response, error);
+      }
+      console.error('Coupon preview lookup failed', { raceId, code: error?.code || 'internal' });
+      return sendJson(response, 500, { error: 'Unable to verify this coupon right now. Please try again.' });
+    }
+  }
+
   async function createCheckout(request, response) {
     let decoded;
     let registration;
+    let requestedCouponCode = null;
     try {
       await verifyAppCheckRequest(request, { admin, mode: appCheckMode });
       assertHumanFormSignals(request.body);
@@ -264,6 +412,18 @@ function createPaymentsApp({
         }),
       ]);
       registration = registrationFromRequest(request.body?.registration);
+      const rawCoupon =
+        typeof request.body?.couponCode === 'string'
+          ? request.body.couponCode
+          : typeof request.body?.registration?.couponCode === 'string'
+            ? request.body.registration.couponCode
+            : '';
+      if (rawCoupon.trim()) {
+        requestedCouponCode = normalizeCouponCode(rawCoupon);
+        if (!requestedCouponCode) {
+          throw new HttpError(400, 'Enter a valid coupon code (3 to 32 letters, numbers, hyphens, or underscores).', 0, 'coupon_invalid');
+        }
+      }
     } catch (error) {
       if (error instanceof GuardError || error instanceof HttpError) {
         return sendGuardError(response, error);
@@ -280,14 +440,15 @@ function createPaymentsApp({
       const raceSnapshot = await raceRef.get();
       if (!raceSnapshot.exists) throw new HttpError(400, 'This race is no longer available.');
       race = raceSnapshot.data();
-      if (race.registrationOpen === false || !race.onlinePaymentEnabled) {
+      if (race.registrationOpen === false || race.isMysteryRace === true || !race.onlinePaymentEnabled) {
         throw new HttpError(400, 'Online registration is not open for this race.');
       }
       if (race.registrationCloseDate && race.registrationCloseDate < manilaDateToday(now())) {
         throw new HttpError(400, 'Registration for this race has closed.');
       }
       const distance = (race.distances || []).find((item) => item.label === registration.distance);
-      if (!distance || !Number.isFinite(Number(distance.price)) || Number(distance.price) <= 0) {
+      const parsedOriginalCentavos = distance ? pesosToCentavos(distance.price) : null;
+      if (!distance || parsedOriginalCentavos === null || parsedOriginalCentavos <= 0) {
         throw new HttpError(400, 'Choose a paid race distance configured by the organizer.');
       }
       const allowedEntries = Array.isArray(race.entryCategories) && race.entryCategories.length
@@ -305,23 +466,58 @@ function createPaymentsApp({
     }
 
     const distance = race.distances.find((item) => item.label === registration.distance);
-    const amount = Math.round(Number(distance.price) * 100);
+    const originalCentavos = pesosToCentavos(distance.price);
     const passOnFees = race.paymentFeeMode === 'passed_on';
     const currentMs = now();
+    const todayManila = manilaDateToday(currentMs);
     const paymentId = `pay_${currentMs}_${crypto.randomBytes(9).toString('hex')}`;
     const paymentRef = db.doc(`payments/${paymentId}`);
+    const requestedCouponId = requestedCouponCode ? couponDocId(registration.distance, requestedCouponCode) : null;
+    const couponRef = requestedCouponId ? db.doc(`races/${registration.raceId}/coupons/${requestedCouponId}`) : null;
+    const counterRef = db.doc(`bibCounters/${counterIdFor(registration.raceId, registration.distance, registration.entryCategory)}`);
+
     let reusable;
+    let compResult;
+    let checkoutAmount = originalCentavos;
+    let appliedCouponCode = null;
 
     try {
       await db.runTransaction(async (transaction) => {
-        const [runnerSnapshot, pendingSnapshot] = await Promise.all([
-          transaction.get(runnerRef),
-          transaction.get(pendingRef),
-        ]);
+        const readList = [transaction.get(runnerRef), transaction.get(pendingRef)];
+        if (couponRef) {
+          readList.push(transaction.get(couponRef), transaction.get(counterRef));
+        }
+        const [runnerSnapshot, pendingSnapshot, couponSnapshot, counterSnapshot] = await Promise.all(readList);
+
+        const pending = pendingSnapshot.exists ? pendingSnapshot.data() : null;
+        const prevCouponId =
+          pending && pending.status !== 'paid' && pending.couponConsumed && pending.couponId
+            ? pending.couponId
+            : null;
+        const prevPaymentRef =
+          prevCouponId && pending.paymentId && pending.paymentId !== paymentId
+            ? db.doc(`payments/${pending.paymentId}`)
+            : null;
+        const prevCouponRef =
+          prevCouponId && prevCouponId !== requestedCouponId
+            ? db.doc(`races/${registration.raceId}/coupons/${prevCouponId}`)
+            : null;
+
+        let prevPaymentSnapshot = null;
+        let prevCouponSnapshot = null;
+        if (prevPaymentRef || prevCouponRef) {
+          const extraReads = [];
+          if (prevPaymentRef) extraReads.push(transaction.get(prevPaymentRef));
+          if (prevCouponRef) extraReads.push(transaction.get(prevCouponRef));
+          const extraResults = await Promise.all(extraReads);
+          let cursor = 0;
+          if (prevPaymentRef) prevPaymentSnapshot = extraResults[cursor++];
+          if (prevCouponRef) prevCouponSnapshot = extraResults[cursor++];
+        }
+
         if (runnerSnapshot.exists) {
           throw new HttpError(409, 'You are already registered for this race.');
         }
-        const pending = pendingSnapshot.exists ? pendingSnapshot.data() : null;
         if (pending && pending.status === 'creating') {
           const creatingAgeMs = currentMs - new Date(pending.createdAt || 0).getTime();
           if (Number.isFinite(creatingAgeMs) && creatingAgeMs < CREATING_LOCK_WINDOW_MS) {
@@ -333,26 +529,165 @@ function createPaymentsApp({
             );
           }
         }
+
+        const prevPaymentActiveReservation = Boolean(
+          prevCouponId &&
+          (!prevPaymentSnapshot ||
+            (prevPaymentSnapshot.exists &&
+              prevPaymentSnapshot.data().couponConsumed === true &&
+              prevPaymentSnapshot.data().status !== 'paid')),
+        );
+        const holdingSameCoupon = Boolean(
+          requestedCouponId && prevCouponId === requestedCouponId && prevPaymentActiveReservation,
+        );
+
+        let totals = computeFixedCouponTotals(originalCentavos, 0);
+        let evaluatedCoupon = null;
+        if (requestedCouponId) {
+          evaluatedCoupon = evaluateCouponForDistance({
+            coupon: couponSnapshot && couponSnapshot.exists ? couponSnapshot.data() : null,
+            distanceLabel: registration.distance,
+            originalCentavos,
+            todayManila,
+            isOnlinePayment: true,
+            alreadyReservedByCaller: holdingSameCoupon,
+          });
+          if (!evaluatedCoupon.ok) {
+            throw new HttpError(evaluatedCoupon.status, evaluatedCoupon.message, 0, evaluatedCoupon.code);
+          }
+          totals = evaluatedCoupon.totals;
+          appliedCouponCode = evaluatedCoupon.code;
+        }
+        checkoutAmount = totals.finalCentavos;
+
         const freshPending =
           pending &&
           pending.status === 'pending' &&
-          currentMs - new Date(pending.createdAt || 0).getTime() < PENDING_REUSE_WINDOW_MS;
-        if (freshPending && pending.checkoutUrl && pending.paymentId) {
+          currentMs - new Date(pending.createdAt || 0).getTime() < PENDING_REUSE_WINDOW_MS &&
+          pending.registration?.distance === registration.distance &&
+          pending.registration?.entryCategory === registration.entryCategory &&
+          (pending.couponCode || null) === (appliedCouponCode || null) &&
+          pending.amount === totals.finalCentavos;
+        if (freshPending && pending.checkoutUrl && pending.paymentId && !totals.isFreeComp) {
           reusable = { paymentId: pending.paymentId, checkoutUrl: pending.checkoutUrl };
           return;
         }
+
         const nowIso = new Date(currentMs).toISOString();
+
+        // Release any superseded reservation from an earlier unpaid checkout attempt.
+        if (prevPaymentActiveReservation && prevCouponId !== requestedCouponId) {
+          if (prevCouponRef && prevCouponSnapshot && prevCouponSnapshot.exists) {
+            const prevUsed = Number(prevCouponSnapshot.data().usedCount || 0);
+            transaction.update(prevCouponRef, {
+              usedCount: Math.max(0, prevUsed - 1),
+              updatedAt: nowIso,
+            });
+          }
+          if (prevPaymentRef && prevPaymentSnapshot && prevPaymentSnapshot.exists) {
+            transaction.update(prevPaymentRef, {
+              couponConsumed: false,
+              status: 'expired',
+              updatedAt: nowIso,
+            });
+          }
+        } else if (holdingSameCoupon && prevPaymentRef && prevPaymentSnapshot && prevPaymentSnapshot.exists) {
+          transaction.update(prevPaymentRef, {
+            couponConsumed: false,
+            status: 'expired',
+            updatedAt: nowIso,
+          });
+        }
+
+        if (couponRef && evaluatedCoupon && !holdingSameCoupon) {
+          transaction.update(couponRef, {
+            usedCount: evaluatedCoupon.usedCount + 1,
+            updatedAt: nowIso,
+          });
+        }
+
+        const couponRecordFields = evaluatedCoupon
+          ? {
+              couponId: evaluatedCoupon.couponId,
+              couponCode: evaluatedCoupon.code,
+              originalAmountCentavos: totals.originalCentavos,
+              discountCentavos: totals.discountCentavos,
+              couponConsumed: true,
+            }
+          : {};
+
+        if (totals.isFreeComp && evaluatedCoupon) {
+          const next = Number(counterSnapshot && counterSnapshot.exists ? counterSnapshot.data().count : 0) + 1;
+          const bibNumber = `${bibPrefix(distance.km, registration.entryCategory)}-${String(next).padStart(3, '0')}`;
+          const registrationId = `${decoded.uid}_${registration.raceId}`;
+          const runnerRecord = buildRunnerRecord({
+            uid: decoded.uid,
+            raceId: registration.raceId,
+            registration,
+            bibNumber,
+            createdAt: nowIso,
+            paymentFields: {
+              paymentStatus: 'paid',
+              paymentId,
+              paymentMethod: 'coupon',
+              amountCentavos: 0,
+              paymentAmount: 0,
+              originalAmountCentavos: totals.originalCentavos,
+              originalAmount: totals.originalAmount,
+              discountCentavos: totals.discountCentavos,
+              discountAmount: totals.discountAmount,
+              couponCode: evaluatedCoupon.code,
+              paymentPaidAt: nowIso,
+            },
+          });
+          const compRecord = {
+            paymentId,
+            uid: decoded.uid,
+            raceId: registration.raceId,
+            raceName: race.name,
+            km: distance.km,
+            amount: 0,
+            currency: 'PHP',
+            passOnFees: false,
+            status: 'paid',
+            paymentMethod: 'coupon',
+            paidAt: nowIso,
+            registrationId,
+            registration,
+            ...couponRecordFields,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          };
+          transaction.set(counterRef, { count: next, raceId: registration.raceId }, { merge: true });
+          transaction.set(runnerRef, runnerRecord);
+          transaction.set(paymentRef, compRecord);
+          transaction.set(pendingRef, compRecord);
+          compResult = {
+            compCompleted: true,
+            paymentId,
+            registrationId,
+            bibNumber,
+            amount: 0,
+            couponCode: evaluatedCoupon.code,
+            originalAmount: totals.originalAmount,
+            discountAmount: totals.discountAmount,
+            registration: runnerRecord,
+          };
+          return;
+        }
+
         const record = {
           paymentId,
           uid: decoded.uid,
           raceId: registration.raceId,
           raceName: race.name,
           km: distance.km,
-          amount,
+          amount: totals.finalCentavos,
           currency: 'PHP',
           passOnFees,
           status: 'creating',
           registration,
+          ...couponRecordFields,
           createdAt: nowIso,
         };
         transaction.set(paymentRef, record);
@@ -367,9 +702,13 @@ function createPaymentsApp({
     }
 
     if (reusable) return sendJson(response, 200, reusable);
+    if (compResult) return sendJson(response, 200, compResult);
 
     try {
       const origin = String(getAppUrl() || 'https://racepulseph.web.app').replace(/\/$/, '');
+      const lineItemName = appliedCouponCode
+        ? `${race.name}: ${registration.distance} (Coupon ${appliedCouponCode})`
+        : `${race.name}: ${registration.distance}`;
       const paymongoResponse = await fetchImpl('https://api.paymongo.com/v2/checkout_sessions', {
         method: 'POST',
         headers: {
@@ -385,7 +724,7 @@ function createPaymentsApp({
                 email: decoded.email || '',
                 phone: registration.emergencyContactPhone,
               },
-              line_items: [{ name: `${race.name}: ${registration.distance}`, amount, currency: 'PHP', quantity: 1 }],
+              line_items: [{ name: lineItemName, amount: checkoutAmount, currency: 'PHP', quantity: 1 }],
               payment_method_types: ['card', 'gcash', 'paymaya', 'qrph'],
               reference_number: paymentId,
               success_url: `${origin}/?payment=${encodeURIComponent(paymentId)}`,
@@ -414,15 +753,242 @@ function createPaymentsApp({
     } catch (error) {
       console.error('PayMongo checkout creation failed', { paymentId, message: error.message });
       const failedIso = new Date(now()).toISOString();
-      await Promise.all([
-        paymentRef
-          .update({ status: 'failed', failureReason: 'checkout_creation_failed', updatedAt: failedIso })
-          .catch((cleanupErr) => console.warn('Payment failure record update failed', { paymentId, code: cleanupErr?.code || 'unknown' })),
-        pendingRef
-          .update({ status: 'failed', updatedAt: failedIso })
-          .catch((cleanupErr) => console.warn('Pending registration failure update failed', { paymentId, code: cleanupErr?.code || 'unknown' })),
-      ]);
+      try {
+        if (couponRef) {
+          await db.runTransaction(async (transaction) => {
+            const [paymentSnap, couponSnap] = await Promise.all([
+              transaction.get(paymentRef),
+              transaction.get(couponRef),
+            ]);
+            if (paymentSnap.exists && paymentSnap.data().couponConsumed === true && couponSnap.exists) {
+              const currentUsed = Number(couponSnap.data().usedCount || 0);
+              transaction.update(couponRef, {
+                usedCount: Math.max(0, currentUsed - 1),
+                updatedAt: failedIso,
+              });
+            }
+            transaction.update(paymentRef, {
+              status: 'failed',
+              failureReason: 'checkout_creation_failed',
+              couponConsumed: false,
+              updatedAt: failedIso,
+            });
+            transaction.update(pendingRef, {
+              status: 'failed',
+              couponConsumed: false,
+              updatedAt: failedIso,
+            });
+          });
+        } else {
+          await Promise.all([
+            paymentRef
+              .update({ status: 'failed', failureReason: 'checkout_creation_failed', updatedAt: failedIso })
+              .catch((cleanupErr) => console.warn('Payment failure record update failed', { paymentId, code: cleanupErr?.code || 'unknown' })),
+            pendingRef
+              .update({ status: 'failed', updatedAt: failedIso })
+              .catch((cleanupErr) => console.warn('Pending registration failure update failed', { paymentId, code: cleanupErr?.code || 'unknown' })),
+          ]);
+        }
+      } catch (cleanupErr) {
+        console.warn('Payment failure cleanup transaction failed', { paymentId, code: cleanupErr?.code || 'unknown' });
+      }
       return sendJson(response, 502, { error: 'Unable to open secure checkout. Please try again.' });
+    }
+  }
+
+  async function createManualRegistration(request, response) {
+    let decoded;
+    let registration;
+    let requestedCouponCode;
+    let paymentReference = '';
+    try {
+      await verifyAppCheckRequest(request, { admin, mode: appCheckMode });
+      assertHumanFormSignals(request.body);
+      decoded = await requireUser(request, 'personal.register');
+      const clientIp = extractClientIp(request);
+      const secret = getRateLimitSecret();
+      await Promise.all([
+        enforceRateLimit({
+          db,
+          secret,
+          namespace: 'pay_man_u',
+          identifier: decoded.uid,
+          limit: 8,
+          windowMs: 15 * 60 * 1000,
+          message: 'Too many registration attempts. Please wait a few minutes before retrying.',
+          penaltyMultiplier: 1.5,
+          now,
+        }),
+        enforceRateLimit({
+          db,
+          secret,
+          namespace: 'pay_man_i',
+          identifier: clientIp,
+          limit: 30,
+          windowMs: 60 * 60 * 1000,
+          message: 'Too many registration attempts from this network. Please try again later.',
+          penaltyMultiplier: 1.5,
+          now,
+        }),
+      ]);
+      registration = registrationFromRequest(request.body?.registration);
+      const rawCoupon =
+        typeof request.body?.couponCode === 'string'
+          ? request.body.couponCode
+          : typeof request.body?.registration?.couponCode === 'string'
+            ? request.body.registration.couponCode
+            : '';
+      requestedCouponCode = normalizeCouponCode(rawCoupon);
+      if (!requestedCouponCode) {
+        throw new HttpError(400, 'Enter a valid coupon code (3 to 32 letters, numbers, hyphens, or underscores).', 0, 'coupon_invalid');
+      }
+      paymentReference = safeText(request.body?.paymentReference, 100, 'Payment reference', false).toUpperCase();
+    } catch (error) {
+      if (error instanceof GuardError || error instanceof HttpError) {
+        return sendGuardError(response, error);
+      }
+      console.error('Manual registration precheck failed', { code: error?.code || 'internal' });
+      return sendJson(response, 500, { error: 'Unable to complete registration right now. Please try again.' });
+    }
+
+    const raceRef = db.doc(`races/${registration.raceId}`);
+    let race;
+    try {
+      const raceSnapshot = await raceRef.get();
+      if (!raceSnapshot.exists) throw new HttpError(400, 'This race is no longer available.');
+      race = raceSnapshot.data();
+      if (
+        race.registrationOpen === false ||
+        race.isMysteryRace === true ||
+        race.onlinePaymentEnabled ||
+        !race.manualPaymentEnabled
+      ) {
+        throw new HttpError(400, 'Manual payment registration is not enabled for this race.');
+      }
+      if (race.registrationCloseDate && race.registrationCloseDate < manilaDateToday(now())) {
+        throw new HttpError(400, 'Registration for this race has closed.');
+      }
+      const distance = (race.distances || []).find((item) => item.label === registration.distance);
+      const parsedOriginalCentavos = distance ? pesosToCentavos(distance.price) : null;
+      if (!distance || parsedOriginalCentavos === null || parsedOriginalCentavos <= 0) {
+        throw new HttpError(400, 'Choose a paid race distance configured by the organizer.');
+      }
+      const allowedEntries = Array.isArray(race.entryCategories) && race.entryCategories.length
+        ? race.entryCategories
+        : ['solo'];
+      if (!allowedEntries.includes(registration.entryCategory)) {
+        throw new HttpError(400, 'This entry category is unavailable for the selected race.');
+      }
+    } catch (error) {
+      if (error instanceof HttpError) {
+        return sendJson(response, error.status, { error: error.message });
+      }
+      console.error('Manual registration race validation failed', { raceId: registration.raceId, code: error?.code || 'internal' });
+      return sendJson(response, 500, { error: 'Unable to validate this race right now. Please try again.' });
+    }
+
+    const distance = race.distances.find((item) => item.label === registration.distance);
+    const originalCentavos = pesosToCentavos(distance.price);
+    const currentMs = now();
+    const todayManila = manilaDateToday(currentMs);
+    const nowIso = new Date(currentMs).toISOString();
+    const docId = couponDocId(registration.distance, requestedCouponCode);
+    const runnerRef = db.doc(`runners/${decoded.uid}_${registration.raceId}`);
+    const couponRef = db.doc(`races/${registration.raceId}/coupons/${docId}`);
+    const counterRef = db.doc(`bibCounters/${counterIdFor(registration.raceId, registration.distance, registration.entryCategory)}`);
+
+    try {
+      const outcome = await db.runTransaction(async (transaction) => {
+        const [runnerSnapshot, couponSnapshot, counterSnapshot] = await Promise.all([
+          transaction.get(runnerRef),
+          transaction.get(couponRef),
+          transaction.get(counterRef),
+        ]);
+
+        if (runnerSnapshot.exists) {
+          const existing = runnerSnapshot.data();
+          const sameCoupon = existing.couponCode === requestedCouponCode && existing.distance === registration.distance;
+          const sameReplay =
+            sameCoupon &&
+            ((existing.paymentMethod === 'coupon' && existing.paymentAmount === 0) ||
+              (existing.paymentMethod === 'manual' && existing.paymentReference === paymentReference));
+          if (sameReplay) {
+            return { registration: existing, replayed: true };
+          }
+          throw new HttpError(409, 'You are already registered for this race.');
+        }
+
+        const evaluated = evaluateCouponForDistance({
+          coupon: couponSnapshot.exists ? couponSnapshot.data() : null,
+          distanceLabel: registration.distance,
+          originalCentavos,
+          todayManila,
+          isOnlinePayment: false,
+        });
+        if (!evaluated.ok) {
+          throw new HttpError(evaluated.status, evaluated.message, 0, evaluated.code);
+        }
+
+        const { totals } = evaluated;
+        if (!totals.isFreeComp && paymentReference.length < 4) {
+          throw new HttpError(400, 'Enter the payment reference number from your GCash or bank transaction.');
+        }
+
+        const next = Number(counterSnapshot.exists ? counterSnapshot.data().count : 0) + 1;
+        const bibNumber = `${bibPrefix(distance.km, registration.entryCategory)}-${String(next).padStart(3, '0')}`;
+        const couponPaymentId = `coupon_${currentMs}_${crypto.randomBytes(6).toString('hex')}`;
+        const paymentFields = totals.isFreeComp
+          ? {
+              paymentStatus: 'paid',
+              paymentId: couponPaymentId,
+              paymentMethod: 'coupon',
+              amountCentavos: 0,
+              paymentAmount: 0,
+              originalAmountCentavos: totals.originalCentavos,
+              originalAmount: totals.originalAmount,
+              discountCentavos: totals.discountCentavos,
+              discountAmount: totals.discountAmount,
+              couponCode: evaluated.code,
+              paymentPaidAt: nowIso,
+            }
+          : {
+              paymentStatus: 'pending',
+              paymentMethod: 'manual',
+              amountCentavos: totals.finalCentavos,
+              paymentAmount: totals.finalAmount,
+              originalAmountCentavos: totals.originalCentavos,
+              originalAmount: totals.originalAmount,
+              discountCentavos: totals.discountCentavos,
+              discountAmount: totals.discountAmount,
+              couponCode: evaluated.code,
+              paymentReference,
+            };
+
+        const runnerRecord = buildRunnerRecord({
+          uid: decoded.uid,
+          raceId: registration.raceId,
+          registration,
+          bibNumber,
+          createdAt: nowIso,
+          paymentFields,
+        });
+
+        transaction.update(couponRef, {
+          usedCount: evaluated.usedCount + 1,
+          updatedAt: nowIso,
+        });
+        transaction.set(counterRef, { count: next, raceId: registration.raceId }, { merge: true });
+        transaction.set(runnerRef, runnerRecord);
+        return { registration: runnerRecord, replayed: false };
+      });
+
+      return sendJson(response, 200, outcome);
+    } catch (error) {
+      if (error instanceof HttpError || error instanceof GuardError) {
+        return sendGuardError(response, error);
+      }
+      console.error('Manual registration transaction failed', { uid: decoded.uid, raceId: registration.raceId, code: error?.code || 'internal' });
+      return sendJson(response, 500, { error: 'Unable to complete registration right now. Please try again.' });
     }
   }
 
@@ -536,39 +1102,30 @@ function createPaymentsApp({
         transaction.set(counterRef, { count: next, raceId: payment.raceId }, { merge: true });
         transaction.set(
           runnerRef,
-          {
+          buildRunnerRecord({
             uid: payment.uid,
             raceId: payment.raceId,
-            fullName: registration.fullName,
-            ...(registration.firstName ? { firstName: registration.firstName } : {}),
-            ...(registration.middleInitial ? { middleInitial: registration.middleInitial } : {}),
-            ...(registration.lastName ? { lastName: registration.lastName } : {}),
+            registration,
             bibNumber,
-            distance: registration.distance,
-            entryCategory: registration.entryCategory,
-            gender: registration.gender,
-            age: registration.age,
-            emergencyContactName: registration.emergencyContactName,
-            emergencyContactPhone: registration.emergencyContactPhone,
-            ...(registration.shirtSize ? { shirtSize: registration.shirtSize } : {}),
-            ...(registration.teamName ? { teamName: registration.teamName, teamMembers: registration.teamMembers } : {}),
-            ...(registration.parentalConsentConfirmed
-              ? {
-                  parentalConsentConfirmed: true,
-                  parentalGuardianName: String(registration.parentalGuardianName || '').toUpperCase(),
-                  parentalGuardianRelationship: String(registration.parentalGuardianRelationship || '').toUpperCase(),
-                }
-              : {}),
-            ...(registration.termsAcceptedAt ? { termsAcceptedAt: registration.termsAcceptedAt } : {}),
-            ...(typeof registration.marketingOptIn === 'boolean' ? { marketingOptIn: registration.marketingOptIn } : {}),
-            paymentStatus: 'paid',
-            paymentId,
-            paymentMethod,
-            amountCentavos: payment.amount,
-            paymentAmount: payment.amount / 100,
-            paymentPaidAt: paidAt,
             createdAt: paidAt,
-          },
+            paymentFields: {
+              paymentStatus: 'paid',
+              paymentId,
+              paymentMethod,
+              amountCentavos: payment.amount,
+              paymentAmount: payment.amount / 100,
+              ...(payment.couponCode
+                ? {
+                    couponCode: payment.couponCode,
+                    originalAmountCentavos: payment.originalAmountCentavos,
+                    originalAmount: payment.originalAmountCentavos / 100,
+                    discountCentavos: payment.discountCentavos,
+                    discountAmount: payment.discountCentavos / 100,
+                  }
+                : {}),
+              paymentPaidAt: paidAt,
+            },
+          }),
           { merge: true },
         );
         transaction.set(
@@ -635,7 +1192,9 @@ function createPaymentsApp({
         return sendGuardError(response, err);
       }
     }
+    if (request.method === 'POST' && path === '/coupons/preview') return previewCoupon(request, response);
     if (request.method === 'POST' && path === '/checkout') return createCheckout(request, response);
+    if (request.method === 'POST' && path === '/manual-register') return createManualRegistration(request, response);
     if (request.method === 'POST' && path === '/webhooks/paymongo') return handleWebhook(request, response);
     const statusMatch = request.method === 'GET' && path.match(/^\/payments\/(pay_[a-zA-Z0-9_]+)$/);
     if (statusMatch) return getStatus(request, response, statusMatch[1]);

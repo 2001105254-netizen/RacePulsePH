@@ -545,6 +545,94 @@ html[data-live-rankings-open="true"] .brand-nav {
   }
 }
 
+/* Sticky distance headers: flush top alignment + progressive scroll-state shadow */
+.rp-sticky-group-container {
+  position: sticky;
+  top: 0;
+  z-index: 10;
+  container-type: scroll-state;
+  container-name: rp-group-header;
+}
+
+.rp-sticky-group-header {
+  background-color: var(--surface-card);
+  transition: box-shadow 0.2s ease, border-color 0.2s ease;
+}
+
+@container rp-group-header scroll-state(stuck: top) {
+  .rp-sticky-group-header {
+    box-shadow: 0 4px 10px rgb(0 0 0 / 0.14);
+  }
+}
+
+/* Top pulse loading bar using semantic <progress> (Modern Web Guidance) */
+.rp-top-pulse-progress {
+  appearance: none;
+  border: 0 solid;
+  overflow: clip;
+  container-type: inline-size;
+  background: rgb(255 255 255 / 0.08);
+  --rp-pulse-fill: linear-gradient(90deg, #b91c1c, #ef4444, #f87171);
+  --rp-pulse-indeterminate-size: 32%;
+  --rp-pulse-indeterminate-duration: 1.35s;
+}
+
+.rp-top-pulse-progress:dir(rtl) {
+  --rp-pulse-indeterminate-animation: rp-top-pulse-indeterminate var(--rp-pulse-indeterminate-duration) infinite linear reverse;
+}
+
+.rp-top-pulse-progress:indeterminate {
+  --rp-pulse-animation: var(
+    --rp-pulse-indeterminate-animation,
+    rp-top-pulse-indeterminate var(--rp-pulse-indeterminate-duration) infinite linear
+  );
+}
+
+.rp-top-pulse-progress::-webkit-progress-bar {
+  background: transparent;
+}
+
+.rp-top-pulse-progress::-webkit-progress-value {
+  background: var(--rp-pulse-fill);
+  box-shadow: 0 0 10px rgb(239 68 68 / 0.55);
+  transition: inline-size 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+  animation: var(--rp-pulse-animation, revert-rule);
+}
+
+.rp-top-pulse-progress::-moz-progress-bar {
+  background: var(--rp-pulse-fill);
+  box-shadow: 0 0 10px rgb(239 68 68 / 0.55);
+  transition: inline-size 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+  animation: var(--rp-pulse-animation, revert-rule);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rp-top-pulse-progress {
+    --rp-pulse-indeterminate-duration: 10s;
+  }
+  .rp-top-pulse-progress:indeterminate::-webkit-progress-value {
+    animation-duration: var(--rp-pulse-indeterminate-duration) !important;
+    animation-iteration-count: infinite !important;
+  }
+  .rp-top-pulse-progress:indeterminate::-moz-progress-bar {
+    animation-duration: var(--rp-pulse-indeterminate-duration) !important;
+    animation-iteration-count: infinite !important;
+  }
+}
+
+@keyframes rp-top-pulse-indeterminate {
+  from, to {
+    inline-size: var(--rp-pulse-indeterminate-size);
+    margin-right: auto;
+  }
+  from {
+    translate: -100%;
+  }
+  to {
+    translate: 100cqi;
+  }
+}
+
 /* Accessible 44x44px hit-area checkbox with crisp 20x20 visual indicator */
 .rp-checkbox {
   appearance: none;

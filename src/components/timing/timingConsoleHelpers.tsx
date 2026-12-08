@@ -73,11 +73,12 @@ export const DQ_PRESET_REASONS = [
   'Bib swap or unofficial runner',
 ];
 
-// Ticks ten times per second while the tab is visible - backs the gun clock
-// and the wall-clock readout without re-rendering hidden tabs.
-export function useNow(intervalMs = 100): number {
+// Ticks at the configured cadence while visible and enabled - backs gun clocks
+// without waking completed-race headers or hidden tabs.
+export function useNow(intervalMs = 100, enabled = true): number {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
+    if (!enabled) return undefined;
     const tick = () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       setNow(Date.now());
@@ -97,7 +98,7 @@ export function useNow(intervalMs = 100): number {
         document.removeEventListener('visibilitychange', onVisibility);
       }
     };
-  }, [intervalMs]);
+  }, [intervalMs, enabled]);
   return now;
 }
 

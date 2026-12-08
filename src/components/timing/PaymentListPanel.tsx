@@ -50,7 +50,8 @@ export function PaymentListPanel({ race, runnerProfiles }: PaymentListPanelProps
       .filter((runner) => !term
         || runner.fullName.toUpperCase().includes(term)
         || runner.bibNumber.toUpperCase().includes(term)
-        || (runner.paymentReference || '').toUpperCase().includes(term))
+        || (runner.paymentReference || '').toUpperCase().includes(term)
+        || (runner.couponCode || '').toUpperCase().includes(term))
       .sort((a, b) => {
         if (a.paymentStatus !== b.paymentStatus) return a.paymentStatus === 'pending' ? -1 : 1;
         return a.fullName.localeCompare(b.fullName);
@@ -61,9 +62,12 @@ export function PaymentListPanel({ race, runnerProfiles }: PaymentListPanelProps
     if (!can('payment.confirm') || runner.paymentStatus !== 'pending' || runner.paymentMethod !== 'manual') return;
     const amount = Math.max(0, Number(runner.paymentAmount || 0));
     const reference = runner.paymentReference || 'No reference supplied';
+    const couponDetail = runner.couponCode
+      ? `, coupon ${runner.couponCode} (-₱${Math.max(0, Number(runner.discountAmount || 0)).toFixed(2)})`
+      : '';
     const approved = await confirm({
       title: `Confirm payment for bib #${runner.bibNumber}?`,
-      message: `${runner.fullName}, ₱${amount.toFixed(2)}, reference: ${reference}. Confirm only after verifying this transaction in your GCash, bank, or cash record.`,
+      message: `${runner.fullName}, ₱${amount.toFixed(2)}${couponDetail}, reference: ${reference}. Confirm only after verifying this transaction in your GCash, bank, or cash record.`,
       confirmLabel: 'Confirm payment',
       cancelLabel: 'Cancel',
     });
@@ -123,7 +127,7 @@ export function PaymentListPanel({ race, runnerProfiles }: PaymentListPanelProps
             type="search"
             value={queryText}
             onChange={(event) => setQueryText(event.target.value)}
-            placeholder="Search name, bib, or ref"
+            placeholder="Search name, bib, ref, or coupon"
             className="min-h-11 w-full glass-inset py-2 pl-9 pr-3 text-sm text-[var(--text-primary)] placeholder-[var(--text-muted)] focus:outline-none focus:ring-2 focus:ring-red-600/50"
           />
         </div>
@@ -193,12 +197,23 @@ export function PaymentListPanel({ race, runnerProfiles }: PaymentListPanelProps
                 <div className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-xs text-[var(--text-secondary)]">
                   <span>{runner.distance}</span>
                   <span className="capitalize">{runner.paymentMethod || 'Manual'} payment</span>
+                  {runner.couponCode && (
+                    <span className="font-mono font-semibold text-emerald-700 dark:text-emerald-400">
+                      Coupon: {runner.couponCode}
+                      {Number(runner.discountAmount || 0) > 0 ? ` (-₱${Number(runner.discountAmount).toFixed(2)})` : ''}
+                    </span>
+                  )}
                   {runner.paymentReference && <span className="font-mono break-all">Ref: {runner.paymentReference}</span>}
                   {runner.paymentPaidAt && <span>Confirmed {formatDateTime(runner.paymentPaidAt)}</span>}
                 </div>
               </div>
               <div className="flex shrink-0 items-center gap-3 sm:flex-col sm:items-end sm:gap-1">
-                <p className="font-mono text-sm font-semibold tabular-nums text-[var(--text-primary)]">₱{Math.max(0, Number(runner.paymentAmount || 0)).toFixed(2)}</p>
+                <div className="text-left sm:text-right">
+                  <p className="font-mono text-sm font-semibold tabular-nums text-[var(--text-primary)]">₱{Math.max(0, Number(runner.paymentAmount || 0)).toFixed(2)}</p>
+                  {runner.couponCode && Number(runner.originalAmount || 0) > Number(runner.paymentAmount || 0) && (
+                    <p className="font-mono text-xs line-through tabular-nums text-[var(--text-secondary)]">₱{Number(runner.originalAmount).toFixed(2)}</p>
+                  )}
+                </div>
                 {isPendingManual && can('payment.confirm') && (
                   <button
                     type="button"

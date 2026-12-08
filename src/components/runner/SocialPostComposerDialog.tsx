@@ -1,12 +1,6 @@
 import { useEffect, useId, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import { ImagePlus, LocateFixed, MapPin, Trash2, Video, X } from 'lucide-react';
 import type { BadgeDefinition, UserBadgeAward } from '../../lib/badges/types';
-import {
-  E2E_SOCIAL_POSTS_KEY,
-  buildDevStarterSocialPosts,
-  createDevSocialPostFixture,
-  readDevSessionJson,
-} from '../../lib/clubs/e2eFixtures';
 import { createCommunityRequestId } from '../../lib/runs/communityRunsClient';
 import type { RecordedRunSummary } from '../../lib/runs/types';
 import { createSocialPost, uploadSocialMediaFile } from '../../lib/social/client';
@@ -357,8 +351,9 @@ export default function SocialPostComposerDialog({
       let linkedCourseLabel = '';
 
       if (isE2e) {
+        const fx = await import('../../lib/clubs/e2eFixtures');
         const existing =
-          readDevSessionJson<SocialPostRecord>(E2E_SOCIAL_POSTS_KEY) ?? buildDevStarterSocialPosts();
+          fx.readDevSessionJson<SocialPostRecord>(fx.E2E_SOCIAL_POSTS_KEY) ?? fx.buildDevStarterSocialPosts();
         const selectedRun = attachedRunId
           ? recordedRuns.find((run) => run.runId === attachedRunId)
           : undefined;
@@ -374,7 +369,7 @@ export default function SocialPostComposerDialog({
               startedAt: selectedRun.startedAt,
             }
           : null;
-        const nextList = createDevSocialPostFixture(existing, {
+        const nextList = fx.createDevSocialPostFixture(existing, {
           postId,
           uid: profile.uid,
           displayName: profile.nickname || profile.displayName || 'Runner',

@@ -1,19 +1,21 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { deleteField, doc, updateDoc } from 'firebase/firestore';
-import { RefreshCw, ListChecks, CheckCircle2, Circle, PlayCircle, RotateCcw, Search, AlertTriangle, ShieldCheck, History, CalendarClock, Radio, Settings2 } from 'lucide-react';
+import { RefreshCw, ListChecks, CheckCircle2, Circle, PlayCircle, RotateCcw, Search, AlertTriangle, ShieldCheck, History, CalendarClock, Radio, Settings } from 'lucide-react';
 import { db } from '../../firebase';
 import { authenticatedFetch, useAccess } from '../../lib/access';
 import { formatClockTime, formatDateTime } from '../../lib/preciseTime';
 import { runnerWaveLabel } from '../../lib/raceEntry';
 import { isRunnerEligibleForCorralGunStart } from '../../lib/corralGunStart';
 import { getRunnerCourseStatus } from '../../lib/courseTracking';
+import { buildScheduledIsoFromRaceDate, formatDistanceScheduleSummary } from '../../lib/distanceSchedule';
 import { deriveEffectiveGunStartTime, formatCountdownClock } from '../../lib/gunStartClock';
-import { DEFAULT_RFID_AUTO_ARM_LEAD_MS, resolveWaveTimingSettings } from '../../lib/rfidAutoArm';
+import { resolveWaveReadinessPhase, resolveWaveTimingSettings } from '../../lib/rfidAutoArm';
 import { getCheckpointByType, getWaveStartTime } from '../../lib/timing';
 import { ChipRead, Race, RunnerProfile, RunnerResult, WaveTimingSettings } from '../../types';
 import { useFeedback } from '../ui/FeedbackProvider';
 import { FreeSlotName } from '../ui/FreeSlotName';
 import { Select } from '../ui/Select';
+import { WaveSettingsDrawer } from './WaveSettingsDrawer';
 import { LiveClock, normalizeScanValue, runnerTimingName, toLocalDateTimeInputValue, useNow } from './timingConsoleHelpers';
 
 interface StartRollCallPanelProps {
@@ -27,6 +29,10 @@ interface StartRollCallPanelProps {
   autoArmRfidOnGunStart?: boolean;
   onToggleAutoArmRfid?: (enabled: boolean) => void;
   autoArmStatusText?: string;
+  nowMsOverride?: number;
+  testMode?: boolean;
+  initialSettingsWaveKey?: string | null;
+  onInitialSettingsWaveHandled?: () => void;
   onOpenStartScanner: (distance: string, startedAt?: string, options?: { stayOnRollCall?: boolean }) => void;
   onWaveUpdate?: (distance: string, action: 'start' | 'reset', startedAt?: string) => void;
   onSaveWaveTimingSettings?: (waveKey: string, settings: WaveTimingSettings) => Promise<void> | void;
@@ -54,6 +60,10 @@ export function StartRollCallPanel({
   autoArmRfidOnGunStart = true,
   onToggleAutoArmRfid,
   autoArmStatusText,
+  nowMsOverride,
+  testMode = false,
+  initialSettingsWaveKey,
+  onInitialSettingsWaveHandled,
   onOpenStartScanner,
   onWaveUpdate,
   onSaveWaveTimingSettings,
@@ -62,7 +72,8 @@ export function StartRollCallPanel({
 }: StartRollCallPanelProps) {
   const { can } = useAccess();
   const { confirm, notify } = useFeedback();
-  const nowMs = useNow(250);
+  const liveNowMs = useNow(250);
+  const nowMs = nowMsOverride ?? liveNowMs;
   const [settingDistance, setSettingDistance] = useState<string | null>(null);
   const [recoveringDistance, setRecoveringDistance] = useState<string | null>(null);
   const [startingRunnerBib, setStartingRunnerBib] = useState<string | null>(null);
@@ -70,11 +81,16 @@ export function StartRollCallPanel({
   const [editingGunTimeDistance, setEditingGunTimeDistance] = useState<string | null>(null);
   const [gunTimeInput, setGunTimeInput] = useState('');
   const [settingsWaveKey, setSettingsWaveKey] = useState<string | null>(null);
-  const [waveSettingsDraft, setWaveSettingsDraft] = useState<WaveTimingSettings | null>(null);
   const [savingWaveSettings, setSavingWaveSettings] = useState(false);
   const [rollCallSearch, setRollCallSearch] = useState('');
   const [rollCallDistanceFilter, setRollCallDistanceFilter] = useState('all');
   const [statusFilter, setStatusFilter] = useState<StartChecklistStatusFilter>('all');
+
+  useEffect(() => {
+    if (!initialSettingsWaveKey) return;
+    setSettingsWaveKey(initialSettingsWaveKey);
+    onInitialSettingsWaveHandled?.();
+  }, [initialSettingsWaveKey, onInitialSettingsWaveHandled]);
 
   const resolvedStartIds = useMemo(() => {
     const ids = startCheckpointIds && startCheckpointIds.length > 0
@@ -285,6 +301,9 @@ export function StartRollCallPanel({
     if (!skipOptimisticUpdate) {
       onWaveUpdate?.(distance, action, startedAt);
     }
+    if (testMode) {
+      return;
+    }
     void authenticatedFetch('/api/wave-starts', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -323,19 +342,21 @@ export function StartRollCallPanel({
       return;
     }
     setSettingDistance(distance);
-    const startedAt = new Date(Date.now() + Math.max(0, leadDelayMs)).toISOString();
+    const startedAt = new Date(nowMs + Math.max(0, leadDelayMs)).toISOString();
     onWaveUpdate?.(distance, 'start', startedAt);
-    if (autoArmRfidOnGunStart) {
+    const waveSettings = resolveWaveTimingSettings(race, distance, autoArmRfidOnGunStart);
+    if (autoArmRfidOnGunStart && waveSettings.autoArmStartRfid) {
       onOpenStartScanner(distance, startedAt, { stayOnRollCall: leadDelayMs > 0 });
     }
     try {
       await persistWaveAction(distance, 'start', startedAt, true);
       if (leadDelayMs > 0) {
+        const leadSec = Math.round(leadDelayMs / 1000);
         notify({
           tone: 'success',
-          title: `${distance} 5s countdown started`,
-          message: autoArmRfidOnGunStart
-            ? `Start RFID armed early (T-5s). Gun fires at ${formatClockTime(startedAt).slice(0, 8)}.`
+          title: `${distance} ${leadSec}s countdown started`,
+          message: autoArmRfidOnGunStart && waveSettings.autoArmStartRfid
+            ? `Start RFID armed early (T-${leadSec}s). Gun fires at ${formatClockTime(startedAt).slice(0, 8)}.`
             : `Gun fires at ${formatClockTime(startedAt).slice(0, 8)}.`,
         });
       }
@@ -408,8 +429,20 @@ export function StartRollCallPanel({
     }
   };
 
+  const matchRaceDistanceForWave = (waveDistance: string) => {
+    const normalizedWave = waveDistance.trim().toLowerCase();
+    return (race.distances || []).find((d) => {
+      const label = d.label.trim().toLowerCase();
+      return label === normalizedWave || normalizedWave.startsWith(`${label} `);
+    });
+  };
+
   const openGunTimeEditor = (distance: string) => {
-    setGunTimeInput(toLocalDateTimeInputValue(getWaveStartTime(race, distance), race.date));
+    const existingWaveIso = getWaveStartTime(race, distance);
+    const configuredIso = existingWaveIso
+      ? undefined
+      : buildScheduledIsoFromRaceDate(race.date, matchRaceDistanceForWave(distance)?.startTime);
+    setGunTimeInput(toLocalDateTimeInputValue(existingWaveIso || configuredIso, race.date));
     setEditingGunTimeDistance(distance);
   };
 
@@ -527,7 +560,7 @@ export function StartRollCallPanel({
           })}
         </div>
 
-        <div className="space-y-4 max-h-[28rem] overflow-y-auto pr-1 lg:flex-1 lg:min-h-0 lg:max-h-none">
+        <div className="space-y-4 max-h-[28rem] overflow-y-auto scroll-pt-10 pr-1 lg:flex-1 lg:min-h-0 lg:max-h-none">
           {resolvedStartIds.size === 0 ? (
             <p className="text-xs font-semibold text-red-700 dark:text-red-400 py-2">This race has no Start checkpoint configured yet. Add one in Race Setup first.</p>
           ) : distanceGroups.length === 0 ? (
@@ -540,25 +573,27 @@ export function StartRollCallPanel({
               const eligibleCorralRunners = eligibleCorralByDistance.get(group.distance) ?? [];
               const startingThisWaveCorral = startingCorralWave === group.distance;
               return (
-                <div key={group.distance} className="space-y-2">
-                  <div className="flex flex-wrap items-center justify-between gap-2 sticky top-0 bg-[var(--surface-card)] py-2 z-10 border-b border-[var(--border-default)]">
-                    <h4 className="text-xs font-semibold uppercase tracking-wider text-red-700 dark:text-red-400">{group.distance}</h4>
-                    <div className="flex flex-wrap items-center justify-end gap-2">
-                      <span className="text-xs font-mono font-semibold text-[var(--text-secondary)] tabular-nums">
-                        {group.groupStarted}/{group.totalCount} started{group.groupFinished > 0 ? ` · ${group.groupFinished} fin` : ''}{eligibleCorralRunners.length > 0 ? ` · ${eligibleCorralRunners.length} in corral` : ''}
-                      </span>
-                      {canManualStart && eligibleCorralRunners.length > 0 && (
-                        <button
-                          type="button"
-                          onClick={() => void handleManualStartWaveCorral(group.distance, eligibleCorralRunners.length, waveStartTime)}
-                          disabled={!waveStartTime || startingRunnerBib !== null || startingCorralWave !== null}
-                          title={!waveStartTime ? `Fire ${group.distance} gun start first` : `Start all ${eligibleCorralRunners.length} checked-in ${group.distance} runners at gun time`}
-                          className="min-h-11 px-3 rounded-xl border border-emerald-700/35 bg-emerald-500/10 text-xs font-semibold uppercase tracking-wider text-emerald-800 dark:text-emerald-300 hover:bg-emerald-700 hover:text-white disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
-                        >
-                          {startingThisWaveCorral ? <RefreshCw className="w-3.5 h-3.5 animate-spin" aria-hidden="true" /> : <PlayCircle className="w-3.5 h-3.5" aria-hidden="true" />}
-                          {startingThisWaveCorral ? 'Starting...' : `Start all in corral (${eligibleCorralRunners.length})`}
-                        </button>
-                      )}
+                <div key={group.distance} className="space-y-2 [overflow-anchor:none]">
+                  <div className="rp-sticky-group-container">
+                    <div className="rp-sticky-group-header flex flex-wrap items-center justify-between gap-2 py-2 border-b border-[var(--border-default)]">
+                      <h4 className="text-xs font-semibold uppercase tracking-wider text-red-700 dark:text-red-400">{group.distance}</h4>
+                      <div className="flex flex-wrap items-center justify-end gap-2">
+                        <span className="text-xs font-mono font-semibold text-[var(--text-secondary)] tabular-nums">
+                          {group.groupStarted}/{group.totalCount} started{group.groupFinished > 0 ? ` · ${group.groupFinished} fin` : ''}{eligibleCorralRunners.length > 0 ? ` · ${eligibleCorralRunners.length} in corral` : ''}
+                        </span>
+                        {canManualStart && eligibleCorralRunners.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => void handleManualStartWaveCorral(group.distance, eligibleCorralRunners.length, waveStartTime)}
+                            disabled={!waveStartTime || startingRunnerBib !== null || startingCorralWave !== null}
+                            title={!waveStartTime ? `Fire ${group.distance} gun start first` : `Start all ${eligibleCorralRunners.length} checked-in ${group.distance} runners at gun time`}
+                            className="min-h-11 px-3 rounded-xl border border-emerald-700/35 bg-emerald-500/10 text-xs font-semibold uppercase tracking-wider text-emerald-800 dark:text-emerald-300 hover:bg-emerald-700 hover:text-white disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
+                          >
+                            {startingThisWaveCorral ? <RefreshCw className="w-3.5 h-3.5 animate-spin" aria-hidden="true" /> : <PlayCircle className="w-3.5 h-3.5" aria-hidden="true" />}
+                            {startingThisWaveCorral ? 'Starting...' : `Start all in corral (${eligibleCorralRunners.length})`}
+                          </button>
+                        )}
+                      </div>
                     </div>
                   </div>
                   <div className="space-y-2">
@@ -694,10 +729,10 @@ export function StartRollCallPanel({
             <span className="min-w-0 space-y-0.5">
               <span className="flex items-center gap-1.5 text-xs font-semibold text-emerald-900 dark:text-emerald-200">
                 <Radio className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                Auto-arm Start RFID on Gun Start (T-5s advance)
+                Auto-arm Start RFID on Gun Start (Per-wave lead)
               </span>
               <span className="block text-xs text-emerald-800/85 dark:text-emerald-300/85 leading-snug">
-                Automatically arms the RFID timing system 5 seconds before each scheduled or countdown start to capture early crossings.
+                Automatically arms Start RFID ahead of each scheduled wave using its gear Settings lead time (default T-5s) and transitions Finish after its late window.
               </span>
               {autoArmStatusText && (
                 <span className="block text-xs font-mono font-semibold text-emerald-800 dark:text-emerald-200 pt-0.5">
@@ -715,12 +750,16 @@ export function StartRollCallPanel({
             const waveStartMs = waveStartTime ? Date.parse(waveStartTime) : Number.NaN;
             const isScheduledFuture = Number.isFinite(waveStartMs) && waveStartMs > nowMs;
             const waveSettings = resolveWaveTimingSettings(race, group.distance, autoArmRfidOnGunStart);
+            const readinessPhase = resolveWaveReadinessPhase(waveStartTime, waveSettings, nowMs);
             const lateWindowEndMs = Number.isFinite(waveStartMs)
               ? waveStartMs + waveSettings.lateStartWindowMinutes * 60_000
               : Number.NaN;
             const inLateStartWindow = Number.isFinite(waveStartMs) && !isScheduledFuture && nowMs < lateWindowEndMs;
             const lateWindowElapsed = Number.isFinite(waveStartMs) && !isScheduledFuture && nowMs >= lateWindowEndMs;
-            const editingWaveSettings = settingsWaveKey === group.distance && waveSettingsDraft !== null;
+            const editingWaveSettings = settingsWaveKey === group.distance;
+            const configuredDistanceSchedule = formatDistanceScheduleSummary(
+              matchRaceDistanceForWave(group.distance) || {},
+            );
             const canEditWaveSettings = can('timing.start') || can('timing.correct') || can('race.categories');
             const eligibleCorralRunners = eligibleCorralByDistance.get(group.distance) ?? [];
             const startingThisWaveCorral = startingCorralWave === group.distance;
@@ -728,77 +767,21 @@ export function StartRollCallPanel({
             const editingThisWave = editingGunTimeDistance === group.distance;
             const canSaveEditor = waveStartTime ? can('timing.reset') : (can('timing.start') || can('timing.reset'));
 
-            const openWaveSettingsEditor = () => {
-              if (editingWaveSettings) {
-                setSettingsWaveKey(null);
-                setWaveSettingsDraft(null);
-                return;
-              }
-              setSettingsWaveKey(group.distance);
-              setWaveSettingsDraft({ ...waveSettings });
-            };
-
-            const saveWaveSettings = async () => {
-              if (!waveSettingsDraft) return;
-              const sanitized: WaveTimingSettings = {
-                autoArmStartRfid: Boolean(waveSettingsDraft.autoArmStartRfid),
-                autoArmLeadSeconds: Math.max(0, Math.min(120, Math.round(Number(waveSettingsDraft.autoArmLeadSeconds) || 0))),
-                lateStartWindowMinutes: Math.max(1, Math.min(180, Math.round(Number(waveSettingsDraft.lateStartWindowMinutes) || 10))),
-                autoArmFinishAfterLateWindow: Boolean(waveSettingsDraft.autoArmFinishAfterLateWindow),
-              };
-              setSavingWaveSettings(true);
-              try {
-                if (onSaveWaveTimingSettings) {
-                  await onSaveWaveTimingSettings(group.distance, sanitized);
-                } else {
-                  const nextMap: Record<string, WaveTimingSettings> = {
-                    ...(race.waveTimingSettings || {}),
-                    [group.distance]: sanitized,
-                  };
-                  await updateDoc(doc(db, 'races', race.id), { waveTimingSettings: nextMap });
-                }
-                notify({
-                  tone: 'success',
-                  title: `${group.distance} wave rules saved`,
-                  message: `Late start window: ${sanitized.lateStartWindowMinutes} min · Auto-arm Finish: ${sanitized.autoArmFinishAfterLateWindow ? 'On' : 'Off'}.`,
-                });
-                setSettingsWaveKey(null);
-                setWaveSettingsDraft(null);
-              } catch (error: any) {
-                notify({
-                  tone: 'error',
-                  title: 'Could not save wave settings',
-                  message: error?.message || 'Check your connection and try again.',
-                });
-              } finally {
-                setSavingWaveSettings(false);
-              }
-            };
-
             return (
               <div key={group.distance} className="glass-inset px-4 py-3 space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 min-w-0">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2 min-w-0">
                     <span className="text-sm font-semibold font-display text-[var(--text-primary)]">{group.distance}</span>
-                    {canEditWaveSettings && !race.completedAt && (
-                      <button
-                        type="button"
-                        onClick={openWaveSettingsEditor}
-                        aria-expanded={editingWaveSettings}
-                        aria-label={`Wave settings for ${group.distance}`}
-                        title="Configure Start auto-arm, late flag window, and Finish auto-arm"
-                        className={`min-h-8 px-2 rounded-lg border text-[11px] font-semibold inline-flex items-center gap-1 transition-colors ${
-                          editingWaveSettings
-                            ? 'border-red-600 bg-red-600/15 text-red-700 dark:text-red-300'
-                            : 'border-[var(--border-default)] bg-[var(--surface-card)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                        }`}
-                      >
-                        <Settings2 className="w-3 h-3" aria-hidden="true" />
-                        <span>{waveSettings.lateStartWindowMinutes}m rule</span>
-                      </button>
+                    {configuredDistanceSchedule && (
+                      <span className="text-[11px] font-mono font-semibold px-2 py-0.5 rounded-full border border-[var(--border-default)] bg-[var(--surface-card)] text-[var(--text-secondary)] tabular-nums">
+                        {configuredDistanceSchedule}
+                      </span>
                     )}
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2">
+                    {readinessPhase === 'PRE_START_READY' && (
+                      <span className="text-[10px] font-mono font-semibold px-2 py-0.5 rounded-full bg-sky-500/15 border border-sky-700/35 text-sky-800 dark:text-sky-300">
+                        PRE-START READY
+                      </span>
+                    )}
                     {!waveStartTime && eligibleCorralRunners.length > 0 && !race.completedAt && (
                       <span className="text-xs font-mono font-semibold px-2 py-0.5 rounded-full bg-sky-500/10 border border-sky-700/30 text-sky-700 dark:text-sky-300 tabular-nums">
                         {eligibleCorralRunners.length} in corral
@@ -814,73 +797,23 @@ export function StartRollCallPanel({
                       <span className="text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">Standby</span>
                     )}
                   </div>
+                  {canEditWaveSettings && !race.completedAt && (
+                    <button
+                      type="button"
+                      onClick={() => setSettingsWaveKey(group.distance)}
+                      aria-expanded={editingWaveSettings}
+                      aria-label={`Wave settings for ${group.distance}`}
+                      title={`Configure ${group.distance} gun schedule, T-${waveSettings.autoArmLeadSeconds}s auto-arm, and ${waveSettings.lateStartWindowMinutes}m late cutoff`}
+                      className={`w-10 h-10 shrink-0 rounded-xl border inline-flex items-center justify-center transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 ${
+                        editingWaveSettings
+                          ? 'border-red-600 bg-red-600/15 text-red-700 dark:text-red-300'
+                          : 'border-[var(--border-default)] bg-[var(--surface-card)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-red-600/50'
+                      }`}
+                    >
+                      <Settings className="w-4 h-4" aria-hidden="true" />
+                    </button>
+                  )}
                 </div>
-
-                {editingWaveSettings && waveSettingsDraft && (
-                  <div className="rounded-xl border border-[var(--border-strong)] bg-[var(--surface-card)] p-3 space-y-2.5 text-xs">
-                    <p className="font-semibold text-[var(--text-primary)]">{group.distance} Wave Automation Rules</p>
-                    <label className="flex items-center gap-2 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={waveSettingsDraft.autoArmStartRfid}
-                        onChange={(e) => setWaveSettingsDraft({ ...waveSettingsDraft, autoArmStartRfid: e.target.checked })}
-                        className="h-4 w-4 rounded accent-red-600"
-                      />
-                      <span className="text-[var(--text-primary)]">Auto-arm Start RFID before gun start</span>
-                    </label>
-                    <div className="grid grid-cols-2 gap-2">
-                      <label className="block space-y-1">
-                        <span className="text-[11px] font-semibold text-[var(--text-secondary)] block">Start lead (sec)</span>
-                        <input
-                          type="number"
-                          min={0}
-                          max={120}
-                          value={waveSettingsDraft.autoArmLeadSeconds}
-                          onChange={(e) => setWaveSettingsDraft({ ...waveSettingsDraft, autoArmLeadSeconds: Number(e.target.value) })}
-                          className="w-full min-h-10 rounded-lg border border-[var(--border-default)] bg-[var(--surface-inset)] px-2.5 font-mono font-semibold text-[var(--text-primary)]"
-                        />
-                      </label>
-                      <label className="block space-y-1">
-                        <span className="text-[11px] font-semibold text-[var(--text-secondary)] block">Late flag window (min)</span>
-                        <input
-                          type="number"
-                          min={1}
-                          max={180}
-                          value={waveSettingsDraft.lateStartWindowMinutes}
-                          onChange={(e) => setWaveSettingsDraft({ ...waveSettingsDraft, lateStartWindowMinutes: Number(e.target.value) })}
-                          className="w-full min-h-10 rounded-lg border border-[var(--border-default)] bg-[var(--surface-inset)] px-2.5 font-mono font-semibold text-[var(--text-primary)]"
-                        />
-                      </label>
-                    </div>
-                    <label className="flex items-center gap-2 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={waveSettingsDraft.autoArmFinishAfterLateWindow}
-                        onChange={(e) => setWaveSettingsDraft({ ...waveSettingsDraft, autoArmFinishAfterLateWindow: e.target.checked })}
-                        className="h-4 w-4 rounded accent-emerald-600"
-                      />
-                      <span className="text-[var(--text-primary)]">Auto-arm Finish Line once {waveSettingsDraft.lateStartWindowMinutes}m window passes</span>
-                    </label>
-                    <div className="flex items-center gap-2 pt-1">
-                      <button
-                        type="button"
-                        disabled={savingWaveSettings}
-                        onClick={() => void saveWaveSettings()}
-                        className="flex-1 min-h-10 rounded-xl bg-red-700 hover:bg-red-600 text-white font-semibold disabled:opacity-50 transition-colors"
-                      >
-                        {savingWaveSettings ? 'Saving...' : 'Save Rules'}
-                      </button>
-                      <button
-                        type="button"
-                        disabled={savingWaveSettings}
-                        onClick={() => { setSettingsWaveKey(null); setWaveSettingsDraft(null); }}
-                        className="min-h-10 px-3 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] text-[var(--text-secondary)] font-semibold"
-                      >
-                        Cancel
-                      </button>
-                    </div>
-                  </div>
-                )}
 
                 {!editingThisWave && waveStartTime && (inLateStartWindow || lateWindowElapsed) && (
                   <p className={`text-[11px] font-mono tabular-nums ${
@@ -1006,13 +939,13 @@ export function StartRollCallPanel({
                     <div className="grid grid-cols-2 gap-2">
                       <button
                         type="button"
-                        onClick={() => void handleStartWave(group.distance, DEFAULT_RFID_AUTO_ARM_LEAD_MS)}
+                        onClick={() => void handleStartWave(group.distance, waveSettings.autoArmLeadSeconds * 1000)}
                         disabled={!!settingDistance}
                         className="min-h-11 text-xs font-semibold uppercase tracking-wider px-3 rounded-xl border border-emerald-700/35 bg-emerald-500/10 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-700 hover:text-white flex items-center justify-center gap-1.5 transition-colors disabled:opacity-60"
-                        title="Arms Start RFID immediately and starts the official gun clock 5 seconds later"
+                        title={`Arms Start RFID immediately and starts the official gun clock ${waveSettings.autoArmLeadSeconds} seconds later`}
                       >
                         <Radio className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                        <span>5s Lead Start</span>
+                        <span>{waveSettings.autoArmLeadSeconds}s Lead Start</span>
                       </button>
                       <button
                         type="button"
@@ -1031,6 +964,55 @@ export function StartRollCallPanel({
           })}
         </div>
       </section>
+
+      {settingsWaveKey && (
+        <WaveSettingsDrawer
+          open={Boolean(settingsWaveKey)}
+          waveKey={settingsWaveKey}
+          waveStartIso={getWaveStartTime(race, settingsWaveKey)}
+          initialSettings={resolveWaveTimingSettings(race, settingsWaveKey, autoArmRfidOnGunStart)}
+          canEditSchedule={Boolean(
+            getWaveStartTime(race, settingsWaveKey)
+              ? can('timing.reset')
+              : (can('timing.start') || can('timing.reset')),
+          )}
+          saving={savingWaveSettings}
+          onClose={() => {
+            if (!savingWaveSettings) setSettingsWaveKey(null);
+          }}
+          onSave={async ({ waveKey, settings, scheduledGunTimeIso }) => {
+            setSavingWaveSettings(true);
+            try {
+              if (onSaveWaveTimingSettings) {
+                await onSaveWaveTimingSettings(waveKey, settings);
+              } else if (!testMode) {
+                const nextMap: Record<string, WaveTimingSettings> = {
+                  ...(race.waveTimingSettings || {}),
+                  [waveKey]: settings,
+                };
+                await updateDoc(doc(db, 'races', race.id), { waveTimingSettings: nextMap });
+              }
+              if (scheduledGunTimeIso && scheduledGunTimeIso !== getWaveStartTime(race, waveKey)) {
+                await persistWaveAction(waveKey, 'start', scheduledGunTimeIso);
+              }
+              notify({
+                tone: 'success',
+                title: `${waveKey} wave rules saved`,
+                message: `Lead: T-${settings.autoArmLeadSeconds}s · Late window: ${settings.lateStartWindowMinutes}m · Finish auto-arm: ${settings.autoArmFinishAfterLateWindow ? 'On' : 'Off'}.`,
+              });
+              setSettingsWaveKey(null);
+            } catch (error: any) {
+              notify({
+                tone: 'error',
+                title: 'Could not save wave settings',
+                message: error?.message || 'Check your connection and try again.',
+              });
+            } finally {
+              setSavingWaveSettings(false);
+            }
+          }}
+        />
+      )}
     </div>
   );
 }

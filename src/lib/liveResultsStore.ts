@@ -8,11 +8,33 @@ type LiveResultsMapSubscriber = (
   error: string | null,
 ) => void;
 
+const IDLE_TEARDOWN_MS = 10_000;
+
 let cachedMap: Record<string, PublicLiveResults> = {};
 let hasSnapshot = false;
 let lastError: string | null = null;
 let unsubscribeFirestore: (() => void) | null = null;
+let teardownTimer: ReturnType<typeof setTimeout> | null = null;
 const subscribers = new Set<LiveResultsMapSubscriber>();
+
+function clearTeardownTimer() {
+  if (teardownTimer !== null) {
+    clearTimeout(teardownTimer);
+    teardownTimer = null;
+  }
+}
+
+function scheduleIdleTeardown() {
+  if (subscribers.size > 0 || !unsubscribeFirestore || teardownTimer !== null) return;
+  teardownTimer = setTimeout(() => {
+    teardownTimer = null;
+    if (subscribers.size === 0 && unsubscribeFirestore) {
+      unsubscribeFirestore();
+      unsubscribeFirestore = null;
+      hasSnapshot = false;
+    }
+  }, IDLE_TEARDOWN_MS);
+}
 
 function notifyAll() {
   for (const listener of subscribers) {
@@ -21,7 +43,8 @@ function notifyAll() {
 }
 
 function ensureStarted() {
-  if (unsubscribeFirestore || subscribers.size === 0) return;
+  clearTeardownTimer();
+  if (unsubscribeFirestore) return;
   unsubscribeFirestore = onSnapshot(
     collection(db, 'liveResults'),
     (snapshot) => {
@@ -42,6 +65,15 @@ function ensureStarted() {
 }
 
 /**
+ * Starts the shared `liveResults` snapshot listener ahead of view mount and
+ * cleans up automatically if no subscriber attaches within the idle window.
+ */
+export function warmSharedLiveResults(): void {
+  ensureStarted();
+  scheduleIdleTeardown();
+}
+
+/**
  * Shares a single Firestore `liveResults` listener across landing, public hub,
  * and race result views so tab switches and race picks incur zero extra reads.
  */
@@ -53,11 +85,7 @@ export function subscribeSharedLiveResults(listener: LiveResultsMapSubscriber): 
   ensureStarted();
   return () => {
     subscribers.delete(listener);
-    if (subscribers.size === 0 && unsubscribeFirestore) {
-      unsubscribeFirestore();
-      unsubscribeFirestore = null;
-      hasSnapshot = false;
-    }
+    scheduleIdleTeardown();
   };
 }
 

@@ -484,6 +484,8 @@ export interface EventTelemetryData {
   avgFeePerRunner: number;
   velocityData: number[];
   velocityLabels: string[];
+  registrationSeries: number[];
+  registrationLabels: string[];
   usingFinishScanSeries: boolean;
   benchmarkCurve: {
     current: number[];
@@ -606,6 +608,7 @@ export function buildEventViewerBundle({
   completed,
   todayStr,
   distanceFilter = 'all',
+  precomputedResults,
 }: {
   race: Race;
   raceRunners: RunnerProfile[];
@@ -615,6 +618,7 @@ export function buildEventViewerBundle({
   completed: boolean;
   todayStr: string;
   distanceFilter?: string;
+  precomputedResults?: RunnerResult[];
 }): EventViewerBundle {
   const sortedDistances = [...(race.distances || [])].sort((a, b) => a.km - b.km);
   const availableDistances = sortedDistances.map((d) => d.label);
@@ -623,7 +627,7 @@ export function buildEventViewerBundle({
   // Compute full-race results first so relay link chains and cross-distance reads resolve accurately
   const checkpoints = race.checkpoints || [];
   const allResults = (completed || chipReads.length > 0) && raceRunners.length > 0
-    ? computeResults(checkpoints, chipReads, raceRunners, race.ageCategories || [], race)
+    ? (precomputedResults ?? computeResults(checkpoints, chipReads, raceRunners, race.ageCategories || [], race))
     : [];
 
   const scopedRunners = normalizedFilter === 'all'
@@ -1510,6 +1514,8 @@ export function buildEventViewerBundle({
     avgFeePerRunner: rowMetrics.avgRevenuePerRunner,
     velocityData,
     velocityLabels,
+    registrationSeries: regSeries.series,
+    registrationLabels: regSeries.labels,
     usingFinishScanSeries,
     benchmarkCurve: {
       current: normalizeCurve(regSeries.series),

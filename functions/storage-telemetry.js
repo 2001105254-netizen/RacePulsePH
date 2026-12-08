@@ -2,7 +2,14 @@
 
 const admin = require('firebase-admin');
 const { onObjectDeleted, onObjectFinalized } = require('firebase-functions/v2/storage');
-const { applyStorageObjectTelemetryDelta } = require('./telemetry-service');
+
+let cachedApplyStorageDelta = null;
+function getApplyStorageDelta() {
+  if (!cachedApplyStorageDelta) {
+    cachedApplyStorageDelta = require('./telemetry-service').applyStorageObjectTelemetryDelta;
+  }
+  return cachedApplyStorageDelta;
+}
 
 async function handleStorageEvent(event, direction) {
   const objectName = event?.data?.name || '';
@@ -10,7 +17,7 @@ async function handleStorageEvent(event, direction) {
   if (!objectName || size <= 0) return;
 
   try {
-    await applyStorageObjectTelemetryDelta(admin.firestore(), {
+    await getApplyStorageDelta()(admin.firestore(), {
       name: objectName,
       size,
       direction,

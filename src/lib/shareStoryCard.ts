@@ -1,4 +1,4 @@
-import { BADGE_TIER_META, computeRunXpBreakdown } from './badges/presets';
+import { BADGE_TIER_META, computeRunXpBreakdown } from './badges/progression';
 import type { AthleteProgression, BadgeDefinition, RunXpBreakdown, UserBadgeAward } from './badges/types';
 import type { RewindSlide } from './rewind/computeRunnerRewind';
 import type { RecordedRunSummary } from './runs/types';

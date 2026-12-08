@@ -1,6 +1,6 @@
 import { createPortal } from 'react-dom';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { collection, doc, onSnapshot, query, setDoc, updateDoc, where } from 'firebase/firestore';
+import { doc, onSnapshot, setDoc, updateDoc } from 'firebase/firestore';
 import {
   AlertTriangle,
   Calendar,
@@ -21,6 +21,12 @@ import {
 } from 'lucide-react';
 import { db } from '../firebase';
 import { useAccess, useScopedRacesState } from '../lib/access';
+import {
+  getSharedRaceChipReadsSnapshot,
+  getSharedRaceRunnersSnapshot,
+  subscribeSharedRaceChipReads,
+  subscribeSharedRaceRunners,
+} from '../lib/raceDataStore';
 import { embeddableMapUrl, safeExternalUrl, youtubeEmbedUrl } from '../lib/liveBroadcast';
 import { formatClockTime, formatDateTime, formatRaceTime } from '../lib/preciseTime';
 import GearPenaltyBadge from './ui/GearPenaltyBadge';
@@ -311,40 +317,34 @@ export default function LiveBroadcastPanel({ uid: _uid, launchRequest }: LiveBro
 
     // Fresh race selection resets local collections so temporary empty arrays never
     // overwrite an already published leaderboard.
-    setRunnerProfiles([]);
-    setChipReads([]);
-    setRunnersLoaded(false);
-    setReadsLoaded(false);
-    setRunnersError(null);
-    setReadsError(null);
+    const warmRunners = getSharedRaceRunnersSnapshot(activeRace.id);
+    const warmReads = getSharedRaceChipReadsSnapshot(activeRace.id);
+    setRunnerProfiles(warmRunners.loaded ? warmRunners.items : []);
+    setChipReads(warmReads.loaded ? warmReads.items : []);
+    setRunnersLoaded(warmRunners.loaded);
+    setReadsLoaded(warmReads.loaded);
+    setRunnersError(warmRunners.error);
+    setReadsError(warmReads.error);
 
-    const runnersUnsubscribe = onSnapshot(
-      query(collection(db, 'runners'), where('raceId', '==', activeRace.id)),
-      (snapshot) => {
-        const list: RunnerProfile[] = [];
-        snapshot.forEach((runnerDoc) => list.push(runnerDoc.data() as RunnerProfile));
-        setRunnerProfiles(list);
+    const runnersUnsubscribe = subscribeSharedRaceRunners(activeRace.id, (snap) => {
+      if (snap.loaded) {
+        setRunnerProfiles(snap.items);
         setRunnersLoaded(true);
         setRunnersError(null);
-      },
-      (error) => {
-        setRunnersError(error.message || 'Could not load race roster.');
-      },
-    );
+      } else if (snap.error) {
+        setRunnersError(snap.error || 'Could not load race roster.');
+      }
+    });
 
-    const readsUnsubscribe = onSnapshot(
-      query(collection(db, 'chipReads'), where('raceId', '==', activeRace.id)),
-      (snapshot) => {
-        const list: ChipRead[] = [];
-        snapshot.forEach((readDoc) => list.push(readDoc.data() as ChipRead));
-        setChipReads(list);
+    const readsUnsubscribe = subscribeSharedRaceChipReads(activeRace.id, (snap) => {
+      if (snap.loaded) {
+        setChipReads(snap.items);
         setReadsLoaded(true);
         setReadsError(null);
-      },
-      (error) => {
-        setReadsError(error.message || 'Could not load checkpoint scans.');
-      },
-    );
+      } else if (snap.error) {
+        setReadsError(snap.error || 'Could not load checkpoint scans.');
+      }
+    });
 
     return () => {
       snapshotUnsubscribe();

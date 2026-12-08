@@ -4,6 +4,8 @@ import { Card, CardContent } from './ui/card';
 import { Badge } from './ui/badge';
 import { Button } from './ui/button';
 import { isRaceRegistrationOpen } from '../lib/raceRegistration';
+import { isMysteryRace } from '../lib/raceModes';
+import { MysteryRaceArtwork } from './ui/MysteryRaceArtwork';
 
 interface RaceListProps {
   races: Race[];
@@ -62,6 +64,7 @@ export default function RaceList({
             const regOpen = isRaceRegistrationOpen(race);
             const isLive = !!race.liveBroadcastEnabled;
             const isCompleted = !!race.completedAt;
+            const mystery = isMysteryRace(race);
 
             return (
               <Card
@@ -73,7 +76,9 @@ export default function RaceList({
                 <div className="min-w-0">
                   {/* Uncropped 16:9 Official Race Poster */}
                   <div className="aspect-video w-full overflow-hidden bg-[#141416] border-b border-[var(--border-default)]">
-                    {race.posterImage ? (
+                    {mystery ? (
+                      <MysteryRaceArtwork raceName={race.name} compact />
+                    ) : race.posterImage ? (
                       <img
                         src={race.posterImage}
                         alt={race.name}
@@ -100,9 +105,18 @@ export default function RaceList({
                           Live Timing
                         </Badge>
                       )}
+                      {mystery ? (
+                        <Badge variant="outline" className="text-xs font-semibold border-violet-500/40 bg-violet-500/10 text-violet-800 dark:text-violet-300">
+                          Mystery Race
+                        </Badge>
+                      ) : null}
                       {isCompleted ? (
                         <Badge variant="secondary" className="text-xs font-semibold">
                           Finished
+                        </Badge>
+                      ) : mystery ? (
+                        <Badge variant="muted" className="text-xs font-semibold">
+                          Locked
                         </Badge>
                       ) : regOpen ? (
                         <Badge variant="success" className="text-xs font-semibold">
@@ -136,29 +150,37 @@ export default function RaceList({
                     </div>
 
                     {/* Distances & Prices */}
-                    <div className="flex flex-wrap gap-2">
-                      {(race.distances || []).length === 0 ? (
-                        <span className="text-xs text-[var(--text-secondary)]">Distances to be announced</span>
-                      ) : (
-                        race.distances.map((d) => (
-                          <Badge
-                            key={d.id}
-                            variant="secondary"
-                            className="text-xs py-1 px-2 font-semibold border-[var(--border-default)] tabular-nums"
-                          >
-                            {d.label}
-                            {d.price > 0 && <span className="text-red-700 dark:text-red-400 ml-1">₱{d.price.toFixed(0)}</span>}
-                          </Badge>
-                        ))
-                      )}
-                    </div>
+                    {mystery ? (
+                      <p className="text-xs text-[var(--text-secondary)]">
+                        Distances, route, and inclusions stay hidden until reveal.
+                      </p>
+                    ) : (
+                      <>
+                        <div className="flex flex-wrap gap-2">
+                          {(race.distances || []).length === 0 ? (
+                            <span className="text-xs text-[var(--text-secondary)]">Distances to be announced</span>
+                          ) : (
+                            race.distances.map((d) => (
+                              <Badge
+                                key={d.id}
+                                variant="secondary"
+                                className="text-xs py-1 px-2 font-semibold border-[var(--border-default)] tabular-nums"
+                              >
+                                {d.label}
+                                {d.price > 0 && <span className="text-red-700 dark:text-red-400 ml-1">₱{d.price.toFixed(0)}</span>}
+                              </Badge>
+                            ))
+                          )}
+                        </div>
 
-                    {/* Inclusions */}
-                    {(race.inclusions || []).length > 0 && (
-                      <div className="flex items-start gap-2 text-xs text-[var(--text-secondary)] line-clamp-1">
-                        <Tag className="w-3.5 h-3.5 text-red-700 dark:text-red-400 shrink-0 mt-1" aria-hidden="true" />
-                        <span className="truncate">Includes: {race.inclusions.join(', ')}</span>
-                      </div>
+                        {/* Inclusions */}
+                        {(race.inclusions || []).length > 0 && (
+                          <div className="flex items-start gap-2 text-xs text-[var(--text-secondary)] line-clamp-1">
+                            <Tag className="w-3.5 h-3.5 text-red-700 dark:text-red-400 shrink-0 mt-1" aria-hidden="true" />
+                            <span className="truncate">Includes: {race.inclusions.join(', ')}</span>
+                          </div>
+                        )}
+                      </>
                     )}
                   </CardContent>
                 </div>

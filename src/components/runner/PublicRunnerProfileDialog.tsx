@@ -1,18 +1,11 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { Suspense, useEffect, useId, useRef, useState } from 'react';
 import { Award, Flag, MapPin, MessageSquare, ShieldBan, Trophy, Users2, X } from 'lucide-react';
-import { BADGE_TIER_META } from '../../lib/badges/presets';
+import { BADGE_TIER_META } from '../../lib/badges/progression';
 import type { BadgeDefinition, PinnedBadgeSnapshot } from '../../lib/badges/types';
 import type { LeaderboardEntry } from '../../lib/community/leaderboardClient';
+import { lazyWithRetry } from '../../lib/lazyWithRetry';
 import BadgeArtwork from '../badges/BadgeArtwork';
 import ClubVerifiedBadge from '../clubs/ClubVerifiedBadge';
-import {
-  E2E_SOCIAL_POSTS_KEY,
-  E2E_USER_BLOCKS_KEY,
-  buildDevPublicRunnerProfileFixture,
-  buildDevStarterSocialPosts,
-  readDevSessionJson,
-  toggleDevUserBlockFixture,
-} from '../../lib/clubs/e2eFixtures';
 import {
   fetchSocialFeed,
   loadPublicRunnerProfile,
@@ -21,8 +14,10 @@ import {
 import type { PublicRunnerProfile, SocialPostRecord } from '../../lib/social/types';
 import DialogSurface from '../ui/DialogSurface';
 import { useFeedback } from '../ui/FeedbackProvider';
-import ReportContentDialog from './ReportContentDialog';
 import { RunnerQueueSkeleton } from './RunnerMobilePrimitives';
+
+const reportDialogLazy = lazyWithRetry(() => import('./ReportContentDialog'));
+const ReportContentDialog = reportDialogLazy.Component;
 
 export interface PublicRunnerProfileDialogProps {
   targetUid: string | null;
@@ -90,16 +85,29 @@ export default function PublicRunnerProfileDialog({
     }
 
     if (isE2e) {
-      setProfile(buildDevPublicRunnerProfileFixture(targetUid));
-      const storedPosts = readDevSessionJson<SocialPostRecord>(E2E_SOCIAL_POSTS_KEY) ?? buildDevStarterSocialPosts();
-      setRecentPosts(
-        storedPosts
-          .filter((p) => p.uid === targetUid && p.visibility === 'public' && !p.deletedAt && !p.hiddenByModeration)
-          .slice(0, 6),
-      );
-      setLoading(false);
-      setLoadError('');
-      return;
+      void import('../../lib/clubs/e2eFixtures').then((fx) => {
+        if (cancelled) return;
+        setProfile(fx.buildDevPublicRunnerProfileFixture(targetUid));
+        const storedPosts =
+          fx.readDevSessionJson<SocialPostRecord>(fx.E2E_SOCIAL_POSTS_KEY) ??
+          fx.buildDevStarterSocialPosts();
+        setRecentPosts(
+          storedPosts
+            .filter(
+              (p) =>
+                p.uid === targetUid &&
+                p.visibility === 'public' &&
+                !p.deletedAt &&
+                !p.hiddenByModeration,
+            )
+            .slice(0, 6),
+        );
+        setLoading(false);
+        setLoadError('');
+      });
+      return () => {
+        cancelled = true;
+      };
     }
 
     setLoading(true);
@@ -160,8 +168,9 @@ export default function PublicRunnerProfileDialog({
     setBlocking(true);
     try {
       if (isE2e) {
-        const current = readDevSessionJson<string>(E2E_USER_BLOCKS_KEY) ?? [];
-        toggleDevUserBlockFixture(current, targetUid, true);
+        const fx = await import('../../lib/clubs/e2eFixtures');
+        const current = fx.readDevSessionJson<string>(fx.E2E_USER_BLOCKS_KEY) ?? [];
+        fx.toggleDevUserBlockFixture(current, targetUid, true);
       } else {
         await toggleUserBlock(targetUid, true);
       }
@@ -424,7 +433,7 @@ export default function PublicRunnerProfileDialog({
                           {post.text || '[Media update]'}
                         </p>
                         <p className="text-xs font-mono text-[var(--text-secondary)]">
-                          {post.createdAt.slice(0, 10)} · {post.kudosCount} kudos
+                          {String(post.createdAt || '').slice(0, 10) || 'Recently'} · {post.kudosCount || 0} kudos
                         </p>
                       </article>
                     ))}
@@ -436,15 +445,19 @@ export default function PublicRunnerProfileDialog({
         )}
       </DialogSurface>
 
-      <ReportContentDialog
-        open={reportOpen}
-        actorUid={viewerUid}
-        targetType="user"
-        targetId={targetUid}
-        targetUid={targetUid}
-        targetLabel={displayName}
-        onClose={() => setReportOpen(false)}
-      />
+      {reportOpen && (
+        <Suspense fallback={null}>
+          <ReportContentDialog
+            open
+            actorUid={viewerUid}
+            targetType="user"
+            targetId={targetUid}
+            targetUid={targetUid}
+            targetLabel={displayName}
+            onClose={() => setReportOpen(false)}
+          />
+        </Suspense>
+      )}
     </>
   );
 }

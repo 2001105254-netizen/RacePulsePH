@@ -754,3 +754,565 @@ test('createCheckout validates and persists split name fields while remaining ba
   assert.equal(legacyPending.registration.fullName, 'JUAN DELA CRUZ');
   assert.equal(legacyPending.registration.firstName, undefined);
 });
+
+test('POST /coupons/preview validates fixed per-distance coupons, expiry, maxUses, and online minimum', async () => {
+  const clockMs = Date.parse('2026-12-08T10:00:00.000Z');
+  const store = createMockFirestore({
+    ...baseDocs(),
+    'races/race_1/coupons/21K__EARLY300': {
+      id: '21K__EARLY300',
+      raceId: 'race_1',
+      distanceId: 'd21',
+      distanceLabel: '21K',
+      code: 'EARLY300',
+      discountCentavos: 30_000,
+      discountAmount: 300,
+      active: true,
+      maxUses: 10,
+      usedCount: 2,
+      expiresAt: '2026-12-31',
+    },
+    'races/race_1/coupons/21K__EXPIRED': {
+      id: '21K__EXPIRED',
+      raceId: 'race_1',
+      distanceId: 'd21',
+      distanceLabel: '21K',
+      code: 'EXPIRED',
+      discountCentavos: 20_000,
+      discountAmount: 200,
+      active: true,
+      maxUses: null,
+      usedCount: 0,
+      expiresAt: '2026-12-01',
+    },
+    'races/race_1/coupons/21K__MAXED': {
+      id: '21K__MAXED',
+      raceId: 'race_1',
+      distanceId: 'd21',
+      distanceLabel: '21K',
+      code: 'MAXED',
+      discountCentavos: 20_000,
+      discountAmount: 200,
+      active: true,
+      maxUses: 5,
+      usedCount: 5,
+      expiresAt: null,
+    },
+    'races/race_1/coupons/21K__COMP1500': {
+      id: '21K__COMP1500',
+      raceId: 'race_1',
+      distanceId: 'd21',
+      distanceLabel: '21K',
+      code: 'COMP1500',
+      discountCentavos: 150_000,
+      discountAmount: 1500,
+      active: true,
+      maxUses: 2,
+      usedCount: 0,
+      expiresAt: null,
+    },
+    'races/race_1/coupons/21K__SUBPESO': {
+      id: '21K__SUBPESO',
+      raceId: 'race_1',
+      distanceId: 'd21',
+      distanceLabel: '21K',
+      code: 'SUBPESO',
+      discountCentavos: 149_950,
+      discountAmount: 1499.5,
+      active: true,
+      maxUses: null,
+      usedCount: 0,
+      expiresAt: null,
+    },
+  });
+  const admin = createMockAdmin({ 'tok-1': { uid: 'runner-1', email: 'runner@example.com' } });
+  const handler = createPaymentsApp({
+    admin,
+    db: store.db,
+    getPaymongoSecretKey: () => ['sk', 'test', 'unit000000000000'].join('_'),
+    getPaymongoWebhookSecret: () => ['whsec', 'unit000000000000'].join('_'),
+    getAppUrl: () => 'https://racepulseph.web.app',
+    appCheckMode: 'off',
+    turnstileMode: 'off',
+    now: () => clockMs,
+  });
+
+  // Valid coupon preview
+  const okRes = makeRes();
+  await handler(
+    makeReq({
+      path: '/coupons/preview',
+      headers: { authorization: 'Bearer tok-1' },
+      body: { raceId: 'race_1', distance: '21K', couponCode: ' early300 ' },
+    }),
+    okRes,
+  );
+  assert.equal(okRes.statusCode, 200);
+  assert.equal(okRes.body.valid, true);
+  assert.equal(okRes.body.code, 'EARLY300');
+  assert.equal(okRes.body.originalCentavos, 150_000);
+  assert.equal(okRes.body.discountCentavos, 30_000);
+  assert.equal(okRes.body.finalCentavos, 120_000);
+  assert.equal(okRes.body.isFreeComp, false);
+
+  // Full comp coupon preview
+  const compRes = makeRes();
+  await handler(
+    makeReq({
+      path: '/coupons/preview',
+      headers: { authorization: 'Bearer tok-1' },
+      body: { raceId: 'race_1', distance: '21K', couponCode: 'COMP1500' },
+    }),
+    compRes,
+  );
+  assert.equal(compRes.statusCode, 200);
+  assert.equal(compRes.body.finalCentavos, 0);
+  assert.equal(compRes.body.isFreeComp, true);
+
+  // Expired -> 400
+  const expRes = makeRes();
+  await handler(
+    makeReq({
+      path: '/coupons/preview',
+      headers: { authorization: 'Bearer tok-1' },
+      body: { raceId: 'race_1', distance: '21K', couponCode: 'EXPIRED' },
+    }),
+    expRes,
+  );
+  assert.equal(expRes.statusCode, 400);
+
+  // Maxed out -> 409
+  const maxRes = makeRes();
+  await handler(
+    makeReq({
+      path: '/coupons/preview',
+      headers: { authorization: 'Bearer tok-1' },
+      body: { raceId: 'race_1', distance: '21K', couponCode: 'MAXED' },
+    }),
+    maxRes,
+  );
+  assert.equal(maxRes.statusCode, 409);
+
+  // Sub-1-peso online charge -> 400
+  const subRes = makeRes();
+  await handler(
+    makeReq({
+      path: '/coupons/preview',
+      headers: { authorization: 'Bearer tok-1' },
+      body: { raceId: 'race_1', distance: '21K', couponCode: 'SUBPESO' },
+    }),
+    subRes,
+  );
+  assert.equal(subRes.statusCode, 400);
+
+  // Unknown code -> 404
+  const missingRes = makeRes();
+  await handler(
+    makeReq({
+      path: '/coupons/preview',
+      headers: { authorization: 'Bearer tok-1' },
+      body: { raceId: 'race_1', distance: '21K', couponCode: 'NOPE999' },
+    }),
+    missingRes,
+  );
+  assert.equal(missingRes.statusCode, 404);
+});
+
+test('POST /checkout applies fixed coupon, enforces maxUses under concurrency, compensates on PayMongo failure, and persists coupon audit fields via webhook', async () => {
+  const webhookSecret = ['whsec', 'unit000000000000'].join('_');
+  const liveKey = ['sk', 'live', 'unit000000000000'].join('_');
+  const clockMs = Date.parse('2026-12-08T10:00:00.000Z');
+  const nowSec = Math.floor(clockMs / 1000);
+  const store = createMockFirestore({
+    ...baseDocs(),
+    'users/runner-2': { uid: 'runner-2', role: 'runner', approved: true, email: 'runner2@example.com' },
+    'races/race_1/coupons/21K__ONELEFT': {
+      id: '21K__ONELEFT',
+      raceId: 'race_1',
+      distanceId: 'd21',
+      distanceLabel: '21K',
+      code: 'ONELEFT',
+      discountCentavos: 30_000,
+      discountAmount: 300,
+      active: true,
+      maxUses: 1,
+      usedCount: 0,
+      expiresAt: null,
+    },
+  });
+  const admin = createMockAdmin({
+    'tok-1': { uid: 'runner-1', email: 'runner@example.com' },
+    'tok-2': { uid: 'runner-2', email: 'runner2@example.com' },
+  });
+
+  let paymongoPayloads = [];
+  let failNextPaymongo = false;
+  const handler = createPaymentsApp({
+    admin,
+    db: store.db,
+    getPaymongoSecretKey: () => liveKey,
+    getPaymongoWebhookSecret: () => webhookSecret,
+    getAppUrl: () => 'https://racepulseph.web.app',
+    appCheckMode: 'off',
+    turnstileMode: 'off',
+    now: () => clockMs,
+    fetchImpl: async (_url, init) => {
+      paymongoPayloads.push(JSON.parse(init.body));
+      if (failNextPaymongo) {
+        failNextPaymongo = false;
+        return {
+          ok: false,
+          async json() {
+            return { errors: [{ detail: 'Gateway down' }] };
+          },
+        };
+      }
+      return {
+        ok: true,
+        async json() {
+          return { data: { id: 'cs_coupon_1', attributes: { checkout_url: 'https://checkout.paymongo.com/cs_coupon_1' } } };
+        },
+      };
+    },
+  });
+
+  // First attempt fails at PayMongo -> must release coupon quota back to 0!
+  failNextPaymongo = true;
+  const resFail = makeRes();
+  await handler(
+    makeReq({
+      headers: { authorization: 'Bearer tok-1' },
+      body: { registration: { ...validRegistration(), couponCode: 'ONELEFT' } },
+    }),
+    resFail,
+  );
+  assert.equal(resFail.statusCode, 502);
+  assert.equal(store.docs.get('races/race_1/coupons/21K__ONELEFT').usedCount, 0);
+
+  // Two concurrent checkouts racing for the single remaining use
+  const resA = makeRes();
+  const resB = makeRes();
+  await Promise.all([
+    handler(
+      makeReq({
+        headers: { authorization: 'Bearer tok-1' },
+        body: { registration: { ...validRegistration(), couponCode: 'ONELEFT' } },
+      }),
+      resA,
+    ),
+    handler(
+      makeReq({
+        headers: { authorization: 'Bearer tok-2' },
+        body: { registration: { ...validRegistration(), couponCode: 'ONELEFT' } },
+      }),
+      resB,
+    ),
+  ]);
+  const statuses = [resA.statusCode, resB.statusCode].sort();
+  assert.deepEqual(statuses, [200, 409]);
+  assert.equal(store.docs.get('races/race_1/coupons/21K__ONELEFT').usedCount, 1);
+
+  // PayMongo received discounted centavos (150000 - 30000 = 120000)
+  const successPayload = paymongoPayloads[paymongoPayloads.length - 1];
+  assert.equal(successPayload.data.attributes.line_items[0].amount, 120_000);
+  assert.match(successPayload.data.attributes.line_items[0].name, /ONELEFT/);
+
+  const winnerRes = resA.statusCode === 200 ? resA : resB;
+  const winnerUid = resA.statusCode === 200 ? 'runner-1' : 'runner-2';
+  const webhookBody = {
+    data: {
+      attributes: {
+        livemode: true,
+        type: 'checkout_session.payment.paid',
+        data: {
+          id: 'cs_coupon_1',
+          attributes: {
+            reference_number: winnerRes.body.paymentId,
+            payments: [{ attributes: { status: 'paid', amount: 120_000, currency: 'PHP', source: { type: 'gcash' } } }],
+          },
+        },
+      },
+    },
+  };
+  const sig = signWebhook({ secret: webhookSecret, timestampSec: nowSec, body: webhookBody, livemode: true });
+  const whRes = makeRes();
+  await handler(
+    makeReq({
+      path: '/webhooks/paymongo',
+      headers: { 'paymongo-signature': sig.signature },
+      body: webhookBody,
+      rawBody: sig.rawBody,
+    }),
+    whRes,
+  );
+  assert.equal(whRes.statusCode, 200);
+  const runnerDoc = store.docs.get(`runners/${winnerUid}_race_1`);
+  assert.equal(runnerDoc.paymentAmount, 1200);
+  assert.equal(runnerDoc.amountCentavos, 120_000);
+  assert.equal(runnerDoc.originalAmount, 1500);
+  assert.equal(runnerDoc.originalAmountCentavos, 150_000);
+  assert.equal(runnerDoc.discountAmount, 300);
+  assert.equal(runnerDoc.discountCentavos, 30_000);
+  assert.equal(runnerDoc.couponCode, 'ONELEFT');
+});
+
+test('POST /checkout handles 100%-off comp coupon directly without calling PayMongo and refreshes stale pending session when coupon changes', async () => {
+  const clockMs = Date.parse('2026-12-08T10:00:00.000Z');
+  const store = createMockFirestore({
+    ...baseDocs(),
+    'users/runner-2': { uid: 'runner-2', role: 'runner', approved: true, email: 'runner2@example.com' },
+    'races/race_1/coupons/21K__FREE21K': {
+      id: '21K__FREE21K',
+      raceId: 'race_1',
+      distanceId: 'd21',
+      distanceLabel: '21K',
+      code: 'FREE21K',
+      discountCentavos: 150_000,
+      discountAmount: 1500,
+      active: true,
+      maxUses: 1,
+      usedCount: 0,
+      expiresAt: null,
+    },
+    'races/race_1/coupons/21K__SAVE200': {
+      id: '21K__SAVE200',
+      raceId: 'race_1',
+      distanceId: 'd21',
+      distanceLabel: '21K',
+      code: 'SAVE200',
+      discountCentavos: 20_000,
+      discountAmount: 200,
+      active: true,
+      maxUses: 5,
+      usedCount: 0,
+      expiresAt: null,
+    },
+  });
+  const admin = createMockAdmin({
+    'tok-1': { uid: 'runner-1', email: 'runner@example.com' },
+    'tok-2': { uid: 'runner-2', email: 'runner2@example.com' },
+  });
+
+  let paymongoCalls = 0;
+  let lastAmount = null;
+  const handler = createPaymentsApp({
+    admin,
+    db: store.db,
+    getPaymongoSecretKey: () => ['sk', 'test', 'unit000000000000'].join('_'),
+    getPaymongoWebhookSecret: () => ['whsec', 'unit000000000000'].join('_'),
+    getAppUrl: () => 'https://racepulseph.web.app',
+    appCheckMode: 'off',
+    turnstileMode: 'off',
+    now: () => clockMs,
+    fetchImpl: async (_url, init) => {
+      paymongoCalls += 1;
+      lastAmount = JSON.parse(init.body).data.attributes.line_items[0].amount;
+      return {
+        ok: true,
+        async json() {
+          return { data: { id: `cs_${paymongoCalls}`, attributes: { checkout_url: `https://checkout.paymongo.com/cs_${paymongoCalls}` } } };
+        },
+      };
+    },
+  });
+
+  // 100%-off comp completes immediately without hitting PayMongo
+  const compRes = makeRes();
+  await handler(
+    makeReq({
+      headers: { authorization: 'Bearer tok-1' },
+      body: { registration: { ...validRegistration(), couponCode: 'FREE21K' } },
+    }),
+    compRes,
+  );
+  assert.equal(compRes.statusCode, 200);
+  assert.equal(compRes.body.compCompleted, true);
+  assert.equal(paymongoCalls, 0);
+  const compRunner = store.docs.get('runners/runner-1_race_1');
+  assert.equal(compRunner.paymentStatus, 'paid');
+  assert.equal(compRunner.paymentMethod, 'coupon');
+  assert.equal(compRunner.paymentAmount, 0);
+  assert.equal(compRunner.couponCode, 'FREE21K');
+  assert.equal(store.docs.get('races/race_1/coupons/21K__FREE21K').usedCount, 1);
+
+  // Runner 2 starts checkout without coupon (150000), then applies SAVE200 (130000) -> must NOT reuse full-price session!
+  const fullRes = makeRes();
+  await handler(
+    makeReq({
+      headers: { authorization: 'Bearer tok-2' },
+      body: { registration: validRegistration() },
+    }),
+    fullRes,
+  );
+  assert.equal(fullRes.statusCode, 200);
+  assert.equal(lastAmount, 150_000);
+
+  const discRes = makeRes();
+  await handler(
+    makeReq({
+      headers: { authorization: 'Bearer tok-2' },
+      body: { registration: { ...validRegistration(), couponCode: 'SAVE200' } },
+    }),
+    discRes,
+  );
+  assert.equal(discRes.statusCode, 200);
+  assert.equal(paymongoCalls, 2);
+  assert.equal(lastAmount, 130_000);
+  assert.notEqual(discRes.body.paymentId, fullRes.body.paymentId);
+  assert.equal(store.docs.get('races/race_1/coupons/21K__SAVE200').usedCount, 1);
+
+  // Runner 2 changes mind and submits without coupon again -> releases SAVE200 back to 0!
+  const revertRes = makeRes();
+  await handler(
+    makeReq({
+      headers: { authorization: 'Bearer tok-2' },
+      body: { registration: validRegistration() },
+    }),
+    revertRes,
+  );
+  assert.equal(revertRes.statusCode, 200);
+  assert.equal(store.docs.get('races/race_1/coupons/21K__SAVE200').usedCount, 0);
+});
+
+test('POST /manual-register validates fixed coupon atomically, supports idempotent retries, enforces maxUses, and auto-confirms 100%-off comp', async () => {
+  const clockMs = Date.parse('2026-12-08T10:00:00.000Z');
+  const store = createMockFirestore({
+    'users/runner-1': { uid: 'runner-1', role: 'runner', approved: true, email: 'runner@example.com' },
+    'users/runner-2': { uid: 'runner-2', role: 'runner', approved: true, email: 'runner2@example.com' },
+    'users/runner-3': { uid: 'runner-3', role: 'runner', approved: true, email: 'runner3@example.com' },
+    'races/race_manual': {
+      id: 'race_manual',
+      name: 'Cebu Trail 2026',
+      registrationOpen: true,
+      onlinePaymentEnabled: false,
+      manualPaymentEnabled: true,
+      entryCategories: ['solo'],
+      distances: [{ id: 'd21', label: '21K', km: 21, price: 1500, hasCoupons: true }],
+    },
+    'races/race_manual/coupons/21K__MAN300': {
+      id: '21K__MAN300',
+      raceId: 'race_manual',
+      distanceId: 'd21',
+      distanceLabel: '21K',
+      code: 'MAN300',
+      discountCentavos: 30_000,
+      discountAmount: 300,
+      active: true,
+      maxUses: 1,
+      usedCount: 0,
+      expiresAt: null,
+    },
+    'races/race_manual/coupons/21K__MANFREE': {
+      id: '21K__MANFREE',
+      raceId: 'race_manual',
+      distanceId: 'd21',
+      distanceLabel: '21K',
+      code: 'MANFREE',
+      discountCentavos: 150_000,
+      discountAmount: 1500,
+      active: true,
+      maxUses: 5,
+      usedCount: 0,
+      expiresAt: null,
+    },
+  });
+  const admin = createMockAdmin({
+    'tok-1': { uid: 'runner-1', email: 'runner@example.com' },
+    'tok-2': { uid: 'runner-2', email: 'runner2@example.com' },
+    'tok-3': { uid: 'runner-3', email: 'runner3@example.com' },
+  });
+
+  const handler = createPaymentsApp({
+    admin,
+    db: store.db,
+    getPaymongoSecretKey: () => ['sk', 'test', 'unit000000000000'].join('_'),
+    getPaymongoWebhookSecret: () => ['whsec', 'unit000000000000'].join('_'),
+    getAppUrl: () => 'https://racepulseph.web.app',
+    appCheckMode: 'off',
+    turnstileMode: 'off',
+    now: () => clockMs,
+  });
+
+  const manualReg = { ...validRegistration(), raceId: 'race_manual' };
+
+  // Missing paymentReference when final amount > 0 -> 400
+  const noRefRes = makeRes();
+  await handler(
+    makeReq({
+      path: '/manual-register',
+      headers: { authorization: 'Bearer tok-1' },
+      body: { registration: manualReg, couponCode: 'MAN300', paymentReference: '' },
+    }),
+    noRefRes,
+  );
+  assert.equal(noRefRes.statusCode, 400);
+
+  // Two concurrent runners racing for maxUses: 1 manual coupon
+  const res1 = makeRes();
+  const res2 = makeRes();
+  await Promise.all([
+    handler(
+      makeReq({
+        path: '/manual-register',
+        headers: { authorization: 'Bearer tok-1' },
+        body: { registration: manualReg, couponCode: 'MAN300', paymentReference: 'GCASH-1111' },
+      }),
+      res1,
+    ),
+    handler(
+      makeReq({
+        path: '/manual-register',
+        headers: { authorization: 'Bearer tok-2' },
+        body: { registration: manualReg, couponCode: 'MAN300', paymentReference: 'GCASH-2222' },
+      }),
+      res2,
+    ),
+  ]);
+  assert.deepEqual([res1.statusCode, res2.statusCode].sort(), [200, 409]);
+  assert.equal(store.docs.get('races/race_manual/coupons/21K__MAN300').usedCount, 1);
+
+  const winnerToken = res1.statusCode === 200 ? 'tok-1' : 'tok-2';
+  const winnerRef = res1.statusCode === 200 ? 'GCASH-1111' : 'GCASH-2222';
+  const winnerUid = res1.statusCode === 200 ? 'runner-1' : 'runner-2';
+  const savedWinner = store.docs.get(`runners/${winnerUid}_race_manual`);
+  assert.equal(savedWinner.paymentStatus, 'pending');
+  assert.equal(savedWinner.paymentMethod, 'manual');
+  assert.equal(savedWinner.paymentAmount, 1200);
+  assert.equal(savedWinner.originalAmount, 1500);
+  assert.equal(savedWinner.discountAmount, 300);
+  assert.equal(savedWinner.couponCode, 'MAN300');
+  assert.equal(savedWinner.paymentReference, winnerRef);
+
+  // Idempotent retry by winner returns 200 replayed without incrementing counters
+  const replayRes = makeRes();
+  await handler(
+    makeReq({
+      path: '/manual-register',
+      headers: { authorization: `Bearer ${winnerToken}` },
+      body: { registration: manualReg, couponCode: 'MAN300', paymentReference: winnerRef },
+    }),
+    replayRes,
+  );
+  assert.equal(replayRes.statusCode, 200);
+  assert.equal(replayRes.body.replayed, true);
+  assert.equal(store.docs.get('races/race_manual/coupons/21K__MAN300').usedCount, 1);
+  assert.equal(store.docs.get('bibCounters/race_manual_21K_solo').count, 1);
+
+  // Runner 3 uses 100%-off comp coupon without paymentReference -> paid immediately
+  const compRes = makeRes();
+  await handler(
+    makeReq({
+      path: '/manual-register',
+      headers: { authorization: 'Bearer tok-3' },
+      body: { registration: manualReg, couponCode: 'MANFREE' },
+    }),
+    compRes,
+  );
+  assert.equal(compRes.statusCode, 200);
+  const savedComp = store.docs.get('runners/runner-3_race_manual');
+  assert.equal(savedComp.paymentStatus, 'paid');
+  assert.equal(savedComp.paymentMethod, 'coupon');
+  assert.equal(savedComp.paymentAmount, 0);
+  assert.equal(savedComp.couponCode, 'MANFREE');
+  assert.equal(savedComp.bibNumber, '21-002');
+});

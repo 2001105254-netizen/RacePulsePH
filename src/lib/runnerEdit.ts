@@ -1,6 +1,6 @@
 import type { Gender, Race, RaceEntryCategory, RunnerProfile } from '../types.ts';
 import { splitLegacyFullName } from './personName.ts';
-import { entryCategoryLabels, entryMemberCount, runnerEntryCategory } from './raceEntry.ts';
+import { entryCategoryLabels, entryMemberCount, isUnnamedFreeSlot, runnerEntryCategory } from './raceEntry.ts';
 import { normalizeImportBib } from './rosterImport.ts';
 
 export interface RunnerEditDraft {
@@ -290,6 +290,9 @@ export function buildRunnerEditUpdate(params: {
     nextFullName = collapseText(draft.fullName).toUpperCase();
     if (!nextFullName || nextFullName.length > 100) {
       return { ok: false, error: 'Enter the runner name (up to 100 characters).' };
+    }
+    if (runner.isFreeSlot && (nextFullName.length < 2 || isUnnamedFreeSlot({ fullName: nextFullName, isFreeSlot: true }))) {
+      return { ok: false, error: 'Enter the actual runner name for this Free-slot entry (placeholders are not allowed).' };
     }
     if (nextFullName !== runner.fullName) {
       setFields.fullName = nextFullName;

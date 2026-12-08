@@ -7,9 +7,8 @@ import {
   query,
   where,
 } from 'firebase/firestore';
-import { getDownloadURL, ref, uploadBytes } from 'firebase/storage';
 import { db } from '../../firebase';
-import { storage } from '../../firebaseStorage';
+import { loadFirebaseStorage } from '../lazyStorage';
 import {
   CommunityRunApiError,
   createCommunityRequestId,
@@ -75,6 +74,23 @@ function sanitizeMediaFilename(rawName: string, fallbackExt: string): string {
   const stamp = Date.now().toString(36);
   const maxStemLen = Math.max(1, 110 - rawExt.length);
   return `${stamp}_${cleanStem.slice(0, maxStemLen)}.${rawExt}`;
+}
+
+export function seedSignedMediaUrls(
+  signedUrls: Record<string, string> | null | undefined,
+  expiresAt?: string,
+): void {
+  if (!signedUrls || typeof signedUrls !== 'object') return;
+  const nowMs = Date.now();
+  const serverExpiryMs = expiresAt ? Date.parse(expiresAt) : Number.NaN;
+  const clientExpiryMs = Number.isFinite(serverExpiryMs)
+    ? Math.min(serverExpiryMs - 60_000, nowMs + MEDIA_SIGN_CLIENT_TTL_MS)
+    : nowMs + MEDIA_SIGN_CLIENT_TTL_MS;
+  for (const [path, url] of Object.entries(signedUrls)) {
+    if (typeof path === 'string' && path && typeof url === 'string' && url) {
+      signedUrlCache.set(path, { url, expiresAtMs: clientExpiryMs });
+    }
+  }
 }
 
 export async function signMediaPaths(
@@ -145,6 +161,7 @@ export async function uploadSocialMediaFile(
     });
     if (!check.ok) throw new CommunityRunApiError(check.error, 400);
     const storagePath = `social-media/${uid}/${postId}/${sanitizeMediaFilename(file.name, check.ext)}`;
+    const { getDownloadURL, ref, storage, uploadBytes } = await loadFirebaseStorage();
     const storageRef = ref(storage, storagePath);
     let timer: ReturnType<typeof globalThis.setTimeout> | undefined;
     try {
@@ -180,6 +197,7 @@ export async function uploadSocialMediaFile(
   if (!imgCheck.ok) throw new CommunityRunApiError(imgCheck.error, 400);
 
   const storagePath = `social-media/${uid}/${postId}/${sanitizeMediaFilename(file.name, imgCheck.ext)}`;
+  const { getDownloadURL, ref, storage, uploadBytes } = await loadFirebaseStorage();
   const storageRef = ref(storage, storagePath);
   let timer: ReturnType<typeof globalThis.setTimeout> | undefined;
   try {
@@ -210,8 +228,18 @@ export async function fetchSocialFeed(input: {
   limit?: number;
   cursor?: string | null;
   authorUid?: string;
-}): Promise<{ posts: SocialPostRecord[]; nextCursor: string | null }> {
-  return postSocialApi(
+}): Promise<{
+  posts: SocialPostRecord[];
+  nextCursor: string | null;
+  signedUrls?: Record<string, string>;
+  signedUrlsExpiresAt?: string;
+}> {
+  const res = await postSocialApi<{
+    posts: SocialPostRecord[];
+    nextCursor: string | null;
+    signedUrls?: Record<string, string>;
+    signedUrlsExpiresAt?: string;
+  }>(
     '/social/feed',
     {
       mode: input.mode,
@@ -221,6 +249,10 @@ export async function fetchSocialFeed(input: {
     },
     'Load social feed',
   );
+  if (res.signedUrls) {
+    seedSignedMediaUrls(res.signedUrls, res.signedUrlsExpiresAt);
+  }
+  return res;
 }
 
 export async function fetchRouteSnaps(input: {

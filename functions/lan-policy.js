@@ -18,16 +18,45 @@ function authorize(s, method, route, body, existing) {
   if (cleanRoute === '/api/rfid-test-events/stream') {
     return method === 'GET' && can(s, 'timing.scan') && (!payload.raceId || scope(s, payload.raceId));
   }
+  if (cleanRoute === '/api/wave-timing-settings') {
+    if (method === 'GET') {
+      return (can(s, 'timing.view') || can(s, 'timing.start')) && typeof payload.raceId === 'string' && scope(s, payload.raceId);
+    }
+    if (method === 'POST') {
+      return typeof payload.raceId === 'string' && scope(s, payload.raceId) && (can(s, 'timing.start') || can(s, 'timing.correct') || can(s, 'race.categories'));
+    }
+    return false;
+  }
+  if (/^\/api\/test-runs\/[a-zA-Z0-9_-]{1,128}(?:\/(scans|waves|reset))?$/.test(cleanRoute)) {
+    const isSubAction = /\/(scans|waves|reset)$/.test(cleanRoute);
+    if (method === 'GET' && !isSubAction) {
+      return can(s, 'timing.scan') && (!payload.raceId || (typeof payload.raceId === 'string' && scope(s, payload.raceId)));
+    }
+    if (method === 'POST' && isSubAction) {
+      return can(s, 'timing.scan') && (!payload.raceId || (typeof payload.raceId === 'string' && scope(s, payload.raceId)));
+    }
+    return false;
+  }
+  if (cleanRoute === '/api/media/normalize') {
+    return method === 'POST' && Boolean(s.uid);
+  }
   if (cleanRoute === '/api/orders/reset' || cleanRoute === '/api/chip-reads/reset') {
     return method === 'POST' && s.authority === true && (cleanRoute.startsWith('/api/orders') || s.scope === 'all');
   }
   if (
     cleanRoute === '/api/rfid-events'
     || cleanRoute === '/api/rfid-events/stream'
-    || cleanRoute === '/api/bridge/spool/summary'
-    || cleanRoute === '/api/bridge/spool/events'
   ) {
     return method === 'GET' && can(s, 'timing.scan') && typeof payload.raceId === 'string' && scope(s, payload.raceId);
+  }
+  if (
+    cleanRoute === '/api/bridge/spool/summary'
+    || cleanRoute === '/api/bridge/spool/events'
+  ) {
+    return (method === 'GET' || method === 'POST') && can(s, 'timing.scan') && typeof payload.raceId === 'string' && scope(s, payload.raceId);
+  }
+  if (cleanRoute === '/api/bridge/spool/ack') {
+    return method === 'POST' && can(s, 'timing.scan') && typeof payload.raceId === 'string' && scope(s, payload.raceId);
   }
   if (cleanRoute === '/api/wave-starts') {
     if (method === 'GET') {

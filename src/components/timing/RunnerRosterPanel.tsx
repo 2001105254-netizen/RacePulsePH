@@ -228,21 +228,23 @@ export function RunnerRosterPanel({
         </div>
       </div>
 
-      <div className="space-y-4 max-h-[28rem] overflow-y-auto pr-1 lg:flex-1 lg:min-h-0 lg:max-h-none">
+      <div className="space-y-4 max-h-[28rem] overflow-y-auto scroll-pt-10 pr-1 lg:flex-1 lg:min-h-0 lg:max-h-none">
         {distanceGroups.length === 0 ? (
           <p className="text-xs text-[var(--text-secondary)] py-2">No runners registered yet.</p>
         ) : visibleGroups.length === 0 ? (
           <p className="text-xs text-[var(--text-secondary)] py-2">No runners match your filter.</p>
         ) : (
           visibleGroups.map((group) => (
-            <div key={group.distance} className="space-y-2">
-              <div className="flex items-center justify-between gap-2 sticky top-0 bg-[var(--surface-card)] py-1 z-10 border-b border-[var(--border-default)]">
-                <h4 className="text-xs font-semibold uppercase tracking-wider text-red-700 dark:text-red-400">{group.distance}</h4>
-                <span className="text-xs font-mono font-semibold text-[var(--text-secondary)] tabular-nums">
-                  {hasCheckInTracking
-                    ? `${group.checkedInCount}/${group.totalInDistance} checked in`
-                    : `${group.runners.length} runners`}
-                </span>
+            <div key={group.distance} className="space-y-2 [overflow-anchor:none]">
+              <div className="rp-sticky-group-container">
+                <div className="rp-sticky-group-header flex items-center justify-between gap-2 py-2 border-b border-[var(--border-default)]">
+                  <h4 className="text-xs font-semibold uppercase tracking-wider text-red-700 dark:text-red-400">{group.distance}</h4>
+                  <span className="text-xs font-mono font-semibold text-[var(--text-secondary)] tabular-nums">
+                    {hasCheckInTracking
+                      ? `${group.checkedInCount}/${group.totalInDistance} checked in`
+                      : `${group.runners.length} runners`}
+                  </span>
+                </div>
               </div>
               <div className="space-y-2">
                 {group.runners.map((r) => {

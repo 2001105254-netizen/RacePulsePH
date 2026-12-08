@@ -201,6 +201,7 @@ namespace RacePulseRfidBridge
         public int DedupeMilliseconds { get; set; } = 4000;
         public bool DedupeAcrossAntennas { get; set; } = true;
         public string StationProfile { get; set; } = "finish-standard";
+        public string ReaderProfile { get; set; } = "finish";
         public string BridgeKey { get; set; } = "";
         public string RaceId { get; set; } = "";
         public string SpoolDirectory { get; set; } = "";
@@ -406,6 +407,16 @@ namespace RacePulseRfidBridge
         public int SkippedAlreadySentCount { get; set; }
         public int FailedCount { get; set; }
         public string StatusMessage { get; set; } = "";
+    }
+
+    public sealed class BridgeWaveTimingSettings
+    {
+        public int PreStartLeadMinutes { get; set; } = 5;
+        public bool AutoArmStartRfid { get; set; } = true;
+        public int AutoArmLeadSeconds { get; set; } = 5;
+        public int LateStartWindowMinutes { get; set; } = 10;
+        public bool AutoArmFinishAfterLateWindow { get; set; } = true;
+        public int? MinExpectedFinishMinutes { get; set; }
     }
 
     public sealed class BridgeSpoolFlushResult

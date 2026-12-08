@@ -32,7 +32,7 @@ import { checkpointType, computeResults, getWaveStartTime } from '../../lib/timi
 import { buildRaceFrameDefaultCaption } from '../../lib/frames/frameCompose';
 import { ChipRead, PublicLeaderboardEntry, PublicLiveResults, Race, RunnerProfile } from '../../types';
 import RaceFramesCard from '../frames/RaceFramesCard';
-import EventCourseRunnerPanel from '../routes/EventCourseRunnerPanel';
+import EventCourseRunnerPanel from '../routes/LazyEventCourseRunnerPanel';
 import { TimingChipDot } from '../ui/KineticTelemetry';
 import RaceTimeText from '../ui/RaceTimeText';
 import {
@@ -50,8 +50,8 @@ import {
   drawFittedRaceBibText,
   drawFittedRaceBibTextLines,
   loadDataImage,
-  philippineTodayStr,
-} from './runnerUtils';
+} from './raceBibCanvas';
+import { philippineTodayStr } from './runnerUtils';
 
 export type MyPassesFilter = 'all' | 'upcoming' | 'completed';
 
@@ -415,7 +415,10 @@ function useLivePassTelemetry(runnerProfile: RunnerProfile, race: Race | undefin
   }, [localResult, officialEntry, resultsArePublic]);
 
   const orderedCheckpoints = useMemo(
-    () => (activeRace ? [...activeRace.checkpoints].sort((a, b) => a.order - b.order) : []),
+    () =>
+      activeRace && Array.isArray(activeRace.checkpoints)
+        ? [...activeRace.checkpoints].sort((a, b) => a.order - b.order)
+        : [],
     [activeRace],
   );
 

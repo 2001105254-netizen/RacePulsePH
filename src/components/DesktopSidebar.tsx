@@ -407,6 +407,8 @@ export default function DesktopSidebar({
                   type="button"
                   data-tour-target={item.tourTarget || `nav-${item.key}`}
                   onClick={item.onClick}
+                  onMouseEnter={item.onPreload}
+                  onFocus={item.onPreload}
                   aria-label={ariaLabel}
                   aria-current={item.active ? 'page' : undefined}
                   title={item.label}

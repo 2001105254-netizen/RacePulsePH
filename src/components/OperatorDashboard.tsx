@@ -70,6 +70,7 @@ import {
 } from '../lib/engraving';
 import { cleanEngravingText } from '../lib/engravingLayout';
 import { subscribeLiveResultByRace } from '../lib/liveResultsStore';
+import { getSharedRaceRunnersSnapshot, subscribeSharedRaceRunners } from '../lib/raceDataStore';
 import { formatDateTime } from '../lib/preciseTime';
 import { useWorkspaceHeader } from '../lib/workspaceHeader';
 import { EngravingOrder, EngravingStats, EngravingStatus, PublicLeaderboardEntry, RunnerProfile } from '../types';
@@ -397,24 +398,32 @@ export default function OperatorDashboard({ launchRequest, fixtureOrders }: Oper
       setEventRunnersError(null);
       return;
     }
-    setEventRunnersLoading(true);
-    setEventRunnersError(null);
-    const unsubscribe = onSnapshot(
-      query(collection(db, 'runners'), where('raceId', '==', selectedRaceId)),
-      (snapshot) => {
-        const runners = snapshot.docs
-          .map((runnerDoc) => runnerDoc.data() as RunnerProfile)
-          .sort((a, b) => a.bibNumber.localeCompare(b.bibNumber, undefined, { numeric: true }));
+    const warm = getSharedRaceRunnersSnapshot(selectedRaceId);
+    if (warm.loaded) {
+      setEventRunners(
+        [...warm.items].sort((a, b) => a.bibNumber.localeCompare(b.bibNumber, undefined, { numeric: true })),
+      );
+      setEventRunnersLoading(false);
+      setEventRunnersError(null);
+    } else {
+      setEventRunnersLoading(true);
+      setEventRunnersError(null);
+    }
+    const unsubscribe = subscribeSharedRaceRunners(selectedRaceId, (snap) => {
+      if (snap.loaded) {
+        const runners = [...snap.items].sort((a, b) =>
+          a.bibNumber.localeCompare(b.bibNumber, undefined, { numeric: true }),
+        );
         setEventRunners(runners);
         setEventRunnersLoading(false);
-      },
-      (error) => {
-        console.warn('Engraving event roster listener failed:', error.message);
+        setEventRunnersError(null);
+      } else if (snap.error) {
+        console.warn('Engraving event roster listener failed:', snap.error);
         setEventRunners([]);
         setEventRunnersLoading(false);
         setEventRunnersError('Could not load event roster. Check network connection or permissions.');
-      },
-    );
+      }
+    });
     return () => unsubscribe();
   }, [fixtureOrders, selectedRaceId]);
 

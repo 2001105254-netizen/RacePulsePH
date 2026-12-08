@@ -710,6 +710,7 @@ test('collectVerifiedFinishedRaceIds requires completedAt, matching runner/claim
     { id: 'race_review', completedAt: '2026-11-15T12:00:00Z' },
     { id: 'race_claimed', completedAt: '2026-11-18T12:00:00Z' },
     { id: 'race_free_slot', completedAt: '2026-11-19T12:00:00Z' },
+    { id: 'race_test_sim', completedAt: '2026-11-20T12:00:00Z', isTestRace: true },
   ];
   const liveResults = {
     race_done: {
@@ -732,6 +733,9 @@ test('collectVerifiedFinishedRaceIds requires completedAt, matching runner/claim
         { bibNumber: 'FS-1', isFreeSlot: true, disqualified: false, finishReviewRequired: false },
       ],
     },
+    race_test_sim: {
+      officialResults: [{ bibNumber: '5-001', disqualified: false, finishReviewRequired: false }],
+    },
   };
   const registrations = [
     { raceId: 'race_done', bibNumber: '101', uid: 'u1' },
@@ -741,6 +745,7 @@ test('collectVerifiedFinishedRaceIds requires completedAt, matching runner/claim
     { raceId: 'race_claimed', bibNumber: 'clm-09', uid: 'u1', runner: { raceId: 'race_claimed', bibNumber: 'CLM-09' } },
     { raceId: 'race_free_slot', bibNumber: 'FS-1', uid: 'u1', isFreeSlot: true },
     { raceId: 'race_free_slot', bibNumber: 'FS-1', uid: 'u1' },
+    { raceId: 'race_test_sim', bibNumber: '5-001', uid: 'u1', isTestRunner: true },
   ];
 
   const finished = collectVerifiedFinishedRaceIds(races, liveResults, registrations);

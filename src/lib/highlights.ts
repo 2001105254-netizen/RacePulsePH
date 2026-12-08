@@ -7,11 +7,10 @@ import {
   setDoc,
   where,
 } from 'firebase/firestore';
-import { getDownloadURL, ref, uploadBytes } from 'firebase/storage';
 import { db } from '../firebase';
-import { storage } from '../firebaseStorage';
 import { getWaveStartTime } from './timing';
 import { isUnnamedFreeSlot } from './raceEntry';
+import { isTestRace } from './raceModes';
 import { sanitizePhotoReference } from './security';
 import {
   ChipRead,
@@ -1151,10 +1150,18 @@ export function buildRunnerDirectory(params: {
 }): DirectoryRunner[] {
   const { runners, races, liveResultsByRace, computedResultsByRace, userPhotosByUid, userAccounts } = params;
   const raceMap = new Map<string, Race>();
-  for (const r of races) raceMap.set(r.id, r);
+  const testRaceIds = new Set<string>();
+  for (const r of races) {
+    if (isTestRace(r)) {
+      testRaceIds.add(r.id);
+    } else {
+      raceMap.set(r.id, r);
+    }
+  }
 
   const runnersByRace = new Map<string, RunnerProfile[]>();
   for (const reg of runners) {
+    if (testRaceIds.has(reg.raceId)) continue;
     if (isUnnamedFreeSlot(reg) || !reg.fullName?.trim()) continue;
     const list = runnersByRace.get(reg.raceId) || [];
     list.push(reg);
@@ -1196,6 +1203,7 @@ export function buildRunnerDirectory(params: {
   };
 
   for (const reg of runners) {
+    if (testRaceIds.has(reg.raceId)) continue;
     if (isUnnamedFreeSlot(reg) || !reg.fullName?.trim()) continue;
     const race = raceMap.get(reg.raceId);
     const live = liveResultsByRace[reg.raceId];
@@ -1310,6 +1318,7 @@ export function buildRunnerDirectory(params: {
 
   // Fallback enrichment from published liveResults (covers cases where roster.view isn't granted)
   for (const [raceId, live] of Object.entries(liveResultsByRace)) {
+    if (testRaceIds.has(raceId)) continue;
     const race = raceMap.get(raceId);
     const combined = [...(live.officialResults || []), ...(live.leaders || [])];
     for (const leaderEntry of combined) {
@@ -1790,6 +1799,10 @@ export async function uploadHighlightAsset(
   try {
     const safeSlot = slot.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 24) || 'photo';
     const blob = dataUrlToBlob(croppedDataUrl);
+    const [{ getDownloadURL, ref, uploadBytes }, { storage }] = await Promise.all([
+      import('firebase/storage'),
+      import('../firebaseStorage'),
+    ]);
     const assetRef = ref(storage, `highlight-assets/${ownerUid}/${highlightId}/${safeSlot}-${Date.now()}.jpg`);
     await Promise.race([
       uploadBytes(assetRef, blob, { contentType: 'image/jpeg' }),

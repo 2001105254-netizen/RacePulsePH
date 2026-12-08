@@ -70,6 +70,8 @@ function createMockDb(initialDocs = {}) {
             if (op === '==') return actual === value;
             if (op === '>') return typeof actual === 'number' && actual > value;
             if (op === '<') return typeof actual === 'number' && actual < value;
+            if (op === '<=') return actual !== undefined && actual !== null && actual <= value;
+            if (op === 'in') return Array.isArray(value) && value.includes(actual);
             if (op === 'array-contains') return Array.isArray(actual) && actual.includes(value);
             return false;
           });

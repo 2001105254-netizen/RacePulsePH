@@ -1,7 +1,7 @@
 {
   "passed": true,
-  "at": "2026-12-07T12:18:54.657Z",
-  "sourceHash": "e40490fdca0bd32f018cef9e1f21757dc365ec9a43be17f73afacb7c6353ae80",
+  "at": "2026-12-08T12:00:48.528Z",
+  "sourceHash": "c8b9ff3d5e19d555d9ad8c2557955e0d95f2a2b921d26ea5fdcd815e0d122741",
   "checks": [
     "npm run lint",
     "npm run build",

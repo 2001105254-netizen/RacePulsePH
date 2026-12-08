@@ -1,5 +1,18 @@
-import React, { useEffect } from 'react';
-import { X, Cpu, Database, Wifi, WifiOff, Radio, Headphones, Activity } from 'lucide-react';
+import { useEffect } from 'react';
+import { createPortal } from 'react-dom';
+import {
+  Activity,
+  BookOpen,
+  Cpu,
+  Database,
+  FlaskConical,
+  Headphones,
+  Radio,
+  RefreshCw,
+  Wifi,
+  WifiOff,
+  X,
+} from 'lucide-react';
 import type { SplitDequeSnapshot } from '../../lib/splitDeque';
 import type { StationSpoolSummary } from './SpoolImportModal';
 
@@ -17,8 +30,13 @@ interface TechnicalDiagnosticsDrawerProps {
   stationSpoolSummary: StationSpoolSummary | null;
   livePayloadBytes: number;
   canScan: boolean;
+  testMode?: boolean;
+  canToggleTestMode?: boolean;
+  onToggleTestMode?: () => void;
+  onRetryScanSync?: () => void;
   onOpenSpoolImport: () => void;
   onOpenZoneTest: () => void;
+  onOpenGuide?: () => void;
 }
 
 const FIRESTORE_DOC_LIMIT_BYTES = 1_048_576;
@@ -37,8 +55,13 @@ export function TechnicalDiagnosticsDrawer({
   stationSpoolSummary,
   livePayloadBytes,
   canScan,
+  testMode = false,
+  canToggleTestMode = false,
+  onToggleTestMode,
+  onRetryScanSync,
   onOpenSpoolImport,
   onOpenZoneTest,
+  onOpenGuide,
 }: TechnicalDiagnosticsDrawerProps) {
   useEffect(() => {
     if (!open) return;
@@ -49,28 +72,28 @@ export function TechnicalDiagnosticsDrawer({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [open, onClose]);
 
-  if (!open) return null;
+  if (!open || typeof document === 'undefined') return null;
 
   const payloadPct = Math.min(100, Math.round((livePayloadBytes / FIRESTORE_DOC_LIMIT_BYTES) * 100));
   const payloadKb = (livePayloadBytes / 1024).toFixed(1);
 
-  return (
+  return createPortal(
     <div
       className="fixed inset-0 z-50 flex justify-end bg-black/50 backdrop-blur-[2px]"
       role="dialog"
       aria-modal="true"
-      aria-label="Timing Console Diagnostics"
+      aria-label="Timing Tools and Diagnostics"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
       <div className="w-full max-w-md h-full bg-[var(--surface-card)] border-l border-[var(--border-default)] shadow-2xl flex flex-col overflow-hidden">
-        <div className="px-4 py-3 border-b border-[var(--border-default)] flex items-center justify-between gap-2">
+        <div className="px-4 py-3 border-b border-[var(--border-default)] flex items-center justify-between gap-2 shrink-0">
           <div className="min-w-0">
             <h2 className="text-sm font-semibold text-[var(--text-primary)] truncate">
-              Technical Diagnostics
+              Timing Tools &amp; Diagnostics
             </h2>
-            <p className="text-xs text-[var(--text-secondary)] truncate">
+            <p className="text-xs font-normal text-[var(--text-secondary)] truncate">
               {raceName} · ID {raceId}
             </p>
           </div>
@@ -78,18 +101,106 @@ export function TechnicalDiagnosticsDrawer({
             type="button"
             onClick={onClose}
             aria-label="Close diagnostics"
-            className="w-11 h-11 shrink-0 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] flex items-center justify-center transition-colors"
+            className="w-11 h-11 shrink-0 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] flex items-center justify-center transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
           >
             <X className="w-4 h-4" aria-hidden="true" />
           </button>
         </div>
 
         <div className="flex-1 overflow-y-auto p-4 space-y-4">
+          {/* Quick Operational Tools */}
+          <section className="glass-inset rounded-2xl p-4 space-y-2.5">
+            <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
+              Quick Tools
+            </h3>
+            <div className="grid grid-cols-1 gap-2">
+              {canToggleTestMode && onToggleTestMode && (
+                <button
+                  type="button"
+                  aria-pressed={testMode}
+                  onClick={() => {
+                    onToggleTestMode();
+                    onClose();
+                  }}
+                  className={`w-full min-h-11 rounded-xl border px-3 py-2 text-left flex items-center justify-between gap-2 transition-colors ${
+                    testMode
+                      ? 'border-amber-600 bg-amber-500 text-black'
+                      : 'border-[var(--border-default)] bg-[var(--surface-card)] hover:border-amber-500/60 text-[var(--text-primary)]'
+                  }`}
+                >
+                  <span className="flex items-center gap-2 min-w-0">
+                    <FlaskConical className="w-4 h-4 shrink-0" aria-hidden="true" />
+                    <span className="min-w-0">
+                      <span className="block text-xs font-semibold">
+                        {testMode ? 'Practice Mode: ON' : 'Enable Practice Mode'}
+                      </span>
+                      <span className={`block text-xs font-normal ${testMode ? 'text-black/80' : 'text-[var(--text-secondary)]'}`}>
+                        Isolated rehearsal; live race updates stay locked.
+                      </span>
+                    </span>
+                  </span>
+                  <span className="text-xs font-mono font-semibold shrink-0">
+                    {testMode ? 'Exit' : 'Start'}
+                  </span>
+                </button>
+              )}
+
+              {canScan && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClose();
+                    onOpenSpoolImport();
+                  }}
+                  className="w-full min-h-11 rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] hover:border-red-600/50 px-3 py-2 text-xs font-semibold text-[var(--text-primary)] flex items-center justify-between gap-2 transition-colors"
+                >
+                  <span className="flex items-center gap-2">
+                    <Database className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" aria-hidden="true" />
+                    <span>Read-Only Spool Transfer</span>
+                  </span>
+                  {stationSpoolSummary && stationSpoolSummary.totalCount > 0 && (
+                    <span className="rounded-lg bg-emerald-500/15 border border-emerald-700/35 px-2 py-0.5 font-mono text-xs font-semibold text-emerald-800 dark:text-emerald-300 tabular-nums">
+                      {stationSpoolSummary.totalCount.toLocaleString()}
+                    </span>
+                  )}
+                </button>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClose();
+                    onOpenZoneTest();
+                  }}
+                  className="min-h-11 rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] hover:border-sky-600/50 px-3 py-2 text-xs font-semibold text-[var(--text-primary)] flex items-center justify-center gap-2 transition-colors"
+                >
+                  <Headphones className="w-4 h-4 text-sky-600 dark:text-sky-400 shrink-0" aria-hidden="true" />
+                  <span>Test Chip &amp; Audio</span>
+                </button>
+
+                {onOpenGuide && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onOpenGuide();
+                    }}
+                    className="min-h-11 rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] hover:border-red-600/50 px-3 py-2 text-xs font-semibold text-[var(--text-primary)] flex items-center justify-center gap-2 transition-colors"
+                  >
+                    <BookOpen className="w-4 h-4 text-red-700 dark:text-red-400 shrink-0" aria-hidden="true" />
+                    <span>Console Guide</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          </section>
+
           {/* Connectivity */}
-          <section className="glass-inset rounded-2xl p-3.5 space-y-2.5">
+          <section className="glass-inset rounded-2xl p-4 space-y-2.5">
             <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] flex items-center gap-1.5">
               {lanConnected ? <Wifi className="w-3.5 h-3.5 text-emerald-500" aria-hidden="true" /> : <WifiOff className="w-3.5 h-3.5 text-red-500" aria-hidden="true" />}
-              Station & Network Link
+              Station &amp; Network Link
             </h3>
             <div className="grid grid-cols-2 gap-2 text-xs">
               <div className="rounded-xl bg-[var(--surface-card)] border border-[var(--border-default)] p-2.5">
@@ -111,14 +222,26 @@ export function TechnicalDiagnosticsDrawer({
           </section>
 
           {/* SplitDeque & Offline Sync Queue */}
-          <section className="glass-inset rounded-2xl p-3.5 space-y-2.5">
-            <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] flex items-center gap-1.5">
-              <Activity className="w-3.5 h-3.5 text-red-600 dark:text-red-400" aria-hidden="true" />
-              Split Ingestion & Offline Queue
-            </h3>
+          <section className="glass-inset rounded-2xl p-4 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] flex items-center gap-1.5">
+                <Activity className="w-3.5 h-3.5 text-red-600 dark:text-red-400" aria-hidden="true" />
+                Scan Queue &amp; Offline Sync
+              </h3>
+              {pendingScanCount > 0 && onRetryScanSync && (
+                <button
+                  type="button"
+                  onClick={onRetryScanSync}
+                  className="min-h-9 px-3 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+                  Sync now
+                </button>
+              )}
+            </div>
             <div className="grid grid-cols-2 gap-2 text-xs font-mono tabular-nums">
               <div className="rounded-xl bg-[var(--surface-card)] border border-[var(--border-default)] p-2.5">
-                <span className="font-sans text-[var(--text-secondary)] block">Deque Queued</span>
+                <span className="font-sans text-[var(--text-secondary)] block">Scans Waiting</span>
                 <strong className="text-[var(--text-primary)]">{dequeStats.queued}</strong>
               </div>
               <div className="rounded-xl bg-[var(--surface-card)] border border-[var(--border-default)] p-2.5">
@@ -146,52 +269,46 @@ export function TechnicalDiagnosticsDrawer({
           </section>
 
           {/* Station Spool Backup Inspector */}
-          <section className="glass-inset rounded-2xl p-3.5 space-y-2.5">
+          <section className="glass-inset rounded-2xl p-4 space-y-2.5">
             <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] flex items-center gap-1.5">
-              <Database className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+              <Radio className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
               Timing Station Spool Backup
             </h3>
             {stationSpoolSummary ? (
-              <div className="grid grid-cols-3 gap-2 text-xs font-mono tabular-nums">
-                <div className="rounded-xl bg-[var(--surface-card)] border border-[var(--border-default)] p-2">
-                  <span className="font-sans text-[var(--text-secondary)] block">Spool</span>
-                  <strong className="text-[var(--text-primary)]">{stationSpoolSummary.spoolCount}</strong>
+              <div className="space-y-2">
+                <div className="grid grid-cols-3 gap-2 text-xs font-mono tabular-nums">
+                  <div className="rounded-xl bg-[var(--surface-card)] border border-[var(--border-default)] p-2">
+                    <span className="font-sans text-[var(--text-secondary)] block">Spool</span>
+                    <strong className="text-[var(--text-primary)]">{stationSpoolSummary.spoolCount}</strong>
+                  </div>
+                  <div className="rounded-xl bg-[var(--surface-card)] border border-[var(--border-default)] p-2">
+                    <span className="font-sans text-[var(--text-secondary)] block">Dead Letter</span>
+                    <strong className="text-[var(--text-primary)]">{stationSpoolSummary.deadLetterCount}</strong>
+                  </div>
+                  <div className="rounded-xl bg-[var(--surface-card)] border border-[var(--border-default)] p-2">
+                    <span className="font-sans text-[var(--text-secondary)] block">Station Backup Log</span>
+                    <strong className="text-[var(--text-primary)]">{stationSpoolSummary.serverWalCount}</strong>
+                  </div>
                 </div>
-                <div className="rounded-xl bg-[var(--surface-card)] border border-[var(--border-default)] p-2">
-                  <span className="font-sans text-[var(--text-secondary)] block">Dead Letter</span>
-                  <strong className="text-[var(--text-primary)]">{stationSpoolSummary.deadLetterCount}</strong>
-                </div>
-                <div className="rounded-xl bg-[var(--surface-card)] border border-[var(--border-default)] p-2">
-                  <span className="font-sans text-[var(--text-secondary)] block">Server WAL</span>
-                  <strong className="text-[var(--text-primary)]">{stationSpoolSummary.serverWalCount}</strong>
-                </div>
+                {(stationSpoolSummary.transferredCount ?? 0) > 0 && (
+                  <p className="text-xs font-mono text-emerald-700 dark:text-emerald-300 tabular-nums">
+                    Transferred to this race: {stationSpoolSummary.transferredCount?.toLocaleString()} scan(s)
+                  </p>
+                )}
               </div>
             ) : (
               <p className="text-xs text-[var(--text-secondary)]">
                 Connect to the local Timing Station server to inspect queued backup files.
               </p>
             )}
-            {canScan && (
-              <button
-                type="button"
-                onClick={() => {
-                  onClose();
-                  onOpenSpoolImport();
-                }}
-                className="w-full min-h-11 rounded-xl border border-[var(--border-strong)] bg-[var(--surface-card)] hover:border-red-600/50 text-xs font-semibold text-[var(--text-primary)] flex items-center justify-center gap-2 transition-colors"
-              >
-                <Database className="w-4 h-4" aria-hidden="true" />
-                Open Read-Only Spool Transfer
-              </button>
-            )}
           </section>
 
           {/* Public Payload Budget */}
-          <section className="glass-inset rounded-2xl p-3.5 space-y-2">
+          <section className="glass-inset rounded-2xl p-4 space-y-2">
             <div className="flex items-center justify-between gap-2 text-xs">
               <span className="font-semibold uppercase tracking-wider text-[var(--text-secondary)] flex items-center gap-1.5">
                 <Cpu className="w-3.5 h-3.5" aria-hidden="true" />
-                Live Broadcast Payload
+                Live Results Size
               </span>
               <span className="font-mono font-semibold text-[var(--text-primary)] tabular-nums">
                 {payloadKb} KB / 1024 KB ({payloadPct}%)
@@ -204,30 +321,9 @@ export function TechnicalDiagnosticsDrawer({
               />
             </div>
           </section>
-
-          {/* Hardware Alignment Shortcut */}
-          <section className="glass-inset rounded-2xl p-3.5 space-y-2">
-            <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] flex items-center gap-1.5">
-              <Radio className="w-3.5 h-3.5 text-sky-500" aria-hidden="true" />
-              Chute Antenna Test
-            </h3>
-            <p className="text-xs text-[var(--text-secondary)]">
-              Check left/right antenna balance and finish mat read strength before gun start.
-            </p>
-            <button
-              type="button"
-              onClick={() => {
-                onClose();
-                onOpenZoneTest();
-              }}
-              className="w-full min-h-11 rounded-xl bg-sky-700 hover:bg-sky-600 text-xs font-semibold text-white flex items-center justify-center gap-2 transition-colors"
-            >
-              <Headphones className="w-4 h-4" aria-hidden="true" />
-              Open Test Chip & Audio
-            </button>
-          </section>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }

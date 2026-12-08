@@ -1,13 +1,40 @@
+const TIMESTAMP_TICKS_CACHE_LIMIT = 16_384;
+const timestampTicksCache = new Map<string, bigint | undefined>();
+
 // Keep the seven fractional digits emitted by .NET. Epoch ticks must never
 // pass through Number or Date, which would discard sub-millisecond precision.
 export function timestampTicks(timestamp: string): bigint | undefined {
-  const match = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?([Zz]|[+-]\d{2}:\d{2})$/.exec(timestamp);
-  if (!match) return undefined;
-  const tz = match[3] === 'z' ? 'Z' : match[3];
-  const seconds = Date.parse(`${match[1]}${tz}`);
-  if (!Number.isFinite(seconds)) return undefined;
-  const sevenDigits = (match[2] || '').padEnd(7, '0').slice(0, 7);
-  return BigInt(seconds) * 10000n + BigInt(sevenDigits);
+  if (timestampTicksCache.has(timestamp)) {
+    return timestampTicksCache.get(timestamp);
+  }
+  const match =
+    /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?([Zz]|[+-]\d{2}:\d{2})$/.exec(
+      timestamp,
+    );
+  let resolved: bigint | undefined;
+  if (match) {
+    const tz = match[8];
+    const seconds =
+      tz === 'Z' || tz === 'z'
+        ? Date.UTC(
+            Number(match[1]),
+            Number(match[2]) - 1,
+            Number(match[3]),
+            Number(match[4]),
+            Number(match[5]),
+            Number(match[6]),
+          )
+        : Date.parse(`${match[1]}-${match[2]}-${match[3]}T${match[4]}:${match[5]}:${match[6]}${tz}`);
+    if (Number.isFinite(seconds)) {
+      const sevenDigits = (match[7] || '').padEnd(7, '0').slice(0, 7);
+      resolved = BigInt(seconds) * 10000n + BigInt(sevenDigits);
+    }
+  }
+  if (timestampTicksCache.size >= TIMESTAMP_TICKS_CACHE_LIMIT) {
+    timestampTicksCache.clear();
+  }
+  timestampTicksCache.set(timestamp, resolved);
+  return resolved;
 }
 
 export function elapsedTicks(start: string | undefined, finish: string): bigint | undefined {

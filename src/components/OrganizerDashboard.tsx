@@ -56,9 +56,9 @@ export default function OrganizerDashboard({ profile }: OrganizerDashboardProps)
     return launchSeqRef.current;
   };
 
-  const handleOpenTiming = (raceId: string, mode: 'record' | 'roster' = 'record') => {
+  const handleOpenTiming = (raceId: string, mode: 'record' | 'roster' | 'rollcall' = 'record', waveSettingsKey?: string) => {
     localStorage.setItem('racepulse_active_race', raceId);
-    setTimingLaunch({ raceId, mode, nonce: nextNonce() });
+    setTimingLaunch({ raceId, mode, ...(waveSettingsKey ? { waveSettingsKey } : {}), nonce: nextNonce() });
     selectTab('timing');
   };
 
@@ -132,6 +132,7 @@ export default function OrganizerDashboard({ profile }: OrganizerDashboardProps)
             uid={profile.uid}
             onManageRace={(id) => handleOpenTiming(id, 'record')}
             onOpenTiming={(id) => handleOpenTiming(id, 'record')}
+            onOpenWaveSettings={(id, waveKey) => handleOpenTiming(id, 'rollcall', waveKey)}
             onOpenRunners={(id) => handleOpenTiming(id, 'roster')}
             onOpenSetup={(id) => handleOpenSetup(id)}
             onOpenLiveHub={handleOpenLiveHub}
@@ -139,7 +140,7 @@ export default function OrganizerDashboard({ profile }: OrganizerDashboardProps)
           />
         )}
         {tab === 'timing' && <TimingConsole uid={profile.uid} canSeeAllRaces={false} launchRequest={timingLaunch} />}
-        {tab === 'race' && <RaceSetupPanel uid={profile.uid} canSeeAllRaces={false} canDeleteRaces={false} launchRequest={setupLaunch} />}
+        {tab === 'race' && <RaceSetupPanel uid={profile.uid} actorDisplayName={profile.displayName} canSeeAllRaces={false} canDeleteRaces={false} launchRequest={setupLaunch} />}
         {tab === 'broadcast' && <LiveBroadcastPanel uid={profile.uid} launchRequest={hubLaunch} />}
       </AnimatedTabView>
 

@@ -9,6 +9,7 @@ import {
   evaluateCertificateEligibility,
 } from '../src/lib/finisherCertificate.ts';
 import {
+  DEFAULT_MANDATORY_GEAR_PENALTY_MINUTES,
   MANDATORY_GEAR_CLEAR_CHECKPOINT_ID,
   MANDATORY_GEAR_PENALTY_LABEL,
   MANDATORY_GEAR_PENALTY_SECONDS,
@@ -16,6 +17,9 @@ import {
   formatPenaltyBadgeLabel,
   formatPenaltyDuration,
   formatPenaltyNoticeLabel,
+  normalizePenaltyMinutes,
+  penaltyMinutesToSeconds,
+  penaltySecondsToMinutes,
 } from '../src/lib/penalties.ts';
 import type { AgeCategory, Checkpoint, ChipRead, Race, RunnerProfile } from '../src/types.ts';
 
@@ -366,4 +370,40 @@ test('Finisher Certificate Zone 3 conditionally renders clean vs penalized break
   assert.match(penPdfText, /\+30 MIN PENALTY: WITHOUT MANDATORY GEAR/);
   assert.match(penPdfText, /bib=30-PEN&verify=result/);
   assert.ok(!penPdfText.includes('\u2014'));
+});
+
+test('configurable mandatory gear penalty duration defaults to 30 mins and supports custom minutes', () => {
+  assert.equal(DEFAULT_MANDATORY_GEAR_PENALTY_MINUTES, 30);
+  assert.equal(normalizePenaltyMinutes(undefined), 30);
+  assert.equal(normalizePenaltyMinutes(0), 30);
+  assert.equal(normalizePenaltyMinutes(-15), 30);
+  assert.equal(normalizePenaltyMinutes(45), 45);
+  assert.equal(normalizePenaltyMinutes(2000), 1440);
+  assert.equal(penaltyMinutesToSeconds(45), 2700);
+  assert.equal(penaltySecondsToMinutes(2700), 45);
+  assert.equal(formatPenaltyDuration(2700), '+00:45:00');
+  assert.equal(formatPenaltyBadgeLabel(2700), '+45m Gear');
+  assert.equal(formatPenaltyNoticeLabel(2700), '+45 MIN PENALTY: WITHOUT MANDATORY GEAR');
+
+  const race = makeRace({ distances: [{ id: 'd_30k', label: '30K', km: 30, price: 2200 }] });
+  const runnerA = makeRunner('30-CUSTOM', { fullName: 'Custom Penalty Runner' });
+  const runnerB = makeRunner('30-CLEAN', { fullName: 'Clean Runner' });
+  const reads: ChipRead[] = [
+    makeRead('30-CUSTOM', 'cp_checkin', -600),
+    makeRead('30-CUSTOM', '__penalty_gear__', -590, { chipId: 'Rain Jacket', clockSource: 'gear-penalty:2700' }),
+    makeRead('30-CUSTOM', 'cp_start', 0),
+    makeRead('30-CUSTOM', 'cp_finish', 3600), // raw 1:00:00 -> +45m = 1:45:00
+    makeRead('30-CLEAN', 'cp_start', 0),
+    makeRead('30-CLEAN', 'cp_finish', 4200), // 1:10:00
+  ];
+
+  const results = computeResults(CHECKPOINTS, reads, [runnerA, runnerB], AGE_CATEGORIES, race);
+  const custom = results.find((r) => r.bibNumber === '30-CUSTOM')!;
+  const clean = results.find((r) => r.bibNumber === '30-CLEAN')!;
+  assert.equal(custom.rawFinishTime, '01:00:0000000');
+  assert.equal(custom.finishTime, '01:45:0000000');
+  assert.equal(custom.penaltySeconds, 2700);
+  assert.equal(custom.missingGearNote, 'Rain Jacket');
+  assert.equal(clean.overallRank, 1);
+  assert.equal(custom.overallRank, 2);
 });

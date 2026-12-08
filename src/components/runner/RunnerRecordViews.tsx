@@ -17,7 +17,7 @@ import {
   Square,
   Trash2,
 } from 'lucide-react';
-import { computeRunXpBreakdown } from '../../lib/badges/presets';
+import { computeRunXpBreakdown } from '../../lib/badges/progression';
 import type { ProcessedRoute } from '../../lib/routes/geometry';
 import type {
   CourseMapLayerProvenance,

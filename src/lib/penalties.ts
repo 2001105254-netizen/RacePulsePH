@@ -1,8 +1,31 @@
-export const MANDATORY_GEAR_PENALTY_SECONDS = 1800;
+export const DEFAULT_MANDATORY_GEAR_PENALTY_MINUTES = 30;
+export const MIN_MANDATORY_GEAR_PENALTY_MINUTES = 1;
+export const MAX_MANDATORY_GEAR_PENALTY_MINUTES = 1440;
+export const MANDATORY_GEAR_PENALTY_PRESET_MINUTES = [15, 30, 45, 60] as const;
+
+export const MANDATORY_GEAR_PENALTY_SECONDS = DEFAULT_MANDATORY_GEAR_PENALTY_MINUTES * 60;
 export const MANDATORY_GEAR_PENALTY_LABEL = 'Without Mandatory Gear';
 export const MANDATORY_GEAR_CHECKPOINT_ID = '__penalty_gear__';
 export const MANDATORY_GEAR_CLEAR_CHECKPOINT_ID = '__penalty_gear_clear__';
 export const MANDATORY_GEAR_CLOCK_SOURCE_PREFIX = 'gear-penalty:';
+
+export function normalizePenaltyMinutes(minutes?: number | null): number {
+  if (typeof minutes !== 'number' || !Number.isFinite(minutes) || minutes <= 0) {
+    return DEFAULT_MANDATORY_GEAR_PENALTY_MINUTES;
+  }
+  return Math.min(MAX_MANDATORY_GEAR_PENALTY_MINUTES, Math.max(MIN_MANDATORY_GEAR_PENALTY_MINUTES, Math.round(minutes)));
+}
+
+export function penaltyMinutesToSeconds(minutes?: number | null): number {
+  return normalizePenaltyMinutes(minutes) * 60;
+}
+
+export function penaltySecondsToMinutes(seconds?: number | null): number {
+  if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds <= 0) {
+    return DEFAULT_MANDATORY_GEAR_PENALTY_MINUTES;
+  }
+  return normalizePenaltyMinutes(Math.round(seconds / 60));
+}
 
 export const MISSING_GEAR_PRESET_ITEMS = [
   'Headlamp',

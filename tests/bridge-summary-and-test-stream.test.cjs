@@ -115,6 +115,42 @@ test('GET /api/bridge/race-summary enforces auth, loads legacy binding, and refl
   assert.equal(rich.activeCheckpoint, 'FINISH LINE');
   assert.equal(rich.counts.finished, 260);
   assert.equal(rich.waveClocks.length, 1);
+
+  // Posting an identical payload should skip redundant atomic disk writes
+  const bindingFile = path.join(directory, 'bridge_race_binding.json');
+  const mtimeBeforeDuplicate = fs.statSync(bindingFile).mtimeMs;
+  await new Promise((r) => setTimeout(r, 40));
+  const duplicatePayload = {
+    raceId: 'race_a',
+    raceName: 'Bukidnon Highland Trail 2026',
+    status: 'live',
+    activeCheckpoint: 'FINISH LINE',
+    operatorLabel: 'Race Director',
+    waveClocks: [{ label: '42K', state: 'live', elapsedLabel: '01:12:33' }],
+    counts: { registered: 500, checkedIn: 480, started: 470, onCourse: 210, finished: 260, flagged: 2 },
+  };
+  const dupRes = await fetch(`http://127.0.0.1:${port}/api/bridge/bind-race`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer operator' },
+    body: JSON.stringify(duplicatePayload),
+  });
+  assert.equal(dupRes.status, 200);
+  const mtimeAfterDuplicate = fs.statSync(bindingFile).mtimeMs;
+  assert.equal(mtimeAfterDuplicate, mtimeBeforeDuplicate, 'Duplicate bind-race payload must not rewrite bridge_race_binding.json');
+
+  // Changing counts must update bridge_race_binding.json on disk
+  await new Promise((r) => setTimeout(r, 40));
+  const changedRes = await fetch(`http://127.0.0.1:${port}/api/bridge/bind-race`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer operator' },
+    body: JSON.stringify({
+      ...duplicatePayload,
+      counts: { registered: 500, checkedIn: 480, started: 470, onCourse: 209, finished: 261, flagged: 2 },
+    }),
+  });
+  assert.equal(changedRes.status, 200);
+  const mtimeAfterChange = fs.statSync(bindingFile).mtimeMs;
+  assert.ok(mtimeAfterChange > mtimeAfterDuplicate, 'Updated counts must persist bridge_race_binding.json');
 });
 
 test('POST /api/rfid-test-events streams ephemeral test reads over SSE without touching official rfid-events', async () => {

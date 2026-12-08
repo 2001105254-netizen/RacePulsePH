@@ -7,13 +7,28 @@ import { storage } from '../firebaseStorage';
 import { dataUrlToImageBlob, imageExtensionForMime, resizeImageToDataUrl, resizeImageToDataUrlContain } from '../lib/image';
 import { subscribeRacePublishedCourses } from '../lib/routes/routeStore';
 import type { PublishedRaceRoute } from '../lib/routes/types';
-import { AgeCategory, CheckpointType, Gender, Race, RaceBibCustomFont, RaceBibFont, RaceBibTemplate, RaceDistance, RaceEntryCategory, RunnerProfile, UserProfile } from '../types';
+import { AgeCategory, CheckpointType, Gender, Race, RaceBibCustomFont, RaceBibFont, RaceBibTemplate, RaceDistance, RaceDistanceCoupon, RaceEntryCategory, RunnerProfile, UserProfile } from '../types';
+import {
+  buildCouponBatchOperations,
+  computeFixedCouponTotals,
+  pesosToCentavos,
+  validateDistanceCouponDrafts,
+  type DistanceCouponDraft,
+} from '../lib/coupons';
 import { entryCategoryLabels, parseFreeSlotNames, raceEntryCategories } from '../lib/raceEntry';
 import { FreeSlotName } from './ui/FreeSlotName';
 import { generateRunnerRosterPdf } from '../lib/runnerReport';
 import { generateRaceBibsPdf } from '../lib/raceBibPdf';
 import { hasRaceBibTemplate } from '../lib/raceBib';
+import {
+  computeCutoffMinutesFromTimes,
+  formatDistanceClockTime,
+  formatDurationHoursMinutes,
+  isOvernightDistanceWindow,
+  isValidClockTimeHm,
+} from '../lib/distanceSchedule';
 import { ensureRaceBibCustomFont, raceBibFontFamily } from '../lib/raceBibFont';
+import { seedTestRaceRunner } from '../lib/testRaceSeed';
 import { useAndroidBackHandler } from '../lib/capacitorAndroid';
 import { useFormDraft } from '../hooks/useFormDraft';
 import { AdminPageHeader, AdminPageShell } from './admin/AdminPageChrome';
@@ -22,7 +37,7 @@ import DraftStatusBanner from './ui/DraftStatusBanner';
 import { useFeedback } from './ui/FeedbackProvider';
 import { Select } from './ui/Select';
 import { QRCodeSVG } from 'qrcode.react';
-import { Flag, Trash2, Plus, Save, Pencil, RefreshCw, Users2, FileDown, ImagePlus, X, QrCode, Copy, Download, MapPinned, Search, Upload } from 'lucide-react';
+import { Flag, Trash2, Plus, Save, Pencil, RefreshCw, Users2, FileDown, ImagePlus, X, QrCode, Copy, Download, MapPinned, Search, Upload, Eye, UserCheck, Tag } from 'lucide-react';
 
 interface CheckpointDraft {
   id: string;
@@ -62,17 +77,34 @@ interface DistanceDraft {
   id: string;
   km: number;
   price: number;
+  startTime: string;
+  finishTime: string;
   cutoffMinutes: string;
+  coupons: DistanceCouponDraft[];
 }
 
 function draftToDistance(d: DistanceDraft): RaceDistance {
-  const cutoff = Number(d.cutoffMinutes);
+  const startTime = d.startTime.trim();
+  const finishTime = d.finishTime.trim();
+  const hasValidStart = isValidClockTimeHm(startTime);
+  const hasValidFinish = isValidClockTimeHm(finishTime);
+  const explicitCutoff = Number(d.cutoffMinutes);
+  const derivedCutoff = hasValidStart && hasValidFinish
+    ? computeCutoffMinutesFromTimes(startTime, finishTime)
+    : undefined;
+  const resolvedCutoff = d.cutoffMinutes.trim() && Number.isFinite(explicitCutoff) && explicitCutoff > 0
+    ? Math.round(explicitCutoff)
+    : derivedCutoff;
+  const hasActiveCoupons = (d.coupons || []).some((coupon) => coupon.active && coupon.code.trim().length >= 3);
   return {
     id: d.id,
     km: d.km,
     price: d.price,
     label: `${d.km}K`,
-    ...(d.cutoffMinutes.trim() && Number.isFinite(cutoff) && cutoff > 0 ? { cutoffMinutes: Math.round(cutoff) } : {}),
+    ...(hasActiveCoupons ? { hasCoupons: true } : {}),
+    ...(hasValidStart ? { startTime } : {}),
+    ...(hasValidFinish ? { finishTime } : {}),
+    ...(resolvedCutoff !== undefined && resolvedCutoff > 0 ? { cutoffMinutes: resolvedCutoff } : {}),
   };
 }
 
@@ -131,6 +163,8 @@ interface RaceSetupDraftData {
   date: string;
   registrationOpen: boolean;
   registrationCloseDate: string;
+  isMysteryRace: boolean;
+  isTestRace: boolean;
   onlinePaymentEnabled: boolean;
   paymentFeeMode: 'absorbed' | 'passed_on';
   manualPaymentEnabled: boolean;
@@ -183,16 +217,18 @@ interface RaceSetupDraftData {
 
 interface RaceSetupPanelProps {
   uid: string;
+  actorDisplayName?: string;
   // Admin sees/edits every organizer's races; an Organizer only sees/edits their own.
   canSeeAllRaces: boolean;
   canDeleteRaces: boolean;
   launchRequest?: RaceSetupLaunchRequest | null;
   fixtureRaces?: Race[];
+  onSimulateRunnerPage?: (race: Race) => void;
 }
 
 // Shared by both the Admin "Race Setup" tab and the Organizer dashboard - organizers
 // need to be able to stand up a race day-of without waiting on an Admin.
-export default function RaceSetupPanel({ uid, canSeeAllRaces, canDeleteRaces, launchRequest, fixtureRaces }: RaceSetupPanelProps) {
+export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, canDeleteRaces, launchRequest, fixtureRaces, onSimulateRunnerPage }: RaceSetupPanelProps) {
   const { can, authority, version } = useAccess();
   const { confirm, notify } = useFeedback();
   // `profile.uid` comes from Firestore and can be stale on older accounts.
@@ -208,6 +244,8 @@ export default function RaceSetupPanel({ uid, canSeeAllRaces, canDeleteRaces, la
   const [date, setDate] = useState(() => new Date().toISOString().slice(0, 10));
   const [registrationOpen, setRegistrationOpen] = useState(true);
   const [registrationCloseDate, setRegistrationCloseDate] = useState('');
+  const [isMysteryRace, setIsMysteryRace] = useState(false);
+  const [isTestRace, setIsTestRace] = useState(false);
   const [onlinePaymentEnabled, setOnlinePaymentEnabled] = useState(false);
   const [paymentFeeMode, setPaymentFeeMode] = useState<'absorbed' | 'passed_on'>('absorbed');
   const [manualPaymentEnabled, setManualPaymentEnabled] = useState(false);
@@ -222,6 +260,9 @@ export default function RaceSetupPanel({ uid, canSeeAllRaces, canDeleteRaces, la
   const [oldestRunnerAwardEnabled, setOldestRunnerAwardEnabled] = useState(false);
   const [penaltyAffectsCutoff, setPenaltyAffectsCutoff] = useState(false);
   const [distances, setDistances] = useState<DistanceDraft[]>([]);
+  const [expandedCouponDistanceIds, setExpandedCouponDistanceIds] = useState<Record<string, boolean>>({});
+  const [loadedCoupons, setLoadedCoupons] = useState<RaceDistanceCoupon[]>([]);
+  const [couponsLoading, setCouponsLoading] = useState(false);
   const [entryCategories, setEntryCategories] = useState<RaceEntryCategory[]>(['solo']);
   const [inclusions, setInclusions] = useState<InclusionDraft[]>([]);
   const [posterImage, setPosterImage] = useState('');
@@ -267,6 +308,7 @@ export default function RaceSetupPanel({ uid, canSeeAllRaces, canDeleteRaces, la
   const [error, setError] = useState('');
   const [reportBusyRaceId, setReportBusyRaceId] = useState<string | null>(null);
   const [raceBibPdfBusyRaceId, setRaceBibPdfBusyRaceId] = useState<string | null>(null);
+  const [seedingRaceId, setSeedingRaceId] = useState<string | null>(null);
   const [bibDownloadRace, setBibDownloadRace] = useState<Race | null>(null);
   const [qrRace, setQrRace] = useState<Race | null>(null);
   const [freeSlotRace, setFreeSlotRace] = useState<Race | null>(null);
@@ -279,6 +321,8 @@ export default function RaceSetupPanel({ uid, canSeeAllRaces, canDeleteRaces, la
       date,
       registrationOpen,
       registrationCloseDate,
+      isMysteryRace,
+      isTestRace,
       onlinePaymentEnabled,
       paymentFeeMode,
       manualPaymentEnabled,
@@ -333,6 +377,8 @@ export default function RaceSetupPanel({ uid, canSeeAllRaces, canDeleteRaces, la
       date,
       registrationOpen,
       registrationCloseDate,
+      isMysteryRace,
+      isTestRace,
       onlinePaymentEnabled,
       paymentFeeMode,
       manualPaymentEnabled,
@@ -388,6 +434,10 @@ export default function RaceSetupPanel({ uid, canSeeAllRaces, canDeleteRaces, la
     () => JSON.stringify(setupSnapshot) !== cleanSnapshotJson,
     [setupSnapshot, cleanSnapshotJson],
   );
+  const isRaceDraftDirtyRef = useRef(isRaceDraftDirty);
+  isRaceDraftDirtyRef.current = isRaceDraftDirty;
+  const setupSnapshotRef = useRef(setupSnapshot);
+  setupSnapshotRef.current = setupSnapshot;
   const canEditSetup = editingId ? settingsAllowed : can('race.create');
   const raceSetupDraft = useFormDraft<RaceSetupDraftData>({
     uid: actorUid,
@@ -402,6 +452,8 @@ export default function RaceSetupPanel({ uid, canSeeAllRaces, canDeleteRaces, la
       setDate(restored.date || new Date().toISOString().slice(0, 10));
       setRegistrationOpen(restored.registrationOpen !== false);
       setRegistrationCloseDate(restored.registrationCloseDate ?? '');
+      setIsMysteryRace(restored.isMysteryRace === true);
+      setIsTestRace(restored.isTestRace === true);
       setOnlinePaymentEnabled(restored.onlinePaymentEnabled === true);
       setPaymentFeeMode(restored.paymentFeeMode || 'absorbed');
       setManualPaymentEnabled(restored.manualPaymentEnabled === true);
@@ -419,7 +471,24 @@ export default function RaceSetupPanel({ uid, canSeeAllRaces, canDeleteRaces, la
       setPenaltyAffectsCutoff(restored.penaltyAffectsCutoff === true);
       setDistances(
         Array.isArray(restored.distances)
-          ? restored.distances.map((d) => ({ ...d, cutoffMinutes: typeof d.cutoffMinutes === 'string' ? d.cutoffMinutes : '' }))
+          ? restored.distances.map((d) => ({
+              ...d,
+              startTime: typeof d.startTime === 'string' ? d.startTime : '',
+              finishTime: typeof d.finishTime === 'string' ? d.finishTime : '',
+              cutoffMinutes: typeof d.cutoffMinutes === 'string' ? d.cutoffMinutes : '',
+              coupons: Array.isArray(d.coupons)
+                ? d.coupons.map((c) => ({
+                    id: c.id || `cpn_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                    code: typeof c.code === 'string' ? c.code : '',
+                    discountAmount: typeof c.discountAmount === 'string' ? c.discountAmount : String(c.discountAmount ?? ''),
+                    maxUses: typeof c.maxUses === 'string' ? c.maxUses : '',
+                    expiresAt: typeof c.expiresAt === 'string' ? c.expiresAt : '',
+                    active: c.active !== false,
+                    ...(typeof c.usedCount === 'number' ? { usedCount: c.usedCount } : {}),
+                    ...(typeof c.savedDocId === 'string' ? { savedDocId: c.savedDocId } : {}),
+                  }))
+                : [],
+            }))
           : [],
       );
       setEntryCategories(
@@ -474,6 +543,66 @@ export default function RaceSetupPanel({ uid, canSeeAllRaces, canDeleteRaces, la
     return subscribeRacePublishedCourses(editingId, setAttachedCourses);
   }, [editingId, isE2e]);
 
+  useEffect(() => {
+    if (isE2e || !editingId || !can('payment.configure')) {
+      setLoadedCoupons([]);
+      setCouponsLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setCouponsLoading(true);
+    void getDocs(collection(db, 'races', editingId, 'coupons'))
+      .then((snapshot) => {
+        if (cancelled) return;
+        const fetched: RaceDistanceCoupon[] = [];
+        snapshot.forEach((docSnap) => {
+          const data = docSnap.data() as RaceDistanceCoupon;
+          fetched.push({ ...data, id: data.id || docSnap.id });
+        });
+        const wasClean = !isRaceDraftDirtyRef.current;
+        setLoadedCoupons(fetched);
+        setDistances((prev) => {
+          const nextDistances = prev.map((dist) => {
+            const label = `${dist.km}K`;
+            const matching = fetched
+              .filter((c) => c.distanceId === dist.id || c.distanceLabel === label)
+              .sort((a, b) => a.code.localeCompare(b.code))
+              .map<DistanceCouponDraft>((c) => ({
+                id: c.id,
+                savedDocId: c.id,
+                code: c.code,
+                discountAmount: String(c.discountAmount),
+                maxUses: c.maxUses !== null && c.maxUses !== undefined ? String(c.maxUses) : '',
+                expiresAt: c.expiresAt || '',
+                active: c.active !== false,
+                usedCount: c.usedCount ?? 0,
+              }));
+            return { ...dist, coupons: matching };
+          });
+          if (wasClean) {
+            setCleanSnapshotJson(
+              JSON.stringify({
+                ...setupSnapshotRef.current,
+                distances: nextDistances,
+              } satisfies RaceSetupDraftData),
+            );
+          }
+          return nextDistances;
+        });
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          console.warn('Unable to load race discount coupons:', err?.message || err);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setCouponsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [editingId, isE2e, version]);
+
   useAndroidBackHandler(Boolean(qrRace), () => setQrRace(null));
   useAndroidBackHandler(Boolean(bibDownloadRace), () => {
     if (!raceBibPdfBusyRaceId) setBibDownloadRace(null);
@@ -513,6 +642,8 @@ export default function RaceSetupPanel({ uid, canSeeAllRaces, canDeleteRaces, la
     setDate(freshDate);
     setRegistrationOpen(true);
     setRegistrationCloseDate('');
+    setIsMysteryRace(false);
+    setIsTestRace(false);
     setOnlinePaymentEnabled(false);
     setPaymentFeeMode('absorbed');
     setManualPaymentEnabled(false);
@@ -525,6 +656,8 @@ export default function RaceSetupPanel({ uid, canSeeAllRaces, canDeleteRaces, la
     setOldestRunnerAwardEnabled(false);
     setPenaltyAffectsCutoff(false);
     setDistances([]);
+    setExpandedCouponDistanceIds({});
+    setLoadedCoupons([]);
     setEntryCategories(['solo']);
     setInclusions([]);
     setPosterImage('');
@@ -569,6 +702,8 @@ export default function RaceSetupPanel({ uid, canSeeAllRaces, canDeleteRaces, la
         date: freshDate,
         registrationOpen: true,
         registrationCloseDate: '',
+        isMysteryRace: false,
+        isTestRace: false,
         onlinePaymentEnabled: false,
         paymentFeeMode: 'absorbed',
         manualPaymentEnabled: false,
@@ -657,7 +792,15 @@ export default function RaceSetupPanel({ uid, canSeeAllRaces, canDeleteRaces, la
     }));
     const nextDistances = (race.distances || [])
       .sort((a, b) => a.km - b.km)
-      .map((d) => ({ id: d.id, km: d.km, price: d.price || 0, cutoffMinutes: d.cutoffMinutes ? String(d.cutoffMinutes) : '' }));
+      .map((d) => ({
+        id: d.id,
+        km: d.km,
+        price: d.price || 0,
+        startTime: d.startTime || '',
+        finishTime: d.finishTime || '',
+        cutoffMinutes: d.cutoffMinutes ? String(d.cutoffMinutes) : '',
+        coupons: [] as DistanceCouponDraft[],
+      }));
     const nextEntryCategories = raceEntryCategories(race);
     const nextInclusions = (race.inclusions || []).map((text, idx) => ({
       id: `incl_${idx}_${race.id}`,
@@ -671,6 +814,8 @@ export default function RaceSetupPanel({ uid, canSeeAllRaces, canDeleteRaces, la
       date: race.date,
       registrationOpen: race.registrationOpen !== false,
       registrationCloseDate: race.registrationCloseDate || '',
+      isMysteryRace: race.isMysteryRace === true,
+      isTestRace: race.isTestRace === true,
       onlinePaymentEnabled: race.onlinePaymentEnabled === true,
       paymentFeeMode: race.paymentFeeMode || 'absorbed',
       manualPaymentEnabled: race.manualPaymentEnabled === true,
@@ -726,6 +871,8 @@ export default function RaceSetupPanel({ uid, canSeeAllRaces, canDeleteRaces, la
     setDate(editSnapshot.date);
     setRegistrationOpen(editSnapshot.registrationOpen);
     setRegistrationCloseDate(editSnapshot.registrationCloseDate);
+    setIsMysteryRace(editSnapshot.isMysteryRace);
+    setIsTestRace(editSnapshot.isTestRace);
     setOnlinePaymentEnabled(editSnapshot.onlinePaymentEnabled);
     setPaymentFeeMode(editSnapshot.paymentFeeMode);
     setManualPaymentEnabled(editSnapshot.manualPaymentEnabled);
@@ -738,6 +885,8 @@ export default function RaceSetupPanel({ uid, canSeeAllRaces, canDeleteRaces, la
     setOldestRunnerAwardEnabled(editSnapshot.oldestRunnerAwardEnabled);
     setPenaltyAffectsCutoff(editSnapshot.penaltyAffectsCutoff);
     setDistances(editSnapshot.distances);
+    setExpandedCouponDistanceIds({});
+    setLoadedCoupons([]);
     setEntryCategories(editSnapshot.entryCategories);
     setInclusions(editSnapshot.inclusions);
     setPosterImage(editSnapshot.posterImage);
@@ -989,14 +1138,80 @@ export default function RaceSetupPanel({ uid, canSeeAllRaces, canDeleteRaces, la
   const updateAgeCategory = (idx: number, patch: Partial<AgeCategoryDraft>) =>
     setAgeCategories((prev) => prev.map((c, i) => (i === idx ? { ...c, ...patch } : c)));
 
-  const addDistance = () => setDistances((prev) => [...prev, { id: `dist_${Date.now()}`, km: 5, price: 0, cutoffMinutes: '' }]);
-  const removeDistance = (idx: number) => setDistances((prev) => prev.filter((_, i) => i !== idx));
+  const addDistance = () => setDistances((prev) => [...prev, { id: `dist_${Date.now()}`, km: 5, price: 0, startTime: '', finishTime: '', cutoffMinutes: '', coupons: [] }]);
+  const removeDistance = (idx: number) => {
+    const targetId = distances[idx]?.id;
+    setDistances((prev) => prev.filter((_, i) => i !== idx));
+    if (targetId) {
+      setExpandedCouponDistanceIds((prev) => {
+        const next = { ...prev };
+        delete next[targetId];
+        return next;
+      });
+    }
+  };
   const updateDistanceKm = (idx: number, km: number) =>
     setDistances((prev) => prev.map((d, i) => (i === idx ? { ...d, km } : d)));
   const updateDistancePrice = (idx: number, price: number) =>
     setDistances((prev) => prev.map((d, i) => (i === idx ? { ...d, price } : d)));
+  const updateDistanceStartTime = (idx: number, startTime: string) =>
+    setDistances((prev) => prev.map((d, i) => (i === idx ? { ...d, startTime } : d)));
+  const updateDistanceFinishTime = (idx: number, finishTime: string) =>
+    setDistances((prev) => prev.map((d, i) => (i === idx ? { ...d, finishTime } : d)));
   const updateDistanceCutoff = (idx: number, cutoffMinutes: string) =>
     setDistances((prev) => prev.map((d, i) => (i === idx ? { ...d, cutoffMinutes } : d)));
+
+  const createEmptyCouponDraft = (): DistanceCouponDraft => ({
+    id: `cpn_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    code: '',
+    discountAmount: '',
+    maxUses: '',
+    expiresAt: '',
+    active: true,
+  });
+
+  const toggleDistanceCouponsPanel = (idx: number) => {
+    const target = distances[idx];
+    if (!target) return;
+    const currentlyOpen = Boolean(expandedCouponDistanceIds[target.id]);
+    setExpandedCouponDistanceIds((prev) => ({ ...prev, [target.id]: !currentlyOpen }));
+    if (!currentlyOpen && target.coupons.length === 0 && target.price > 0) {
+      setDistances((prev) =>
+        prev.map((d, i) => (i === idx ? { ...d, coupons: [createEmptyCouponDraft()] } : d)),
+      );
+    }
+  };
+
+  const addDistanceCoupon = (idx: number) => {
+    setDistances((prev) =>
+      prev.map((d, i) => (i === idx ? { ...d, coupons: [...d.coupons, createEmptyCouponDraft()] } : d)),
+    );
+  };
+
+  const updateDistanceCoupon = (
+    distIdx: number,
+    couponIdx: number,
+    patch: Partial<DistanceCouponDraft>,
+  ) => {
+    setDistances((prev) =>
+      prev.map((d, i) =>
+        i === distIdx
+          ? {
+              ...d,
+              coupons: d.coupons.map((coupon, j) => (j === couponIdx ? { ...coupon, ...patch } : coupon)),
+            }
+          : d,
+      ),
+    );
+  };
+
+  const removeDistanceCoupon = (distIdx: number, couponIdx: number) => {
+    setDistances((prev) =>
+      prev.map((d, i) =>
+        i === distIdx ? { ...d, coupons: d.coupons.filter((_, j) => j !== couponIdx) } : d,
+      ),
+    );
+  };
 
   const addInclusion = () => setInclusions((prev) => [...prev, { id: `incl_${Date.now()}`, text: '' }]);
   const removeInclusion = (idx: number) => setInclusions((prev) => prev.filter((_, i) => i !== idx));
@@ -1054,6 +1269,9 @@ export default function RaceSetupPanel({ uid, canSeeAllRaces, canDeleteRaces, la
     if (checkpoints.filter((c) => c.type === 'checkin').length > 1) return setError('Only one Check-In checkpoint is allowed.');
     if (checkpoints.some((c) => (c.type === 'intermediate' || c.type === 'finish') && c.cutoffMinutes && (!Number.isFinite(Number(c.cutoffMinutes)) || Number(c.cutoffMinutes) <= 0))) return setError('Checkpoint cutoff minutes must be greater than zero.');
     if (distances.some((d) => d.cutoffMinutes.trim() && (!Number.isFinite(Number(d.cutoffMinutes)) || Number(d.cutoffMinutes) <= 0))) return setError('Distance cutoff minutes must be greater than zero.');
+    if (distances.some((d) => (d.startTime.trim() && !isValidClockTimeHm(d.startTime)) || (d.finishTime.trim() && !isValidClockTimeHm(d.finishTime)))) {
+      return setError('Distance start and finish times must be valid HH:MM clock times.');
+    }
     const startIndex = checkpoints.findIndex((c) => c.type === 'start');
     const finishIndex = checkpoints.findIndex((c) => c.type === 'finish');
     const checkInIndex = checkpoints.findIndex((c) => c.type === 'checkin');
@@ -1063,6 +1281,20 @@ export default function RaceSetupPanel({ uid, canSeeAllRaces, canDeleteRaces, la
     if (ageCategories.some((c) => c.minAge > c.maxAge)) return setError('An age category\'s minimum age cannot be greater than its maximum.');
     if (distances.some((d) => !d.km || d.km <= 0)) return setError('Every distance needs a kilometer value greater than 0.');
     if (distances.some((d) => d.price < 0)) return setError('A distance\'s price cannot be negative.');
+    const distanceLabels = distances.map((d) => `${d.km}K`);
+    if (new Set(distanceLabels).size !== distanceLabels.length) {
+      return setError('Each race distance must have a unique kilometer value.');
+    }
+    const couponValidation = validateDistanceCouponDrafts(
+      distances.map((d) => ({
+        id: d.id,
+        label: `${d.km}K`,
+        price: d.price,
+        coupons: d.coupons,
+      })),
+      { onlinePaymentEnabled },
+    );
+    if (!couponValidation.ok) return setError(couponValidation.error);
     if (entryCategories.length === 0) return setError('Choose at least one entry category.');
     if (registrationCloseDate && registrationCloseDate > date) return setError('Registration closing date cannot be after the race date.');
     if ((onlinePaymentEnabled || manualPaymentEnabled) && !distances.some((distance) => distance.price > 0)) return setError('Set a price on at least one distance before enabling payment.');
@@ -1114,6 +1346,8 @@ export default function RaceSetupPanel({ uid, canSeeAllRaces, canDeleteRaces, la
         name: name.trim(),
         date,
         registrationOpen,
+        ...(isMysteryRace ? { isMysteryRace: true } : {}),
+        ...(isTestRace ? { isTestRace: true } : {}),
         onlinePaymentEnabled,
         paymentFeeMode,
         manualPaymentEnabled,
@@ -1174,6 +1408,60 @@ export default function RaceSetupPanel({ uid, canSeeAllRaces, canDeleteRaces, la
         }
         if (Object.keys(patch).length) await updateDoc(doc(db, 'races', raceId), patch as UpdateData<Race>);
       } else await setDoc(doc(db, 'races', raceId), record);
+
+      const canSaveCoupons = !editingId || can('payment.configure');
+      if (canSaveCoupons && !isE2e) {
+        const couponOps = buildCouponBatchOperations({
+          raceId,
+          existingCoupons: editingId ? loadedCoupons : [],
+          distances: distances.map((d) => ({
+            id: d.id,
+            label: `${d.km}K`,
+            price: d.price,
+            coupons: d.coupons,
+          })),
+          nowIso: new Date().toISOString(),
+        });
+        const totalOps = couponOps.creates.length + couponOps.updates.length + couponOps.deletes.length;
+        if (totalOps > 0) {
+          const batch = writeBatch(db);
+          for (const created of couponOps.creates) {
+            batch.set(doc(db, 'races', raceId, 'coupons', created.id), created);
+          }
+          for (const updated of couponOps.updates) {
+            batch.update(doc(db, 'races', raceId, 'coupons', updated.id), updated.patch);
+          }
+          for (const removedId of couponOps.deletes) {
+            batch.delete(doc(db, 'races', raceId, 'coupons', removedId));
+          }
+          await batch.commit();
+        }
+      }
+
+      if (record.isTestRace === true && !isE2e) {
+        try {
+          const seeded = await seedTestRaceRunner({
+            race: record,
+            actorUid,
+            actorDisplayName,
+          });
+          notify({
+            tone: 'success',
+            title: seeded.created ? 'Test race ready' : 'Test race updated',
+            message: seeded.created
+              ? `Organizer assigned and 1 Test Runner seeded (Bib #${seeded.runner.bibNumber}).`
+              : `Test Runner already active on Bib #${seeded.runner.bibNumber}.`,
+          });
+        } catch (seedErr) {
+          console.warn('Test race saved, but seeding test runner failed:', seedErr);
+          notify({
+            tone: 'error',
+            title: 'Race saved, test runner not seeded',
+            message: seedErr instanceof Error && seedErr.message ? seedErr.message : 'Click Seed Runner on the race card to retry.',
+          });
+        }
+      }
+
       raceSetupDraft.clearCurrentDraft();
       resetForm();
     } catch (err: any) {
@@ -1203,6 +1491,31 @@ export default function RaceSetupPanel({ uid, canSeeAllRaces, canDeleteRaces, la
         message: err instanceof Error ? err.message : 'Please try again.',
         tone: 'error',
       });
+    }
+  };
+
+  const handleSeedTestRunner = async (race: Race) => {
+    setSeedingRaceId(race.id);
+    try {
+      const seeded = await seedTestRaceRunner({
+        race,
+        actorUid,
+        actorDisplayName,
+      });
+      notify({
+        tone: 'success',
+        title: seeded.created ? 'Test Runner seeded' : 'Test Runner already exists',
+        message: `Linked to your account on Bib #${seeded.runner.bibNumber}.`,
+      });
+    } catch (err) {
+      console.warn('Failed to seed test runner:', err);
+      notify({
+        tone: 'error',
+        title: 'Could not seed test runner',
+        message: err instanceof Error && err.message ? err.message : 'Please try again.',
+      });
+    } finally {
+      setSeedingRaceId(null);
     }
   };
 
@@ -1409,6 +1722,50 @@ export default function RaceSetupPanel({ uid, canSeeAllRaces, canDeleteRaces, la
                 disabled={(!registrationOpen) || (!!editingId && !can('race.registration'))}
                 className="w-full min-h-11 glass-inset px-3 py-2 text-xs font-semibold text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-red-500/50 disabled:opacity-50"
               />
+            </div>
+          </div>
+
+          <div className="glass-inset p-3 space-y-3">
+            <label className="flex items-center justify-between gap-3 cursor-pointer">
+              <span>
+                <span className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">Mystery race</span>
+                <span className="block text-xs text-[var(--text-secondary)] mt-1">Show as a Mystery Race teaser card with a masked poster and hidden distances, inclusions, and route. Registration stays locked until you turn this off.</span>
+              </span>
+              <input
+                disabled={!!editingId && !can('race.edit')}
+                type="checkbox"
+                checked={isMysteryRace}
+                onChange={(e) => setIsMysteryRace(e.target.checked)}
+                className="rp-checkbox shrink-0"
+              />
+            </label>
+            <div className="border-t border-[var(--border-default)] pt-3 space-y-2.5">
+              <label className="flex items-center justify-between gap-3 cursor-pointer">
+                <span>
+                  <span className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">Test race (Runner simulator)</span>
+                  <span className="block text-xs text-[var(--text-secondary)] mt-1">Hide from public pages, regular runners, stats, and badges. Assigns you as organizer and creates 1 Test Runner registration on your account so you can simulate the runner page and live timing.</span>
+                </span>
+                <input
+                  disabled={!!editingId && !can('race.edit')}
+                  type="checkbox"
+                  checked={isTestRace}
+                  onChange={(e) => setIsTestRace(e.target.checked)}
+                  className="rp-checkbox shrink-0"
+                />
+              </label>
+              {isTestRace && (
+                <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2.5 text-xs space-y-1">
+                  <p className="font-semibold text-[var(--text-primary)]">
+                    Test Race sandbox defaults on save
+                  </p>
+                  <p className="text-[var(--text-secondary)]">
+                    Organizer: <strong className="text-[var(--text-primary)]">{actorDisplayName || 'Your account'}</strong> (plus any team members below).
+                  </p>
+                  <p className="text-[var(--text-secondary)]">
+                    Runner: <strong className="text-[var(--text-primary)]">1 Test Runner</strong> registration linked to your account for Runner Page and Timing simulation.
+                  </p>
+                </div>
+              )}
             </div>
           </div>
 
@@ -1962,59 +2319,315 @@ export default function RaceSetupPanel({ uid, canSeeAllRaces, canDeleteRaces, la
           </div>
 
           <div>
-            <p className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] mb-2">Distances (KM) &amp; Price</p>
-            <div className="space-y-2">
-              {distances.map((d, idx) => (
-                <div key={d.id} className="flex items-center gap-2">
-                  <input disabled={(!!editingId && !can('race.categories'))}
-                    type="number"
-                    required
-                    aria-label={`Distance ${idx + 1} kilometers`}
-                    min={1}
-                    step="0.1"
-                    value={d.km}
-                    onChange={(e) => updateDistanceKm(idx, parseFloat(e.target.value) || 0)}
-                    className="w-16 min-h-11 glass-inset px-2 py-2 text-xs font-semibold text-center text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-red-500/50"
-                    title="Kilometers"
-                  />
-                  <span className="text-xs text-[var(--text-secondary)] w-10 shrink-0">{draftToDistance(d).label}</span>
-                  <div className="relative flex-1 min-w-[5.5rem]">
-                    <span className="absolute left-3 top-1/2 -translate-y-1/2 text-xs font-semibold text-red-700 dark:text-red-400 pointer-events-none">₱</span>
-                    <input disabled={(!!editingId && !can('race.categories'))}
-                      type="number"
-                      required
-                      aria-label={`Distance ${idx + 1} price in pesos`}
-                      min={0}
-                      step="0.01"
-                      value={d.price === 0 ? '' : d.price}
-                      onChange={(e) => updateDistancePrice(idx, parseFloat(e.target.value) || 0)}
-                      placeholder="0"
-                      className="w-full min-h-11 glass-inset pl-6 pr-2 py-2 text-xs font-semibold text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-red-500/50"
-                      title="Registration price"
-                    />
+            <p className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] mb-1">Distances (KM), Price &amp; Schedule</p>
+            <p className="text-xs text-[var(--text-secondary)] mb-2">Configure start and finish times per distance. When both times are set, cutoff minutes auto-calculate if left blank.</p>
+            <div className="space-y-2.5">
+              {distances.map((d, idx) => {
+                const derivedCutoff = isValidClockTimeHm(d.startTime) && isValidClockTimeHm(d.finishTime)
+                  ? computeCutoffMinutesFromTimes(d.startTime, d.finishTime)
+                  : undefined;
+                const overnight = isOvernightDistanceWindow(d.startTime, d.finishTime);
+                const startFormatted = formatDistanceClockTime(d.startTime);
+                const finishFormatted = formatDistanceClockTime(d.finishTime);
+                return (
+                  <div key={d.id} className="glass-inset rounded-xl p-3 space-y-2.5">
+                    <div className="flex flex-wrap sm:flex-nowrap items-center gap-2">
+                      <input disabled={(!!editingId && !can('race.categories'))}
+                        type="number"
+                        required
+                        aria-label={`Distance ${idx + 1} kilometers`}
+                        min={1}
+                        step="0.1"
+                        value={d.km}
+                        onChange={(e) => updateDistanceKm(idx, parseFloat(e.target.value) || 0)}
+                        className="w-16 min-h-11 glass-inset px-2 py-2 text-xs font-semibold text-center text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-red-500/50"
+                        title="Kilometers"
+                      />
+                      <span className="text-xs font-semibold text-[var(--text-secondary)] w-10 shrink-0">{draftToDistance(d).label}</span>
+                      <div className="relative flex-1 min-w-[5.5rem]">
+                        <span className="absolute left-3 top-1/2 -translate-y-1/2 text-xs font-semibold text-red-700 dark:text-red-400 pointer-events-none">₱</span>
+                        <input disabled={(!!editingId && !can('race.categories'))}
+                          type="number"
+                          required
+                          aria-label={`Distance ${idx + 1} price in pesos`}
+                          min={0}
+                          step="0.01"
+                          value={d.price === 0 ? '' : d.price}
+                          onChange={(e) => updateDistancePrice(idx, parseFloat(e.target.value) || 0)}
+                          placeholder="0"
+                          className="w-full min-h-11 glass-inset pl-6 pr-2 py-2 text-xs font-semibold text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-red-500/50"
+                          title="Registration price"
+                        />
+                      </div>
+                      <label className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-secondary)] shrink-0">
+                        <span className="sr-only">Final cutoff minutes for {draftToDistance(d).label}</span>
+                        <input disabled={(!!editingId && !can('race.categories'))}
+                          type="number"
+                          aria-label={`Distance ${idx + 1} final cutoff minutes`}
+                          min={1}
+                          step={1}
+                          value={d.cutoffMinutes}
+                          onChange={(e) => updateDistanceCutoff(idx, e.target.value)}
+                          placeholder={derivedCutoff ? String(derivedCutoff) : 'Cutoff'}
+                          title="Optional final category cut-off (minutes from gun start)"
+                          className="w-20 min-h-11 glass-inset px-2 py-2 text-xs font-mono font-semibold text-[var(--text-primary)] placeholder-[var(--text-secondary)] focus:outline-none focus:ring-2 focus:ring-red-500/50"
+                        />
+                        <span className="text-xs text-[var(--text-secondary)]">min</span>
+                      </label>
+                      <button disabled={(!!editingId && !can('race.categories'))} type="button" onClick={() => removeDistance(idx)} className="min-h-11 min-w-11 flex items-center justify-center rounded-lg text-[var(--text-secondary)] hover:text-red-700 dark:hover:text-red-400 p-2" aria-label={`Remove distance ${draftToDistance(d).label}`}>
+                        <Trash2 className="w-4 h-4" aria-hidden="true" />
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <label className="flex items-center justify-between gap-2 rounded-lg border border-[var(--border-default)] bg-[var(--surface-card)] px-2.5 py-1.5 text-xs">
+                        <span className="font-semibold text-[var(--text-secondary)] shrink-0">Start time</span>
+                        <input
+                          disabled={(!!editingId && !can('race.categories'))}
+                          type="time"
+                          aria-label={`Distance ${idx + 1} start time`}
+                          value={d.startTime}
+                          onChange={(e) => updateDistanceStartTime(idx, e.target.value)}
+                          className="min-h-9 bg-transparent font-mono font-semibold text-[var(--text-primary)] focus:outline-none"
+                        />
+                      </label>
+                      <label className="flex items-center justify-between gap-2 rounded-lg border border-[var(--border-default)] bg-[var(--surface-card)] px-2.5 py-1.5 text-xs">
+                        <span className="font-semibold text-[var(--text-secondary)] shrink-0">Finish time</span>
+                        <input
+                          disabled={(!!editingId && !can('race.categories'))}
+                          type="time"
+                          aria-label={`Distance ${idx + 1} finish time`}
+                          value={d.finishTime}
+                          onChange={(e) => updateDistanceFinishTime(idx, e.target.value)}
+                          className="min-h-9 bg-transparent font-mono font-semibold text-[var(--text-primary)] focus:outline-none"
+                        />
+                      </label>
+                    </div>
+                    {(startFormatted || finishFormatted) && (
+                      <p className="text-xs font-mono text-[var(--text-secondary)] tabular-nums">
+                        {startFormatted && finishFormatted
+                          ? `${startFormatted} to ${finishFormatted}${overnight ? ' (+1 day)' : ''}${derivedCutoff ? ` · ${formatDurationHoursMinutes(derivedCutoff)} window` : ''}`
+                          : startFormatted
+                            ? `Start: ${startFormatted}`
+                            : `Finish: ${finishFormatted}`}
+                      </p>
+                    )}
+                    {(() => {
+                      const distLabel = draftToDistance(d).label;
+                      const isCouponDrawerOpen = Boolean(expandedCouponDistanceIds[d.id]);
+                      const activeCouponCount = d.coupons.filter((c) => c.active && c.code.trim().length >= 3).length;
+                      const couponEditDisabled = Boolean(editingId && !can('payment.configure'));
+                      return (
+                        <div className="border-t border-[var(--border-subtle)] pt-2.5 space-y-2.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <button
+                              type="button"
+                              disabled={couponEditDisabled}
+                              aria-expanded={isCouponDrawerOpen}
+                              aria-controls={`distance-coupons-${d.id}`}
+                              onClick={() => toggleDistanceCouponsPanel(idx)}
+                              className={`min-h-11 inline-flex items-center gap-2 rounded-xl border px-3 py-2 text-xs font-semibold transition cursor-pointer disabled:cursor-not-allowed disabled:opacity-50 ${
+                                activeCouponCount > 0 || isCouponDrawerOpen
+                                  ? 'border-red-600/40 bg-red-600/10 text-red-700 dark:text-red-400'
+                                  : 'border-[var(--border-default)] bg-[var(--surface-card)] text-[var(--text-primary)] hover:border-red-600/50 hover:text-red-700 dark:hover:text-red-400'
+                              }`}
+                            >
+                              <Tag className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                              <span>
+                                {d.coupons.length > 0
+                                  ? `Discount coupons (${d.coupons.length})`
+                                  : 'Discount coupon'}
+                              </span>
+                            </button>
+                            {couponsLoading && editingId ? (
+                              <span className="text-xs text-[var(--text-secondary)]">Loading coupons...</span>
+                            ) : d.coupons.length > 0 ? (
+                              <span className="text-xs font-mono text-[var(--text-secondary)] tabular-nums">
+                                {activeCouponCount} active
+                              </span>
+                            ) : null}
+                          </div>
+
+                          {isCouponDrawerOpen && (
+                            <div
+                              id={`distance-coupons-${d.id}`}
+                              className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] p-3 space-y-3"
+                            >
+                              {d.price <= 0 ? (
+                                <p className="text-xs text-amber-800 dark:text-amber-300">
+                                  Set a registration price above ₱0 for {distLabel} before adding fixed peso coupons.
+                                </p>
+                              ) : (
+                                <>
+                                  {!onlinePaymentEnabled && !manualPaymentEnabled && (
+                                    <p className="text-xs text-amber-800 dark:text-amber-300">
+                                      Enable Online payment (PayMongo) or Manual payment above so runners can apply these coupons at checkout.
+                                    </p>
+                                  )}
+                                  {d.coupons.length === 0 && (
+                                    <p className="text-xs text-[var(--text-secondary)]">
+                                      No discount coupons for {distLabel} yet. Add a fixed peso code below.
+                                    </p>
+                                  )}
+                                  {d.coupons.map((coupon, cIdx) => {
+                                    const parsedDiscountCentavos = pesosToCentavos(coupon.discountAmount);
+                                    const priceCentavos = pesosToCentavos(d.price) ?? 0;
+                                    const previewTotals =
+                                      parsedDiscountCentavos !== null && parsedDiscountCentavos > 0 && priceCentavos > 0
+                                        ? computeFixedCouponTotals(priceCentavos, parsedDiscountCentavos)
+                                        : null;
+                                    return (
+                                      <div
+                                        key={coupon.id}
+                                        className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-inset)] p-2.5 space-y-2"
+                                      >
+                                        <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-end">
+                                          <div className="sm:col-span-5">
+                                            <label
+                                              htmlFor={`coupon-code-${d.id}-${coupon.id}`}
+                                              className="block text-xs font-semibold text-[var(--text-secondary)] mb-1"
+                                            >
+                                              Coupon code
+                                            </label>
+                                            <input
+                                              id={`coupon-code-${d.id}-${coupon.id}`}
+                                              disabled={couponEditDisabled}
+                                              type="text"
+                                              value={coupon.code}
+                                              onChange={(e) =>
+                                                updateDistanceCoupon(idx, cIdx, {
+                                                  code: e.target.value.toUpperCase().replace(/[^A-Z0-9_-]/g, ''),
+                                                })
+                                              }
+                                              maxLength={32}
+                                              placeholder="EX: EARLY21K"
+                                              className="w-full min-h-11 rounded-lg border border-[var(--border-default)] bg-[var(--surface-card)] px-3 py-2 text-xs font-mono font-semibold uppercase tracking-wide text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-red-500/50"
+                                            />
+                                          </div>
+                                          <div className="sm:col-span-4">
+                                            <label
+                                              htmlFor={`coupon-amount-${d.id}-${coupon.id}`}
+                                              className="block text-xs font-semibold text-[var(--text-secondary)] mb-1"
+                                            >
+                                              Fixed discount (₱)
+                                            </label>
+                                            <div className="relative">
+                                              <span className="absolute left-3 top-1/2 -translate-y-1/2 text-xs font-semibold text-red-700 dark:text-red-400 pointer-events-none">
+                                                ₱
+                                              </span>
+                                              <input
+                                                id={`coupon-amount-${d.id}-${coupon.id}`}
+                                                disabled={couponEditDisabled}
+                                                type="number"
+                                                min={0.01}
+                                                max={d.price > 0 ? d.price : undefined}
+                                                step="0.01"
+                                                value={coupon.discountAmount}
+                                                onChange={(e) =>
+                                                  updateDistanceCoupon(idx, cIdx, { discountAmount: e.target.value })
+                                                }
+                                                placeholder="200"
+                                                className="w-full min-h-11 rounded-lg border border-[var(--border-default)] bg-[var(--surface-card)] pl-7 pr-2 py-2 text-xs font-mono font-semibold tabular-nums text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-red-500/50"
+                                              />
+                                            </div>
+                                          </div>
+                                          <div className="sm:col-span-3 flex items-center justify-between sm:justify-end gap-2">
+                                            <label className="inline-flex items-center gap-2 min-h-11 cursor-pointer text-xs font-semibold text-[var(--text-primary)]">
+                                              <input
+                                                disabled={couponEditDisabled}
+                                                type="checkbox"
+                                                checked={coupon.active}
+                                                onChange={(e) =>
+                                                  updateDistanceCoupon(idx, cIdx, { active: e.target.checked })
+                                                }
+                                                className="rp-checkbox shrink-0"
+                                              />
+                                              <span>Active</span>
+                                            </label>
+                                            <button
+                                              disabled={couponEditDisabled}
+                                              type="button"
+                                              onClick={() => removeDistanceCoupon(idx, cIdx)}
+                                              aria-label={`Remove ${distLabel} coupon ${coupon.code || cIdx + 1}`}
+                                              title="Remove coupon"
+                                              className="min-h-11 min-w-11 flex items-center justify-center rounded-lg text-[var(--text-secondary)] hover:text-red-700 dark:hover:text-red-400 transition"
+                                            >
+                                              <Trash2 className="w-4 h-4" aria-hidden="true" />
+                                            </button>
+                                          </div>
+                                        </div>
+
+                                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                          <label className="flex items-center justify-between gap-2 rounded-lg border border-[var(--border-default)] bg-[var(--surface-card)] px-2.5 py-1.5 text-xs">
+                                            <span className="font-semibold text-[var(--text-secondary)] shrink-0">Max uses</span>
+                                            <input
+                                              disabled={couponEditDisabled}
+                                              type="number"
+                                              min={1}
+                                              max={100000}
+                                              step={1}
+                                              value={coupon.maxUses}
+                                              onChange={(e) =>
+                                                updateDistanceCoupon(idx, cIdx, { maxUses: e.target.value })
+                                              }
+                                              placeholder="Unlimited"
+                                              aria-label={`${distLabel} coupon ${cIdx + 1} max uses`}
+                                              className="w-24 min-h-9 bg-transparent text-right font-mono font-semibold tabular-nums text-[var(--text-primary)] focus:outline-none"
+                                            />
+                                          </label>
+                                          <label className="flex items-center justify-between gap-2 rounded-lg border border-[var(--border-default)] bg-[var(--surface-card)] px-2.5 py-1.5 text-xs">
+                                            <span className="font-semibold text-[var(--text-secondary)] shrink-0">Expires</span>
+                                            <input
+                                              disabled={couponEditDisabled}
+                                              type="date"
+                                              value={coupon.expiresAt}
+                                              onChange={(e) =>
+                                                updateDistanceCoupon(idx, cIdx, { expiresAt: e.target.value })
+                                              }
+                                              aria-label={`${distLabel} coupon ${cIdx + 1} expiry date`}
+                                              className="min-h-9 bg-transparent font-mono font-semibold text-[var(--text-primary)] focus:outline-none"
+                                            />
+                                          </label>
+                                        </div>
+
+                                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--text-secondary)]">
+                                          <span className="font-mono tabular-nums">
+                                            {previewTotals
+                                              ? previewTotals.isFreeComp
+                                                ? 'Runner pays ₱0.00 (Free comp)'
+                                                : `Runner pays ₱${previewTotals.finalAmount.toFixed(2)} (from ₱${previewTotals.originalAmount.toFixed(2)})`
+                                              : 'Enter a fixed peso discount'}
+                                          </span>
+                                          {typeof coupon.usedCount === 'number' && coupon.usedCount > 0 && (
+                                            <span className="font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
+                                              {coupon.usedCount} redeemed{coupon.maxUses ? ` / ${coupon.maxUses}` : ''}
+                                            </span>
+                                          )}
+                                        </div>
+                                      </div>
+                                    );
+                                  })}
+
+                                  <button
+                                    disabled={couponEditDisabled}
+                                    type="button"
+                                    onClick={() => addDistanceCoupon(idx)}
+                                    className="min-h-11 inline-flex items-center gap-1.5 rounded-xl border border-red-600/35 bg-red-600/10 px-3 py-2 text-xs font-semibold text-red-700 dark:text-red-400 hover:bg-red-700 hover:text-white transition cursor-pointer disabled:cursor-not-allowed disabled:opacity-50"
+                                  >
+                                    <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                                    <span>Add coupon for {distLabel}</span>
+                                  </button>
+                                </>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
                   </div>
-                  <label className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-secondary)] shrink-0">
-                    <span className="sr-only">Final cutoff minutes for {draftToDistance(d).label}</span>
-                    <input disabled={(!!editingId && !can('race.categories'))}
-                      type="number"
-                      aria-label={`Distance ${idx + 1} final cutoff minutes`}
-                      min={1}
-                      step={1}
-                      value={d.cutoffMinutes}
-                      onChange={(e) => updateDistanceCutoff(idx, e.target.value)}
-                      placeholder="Cutoff"
-                      title="Optional final category cut-off (minutes from gun start)"
-                      className="w-20 min-h-11 glass-inset px-2 py-2 text-xs font-mono font-semibold text-[var(--text-primary)] placeholder-[var(--text-secondary)] focus:outline-none focus:ring-2 focus:ring-red-500/50"
-                    />
-                    <span className="text-xs text-[var(--text-secondary)]">min</span>
-                  </label>
-                  <button disabled={(!!editingId && !can('race.categories'))} type="button" onClick={() => removeDistance(idx)} className="min-h-11 min-w-11 flex items-center justify-center rounded-lg text-[var(--text-secondary)] hover:text-red-700 dark:hover:text-red-400 p-2" aria-label={`Remove distance ${draftToDistance(d).label}`}>
-                    <Trash2 className="w-4 h-4" aria-hidden="true" />
-                  </button>
-                </div>
-              ))}
+                );
+              })}
               {distances.length === 0 && (
-                <p className="text-xs text-[var(--text-secondary)]">No distances yet - add the kilometer options runners can register for (e.g. 5, 10, 21, 42), each with its own price.</p>
+                <p className="text-xs text-[var(--text-secondary)]">No distances yet - add the kilometer options runners can register for (e.g. 5, 10, 21, 42), each with its own price and start/finish schedule.</p>
               )}
             </div>
             <button disabled={(!!editingId && !can('race.categories'))} type="button" onClick={addDistance} className="mt-2 min-h-11 px-2 text-xs font-semibold text-red-700 dark:text-red-400 hover:underline flex items-center gap-2">
@@ -2266,7 +2879,19 @@ export default function RaceSetupPanel({ uid, canSeeAllRaces, canDeleteRaces, la
             filteredRaces.map((race) => (
             <div key={race.id} className="glass-inset px-4 py-3.5 flex flex-col gap-3">
               <div className="min-w-0 space-y-1">
-                <p className="text-sm font-semibold text-[var(--text-primary)] truncate">{race.name}</p>
+                <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                  <p className="text-sm font-semibold text-[var(--text-primary)] truncate">{race.name}</p>
+                  {race.isMysteryRace && (
+                    <span className="inline-flex items-center px-2 py-0.5 rounded-md border border-violet-500/35 bg-violet-500/10 text-[11px] font-semibold text-violet-800 dark:text-violet-300">
+                      Mystery
+                    </span>
+                  )}
+                  {race.isTestRace && (
+                    <span className="inline-flex items-center px-2 py-0.5 rounded-md border border-amber-500/35 bg-amber-500/10 text-[11px] font-semibold text-amber-800 dark:text-amber-300">
+                      Test Race
+                    </span>
+                  )}
+                </div>
                 <p className="text-xs text-[var(--text-secondary)]">
                   {race.date} &bull; {(race.distances || []).length} distances &bull; {race.checkpoints.length} checkpoints &bull; {(race.ageCategories || []).length} age categories
                 </p>
@@ -2298,6 +2923,27 @@ export default function RaceSetupPanel({ uid, canSeeAllRaces, canDeleteRaces, la
                 <button hidden={!can('race.registration')} onClick={() => setQrRace(race)} className="min-h-11 flex items-center gap-1 rounded-lg px-3 py-2 text-xs font-semibold uppercase tracking-wide text-[var(--text-secondary)] transition hover:text-violet-700 dark:hover:text-violet-400" title="Show downloadable event registration QR code"><QrCode className="w-3.5 h-3.5" /> QR</button>
                 <button hidden={!can('roster.slots')} onClick={() => setFreeSlotRace(race)} className="min-h-11 flex items-center gap-1 rounded-lg px-3 py-2 text-xs font-semibold uppercase tracking-wide text-[var(--text-secondary)] transition hover:text-cyan-800 dark:hover:text-cyan-300" title="Create anonymous late/on-site runner slots"><Plus className="w-3.5 h-3.5" /> Slots</button>
                 <button hidden={!settingsAllowed} onClick={() => loadForEdit(race)} className="min-h-11 min-w-11 flex items-center justify-center rounded-lg p-2 text-[var(--text-secondary)] hover:text-amber-700 dark:hover:text-amber-400 transition" aria-label={`Edit ${race.name}`} title="Edit race"><Pencil className="w-4 h-4" /></button>
+                {race.isTestRace && onSimulateRunnerPage && (
+                  <button
+                    type="button"
+                    onClick={() => onSimulateRunnerPage(race)}
+                    className="min-h-11 flex items-center gap-1 rounded-lg px-3 py-2 text-xs font-semibold uppercase tracking-wide text-amber-800 dark:text-amber-300 bg-amber-500/10 border border-amber-500/30 hover:bg-amber-500/20 transition"
+                    title="Open this Test Race inside your Runner workspace simulator"
+                  >
+                    <Eye className="w-3.5 h-3.5" aria-hidden="true" /> Simulate Runner
+                  </button>
+                )}
+                {race.isTestRace && !isE2e && (
+                  <button
+                    type="button"
+                    disabled={seedingRaceId === race.id}
+                    onClick={() => handleSeedTestRunner(race)}
+                    className="min-h-11 flex items-center gap-1 rounded-lg px-3 py-2 text-xs font-semibold uppercase tracking-wide text-[var(--text-secondary)] hover:text-emerald-700 dark:hover:text-emerald-400 transition disabled:opacity-50"
+                    title="Ensure 1 Test Runner registration exists on your account for this Test Race"
+                  >
+                    {seedingRaceId === race.id ? <RefreshCw className="w-3.5 h-3.5 animate-spin" aria-hidden="true" /> : <UserCheck className="w-3.5 h-3.5" aria-hidden="true" />} Seed Runner
+                  </button>
+                )}
                 {canDeleteRaces && <button hidden={!authority} onClick={() => handleDelete(race.id)} className="min-h-11 min-w-11 flex items-center justify-center rounded-lg p-2 text-[var(--text-secondary)] hover:text-red-700 dark:hover:text-red-400 transition" aria-label={`Delete ${race.name}`} title="Delete race"><Trash2 className="w-4 h-4" /></button>}
               </div>
             </div>

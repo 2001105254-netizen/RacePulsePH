@@ -1,0 +1,7 @@
+# Firebase App Hosting backend configuration.
+# https://firebase.google.com/docs/app-hosting/configure
+
+runConfig:
+  cpu: 2
+  memoryMiB: 2048
+  minInstances: 1

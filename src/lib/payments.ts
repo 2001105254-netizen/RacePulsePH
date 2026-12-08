@@ -1,5 +1,5 @@
 import { auth } from '../firebase';
-import { Gender, RaceEntryCategory } from '../types';
+import { Gender, RaceEntryCategory, RunnerProfile } from '../types';
 import { getAppCheckHeaders, type HumanFormSignals } from './botProtection';
 import { boundedFetch, parseRetryAfterSeconds } from './resilientFetch';
 
@@ -23,11 +23,45 @@ export interface PendingRegistrationPayload {
   parentalGuardianRelationship?: string;
   termsAcceptedAt?: string;
   marketingOptIn?: boolean;
+  couponCode?: string;
 }
 
-export interface PaymentCheckoutResponse {
+export interface CouponPreviewResponse {
+  valid: true;
+  code: string;
+  distance: string;
+  originalCentavos: number;
+  discountCentavos: number;
+  finalCentavos: number;
+  originalAmount: number;
+  discountAmount: number;
+  finalAmount: number;
+  isFreeComp: boolean;
+}
+
+export interface PaymentCheckoutRedirectResponse {
+  compCompleted?: false;
   paymentId: string;
   checkoutUrl: string;
+}
+
+export interface PaymentCheckoutCompResponse {
+  compCompleted: true;
+  paymentId: string;
+  registrationId: string;
+  bibNumber: string;
+  amount: number;
+  couponCode: string;
+  originalAmount: number;
+  discountAmount: number;
+  registration: RunnerProfile;
+}
+
+export type PaymentCheckoutResponse = PaymentCheckoutRedirectResponse | PaymentCheckoutCompResponse;
+
+export interface ManualCouponRegistrationResponse {
+  registration: RunnerProfile;
+  replayed: boolean;
 }
 
 export interface PaymentStatusResponse {
@@ -37,6 +71,9 @@ export interface PaymentStatusResponse {
   amount: number;
   raceName: string;
   registrationId?: string;
+  couponCode?: string;
+  originalAmount?: number;
+  discountAmount?: number;
 }
 
 export class PaymentRequestError extends Error {
@@ -90,6 +127,17 @@ async function paymentRequest<T>(path: string, init?: RequestInit): Promise<T> {
   return body as T;
 }
 
+export async function previewDistanceCoupon(params: {
+  raceId: string;
+  distance: string;
+  couponCode: string;
+}): Promise<CouponPreviewResponse> {
+  return paymentRequest<CouponPreviewResponse>('/coupons/preview', {
+    method: 'POST',
+    body: JSON.stringify(params),
+  });
+}
+
 export async function createPayMongoCheckout(
   registration: PendingRegistrationPayload,
   signals?: HumanFormSignals,
@@ -98,9 +146,13 @@ export async function createPayMongoCheckout(
     method: 'POST',
     body: JSON.stringify({
       registration,
+      ...(registration.couponCode ? { couponCode: registration.couponCode } : {}),
       ...(signals ? signals : {}),
     }),
   });
+  if (result.compCompleted === true) {
+    return result;
+  }
   let parsedUrl: URL;
   try {
     parsedUrl = new URL(result.checkoutUrl);
@@ -111,6 +163,23 @@ export async function createPayMongoCheckout(
     throw new Error('Checkout redirect must use HTTPS.');
   }
   return result;
+}
+
+export async function createManualCouponRegistration(params: {
+  registration: PendingRegistrationPayload;
+  couponCode: string;
+  paymentReference?: string;
+  signals?: HumanFormSignals;
+}): Promise<ManualCouponRegistrationResponse> {
+  return paymentRequest<ManualCouponRegistrationResponse>('/manual-register', {
+    method: 'POST',
+    body: JSON.stringify({
+      registration: params.registration,
+      couponCode: params.couponCode,
+      ...(params.paymentReference ? { paymentReference: params.paymentReference } : {}),
+      ...(params.signals ? params.signals : {}),
+    }),
+  });
 }
 
 export function getPaymentStatus(paymentId: string): Promise<PaymentStatusResponse> {

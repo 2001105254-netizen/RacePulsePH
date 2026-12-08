@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { Suspense, useCallback, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { createPortal } from 'react-dom';
 import {
   Activity,
@@ -15,30 +15,23 @@ import {
   Users2,
 } from 'lucide-react';
 import { useAccess } from '../lib/access';
-import { subscribeBadgeCatalog, subscribeUserBadges } from '../lib/badges/client';
-import {
-  E2E_BADGES_KEY,
-  readDevSessionJson,
-  readDevUserBadgesFixture,
-} from '../lib/badges/e2eFixtures';
 import type { BadgeDefinition, UserBadgeAward } from '../lib/badges/types';
+import { lazyWithRetry } from '../lib/lazyWithRetry';
 import { isRaceRegistrationOpen } from '../lib/raceRegistration';
-import { subscribeSharedRaces } from '../lib/racesStore';
+import { filterPublicRaces } from '../lib/raceModes';
+import { getSharedRacesSnapshot, subscribeSharedRaces } from '../lib/racesStore';
+import { getRunnerDataStore } from '../lib/runnerDataStore';
 import { sortHomeDiscoverRaces } from '../lib/runnerShell';
-import { subscribeMyRecordedRuns } from '../lib/runs/communityRunsClient';
 import type { RecordedRunSummary } from '../lib/runs/types';
 import type { SocialPostRecord } from '../lib/social/types';
 import { useWorkspaceHeader } from '../lib/workspaceHeader';
 import type { PersonalNavigationIntent } from '../lib/workspaceModes';
 import type { Race, UserProfile } from '../types';
-import AccountPrivacyModal from './AccountPrivacyModal';
 import type { WorkspaceNavItem } from './BottomNav';
 import type { WorkspaceSwitchProps } from './DesktopSidebar';
 import WorkspaceShell from './WorkspaceShell';
-import PublicRunnerProfileDialog from './runner/PublicRunnerProfileDialog';
 import { RunnerOfflineBanner } from './runner/RunnerMobilePrimitives';
 import RunnerSocialFeedPanel from './runner/RunnerSocialFeedPanel';
-import SocialPostComposerDialog from './runner/SocialPostComposerDialog';
 import {
   formatFeeRangePH,
   philippineTodayStr,
@@ -46,6 +39,18 @@ import {
   useNetworkSyncStatus,
   useRunnerViewport,
 } from './runner/runnerUtils';
+
+const accountPrivacyLazy = lazyWithRetry(() => import('./AccountPrivacyModal'));
+const publicProfileLazy = lazyWithRetry(() => import('./runner/PublicRunnerProfileDialog'));
+const postComposerLazy = lazyWithRetry(() => import('./runner/SocialPostComposerDialog'));
+
+const AccountPrivacyModal = accountPrivacyLazy.Component;
+const PublicRunnerProfileDialog = publicProfileLazy.Component;
+const SocialPostComposerDialog = postComposerLazy.Component;
+
+const preloadComposer = () => {
+  void postComposerLazy.preload().catch(() => {});
+};
 
 export interface SocialsDashboardProps {
   profile: UserProfile;
@@ -86,10 +91,19 @@ export default function SocialsDashboard({
   const [blockedUids, setBlockedUids] = useState<Set<string>>(() => new Set());
   const [showProfile, setShowProfile] = useState(false);
 
-  const [races, setRaces] = useState<Race[]>([]);
-  const [recordedRuns, setRecordedRuns] = useState<RecordedRunSummary[]>([]);
-  const [badgeCatalog, setBadgeCatalog] = useState<BadgeDefinition[]>([]);
-  const [userBadges, setUserBadges] = useState<UserBadgeAward[]>([]);
+  const [races, setRaces] = useState<Race[]>(() => {
+    const snap = getSharedRacesSnapshot();
+    return snap.loaded ? filterPublicRaces(snap.races) : [];
+  });
+  const [recordedRuns, setRecordedRuns] = useState<RecordedRunSummary[]>(() =>
+    isE2e ? [] : getRunnerDataStore().getRecordedRunsSnapshot(profile.uid).runs,
+  );
+  const [badgeCatalog, setBadgeCatalog] = useState<BadgeDefinition[]>(() =>
+    isE2e ? [] : getRunnerDataStore().getBadgeCatalogSnapshot().badges,
+  );
+  const [userBadges, setUserBadges] = useState<UserBadgeAward[]>(() =>
+    isE2e ? [] : getRunnerDataStore().getUserBadgesSnapshot(profile.uid).awards,
+  );
 
   const tabRefs = useRef<Record<FeedMode, HTMLButtonElement | null>>({
     discover: null,
@@ -99,14 +113,14 @@ export default function SocialsDashboard({
   useEffect(() => {
     return subscribeSharedRaces((rawList, loaded) => {
       if (loaded) {
-        setRaces(rawList);
+        setRaces(filterPublicRaces(rawList));
       }
     });
   }, []);
 
+  // Only subscribe to personal recorded runs when the composer is actually opened.
   useEffect(() => {
-    if (!canRecord) {
-      setRecordedRuns([]);
+    if (!composerState.open || !canRecord) {
       return undefined;
     }
     if (isE2e && typeof window !== 'undefined') {
@@ -123,36 +137,75 @@ export default function SocialsDashboard({
         // Ignore sessionStorage parse failures in dev fixtures.
       }
     }
-    return subscribeMyRecordedRuns(profile.uid, (runs) => {
-      setRecordedRuns(runs);
+    return getRunnerDataStore().subscribeRecordedRuns(profile.uid, (snap) => {
+      setRecordedRuns(snap.runs);
     });
-  }, [canRecord, isE2e, profile.uid]);
+  }, [composerState.open, canRecord, isE2e, profile.uid]);
 
+  // Keep shared badge catalog warm for post badge chips; defer userBadges listener until composer opens.
   useEffect(() => {
     if (isE2e) {
-      setBadgeCatalog(readDevSessionJson<BadgeDefinition>(E2E_BADGES_KEY) ?? []);
-      setUserBadges(readDevUserBadgesFixture());
-      return undefined;
+      let cancelled = false;
+      void import('../lib/badges/e2eFixtures').then((fx) => {
+        if (cancelled) return;
+        setBadgeCatalog(fx.readDevSessionJson<BadgeDefinition>(fx.E2E_BADGES_KEY) ?? []);
+      });
+      return () => {
+        cancelled = true;
+      };
     }
 
-    const unsubCatalog = subscribeBadgeCatalog(
-      (snap) => setBadgeCatalog(snap.badges),
-      { includeArchived: false },
-    );
-    const unsubUserBadges = subscribeUserBadges(profile.uid, (snap) => {
+    return getRunnerDataStore().subscribeBadgeCatalog((snap) => {
+      setBadgeCatalog(snap.badges);
+    });
+  }, [isE2e]);
+
+  useEffect(() => {
+    if (!composerState.open) return undefined;
+    if (isE2e) {
+      let cancelled = false;
+      void import('../lib/badges/e2eFixtures').then((fx) => {
+        if (cancelled) return;
+        setUserBadges(fx.readDevUserBadgesFixture());
+      });
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    return getRunnerDataStore().subscribeUserBadges(profile.uid, (snap) => {
       setUserBadges(snap.awards);
     });
-    return () => {
-      unsubCatalog();
-      unsubUserBadges();
-    };
-  }, [isE2e, profile.uid]);
+  }, [composerState.open, isE2e, profile.uid]);
 
   const openComposer = useCallback((action: ComposerAction = 'default') => {
+    preloadComposer();
     setComposerState({ open: true, action });
   }, []);
 
-  const handleTabKeyDown = (event: KeyboardEvent<HTMLButtonElement>, current: FeedMode) => {
+  const handleOpenProfile = useCallback(() => {
+    setShowProfile(true);
+  }, []);
+
+  const handleOpenExploreRace = useMemo(
+    () =>
+      onOpenPersonalTarget
+        ? (raceId: string) =>
+            onOpenPersonalTarget({
+              tab: 'explore',
+              exploreSection: 'races',
+              exploreRacesFilter: 'open',
+              raceId,
+            })
+        : undefined,
+    [onOpenPersonalTarget],
+  );
+
+  const handleBlockedUser = useCallback((blockedUid: string) => {
+    setBlockedUids((prev) => new Set([...prev, blockedUid]));
+  }, []);
+
+  const handleTabKeyDown = useCallback((event: KeyboardEvent<HTMLButtonElement>, current: FeedMode) => {
     const order: FeedMode[] = ['discover', 'following'];
     const idx = order.indexOf(current);
     let next: FeedMode | null = null;
@@ -164,7 +217,7 @@ export default function SocialsDashboard({
     event.preventDefault();
     setFeedMode(next);
     tabRefs.current[next]?.focus();
-  };
+  }, []);
 
   const todayStr = philippineTodayStr();
   const topOpenRaces = useMemo(
@@ -175,119 +228,138 @@ export default function SocialsDashboard({
     [races, todayStr],
   );
 
-  const navItems: WorkspaceNavItem[] = [
-    {
-      key: 'discover',
-      icon: <Compass className="w-4 h-4" aria-hidden="true" />,
-      label: 'Discover',
-      shortLabel: 'Discover',
-      active: feedMode === 'discover',
-      onClick: () => setFeedMode('discover'),
-    },
-    {
-      key: 'following',
-      icon: <Users className="w-4 h-4" aria-hidden="true" />,
-      label: 'Following',
-      shortLabel: 'Following',
-      active: feedMode === 'following',
-      onClick: () => setFeedMode('following'),
-    },
-    ...(canSocial
-      ? [
-          {
-            key: 'compose',
-            icon: <PlusCircle className="w-4 h-4" aria-hidden="true" />,
-            label: 'New Post',
-            shortLabel: 'Post',
-            active: false,
-            emphasis: 'primary-record' as const,
-            onClick: () => openComposer('default'),
-          },
-        ]
-      : []),
-    ...(canRecord && onOpenPersonalTarget
-      ? [
-          {
-            key: 'record',
-            icon: <MapIcon className="w-4 h-4" aria-hidden="true" />,
-            label: 'Map',
-            shortLabel: 'Map',
-            active: false,
-            onClick: () => onOpenPersonalTarget({ tab: 'record' }),
-          },
-        ]
-      : []),
-    ...(canInbox && onOpenPersonalTarget
-      ? [
-          {
-            key: 'inbox',
-            icon: <Inbox className="w-4 h-4" aria-hidden="true" />,
-            label: 'Inbox',
-            shortLabel: 'Inbox',
-            active: false,
-            onClick: () => onOpenPersonalTarget({ tab: 'inbox' }),
-          },
-        ]
-      : []),
-  ];
+  const navItems = useMemo<WorkspaceNavItem[]>(
+    () => [
+      {
+        key: 'discover',
+        icon: <Compass className="w-4 h-4" aria-hidden="true" />,
+        label: 'Discover',
+        shortLabel: 'Discover',
+        active: feedMode === 'discover',
+        onClick: () => setFeedMode('discover'),
+      },
+      {
+        key: 'following',
+        icon: <Users className="w-4 h-4" aria-hidden="true" />,
+        label: 'Following',
+        shortLabel: 'Following',
+        active: feedMode === 'following',
+        onClick: () => setFeedMode('following'),
+      },
+      ...(canSocial
+        ? [
+            {
+              key: 'compose',
+              icon: <PlusCircle className="w-4 h-4" aria-hidden="true" />,
+              label: 'New Post',
+              shortLabel: 'Post',
+              active: false,
+              emphasis: 'primary-record' as const,
+              onClick: () => openComposer('default'),
+              onPreload: preloadComposer,
+            },
+          ]
+        : []),
+      ...(canRecord && onOpenPersonalTarget
+        ? [
+            {
+              key: 'record',
+              icon: <MapIcon className="w-4 h-4" aria-hidden="true" />,
+              label: 'Map',
+              shortLabel: 'Map',
+              active: false,
+              onClick: () => onOpenPersonalTarget({ tab: 'record' }),
+            },
+          ]
+        : []),
+      ...(canInbox && onOpenPersonalTarget
+        ? [
+            {
+              key: 'inbox',
+              icon: <Inbox className="w-4 h-4" aria-hidden="true" />,
+              label: 'Inbox',
+              shortLabel: 'Inbox',
+              active: false,
+              onClick: () => onOpenPersonalTarget({ tab: 'inbox' }),
+            },
+          ]
+        : []),
+    ],
+    [canInbox, canRecord, canSocial, feedMode, onOpenPersonalTarget, openComposer],
+  );
 
   const firstName = (profile.nickname || profile.displayName || 'Runner').trim().split(/\s+/)[0] || 'Runner';
   const avatarInitial = (profile.nickname || profile.displayName || 'R').trim().charAt(0).toUpperCase() || 'R';
   const feedModeLabel = feedMode === 'discover' ? 'Discover' : 'Following';
 
-  const headerLeftMarkup = (
-    <div className="flex items-center gap-3 flex-1 min-w-0">
-      <span className="h-5 w-px bg-white/15 shrink-0" aria-hidden="true" />
-      <div className="flex items-center gap-2 shrink-0">
-        <Newspaper className="w-4 h-4 text-red-400" aria-hidden="true" />
-        <span className="text-xs font-display font-semibold uppercase tracking-wider text-white whitespace-nowrap">
-          Socials
-        </span>
-        <span className="text-xs font-medium text-zinc-300 whitespace-nowrap">{feedModeLabel}</span>
+  const headerLeftMarkup = useMemo(
+    () => (
+      <div className="flex items-center gap-3 flex-1 min-w-0">
+        <span className="h-5 w-px bg-white/15 shrink-0" aria-hidden="true" />
+        <div className="flex items-center gap-2 shrink-0">
+          <Newspaper className="w-4 h-4 text-red-400" aria-hidden="true" />
+          <span className="text-xs font-display font-semibold uppercase tracking-wider text-white whitespace-nowrap">
+            Socials
+          </span>
+          <span className="text-xs font-medium text-zinc-300 whitespace-nowrap">{feedModeLabel}</span>
+        </div>
       </div>
-    </div>
+    ),
+    [feedModeLabel],
   );
 
-  const headerRightMarkup = canSocial ? (
-    <div className="flex items-center gap-2">
-      <button
-        type="button"
-        onClick={() => openComposer('default')}
-        className="min-h-11 px-3.5 rounded-xl bg-red-700 hover:bg-red-600 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/80"
-      >
-        <PlusCircle className="w-4 h-4 shrink-0" aria-hidden="true" />
-        <span>New Post</span>
-      </button>
-    </div>
-  ) : null;
-
-  const mobileHeaderLeftMarkup = (
-    <div className="flex items-center gap-2 min-w-0 flex-1">
-      <span className="h-4 w-px bg-white/15 shrink-0" aria-hidden="true" />
-      <h1 className="font-display font-semibold text-sm sm:text-base text-white truncate">
-        Socials
-      </h1>
-      <span className="text-xs font-semibold text-zinc-300 shrink-0">{feedModeLabel}</span>
-    </div>
+  const headerRightMarkup = useMemo(
+    () =>
+      canSocial ? (
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onPointerEnter={preloadComposer}
+            onFocus={preloadComposer}
+            onClick={() => openComposer('default')}
+            className="min-h-11 px-3.5 rounded-xl bg-red-700 hover:bg-red-600 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/80"
+          >
+            <PlusCircle className="w-4 h-4 shrink-0" aria-hidden="true" />
+            <span>New Post</span>
+          </button>
+        </div>
+      ) : null,
+    [canSocial, openComposer],
   );
 
-  const mobileHeaderRightMarkup = (
-    <div className="flex items-center gap-1 shrink-0">
-      <button
-        type="button"
-        onClick={() => setShowProfile(true)}
-        aria-label="Open profile and account settings"
-        className="min-w-[44px] min-h-[44px] rounded-full flex items-center justify-center hover:bg-white/10 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/80"
-      >
-        <span className="w-8 h-8 rounded-full overflow-hidden border border-white/25 bg-red-700 text-white text-xs font-semibold flex items-center justify-center">
-          {profile.photoURL ? (
-            <img src={profile.photoURL} alt="" width={32} height={32} className="w-full h-full object-cover" />
-          ) : (
-            avatarInitial
-          )}
-        </span>
-      </button>
-    </div>
+  const mobileHeaderLeftMarkup = useMemo(
+    () => (
+      <div className="flex items-center gap-2 min-w-0 flex-1">
+        <span className="h-4 w-px bg-white/15 shrink-0" aria-hidden="true" />
+        <h1 className="font-display font-semibold text-sm sm:text-base text-white truncate">
+          Socials
+        </h1>
+        <span className="text-xs font-semibold text-zinc-300 shrink-0">{feedModeLabel}</span>
+      </div>
+    ),
+    [feedModeLabel],
+  );
+
+  const mobileHeaderRightMarkup = useMemo(
+    () => (
+      <div className="flex items-center gap-1 shrink-0">
+        <button
+          type="button"
+          onClick={handleOpenProfile}
+          aria-label="Open profile and account settings"
+          className="min-w-[44px] min-h-[44px] rounded-full flex items-center justify-center hover:bg-white/10 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/80"
+        >
+          <span className="w-8 h-8 rounded-full overflow-hidden border border-white/25 bg-red-700 text-white text-xs font-semibold flex items-center justify-center">
+            {profile.photoURL ? (
+              <img src={profile.photoURL} alt="" width={32} height={32} decoding="async" className="w-full h-full object-cover" />
+            ) : (
+              avatarInitial
+            )}
+          </span>
+        </button>
+      </div>
+    ),
+    [avatarInitial, handleOpenProfile, profile.photoURL],
   );
 
   return (
@@ -304,14 +376,14 @@ export default function SocialsDashboard({
       mobileBreakpoint="md600"
       bottomNavVariant="docked"
       compactGutters
-      onOpenProfile={() => setShowProfile(true)}
+      onOpenProfile={handleOpenProfile}
     >
-      {isDesktop && headerCtx?.leftSlotEl ? createPortal(headerLeftMarkup, headerCtx.leftSlotEl) : null}
-      {isDesktop && headerCtx?.rightSlotEl && headerRightMarkup
+      {isDesktop && headerCtx?.leftSlotEl?.isConnected ? createPortal(headerLeftMarkup, headerCtx.leftSlotEl) : null}
+      {isDesktop && headerCtx?.rightSlotEl?.isConnected && headerRightMarkup
         ? createPortal(headerRightMarkup, headerCtx.rightSlotEl)
         : null}
-      {!isDesktop && headerCtx?.leftSlotEl ? createPortal(mobileHeaderLeftMarkup, headerCtx.leftSlotEl) : null}
-      {!isDesktop && headerCtx?.rightSlotEl ? createPortal(mobileHeaderRightMarkup, headerCtx.rightSlotEl) : null}
+      {!isDesktop && headerCtx?.leftSlotEl?.isConnected ? createPortal(mobileHeaderLeftMarkup, headerCtx.leftSlotEl) : null}
+      {!isDesktop && headerCtx?.rightSlotEl?.isConnected ? createPortal(mobileHeaderRightMarkup, headerCtx.rightSlotEl) : null}
 
       <RunnerOfflineBanner online={online} />
 
@@ -326,7 +398,7 @@ export default function SocialsDashboard({
 
       <div className="flex-1 min-h-0 overflow-y-auto overscroll-y-contain rp-runner-scroll px-3 sm:px-4">
         <div className="w-full py-2 sm:py-4 xl:grid xl:grid-cols-[minmax(0,680px)_320px] xl:justify-center xl:gap-6">
-        {/* Main Facebook-style Feed Column */}
+        {/* Main Feed Column */}
         <div className="w-full max-w-[680px] mx-auto xl:mx-0 space-y-3">
           {canSocial && (
             <section
@@ -336,18 +408,20 @@ export default function SocialsDashboard({
               <div className="flex items-center gap-2.5">
                 <button
                   type="button"
-                  onClick={() => setShowProfile(true)}
+                  onClick={handleOpenProfile}
                   aria-label="Open profile"
                   className="w-10 h-10 rounded-full overflow-hidden bg-red-700/10 text-red-700 dark:bg-red-500/15 dark:text-red-300 border border-red-600/25 flex items-center justify-center text-sm font-semibold shrink-0 cursor-pointer"
                 >
                   {profile.photoURL ? (
-                    <img src={profile.photoURL} alt="" width={40} height={40} className="w-full h-full object-cover" />
+                    <img src={profile.photoURL} alt="" width={40} height={40} decoding="async" className="w-full h-full object-cover" />
                   ) : (
                     avatarInitial
                   )}
                 </button>
                 <button
                   type="button"
+                  onPointerEnter={preloadComposer}
+                  onFocus={preloadComposer}
                   onClick={() => openComposer('default')}
                   className="flex-1 min-h-11 rounded-full border border-[var(--border-default)] bg-[var(--surface-inset)] hover:bg-[var(--surface-hover)] px-4 text-left text-xs sm:text-sm text-[var(--text-secondary)] truncate cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
                 >
@@ -359,6 +433,7 @@ export default function SocialsDashboard({
                 <button
                   type="button"
                   aria-label="Photo or video"
+                  onPointerEnter={preloadComposer}
                   onClick={() => openComposer('media')}
                   className="min-h-11 px-1.5 sm:px-2 rounded-xl text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--surface-hover)] inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
                 >
@@ -369,6 +444,7 @@ export default function SocialsDashboard({
                 <button
                   type="button"
                   aria-label="Attach recorded run"
+                  onPointerEnter={preloadComposer}
                   onClick={() => openComposer('run')}
                   className="min-h-11 px-1.5 sm:px-2 rounded-xl text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--surface-hover)] inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
                 >
@@ -379,6 +455,7 @@ export default function SocialsDashboard({
                 <button
                   type="button"
                   aria-label="Location pin"
+                  onPointerEnter={preloadComposer}
                   onClick={() => openComposer('location')}
                   className="min-h-11 px-1.5 sm:px-2 rounded-xl text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--surface-hover)] inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
                 >
@@ -446,20 +523,8 @@ export default function SocialsDashboard({
               incomingNewPost={latestCreatedPost}
               blockedAuthorUids={blockedUids}
               onOpenAuthorProfile={setProfileTargetUid}
-              onOpenExploreRace={
-                onOpenPersonalTarget
-                  ? (raceId) =>
-                      onOpenPersonalTarget({
-                        tab: 'explore',
-                        exploreSection: 'races',
-                        exploreRacesFilter: 'open',
-                        raceId,
-                      })
-                  : undefined
-              }
-              onBlockedUser={(blockedUid) =>
-                setBlockedUids((prev) => new Set([...prev, blockedUid]))
-              }
+              onOpenExploreRace={handleOpenExploreRace}
+              onBlockedUser={handleBlockedUser}
             />
           </div>
         </div>
@@ -470,7 +535,7 @@ export default function SocialsDashboard({
             <div className="flex items-center gap-3 min-w-0">
               <span className="w-11 h-11 rounded-full overflow-hidden bg-red-700/10 text-red-700 dark:bg-red-500/15 dark:text-red-300 border border-red-600/25 flex items-center justify-center text-sm font-semibold shrink-0">
                 {profile.photoURL ? (
-                  <img src={profile.photoURL} alt="" width={44} height={44} className="w-full h-full object-cover" />
+                  <img src={profile.photoURL} alt="" width={44} height={44} decoding="async" className="w-full h-full object-cover" />
                 ) : (
                   avatarInitial
                 )}
@@ -572,42 +637,50 @@ export default function SocialsDashboard({
         </div>
       </div>
 
-      <SocialPostComposerDialog
-        open={composerState.open}
-        initialAction={composerState.action}
-        profile={profile}
-        recordedRuns={recordedRuns}
-        userBadges={userBadges}
-        badgeCatalog={badgeCatalog}
-        races={races}
-        onClose={() => setComposerState((prev) => ({ ...prev, open: false }))}
-        onPostCreated={(post) => {
-          setLatestCreatedPost(post);
-          if (post.visibility !== 'public') {
-            setFeedMode('following');
-          }
-        }}
-      />
-
-      <PublicRunnerProfileDialog
-        targetUid={profileTargetUid}
-        viewerUid={profile.uid}
-        onClose={() => setProfileTargetUid(null)}
-        onStartDm={
-          canInbox && onOpenPersonalTarget
-            ? (targetUid) => {
-                setProfileTargetUid(null);
-                onOpenPersonalTarget({ tab: 'inbox', dmTargetUid: targetUid });
+      {composerState.open && (
+        <Suspense fallback={null}>
+          <SocialPostComposerDialog
+            open
+            initialAction={composerState.action}
+            profile={profile}
+            recordedRuns={recordedRuns}
+            userBadges={userBadges}
+            badgeCatalog={badgeCatalog}
+            races={races}
+            onClose={() => setComposerState((prev) => ({ ...prev, open: false }))}
+            onPostCreated={(post) => {
+              setLatestCreatedPost(post);
+              if (post.visibility !== 'public') {
+                setFeedMode('following');
               }
-            : undefined
-        }
-        onBlockedUser={(blockedUid) =>
-          setBlockedUids((prev) => new Set([...prev, blockedUid]))
-        }
-      />
+            }}
+          />
+        </Suspense>
+      )}
+
+      {profileTargetUid && (
+        <Suspense fallback={null}>
+          <PublicRunnerProfileDialog
+            targetUid={profileTargetUid}
+            viewerUid={profile.uid}
+            onClose={() => setProfileTargetUid(null)}
+            onStartDm={
+              canInbox && onOpenPersonalTarget
+                ? (targetUid) => {
+                    setProfileTargetUid(null);
+                    onOpenPersonalTarget({ tab: 'inbox', dmTargetUid: targetUid });
+                  }
+                : undefined
+            }
+            onBlockedUser={handleBlockedUser}
+          />
+        </Suspense>
+      )}
 
       {showProfile && (
-        <AccountPrivacyModal profile={profile} onClose={() => setShowProfile(false)} />
+        <Suspense fallback={null}>
+          <AccountPrivacyModal profile={profile} onClose={() => setShowProfile(false)} />
+        </Suspense>
       )}
     </WorkspaceShell>
   );

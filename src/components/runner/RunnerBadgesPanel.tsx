@@ -7,7 +7,7 @@ import {
   buildAwardFallbackBadge,
   computeLevelXpWindow,
   formatBadgeRuleSummary,
-} from '../../lib/badges/presets';
+} from '../../lib/badges/progression';
 import type {
   AthleteProgression,
   BadgeCategory,

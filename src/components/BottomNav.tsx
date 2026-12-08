@@ -8,6 +8,7 @@ export interface WorkspaceNavItem {
   shortLabel?: string;
   active: boolean;
   onClick: () => void;
+  onPreload?: () => void;
   emphasis?: 'primary-record' | 'cta-red';
   badgeCount?: number;
   countLabel?: string | number;

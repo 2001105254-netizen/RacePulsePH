@@ -7,9 +7,8 @@ import {
   query,
   where,
 } from 'firebase/firestore';
-import { ref, uploadBytes } from 'firebase/storage';
 import { db } from '../../firebase';
-import { storage } from '../../firebaseStorage';
+import { loadFirebaseStorage } from '../lazyStorage';
 import {
   CommunityRunApiError,
   createCommunityRequestId,
@@ -167,6 +166,7 @@ export async function uploadChatMediaImage(
     ext,
   );
   const storagePath = buildChatMediaStoragePath(conversationId, uid, stampedName);
+  const { ref, storage, uploadBytes } = await loadFirebaseStorage();
   const storageRef = ref(storage, storagePath);
 
   let timer: ReturnType<typeof globalThis.setTimeout> | undefined;

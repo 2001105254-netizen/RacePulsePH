@@ -26,6 +26,7 @@ import {
   RefreshCw,
   Search,
   ShieldCheck,
+  Tag,
   Trophy,
   User,
   UserPlus,
@@ -38,16 +39,21 @@ import { isClientNavigationClick } from '../../lib/appRouting';
 import { buildRaceFrameDefaultCaption } from '../../lib/frames/frameCompose';
 import type { LegalDocKey } from '../../lib/legalConfig';
 import {
+  createManualCouponRegistration,
   createPayMongoCheckout,
   getPaymentStatus,
   PaymentRequestError,
   PaymentStatusResponse,
+  previewDistanceCoupon,
+  type CouponPreviewResponse,
 } from '../../lib/payments';
+import { normalizeCouponCode } from '../../lib/coupons';
 import { buildHumanFormSignals } from '../../lib/botProtection';
 import { computeBackoffMs } from '../../lib/resilientFetch';
 import TurnstileChallenge from '../TurnstileChallenge';
 import { entryCategoryLabels, entryMemberCount, raceEntryCategories, runnerEntryCategory } from '../../lib/raceEntry';
 import { isRaceRegistrationOpen } from '../../lib/raceRegistration';
+import { isMysteryRace, isTestRace } from '../../lib/raceModes';
 import {
   formatFullName,
   isValidMiddleInitialInput,
@@ -59,7 +65,7 @@ import {
 import { FriendProfile, Gender, Race, RaceEntryCategory, RunnerProfile } from '../../types';
 import { useAndroidBackHandler } from '../../lib/capacitorAndroid';
 import RaceFramesCard from '../frames/RaceFramesCard';
-import EventCourseRunnerPanel from '../routes/EventCourseRunnerPanel';
+import EventCourseRunnerPanel from '../routes/LazyEventCourseRunnerPanel';
 import DialogSurface from '../ui/DialogSurface';
 import { Select } from '../ui/Select';
 import InviteFriendSheet from './InviteFriendSheet';
@@ -365,6 +371,19 @@ function RegistrationConfirmation({
               #{registration.bibNumber}
             </span>
           </span>
+          {registration.couponCode && (
+            <span className="col-span-2">
+              <span className="block text-xs font-semibold uppercase tracking-widest text-[var(--text-secondary)]">
+                Discount coupon
+              </span>
+              <span className="block text-sm font-mono font-semibold text-emerald-700 dark:text-emerald-400 mt-0.5">
+                {registration.couponCode}
+                {Number(registration.discountAmount || 0) > 0
+                  ? ` (-PHP ${Number(registration.discountAmount).toFixed(2)} · Total PHP ${Math.max(0, Number(registration.paymentAmount || 0)).toFixed(2)})`
+                  : ''}
+              </span>
+            </span>
+          )}
           {registration.paymentStatus === 'pending' && registration.paymentReference && (
             <span className="col-span-2">
               <span className="block text-xs font-semibold uppercase tracking-widest text-[var(--text-secondary)]">
@@ -969,6 +988,10 @@ export default function RunnerEventsPanel({
   const [emergencyContactPhone, setEmergencyContactPhone] = useState(latest?.emergencyContactPhone || '');
   const [shirtSize, setShirtSize] = useState(initialShirtSize || latest?.shirtSize || '');
   const [paymentReference, setPaymentReference] = useState('');
+  const [couponInput, setCouponInput] = useState('');
+  const [appliedCoupon, setAppliedCoupon] = useState<CouponPreviewResponse | null>(null);
+  const [couponChecking, setCouponChecking] = useState(false);
+  const [couponError, setCouponError] = useState('');
   const [parentalConsentConfirmed, setParentalConsentConfirmed] = useState(Boolean(latest?.parentalConsentConfirmed));
   const [parentGuardianName, setParentGuardianName] = useState(latest?.parentalGuardianName || '');
   const [parentGuardianRelationship, setParentGuardianRelationship] = useState(latest?.parentalGuardianRelationship || '');
@@ -1016,6 +1039,9 @@ export default function RunnerEventsPanel({
       setTouchedFields({});
       setSubmitAttempted(false);
       setLiveAnnouncement('');
+      setCouponInput('');
+      setAppliedCoupon(null);
+      setCouponError('');
       if (announceTimerRef.current) {
         window.clearTimeout(announceTimerRef.current);
       }
@@ -1212,9 +1238,11 @@ export default function RunnerEventsPanel({
       const closedMatch = races.find((r) => r.id === requestedRaceId);
       setShowForm(false);
       setDeepLinkNotice(
-        closedMatch
-          ? `Registration for "${closedMatch.name}" is closed. Check its results in All Races or choose an open event below.`
-          : 'That race link is not available or registration has closed. Choose an open event below.',
+        closedMatch && isMysteryRace(closedMatch)
+          ? `"${closedMatch.name}" is currently a Mystery Race teaser. Details and registration unlock once the organizer reveals it.`
+          : closedMatch
+            ? `Registration for "${closedMatch.name}" is closed. Check its results in All Races or choose an open event below.`
+            : 'That race link is not available or registration has closed. Choose an open event below.',
       );
     }
     setError('');
@@ -1293,6 +1321,15 @@ export default function RunnerEventsPanel({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedRace?.id, raceDistances.length]);
+
+  useEffect(() => {
+    setAppliedCoupon(null);
+    setCouponError('');
+  }, [selectedRace?.id, distance]);
+
+  useEffect(() => {
+    setCouponInput('');
+  }, [selectedRace?.id]);
 
   useEffect(() => {
     if (!availableEntryCategories.includes(entryCategory)) {
@@ -1406,11 +1443,54 @@ export default function RunnerEventsPanel({
 
   const selectedDistancePreview = raceDistances.find((item) => item.label === distance);
   const selectedEntryFeePreview = selectedDistancePreview?.price || 0;
+  const activeCouponForDistance =
+    appliedCoupon && appliedCoupon.distance === distance ? appliedCoupon : null;
+  const effectiveEntryFeePreview = activeCouponForDistance
+    ? activeCouponForDistance.finalAmount
+    : selectedEntryFeePreview;
   const requiresManualPaymentRef =
     !existingForRace &&
     !selectedRace?.onlinePaymentEnabled &&
     Boolean(selectedRace?.manualPaymentEnabled) &&
-    selectedEntryFeePreview > 0;
+    effectiveEntryFeePreview > 0;
+
+  const handleApplyCoupon = async () => {
+    if (!selectedRace || !selectedDistancePreview || couponChecking) return;
+    const normalized = normalizeCouponCode(couponInput);
+    if (!normalized) {
+      setAppliedCoupon(null);
+      setCouponError('Enter a valid coupon code (3 to 32 letters, numbers, hyphens, or underscores).');
+      return;
+    }
+    setCouponChecking(true);
+    setCouponError('');
+    try {
+      const preview = await previewDistanceCoupon({
+        raceId: selectedRace.id,
+        distance: selectedDistancePreview.label,
+        couponCode: normalized,
+      });
+      setAppliedCoupon(preview);
+      setCouponInput(preview.code);
+      setLiveAnnouncement(
+        preview.isFreeComp
+          ? `Coupon ${preview.code} applied. Total due is PHP 0.00.`
+          : `Coupon ${preview.code} applied. Final fee is PHP ${preview.finalAmount.toFixed(2)}.`,
+      );
+    } catch (err: any) {
+      setAppliedCoupon(null);
+      setCouponError(err?.message || 'This coupon code is invalid or unavailable for this distance.');
+    } finally {
+      setCouponChecking(false);
+    }
+  };
+
+  const handleRemoveCoupon = () => {
+    setAppliedCoupon(null);
+    setCouponInput('');
+    setCouponError('');
+    setLiveAnnouncement('Discount coupon removed.');
+  };
 
   const guideInput: RegistrationGuideInput = {
     firstName,
@@ -1553,13 +1633,29 @@ export default function RunnerEventsPanel({
     }
 
     const selectedDistance = raceDistances.find((item) => item.label === distance);
+    const activeCoupon =
+      appliedCoupon && appliedCoupon.distance === finalDistance ? appliedCoupon : null;
+    if (
+      !existingForRace &&
+      selectedDistance?.hasCoupons &&
+      (selectedRace.onlinePaymentEnabled || selectedRace.manualPaymentEnabled) &&
+      couponInput.trim() &&
+      !activeCoupon
+    ) {
+      return failValidation(
+        'Click Apply to verify your coupon code, or clear the coupon box before continuing.',
+        undefined,
+        'reg-coupon-code',
+      );
+    }
+    const effectiveFee = activeCoupon ? activeCoupon.finalAmount : selectedDistance?.price || 0;
     const shouldPayOnline = !existingForRace && !!selectedRace.onlinePaymentEnabled && (selectedDistance?.price || 0) > 0;
     const shouldUseManualPayment =
       !existingForRace &&
       !selectedRace.onlinePaymentEnabled &&
       !!selectedRace.manualPaymentEnabled &&
       (selectedDistance?.price || 0) > 0;
-    if (shouldUseManualPayment && paymentReference.trim().length < 4) {
+    if (shouldUseManualPayment && effectiveFee > 0 && paymentReference.trim().length < 4) {
       return failValidation(
         'Enter the payment reference number from your GCash or bank transaction.',
         undefined,
@@ -1570,38 +1666,57 @@ export default function RunnerEventsPanel({
     submitLockRef.current = true;
     setSaving(true);
     try {
+      const serverPayload = {
+        raceId: selectedRace.id,
+        distance: finalDistance,
+        entryCategory,
+        fullName: entryCategory === 'solo' ? validatedName.fullName : teamName.trim().toUpperCase(),
+        firstName: validatedName.firstName,
+        ...(validatedName.middleInitial ? { middleInitial: validatedName.middleInitial } : {}),
+        lastName: validatedName.lastName,
+        gender,
+        age: parsedAge,
+        emergencyContactName: emergencyContactName.trim().toUpperCase(),
+        emergencyContactPhone: emergencyContactPhone.trim(),
+        ...(parsedAge < 13
+          ? {
+              parentalConsentConfirmed: true,
+              parentalGuardianName: parentGuardianName.trim().toUpperCase(),
+              parentalGuardianRelationship: parentGuardianRelationship.trim().toUpperCase(),
+            }
+          : {}),
+        termsAcceptedAt,
+        marketingOptIn,
+        ...(shirtSize ? { shirtSize } : {}),
+        ...(entryCategory !== 'solo'
+          ? {
+              teamName: teamName.trim().toUpperCase(),
+              teamMembers: normalizedMembers.map((member) => member.toUpperCase()),
+            }
+          : {}),
+        ...(activeCoupon ? { couponCode: activeCoupon.code } : {}),
+      };
+
       if (shouldPayOnline) {
         const signals = buildHumanFormSignals(honeypot, formOpenedAtRef.current, turnstileToken);
-        const checkout = await createPayMongoCheckout({
-          raceId: selectedRace.id,
-          distance: finalDistance,
-          entryCategory,
-          fullName: entryCategory === 'solo' ? validatedName.fullName : teamName.trim().toUpperCase(),
-          firstName: validatedName.firstName,
-          ...(validatedName.middleInitial ? { middleInitial: validatedName.middleInitial } : {}),
-          lastName: validatedName.lastName,
-          gender,
-          age: parsedAge,
-          emergencyContactName: emergencyContactName.trim().toUpperCase(),
-          emergencyContactPhone: emergencyContactPhone.trim(),
-          ...(parsedAge < 13
-            ? {
-                parentalConsentConfirmed: true,
-                parentGuardianName: parentGuardianName.trim().toUpperCase(),
-                parentGuardianRelationship: parentGuardianRelationship.trim().toUpperCase(),
-              }
-            : {}),
-          termsAcceptedAt,
-          marketingOptIn,
-          ...(shirtSize ? { shirtSize } : {}),
-          ...(entryCategory !== 'solo'
-            ? {
-                teamName: teamName.trim().toUpperCase(),
-                teamMembers: normalizedMembers.map((member) => member.toUpperCase()),
-              }
-            : {}),
-        }, signals);
+        const checkout = await createPayMongoCheckout(serverPayload, signals);
+        if (checkout.compCompleted === true) {
+          setConfirmation({ registration: checkout.registration, wasUpdate: false });
+          return;
+        }
         window.location.assign(checkout.checkoutUrl);
+        return;
+      }
+
+      if (shouldUseManualPayment && activeCoupon) {
+        const signals = buildHumanFormSignals(honeypot, formOpenedAtRef.current, '');
+        const manualResult = await createManualCouponRegistration({
+          registration: serverPayload,
+          couponCode: activeCoupon.code,
+          paymentReference: effectiveFee > 0 ? paymentReference.trim().toUpperCase() : undefined,
+          signals,
+        });
+        setConfirmation({ registration: manualResult.registration, wasUpdate: false });
         return;
       }
 
@@ -1750,9 +1865,16 @@ export default function RunnerEventsPanel({
   if (showForm && selectedRace) {
     const selectedDistanceObj = raceDistances.find((item) => item.label === distance);
     const entryFee = selectedDistanceObj?.price || 0;
+    const finalEntryFee = activeCouponForDistance ? activeCouponForDistance.finalAmount : entryFee;
+    const isFreeCompByCoupon = Boolean(activeCouponForDistance?.isFreeComp);
+    const showCouponBox =
+      !existingForRace &&
+      entryFee > 0 &&
+      Boolean(selectedRace.onlinePaymentEnabled || selectedRace.manualPaymentEnabled) &&
+      Boolean(selectedDistanceObj?.hasCoupons);
     const passedOnFee = selectedRace.onlinePaymentEnabled && selectedRace.paymentFeeMode === 'passed_on';
     const readiness = evaluateRegistrationReadiness(guideInput);
-    const paymentSummary = summarizeRacePaymentMode(selectedRace, existingForRace ? 0 : entryFee);
+    const paymentSummary = summarizeRacePaymentMode(selectedRace, existingForRace ? 0 : finalEntryFee);
     const useRadioDistanceCards = !existingForRace && raceDistances.length >= 1 && raceDistances.length <= 5;
 
     const firstNameError = getFieldError('firstName');
@@ -2537,74 +2659,187 @@ export default function RunnerEventsPanel({
                     4. Payment &amp; Policy Confirmation
                   </legend>
 
+                  {showCouponBox && (
+                    <div className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] p-3.5 space-y-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <label
+                          htmlFor="reg-coupon-code"
+                          className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-[var(--text-primary)]"
+                        >
+                          <Tag className="w-3.5 h-3.5 text-red-700 dark:text-red-400 shrink-0" aria-hidden="true" />
+                          <span>Discount coupon for {distance}</span>
+                        </label>
+                        <span className="text-xs text-[var(--text-secondary)]">Optional</span>
+                      </div>
+                      {activeCouponForDistance ? (
+                        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-3 py-2 text-xs">
+                          <div className="min-w-0">
+                            <p className="font-mono font-semibold text-emerald-800 dark:text-emerald-300">
+                              {activeCouponForDistance.code} applied (-PHP {activeCouponForDistance.discountAmount.toFixed(2)})
+                            </p>
+                            <p className="text-[var(--text-secondary)] mt-0.5 tabular-nums">
+                              New total for {distance}: PHP {activeCouponForDistance.finalAmount.toFixed(2)}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={handleRemoveCoupon}
+                            className="min-h-11 rounded-lg border border-emerald-600/35 px-3 text-xs font-semibold text-emerald-800 dark:text-emerald-300 hover:bg-emerald-600/15 transition cursor-pointer"
+                          >
+                            Remove
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="flex flex-col sm:flex-row gap-2">
+                          <input
+                            id="reg-coupon-code"
+                            type="text"
+                            value={couponInput}
+                            onChange={(e) => {
+                              setCouponInput(e.target.value.toUpperCase().replace(/[^A-Z0-9_-]/g, ''));
+                              if (couponError) setCouponError('');
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                e.preventDefault();
+                                void handleApplyCoupon();
+                              }
+                            }}
+                            maxLength={32}
+                            autoCapitalize="characters"
+                            autoCorrect="off"
+                            spellCheck={false}
+                            placeholder="Enter coupon code"
+                            aria-invalid={Boolean(couponError)}
+                            aria-describedby={couponError ? 'reg-coupon-error' : undefined}
+                            className="flex-1 min-h-11 glass-inset px-3 py-2 text-base sm:text-sm font-mono font-semibold uppercase tracking-wide text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-red-600 dark:focus:ring-red-400"
+                          />
+                          <button
+                            type="button"
+                            disabled={couponChecking || !couponInput.trim()}
+                            onClick={() => void handleApplyCoupon()}
+                            className="min-h-11 px-4 rounded-xl border border-red-600/40 bg-red-600/10 hover:bg-red-700 hover:text-white text-red-700 dark:text-red-400 text-xs font-semibold uppercase tracking-wider transition cursor-pointer disabled:cursor-not-allowed disabled:opacity-50 shrink-0"
+                          >
+                            {couponChecking ? 'Checking...' : 'Apply'}
+                          </button>
+                        </div>
+                      )}
+                      {couponError && (
+                        <p
+                          id="reg-coupon-error"
+                          role="alert"
+                          className="text-xs font-semibold text-red-700 dark:text-red-400 flex items-center gap-1"
+                        >
+                          <AlertTriangle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                          <span>{couponError}</span>
+                        </p>
+                      )}
+                    </div>
+                  )}
+
                   {!existingForRace && selectedRace.onlinePaymentEnabled && entryFee > 0 && (
                     <div className="text-xs text-emerald-800 dark:text-emerald-300 border border-emerald-500/30 bg-emerald-500/10 rounded-xl px-3.5 py-2.5 flex items-start gap-2">
                       <Coins className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
                       <span>
-                        <strong className="font-semibold">Online Checkout (PHP {entryFee.toFixed(2)}):</strong>{' '}
-                        Supports GCash, Maya, QRPh, and cards via PayMongo. Your bib is confirmed immediately after payment verification.
+                        {isFreeCompByCoupon && activeCouponForDistance ? (
+                          <>
+                            <strong className="font-semibold">
+                              100% Covered by Coupon {activeCouponForDistance.code} (PHP 0.00):
+                            </strong>{' '}
+                            No gateway payment is required. Submit to receive your official bib immediately.
+                          </>
+                        ) : (
+                          <>
+                            <strong className="font-semibold">
+                              Online Checkout (PHP {finalEntryFee.toFixed(2)}):
+                            </strong>{' '}
+                            {activeCouponForDistance
+                              ? `Includes PHP ${activeCouponForDistance.discountAmount.toFixed(2)} off from PHP ${entryFee.toFixed(2)}. `
+                              : ''}
+                            Supports GCash, Maya, QRPh, and cards via PayMongo. Your bib is confirmed immediately after payment verification.
+                          </>
+                        )}
                       </span>
                     </div>
                   )}
 
                   {!existingForRace && !selectedRace.onlinePaymentEnabled && selectedRace.manualPaymentEnabled && entryFee > 0 && (
-                    <div className="text-xs text-amber-900 dark:text-amber-300 border border-amber-500/30 bg-amber-500/10 rounded-xl px-4 py-3 space-y-2.5">
-                      <p className="font-semibold">Manual transfer · PHP {entryFee.toFixed(2)}</p>
-                      <p className="text-[var(--text-secondary)] whitespace-pre-line">
-                        {selectedRace.manualPaymentInstructions ||
-                          'Transfer the entry fee using the organizer instructions below, then enter your transaction reference number to reserve your bib.'}
-                      </p>
-                      {selectedRace.manualPaymentQrImage && (
-                        <div className="pt-2 text-center">
-                          <p className="text-xs font-semibold uppercase tracking-widest text-amber-900 dark:text-amber-300 mb-2">
-                            Scan to pay
-                          </p>
-                          <img
-                            src={selectedRace.manualPaymentQrImage}
-                            alt="GCash or QRPh payment code"
-                            className="mx-auto w-48 max-w-full rounded-xl bg-white p-2 shadow-sm"
-                          />
-                        </div>
-                      )}
-                      <div>
-                        <label
-                          htmlFor="reg-payment-ref"
-                          className="block text-xs font-semibold uppercase tracking-widest text-amber-900 dark:text-amber-300 mb-1.5"
-                        >
-                          Payment reference number <span className="text-red-700 dark:text-red-400">*</span>
-                        </label>
-                        <input
-                          id="reg-payment-ref"
-                          name="paymentReference"
-                          type="text"
-                          required
-                          aria-invalid={Boolean(paymentRefError)}
-                          aria-describedby={paymentRefError ? 'reg-payment-ref-help reg-payment-ref-error' : 'reg-payment-ref-help'}
-                          value={paymentReference}
-                          onChange={(event) => setPaymentReference(event.target.value.toUpperCase())}
-                          onBlur={() => handleFieldBlur('paymentReference', 'Payment Reference')}
-                          maxLength={100}
-                          autoCapitalize="characters"
-                          autoCorrect="off"
-                          spellCheck={false}
-                          enterKeyHint="done"
-                          placeholder="GCash / bank transaction reference"
-                          className="w-full min-h-11 glass-inset px-3 py-2 text-base sm:text-sm font-mono font-semibold tracking-wide text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-amber-500/50"
-                        />
-                        <p id="reg-payment-ref-help" className="mt-1.5 text-xs text-[var(--text-secondary)]">
-                          Used solely to reconcile your transfer. A screenshot is not required.
-                        </p>
-                        {paymentRefError && (
-                          <p id="reg-payment-ref-error" className="mt-1 text-xs font-semibold text-red-700 dark:text-red-400 flex items-center gap-1">
-                            <AlertTriangle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                            <span>{paymentRefError}</span>
-                          </p>
-                        )}
+                    isFreeCompByCoupon && activeCouponForDistance ? (
+                      <div className="text-xs text-emerald-800 dark:text-emerald-300 border border-emerald-500/30 bg-emerald-500/10 rounded-xl px-3.5 py-2.5 flex items-start gap-2">
+                        <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+                        <span>
+                          <strong className="font-semibold">
+                            100% Covered by Coupon {activeCouponForDistance.code} (PHP 0.00):
+                          </strong>{' '}
+                          No transfer or payment reference is required. Submit to receive your official bib immediately.
+                        </span>
                       </div>
-                    </div>
+                    ) : (
+                      <div className="text-xs text-amber-900 dark:text-amber-300 border border-amber-500/30 bg-amber-500/10 rounded-xl px-4 py-3 space-y-2.5">
+                        <p className="font-semibold tabular-nums">
+                          Manual transfer · PHP {finalEntryFee.toFixed(2)}
+                          {activeCouponForDistance && (
+                            <span className="ml-2 font-mono font-normal line-through text-[var(--text-secondary)]">
+                              PHP {entryFee.toFixed(2)}
+                            </span>
+                          )}
+                        </p>
+                        <p className="text-[var(--text-secondary)] whitespace-pre-line">
+                          {selectedRace.manualPaymentInstructions ||
+                            'Transfer the entry fee using the organizer instructions below, then enter your transaction reference number to reserve your bib.'}
+                        </p>
+                        {selectedRace.manualPaymentQrImage && (
+                          <div className="pt-2 text-center">
+                            <p className="text-xs font-semibold uppercase tracking-widest text-amber-900 dark:text-amber-300 mb-2">
+                              Scan to pay
+                            </p>
+                            <img
+                              src={selectedRace.manualPaymentQrImage}
+                              alt="GCash or QRPh payment code"
+                              className="mx-auto w-48 max-w-full rounded-xl bg-white p-2 shadow-sm"
+                            />
+                          </div>
+                        )}
+                        <div>
+                          <label
+                            htmlFor="reg-payment-ref"
+                            className="block text-xs font-semibold uppercase tracking-widest text-amber-900 dark:text-amber-300 mb-1.5"
+                          >
+                            Payment reference number <span className="text-red-700 dark:text-red-400">*</span>
+                          </label>
+                          <input
+                            id="reg-payment-ref"
+                            name="paymentReference"
+                            type="text"
+                            required
+                            aria-invalid={Boolean(paymentRefError)}
+                            aria-describedby={paymentRefError ? 'reg-payment-ref-help reg-payment-ref-error' : 'reg-payment-ref-help'}
+                            value={paymentReference}
+                            onChange={(event) => setPaymentReference(event.target.value.toUpperCase())}
+                            onBlur={() => handleFieldBlur('paymentReference', 'Payment Reference')}
+                            maxLength={100}
+                            autoCapitalize="characters"
+                            autoCorrect="off"
+                            spellCheck={false}
+                            enterKeyHint="done"
+                            placeholder="GCash / bank transaction reference"
+                            className="w-full min-h-11 glass-inset px-3 py-2 text-base sm:text-sm font-mono font-semibold tracking-wide text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-amber-500/50"
+                          />
+                          <p id="reg-payment-ref-help" className="mt-1.5 text-xs text-[var(--text-secondary)]">
+                            Used solely to reconcile your transfer. A screenshot is not required.
+                          </p>
+                          {paymentRefError && (
+                            <p id="reg-payment-ref-error" className="mt-1 text-xs font-semibold text-red-700 dark:text-red-400 flex items-center gap-1">
+                              <AlertTriangle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                              <span>{paymentRefError}</span>
+                            </p>
+                          )}
+                        </div>
+                      </div>
+                    )
                   )}
 
-                  {!existingForRace && paymentSummary.mode === 'free' && (
+                  {!existingForRace && !isFreeCompByCoupon && paymentSummary.mode === 'free' && (
                     <div className="text-xs text-[var(--text-secondary)] border border-[var(--border-default)] bg-[var(--surface-card)] rounded-xl px-3.5 py-2.5 flex items-start gap-2">
                       <CheckCircle2 className="w-4 h-4 text-emerald-700 dark:text-emerald-400 shrink-0 mt-0.5" aria-hidden="true" />
                       <span>{paymentSummary.nextStepHint}</span>
@@ -2759,11 +2994,13 @@ export default function RunnerEventsPanel({
                     <span>
                       {existingForRace
                         ? 'Update Registration'
-                        : selectedRace.onlinePaymentEnabled && entryFee > 0
-                          ? `Continue to checkout (PHP ${entryFee.toFixed(2)})`
-                        : !selectedRace.onlinePaymentEnabled && selectedRace.manualPaymentEnabled && entryFee > 0
-                            ? `Reserve slot (PHP ${entryFee.toFixed(2)})`
-                            : 'Save Race Registration'}
+                        : isFreeCompByCoupon
+                          ? 'Complete Free Registration (PHP 0.00)'
+                          : selectedRace.onlinePaymentEnabled && finalEntryFee > 0
+                            ? `Continue to checkout (PHP ${finalEntryFee.toFixed(2)})`
+                            : !selectedRace.onlinePaymentEnabled && selectedRace.manualPaymentEnabled && finalEntryFee > 0
+                              ? `Reserve slot (PHP ${finalEntryFee.toFixed(2)})`
+                              : 'Save Race Registration'}
                     </span>
                   </button>
                 )}
@@ -2859,6 +3096,24 @@ export default function RunnerEventsPanel({
                       PHP {entryFee.toFixed(2)}
                     </dd>
                   </div>
+                  {activeCouponForDistance && (
+                    <>
+                      <div className="py-1.5 flex items-center justify-between gap-4">
+                        <dt className="text-emerald-700 dark:text-emerald-400">
+                          Coupon ({activeCouponForDistance.code})
+                        </dt>
+                        <dd className="font-mono font-semibold tabular-nums text-emerald-700 dark:text-emerald-400">
+                          -PHP {activeCouponForDistance.discountAmount.toFixed(2)}
+                        </dd>
+                      </div>
+                      <div className="py-1.5 flex items-center justify-between gap-4">
+                        <dt className="font-semibold text-[var(--text-primary)]">Total due</dt>
+                        <dd className="font-mono font-semibold tabular-nums text-[var(--text-primary)]">
+                          PHP {finalEntryFee.toFixed(2)}
+                        </dd>
+                      </div>
+                    </>
+                  )}
                   <div className="py-1.5 flex items-center justify-between gap-4">
                     <dt className="text-[var(--text-secondary)]">RacePulsePH platform surcharge</dt>
                     <dd className="font-semibold tabular-nums text-[var(--text-primary)]">PHP 0.00 (No hidden fees)</dd>
@@ -2934,11 +3189,13 @@ export default function RunnerEventsPanel({
               <span>
                 {existingForRace
                   ? 'Update Registration'
-                  : selectedRace.onlinePaymentEnabled && entryFee > 0
-                    ? `Checkout (PHP ${entryFee.toFixed(2)})`
-                    : !selectedRace.onlinePaymentEnabled && selectedRace.manualPaymentEnabled && entryFee > 0
-                      ? `Reserve Slot (PHP ${entryFee.toFixed(2)})`
-                      : 'Save Registration'}
+                  : isFreeCompByCoupon
+                    ? 'Complete Registration (PHP 0.00)'
+                    : selectedRace.onlinePaymentEnabled && finalEntryFee > 0
+                      ? `Checkout (PHP ${finalEntryFee.toFixed(2)})`
+                      : !selectedRace.onlinePaymentEnabled && selectedRace.manualPaymentEnabled && finalEntryFee > 0
+                        ? `Reserve Slot (PHP ${finalEntryFee.toFixed(2)})`
+                        : 'Save Registration'}
               </span>
             </button>
           </RunnerThumbActionBar>
@@ -3184,6 +3441,11 @@ export default function RunnerEventsPanel({
                                 >
                                   {isJoined ? 'Joined' : 'Reg Open'}
                                 </span>
+                                {isTestRace(race) && (
+                                  <span className="inline-flex items-center px-2 py-0.5 rounded-lg border border-amber-500/35 bg-amber-500/10 text-xs font-semibold text-amber-800 dark:text-amber-300">
+                                    Test
+                                  </span>
+                                )}
                                 {countdown && (
                                   <span className="inline-flex items-center px-2 py-0.5 rounded-lg border border-[var(--border-default)] bg-[var(--surface-inset)] text-xs font-mono font-semibold tabular-nums text-[var(--text-secondary)]">
                                     {countdown.label}
@@ -3354,6 +3616,11 @@ export default function RunnerEventsPanel({
                                     >
                                       {isJoined ? 'Registered' : 'Reg Open'}
                                     </span>
+                                    {isTestRace(race) && (
+                                      <span className="inline-flex items-center px-2 py-0.5 rounded-lg border border-amber-500/35 bg-amber-500/10 text-xs font-semibold text-amber-800 dark:text-amber-300">
+                                        Test
+                                      </span>
+                                    )}
                                     {countdown && (
                                       <span className="inline-flex items-center px-2 py-0.5 rounded-lg border border-[var(--border-default)] bg-[var(--surface-inset)] text-xs font-mono font-semibold tabular-nums text-[var(--text-secondary)]">
                                         {countdown.label}

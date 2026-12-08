@@ -6,9 +6,8 @@ import {
   query,
   where,
 } from 'firebase/firestore';
-import { getDownloadURL, ref, uploadBytes } from 'firebase/storage';
 import { db } from '../../firebase';
-import { storage } from '../../firebaseStorage';
+import { loadFirebaseStorage } from '../lazyStorage';
 import {
   CommunityRunApiError,
   createCommunityRequestId,
@@ -261,6 +260,7 @@ export async function uploadClubAsset(
     ext,
   );
   const storagePath = buildClubAssetStoragePath(uid, clubId, stampedName);
+  const { getDownloadURL, ref, storage, uploadBytes } = await loadFirebaseStorage();
   const storageRef = ref(storage, storagePath);
 
   let timer: ReturnType<typeof globalThis.setTimeout> | undefined;

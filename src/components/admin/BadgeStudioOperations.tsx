@@ -366,7 +366,7 @@ export function ManualGrantTab({
                   setDirectTargetUid(e.target.value);
                   setError(null);
                 }}
-                placeholder="e.g. athlete_uid_2026"
+                placeholder="Paste runner Account ID"
                 className="font-mono"
               />
               {trimmedDirectUid.length > 0 && !directUidReady && (

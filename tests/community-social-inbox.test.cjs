@@ -101,6 +101,21 @@ function createMockDb(initialDocs = {}) {
                   ok = false;
                   break;
                 }
+              } else if (f.op === 'in') {
+                if (!Array.isArray(f.value) || !f.value.includes(val)) {
+                  ok = false;
+                  break;
+                }
+              } else if (f.op === '<=') {
+                if (val === undefined || val === null || val > f.value) {
+                  ok = false;
+                  break;
+                }
+              } else if (f.op === '<') {
+                if (val === undefined || val === null || val >= f.value) {
+                  ok = false;
+                  break;
+                }
               } else {
                 ok = false;
                 break;

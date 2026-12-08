@@ -89,15 +89,36 @@ test('LAN DELETE /api/chip-reads/:id allows idempotent absent-read cleanup in sc
  assert.equal(authorize(corrector, 'DELETE', '/api/chip-reads/other_race_read', { raceId: 'race_a' }, { raceId: 'race_b' }), false);
 });
 
-test('LAN read-only bridge spool endpoints require GET, timing.scan, and race scope', () => {
+test('LAN read-only bridge spool endpoints require GET/POST, timing.scan, and race scope', () => {
  const viewerOnly = { uid: 'viewer', permissions: { 'timing.view': true }, scope: 'selected', allowedRaceIds: ['race_a'] };
  for (const route of ['/api/bridge/spool/summary', '/api/bridge/spool/events']) {
   assert.equal(authorize(operator, 'GET', route, { raceId: 'race_a' }), true);
+  assert.equal(authorize(operator, 'POST', route, { raceId: 'race_a' }), true);
   assert.equal(authorize(operator, 'GET', route, { raceId: 'race_b' }), false);
+  assert.equal(authorize(operator, 'POST', route, { raceId: 'race_b' }), false);
   assert.equal(authorize(operator, 'GET', route, {}), false);
-  assert.equal(authorize(operator, 'POST', route, { raceId: 'race_a' }), false);
   assert.equal(authorize(operator, 'DELETE', route, { raceId: 'race_a' }), false);
   assert.equal(authorize(viewerOnly, 'GET', route, { raceId: 'race_a' }), false);
+  assert.equal(authorize(viewerOnly, 'POST', route, { raceId: 'race_a' }), false);
   assert.equal(authorize(null, 'GET', route, { raceId: 'race_a' }), false);
  }
+ assert.equal(authorize(operator, 'POST', '/api/bridge/spool/ack', { raceId: 'race_a' }), true);
+ assert.equal(authorize(operator, 'POST', '/api/bridge/spool/ack', { raceId: 'race_b' }), false);
+ assert.equal(authorize(operator, 'GET', '/api/bridge/spool/ack', { raceId: 'race_a' }), false);
+ assert.equal(authorize(viewerOnly, 'POST', '/api/bridge/spool/ack', { raceId: 'race_a' }), false);
+});
+
+test('LAN authorizes wave-timing-settings, isolated test-runs, and media normalize endpoints', () => {
+ assert.equal(authorize(operator, 'GET', '/api/wave-timing-settings', { raceId: 'race_a' }), true);
+ assert.equal(authorize(operator, 'GET', '/api/wave-timing-settings', { raceId: 'race_b' }), false);
+ assert.equal(authorize(operator, 'POST', '/api/wave-timing-settings', { raceId: 'race_a' }), false);
+ assert.equal(authorize({ ...operator, permissions: { ...operator.permissions, 'timing.start': true } }, 'POST', '/api/wave-timing-settings', { raceId: 'race_a' }), true);
+
+ assert.equal(authorize(operator, 'GET', '/api/test-runs/sess_1', { raceId: 'race_a' }), true);
+ assert.equal(authorize(operator, 'POST', '/api/test-runs/sess_1/scans', { raceId: 'race_a' }), true);
+ assert.equal(authorize(operator, 'POST', '/api/test-runs/sess_1/scans', { raceId: 'race_b' }), false);
+ assert.equal(authorize({ uid: 'viewer', permissions: { 'timing.view': true }, scope: 'all' }, 'POST', '/api/test-runs/sess_1/scans', { raceId: 'race_a' }), false);
+
+ assert.equal(authorize(operator, 'POST', '/api/media/normalize', {}), true);
+ assert.equal(authorize(null, 'POST', '/api/media/normalize', {}), false);
 });

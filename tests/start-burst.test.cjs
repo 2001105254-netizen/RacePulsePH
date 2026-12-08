@@ -461,3 +461,61 @@ test('GET /api/bridge/spool/summary and /events stream station spool read-only w
   assert.equal(fs.readFileSync(ackPath, 'utf8'), ackBefore);
   assert.equal(fs.readFileSync(deadPath, 'utf8'), deadBefore);
 });
+
+test('POST /api/bridge/spool/summary and /ack isolate by race EPCs and zero out after transfer', async () => {
+  const matchingEpc = 'E2801191A504007F00000001';
+  const unrelatedEpc = 'E2801191A504007FDEADBEEF';
+
+  // Scoped query for a race with unrelated or empty EPCs never exposes another race's queued scans.
+  const emptyScopeRes = await authRequest('bridge/spool/summary', 'POST', {
+    raceId: 'race_a',
+    epcs: [],
+  });
+  assert.equal(emptyScopeRes.status, 200);
+  const emptyScope = await emptyScopeRes.json();
+  assert.equal(emptyScope.spoolCount, 0);
+  assert.equal(emptyScope.deadLetterCount, 0);
+  assert.equal(emptyScope.totalCount, 0);
+
+  const unrelatedScopeRes = await authRequest('bridge/spool/summary', 'POST', {
+    raceId: 'race_a',
+    epcs: [unrelatedEpc],
+  });
+  assert.equal(unrelatedScopeRes.status, 200);
+  const unrelatedScope = await unrelatedScopeRes.json();
+  assert.equal(unrelatedScope.totalCount, 0);
+
+  // Scoped query for the race owning matchingEpc counts only its matching scans.
+  const matchedBeforeRes = await authRequest('bridge/spool/summary', 'POST', {
+    raceId: 'race_a',
+    epcs: [matchingEpc],
+  });
+  assert.equal(matchedBeforeRes.status, 200);
+  const matchedBefore = await matchedBeforeRes.json();
+  assert.ok(matchedBefore.spoolCount > 0);
+  assert.equal(matchedBefore.deadLetterCount, 0);
+
+  // Acknowledge successful transfer for race_a and verify queued count drops to 0.
+  const ackRes = await authRequest('bridge/spool/ack', 'POST', {
+    raceId: 'race_a',
+    epcs: [matchingEpc],
+    ackAllMatchingForRace: true,
+  });
+  assert.equal(ackRes.status, 200);
+  const ackBody = await ackRes.json();
+  assert.equal(ackBody.success, true);
+  assert.equal(ackBody.spoolCount, 0);
+  assert.equal(ackBody.deadLetterCount, 0);
+  assert.equal(ackBody.totalCount, 0);
+  assert.equal(ackBody.serverWalCount, 0);
+  assert.ok(ackBody.transferredCount >= matchedBefore.spoolCount);
+
+  const afterAckRes = await authRequest('bridge/spool/summary', 'POST', {
+    raceId: 'race_a',
+    epcs: [matchingEpc],
+  });
+  assert.equal(afterAckRes.status, 200);
+  const afterAck = await afterAckRes.json();
+  assert.equal(afterAck.totalCount, 0);
+  assert.equal(afterAck.serverWalCount, 0);
+});

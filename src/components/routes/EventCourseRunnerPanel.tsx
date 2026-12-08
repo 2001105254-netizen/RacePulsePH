@@ -63,6 +63,8 @@ import {
   useRunnerGeolocation,
 } from '../../lib/routes/useRunnerGeolocation';
 import type { Race } from '../../types';
+import { isMysteryRace } from '../../lib/raceModes';
+import { MysteryRaceDetailsNotice } from '../ui/MysteryRaceArtwork';
 import RouteElevationProfile from '../RouteElevationProfile';
 import RouteMap3D from '../RouteMap3D';
 import DialogSurface from '../ui/DialogSurface';
@@ -187,18 +189,24 @@ export default function EventCourseRunnerPanel({
 
   const geo = useRunnerGeolocation();
   const pendingFlyToUserRef = useRef(false);
+  const mystery = isMysteryRace(race);
 
   useEffect(() => {
+    if (mystery) {
+      setCourses([]);
+      setCourseMeta({ remoteResolved: true, missingPublicationIds: [] });
+      return undefined;
+    }
     if (isDemoSeedEnabled()) {
       void ensurePilotCoursesSeeded();
       void ensureDemoCoursesSeeded();
     }
     return subscribeRacePublishedCourses(race.id, setCourses, setCourseMeta);
-  }, [race.id]);
+  }, [race.id, mystery]);
 
   // Load legacy race GPX cleanly when no Route Studio publication is attached yet
   useEffect(() => {
-    if (courses.length > 0 || !race.routeGpxUrl) {
+    if (mystery || courses.length > 0 || !race.routeGpxUrl) {
       setLegacyGpx({ route: null, loading: false, error: false });
       return;
     }
@@ -214,7 +222,7 @@ export default function EventCourseRunnerPanel({
         setLegacyGpx({ route: null, loading: false, error: true });
       });
     return () => controller.abort();
-  }, [courses.length, race.routeGpxUrl]);
+  }, [mystery, courses.length, race.routeGpxUrl]);
 
   useEffect(() => {
     if (courses.length === 0) {
@@ -546,6 +554,10 @@ export default function EventCourseRunnerPanel({
       setOfflineBusy(false);
     }
   };
+
+  if (mystery) {
+    return <MysteryRaceDetailsNotice compact={compact} />;
+  }
 
   // Fallback for races with legacy GPX error or external course URL only
   if (!activeRoute || !selection || !analytics || !terrainSummary) {

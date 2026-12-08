@@ -286,3 +286,28 @@ export function resolveInitialCollapsedGroups(
   }
   return result;
 }
+
+export const ADMIN_ACTIVE_TAB_STORAGE_KEY = 'racepulse_admin_active_tab_v1';
+
+const ADMIN_TAB_SET: ReadonlySet<string> = new Set(ADMIN_TAB_ORDER);
+
+/** Reads the last active AdminDashboard tab from storage, defaulting to 'events'. */
+export function readStoredAdminTab(storage?: Pick<Storage, 'getItem'> | null): AdminTab {
+  if (!storage) return 'events';
+  try {
+    const raw = storage.getItem(ADMIN_ACTIVE_TAB_STORAGE_KEY);
+    return raw && ADMIN_TAB_SET.has(raw) ? (raw as AdminTab) : 'events';
+  } catch {
+    return 'events';
+  }
+}
+
+/** Saves the active AdminDashboard tab to storage without throwing in restricted contexts. */
+export function writeStoredAdminTab(tab: AdminTab, storage?: Pick<Storage, 'setItem'> | null): void {
+  if (!storage) return;
+  try {
+    storage.setItem(ADMIN_ACTIVE_TAB_STORAGE_KEY, tab);
+  } catch {
+    // Ignore storage quota or restricted storage errors.
+  }
+}

@@ -1,11 +1,12 @@
 import React, { createContext, useContext, useEffect, useMemo, useState } from 'react';
-import { doc, onSnapshot } from 'firebase/firestore';
-import { subscribeSharedRaces } from './racesStore';
-import { auth, db, signOutUser } from '../firebase';
+import { getSharedRacesSnapshot, subscribeSharedRaces } from './racesStore';
+import { subscribeUserAccess } from './userAccessStore';
+import { auth, signOutUser } from '../firebase';
 import { Race, UserProfile } from '../types';
 import { defaults } from './accessPolicy';
 import { getAppCheckHeaders } from './botProtection';
 import { resolveCloudFunctionBaseUrl } from './devFunctionsProxy';
+import { trackLoadingPromise } from './loadingProgress';
 import { boundedFetch, parseRetryAfterSeconds } from './resilientFetch';
 import catalog from './access-presets.json';
 type AccessState = { overrides?: Record<string, boolean>; permissions?: Record<string, boolean>; scope?: string; raceIds?: string[]; status?: string; revision?: number };
@@ -22,7 +23,13 @@ export interface ScopedRacesState {
 
 export function useScopedRacesState(enabled = true): ScopedRacesState {
   const { inScope, version } = useAccess();
-  const [state, setState] = useState<ScopedRacesState>({ races: [], loading: enabled, error: null });
+  const [state, setState] = useState<ScopedRacesState>(() => {
+    if (!enabled) return { races: [], loading: false, error: null };
+    const snap = getSharedRacesSnapshot();
+    if (snap.error) return { races: [], loading: false, error: snap.error };
+    if (snap.loaded) return { races: snap.races.filter(inScope), loading: false, error: null };
+    return { races: [], loading: true, error: null };
+  });
   useEffect(() => {
     if (!enabled) {
       setState({ races: [], loading: false, error: null });
@@ -77,46 +84,44 @@ export function AccessProvider({ profile, children, onLoadState }: { profile: Us
       }
     }, 12000);
 
-    const unsubscribe = onSnapshot(
-      doc(db, 'userAccess', profile.uid),
-      (snap) => {
-        if (!active) return;
-        const data = (snap.data() || {}) as AccessState;
-        setState(data);
-        if (!snap.exists()) {
-          setReady(false);
-          if (!sessionRequested) {
-            sessionRequested = true;
-            void accessCommand('session', {}).catch((e) => {
-              if (!active) return;
-              settled = true;
-              window.clearTimeout(watchdogTimer);
-              setError(e instanceof Error && e.message ? e.message : 'Could not load your account access settings.');
-            });
-          }
-          return;
-        }
+    const unsubscribe = subscribeUserAccess(profile.uid, (snap) => {
+      if (!active) return;
+      if (snap.error) {
         settled = true;
         window.clearTimeout(watchdogTimer);
-        setError('');
-        setReady(true);
-        if (!syncedMissingPerms) {
-          const expectedKeys = Object.keys(defaults(profile.role));
-          const perms = data.permissions;
-          if (!perms || expectedKeys.some((key) => typeof perms[key] !== 'boolean')) {
-            syncedMissingPerms = true;
-            void accessCommand('session', {}).catch(() => {});
-          }
-        }
-      },
-      (e) => {
-        if (!active) return;
-        settled = true;
-        window.clearTimeout(watchdogTimer);
-        setError(e.message || 'Could not load your account access settings.');
+        setError(snap.error || 'Could not load your account access settings.');
         setReady(false);
-      },
-    );
+        return;
+      }
+      if (!snap.hasSnapshot) return;
+      const data = (snap.data || {}) as AccessState;
+      setState(data);
+      if (!snap.exists) {
+        setReady(false);
+        if (!sessionRequested) {
+          sessionRequested = true;
+          void accessCommand('session', {}).catch((e) => {
+            if (!active) return;
+            settled = true;
+            window.clearTimeout(watchdogTimer);
+            setError(e instanceof Error && e.message ? e.message : 'Could not load your account access settings.');
+          });
+        }
+        return;
+      }
+      settled = true;
+      window.clearTimeout(watchdogTimer);
+      setError('');
+      setReady(true);
+      if (!syncedMissingPerms) {
+        const expectedKeys = Object.keys(defaults(profile.role));
+        const perms = data.permissions;
+        if (!perms || expectedKeys.some((key) => typeof perms[key] !== 'boolean')) {
+          syncedMissingPerms = true;
+          void accessCommand('session', {}).catch(() => {});
+        }
+      }
+    });
 
     return () => {
       active = false;
@@ -226,61 +231,98 @@ function resolveLanCircuitKey(url: string): string {
   return '/api/lan';
 }
 
+let fetchTrackSeq = 0;
+
+function shouldTrackForegroundFetch(url: string, init: RequestInit): boolean {
+  const pathOnly = url.split('?')[0];
+  if (
+    pathOnly === '/api/bridge/spool/summary'
+    || pathOnly === '/api/bridge/spool/events'
+    || pathOnly === '/api/bridge/bind-race'
+    || pathOnly === '/api/bridge/race-summary'
+    || pathOnly === '/api/rfid-events'
+    || pathOnly === '/api/rfid-events/stream'
+    || pathOnly === '/api/rfid-test-events/stream'
+    || pathOnly === '/api/health'
+    || pathOnly === '/api/readyz'
+  ) {
+    return false;
+  }
+  const method = (init.method || 'GET').toUpperCase();
+  if (
+    method === 'GET'
+    && (pathOnly === '/api/wave-starts' || pathOnly === '/api/wave-timing-settings')
+  ) {
+    return false;
+  }
+  return true;
+}
+
 export async function authenticatedFetch(url: string, init: RequestInit = {}) {
-  const user = auth.currentUser;
-  if (!user) throw new Error('Sign in to continue.');
-  const isLanApi = url.startsWith('/api/');
-  const storedLease = isLanApi ? readStoredLanLease(user.uid) : '';
+  const runFetch = async () => {
+    const user = auth.currentUser;
+    if (!user) throw new Error('Sign in to continue.');
+    const isLanApi = url.startsWith('/api/');
+    const storedLease = isLanApi ? readStoredLanLease(user.uid) : '';
 
-  let token = '';
-  let tokenError: unknown = null;
-  let appCheckHeaders: Record<string, string> = {};
-  const [tokenRes, appCheckRes] = await Promise.allSettled([
-    user.getIdToken(),
-    getAppCheckHeaders(),
-  ]);
-  if (tokenRes.status === 'fulfilled') {
-    token = tokenRes.value;
-  } else {
-    tokenError = tokenRes.reason;
-  }
-  if (appCheckRes.status === 'fulfilled') {
-    appCheckHeaders = appCheckRes.value;
-  }
+    let token = '';
+    let tokenError: unknown = null;
+    let appCheckHeaders: Record<string, string> = {};
+    const [tokenRes, appCheckRes] = await Promise.allSettled([
+      user.getIdToken(),
+      getAppCheckHeaders(),
+    ]);
+    if (tokenRes.status === 'fulfilled') {
+      token = tokenRes.value;
+    } else {
+      tokenError = tokenRes.reason;
+    }
+    if (appCheckRes.status === 'fulfilled') {
+      appCheckHeaders = appCheckRes.value;
+    }
 
-  if (!token && (!isLanApi || !storedLease)) {
-    throw (tokenError instanceof Error ? tokenError : new Error('Sign in to continue.'));
-  }
+    if (!token && (!isLanApi || !storedLease)) {
+      throw (tokenError instanceof Error ? tokenError : new Error('Sign in to continue.'));
+    }
 
-  const headers: Record<string, string> = {
-    ...appCheckHeaders,
-    ...Object.fromEntries(new Headers(init.headers)),
-    ...(token ? { Authorization: `Bearer ${token}` } : {}),
-    ...(isLanApi && storedLease ? { 'X-RacePulse-Lan-Lease': storedLease } : {}),
+    const headers: Record<string, string> = {
+      ...appCheckHeaders,
+      ...Object.fromEntries(new Headers(init.headers)),
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      ...(isLanApi && storedLease ? { 'X-RacePulse-Lan-Lease': storedLease } : {}),
+    };
+
+    const response = await boundedFetch(
+      url,
+      {
+        ...init,
+        headers,
+      },
+      {
+        maxRetries: 0,
+        timeoutMs: 15_000,
+        circuitKey: isLanApi ? resolveLanCircuitKey(url) : undefined,
+      },
+    );
+
+    if (isLanApi) {
+      const refreshedLease = response.headers.get('X-RacePulse-Lan-Lease');
+      if (refreshedLease) {
+        writeStoredLanLease(user.uid, refreshedLease);
+      } else if (response.status === 401 || response.status === 403) {
+        clearStoredLanLease(user.uid);
+      }
+    }
+    return response;
   };
 
-  const response = await boundedFetch(
-    url,
-    {
-      ...init,
-      headers,
-    },
-    {
-      maxRetries: 0,
-      timeoutMs: 15_000,
-      circuitKey: isLanApi ? resolveLanCircuitKey(url) : undefined,
-    },
-  );
-
-  if (isLanApi) {
-    const refreshedLease = response.headers.get('X-RacePulse-Lan-Lease');
-    if (refreshedLease) {
-      writeStoredLanLease(user.uid, refreshedLease);
-    } else if (response.status === 401 || response.status === 403) {
-      clearStoredLanLease(user.uid);
-    }
+  if (!shouldTrackForegroundFetch(url, init)) {
+    return runFetch();
   }
-  return response;
+  fetchTrackSeq += 1;
+  return trackLoadingPromise(`fetch:${fetchTrackSeq}`, runFetch(), {
+    label: 'Syncing with server',
+  });
 }
 export async function accessCommand(path: string, body: object) {
   const url = resolveCloudFunctionBaseUrl({

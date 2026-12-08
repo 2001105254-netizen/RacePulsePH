@@ -1,14 +1,38 @@
 import { collection, onSnapshot } from 'firebase/firestore';
 import { db } from '../firebase';
+import { finishLoadingTask, startLoadingTask } from './loadingProgress';
 import { Race } from '../types';
 
 type RacesSubscriber = (races: Race[], loaded: boolean, error: string | null) => void;
+
+const IDLE_TEARDOWN_MS = 10_000;
 
 let cachedRaces: Race[] = [];
 let hasSnapshot = false;
 let lastError: string | null = null;
 let unsubscribeFirestore: (() => void) | null = null;
+let teardownTimer: ReturnType<typeof setTimeout> | null = null;
 const subscribers = new Set<RacesSubscriber>();
+
+function clearTeardownTimer() {
+  if (teardownTimer !== null) {
+    clearTimeout(teardownTimer);
+    teardownTimer = null;
+  }
+}
+
+function scheduleIdleTeardown() {
+  if (subscribers.size > 0 || !unsubscribeFirestore || teardownTimer !== null) return;
+  teardownTimer = setTimeout(() => {
+    teardownTimer = null;
+    if (subscribers.size === 0 && unsubscribeFirestore) {
+      unsubscribeFirestore();
+      unsubscribeFirestore = null;
+      hasSnapshot = false;
+      finishLoadingTask('store:races');
+    }
+  }, IDLE_TEARDOWN_MS);
+}
 
 function notifyAll() {
   for (const listener of subscribers) {
@@ -17,7 +41,11 @@ function notifyAll() {
 }
 
 function ensureStarted() {
-  if (unsubscribeFirestore || subscribers.size === 0) return;
+  clearTeardownTimer();
+  if (unsubscribeFirestore) return;
+  if (!hasSnapshot) {
+    startLoadingTask('store:races', { label: 'Loading races' });
+  }
   unsubscribeFirestore = onSnapshot(
     collection(db, 'races'),
     (snapshot) => {
@@ -28,13 +56,36 @@ function ensureStarted() {
       cachedRaces = list;
       hasSnapshot = true;
       lastError = null;
+      finishLoadingTask('store:races');
       notifyAll();
     },
     (err) => {
       lastError = err.message || 'Could not load races.';
+      finishLoadingTask('store:races');
       notifyAll();
     },
   );
+}
+
+/**
+ * Returns the current in-memory snapshot synchronously so tab switches avoid
+ * an empty loading frame when the shared races collection is already warm.
+ */
+export function getSharedRacesSnapshot(): { races: Race[]; loaded: boolean; error: string | null } {
+  return {
+    races: cachedRaces,
+    loaded: hasSnapshot,
+    error: lastError,
+  };
+}
+
+/**
+ * Starts the shared `races` snapshot listener ahead of view mount and schedules
+ * automatic teardown if no UI subscriber claims it within the idle window.
+ */
+export function warmSharedRaces(): void {
+  ensureStarted();
+  scheduleIdleTeardown();
 }
 
 /**
@@ -49,11 +100,6 @@ export function subscribeSharedRaces(listener: RacesSubscriber): () => void {
   ensureStarted();
   return () => {
     subscribers.delete(listener);
-    if (subscribers.size === 0 && unsubscribeFirestore) {
-      unsubscribeFirestore();
-      unsubscribeFirestore = null;
-      hasSnapshot = false;
-    }
+    scheduleIdleTeardown();
   };
 }
-

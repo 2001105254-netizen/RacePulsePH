@@ -1,6 +1,5 @@
 const admin = require('firebase-admin');
 const { onRequest } = require('firebase-functions/v2/https');
-const { createAccessService } = require('./access-service');
 const {
   applyApiSecurityHeaders,
   enforceRateLimit,
@@ -11,6 +10,14 @@ const {
   stripPrototypePollution,
   verifyAppCheckRequest,
 } = require('./request-guard');
+
+let cachedCreateAccessService = null;
+function getCreateAccessService() {
+  if (!cachedCreateAccessService) {
+    cachedCreateAccessService = require('./access-service').createAccessService;
+  }
+  return cachedCreateAccessService;
+}
 
 function getAccessCorsOrigins() {
   return getDefaultAllowedOrigins();
@@ -76,7 +83,7 @@ function createAccessApp({ admin: adminClient, db, appCheckMode } = {}) {
       });
 
       const authClient = typeof adminClient?.auth === 'function' ? adminClient.auth() : null;
-      return res.json(await createAccessService(db, authClient).execute(identity.uid, path, cleanBody));
+      return res.json(await getCreateAccessService()(db, authClient).execute(identity.uid, path, cleanBody));
     } catch (error) {
       const status = error && typeof error.status === 'number' && error.status >= 400 && error.status < 600 ? error.status : 500;
       const retryAfter = Number(error?.retryAfter) || 0;
@@ -96,11 +103,22 @@ function createAccessApp({ admin: adminClient, db, appCheckMode } = {}) {
   };
 }
 
+let cachedAccessHandler = null;
+function getAccessHandler() {
+  if (!cachedAccessHandler) {
+    cachedAccessHandler = createAccessApp({ admin, db: admin.firestore() });
+  }
+  return cachedAccessHandler;
+}
+
 exports.createAccessApp = createAccessApp;
 exports.accessApi = onRequest({
   region: 'asia-southeast1',
-  maxInstances: 20,
+  memory: '512MiB',
+  cpu: 1,
+  minInstances: 1,
+  maxInstances: 60,
   concurrency: 80,
   timeoutSeconds: 30,
   cors: getAccessCorsOrigins(),
-}, (req, res) => createAccessApp({ admin, db: admin.firestore() })(req, res));
+}, (req, res) => getAccessHandler()(req, res));

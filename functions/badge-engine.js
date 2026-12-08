@@ -1540,6 +1540,7 @@ function collectVerifiedOfficialFinishes(races, liveResultsByRaceId, userRegistr
 
   for (const [raceId, userBibMap] of regsByRaceBib.entries()) {
     const race = raceById.get(raceId);
+    if (race?.isTestRace === true) continue;
     const hasCompletedAt =
       Boolean(race?.completedAt) &&
       (typeof race.completedAt !== 'string' || race.completedAt.trim().length > 0);

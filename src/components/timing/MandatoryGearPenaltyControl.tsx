@@ -1,12 +1,22 @@
 import { AlertTriangle, ShieldAlert } from 'lucide-react';
-import { MISSING_GEAR_PRESET_ITEMS } from '../../lib/penalties';
+import {
+  DEFAULT_MANDATORY_GEAR_PENALTY_MINUTES,
+  MANDATORY_GEAR_PENALTY_PRESET_MINUTES,
+  MAX_MANDATORY_GEAR_PENALTY_MINUTES,
+  MIN_MANDATORY_GEAR_PENALTY_MINUTES,
+  MISSING_GEAR_PRESET_ITEMS,
+  formatPenaltyDuration,
+  normalizePenaltyMinutes,
+} from '../../lib/penalties';
 
 interface MandatoryGearPenaltyControlProps {
   idPrefix: string;
   checked: boolean;
   note: string;
+  penaltyMinutes?: number;
   onCheckedChange: (checked: boolean) => void;
   onNoteChange: (note: string) => void;
+  onPenaltyMinutesChange?: (minutes: number) => void;
   disabled?: boolean;
   compact?: boolean;
   previewText?: string;
@@ -17,8 +27,10 @@ export function MandatoryGearPenaltyControl({
   idPrefix,
   checked,
   note,
+  penaltyMinutes = DEFAULT_MANDATORY_GEAR_PENALTY_MINUTES,
   onCheckedChange,
   onNoteChange,
+  onPenaltyMinutesChange,
   disabled = false,
   compact = false,
   previewText,
@@ -26,6 +38,9 @@ export function MandatoryGearPenaltyControl({
 }: MandatoryGearPenaltyControlProps) {
   const checkboxId = `${idPrefix}-gear-penalty-checkbox`;
   const noteInputId = `${idPrefix}-missing-gear-note`;
+  const minutesInputId = `${idPrefix}-gear-penalty-minutes`;
+  const resolvedMinutes = normalizePenaltyMinutes(penaltyMinutes);
+  const formattedDuration = formatPenaltyDuration(resolvedMinutes * 60);
 
   const applyPreset = (preset: string) => {
     const current = note.trim();
@@ -68,16 +83,68 @@ export function MandatoryGearPenaltyControl({
         <span className="min-w-0 flex-1">
           <span className="flex flex-wrap items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]">
             <ShieldAlert className="w-3.5 h-3.5 text-orange-700 dark:text-amber-300 shrink-0" aria-hidden="true" />
-            <span>Without Mandatory Gear (+30 mins)</span>
+            <span>Without Mandatory Gear (+{resolvedMinutes} mins)</span>
           </span>
-          <span className="block text-xs text-[var(--text-secondary)] mt-0.5">
-            Adds +00:30:00 to Official Time without overwriting raw RFID or QR timestamps.
-          </span>
+          {(!compact || checked) && (
+            <span className="block text-xs text-[var(--text-secondary)] mt-0.5">
+              Adds {formattedDuration} to Official Time without overwriting raw RFID or QR timestamps.
+            </span>
+          )}
         </span>
       </label>
 
       {checked && (
         <div className="space-y-2.5 pt-2 border-t border-orange-700/20 dark:border-amber-400/20">
+          {onPenaltyMinutesChange && (
+            <div className="space-y-1.5">
+              <label
+                htmlFor={minutesInputId}
+                className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]"
+              >
+                Penalty duration (minutes, default 30)
+              </label>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {MANDATORY_GEAR_PENALTY_PRESET_MINUTES.map((presetMin) => {
+                  const active = resolvedMinutes === presetMin;
+                  return (
+                    <button
+                      key={presetMin}
+                      type="button"
+                      disabled={disabled}
+                      aria-pressed={active}
+                      onClick={() => onPenaltyMinutesChange(presetMin)}
+                      className={`min-h-11 px-3 py-1.5 rounded-xl border text-xs font-mono font-semibold transition-colors disabled:opacity-50 ${
+                        active
+                          ? 'border-orange-700 bg-orange-700 text-white dark:border-amber-400 dark:bg-amber-400 dark:text-zinc-950'
+                          : 'border-[var(--border-default)] bg-[var(--surface-card)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-orange-700/50'
+                      }`}
+                    >
+                      +{presetMin}m
+                    </button>
+                  );
+                })}
+                <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-[var(--text-secondary)]">
+                  <input
+                    id={minutesInputId}
+                    type="number"
+                    min={MIN_MANDATORY_GEAR_PENALTY_MINUTES}
+                    max={MAX_MANDATORY_GEAR_PENALTY_MINUTES}
+                    step={1}
+                    disabled={disabled}
+                    aria-label="Mandatory gear penalty minutes"
+                    value={resolvedMinutes}
+                    onChange={(event) => {
+                      const raw = Number(event.target.value);
+                      if (!Number.isFinite(raw) || raw <= 0) return;
+                      onPenaltyMinutesChange(normalizePenaltyMinutes(raw));
+                    }}
+                    className="w-20 min-h-11 rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] px-2.5 py-1.5 text-xs font-mono font-semibold text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-orange-600/60 disabled:opacity-55"
+                  />
+                  <span>mins</span>
+                </label>
+              </div>
+            </div>
+          )}
           <div className="flex flex-wrap gap-1.5" role="group" aria-label="Quick missing gear presets">
             {MISSING_GEAR_PRESET_ITEMS.map((item) => {
               const selected = note

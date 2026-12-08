@@ -2,16 +2,20 @@ import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { collection, doc, getDoc, getDocs, onSnapshot, query, setDoc, updateDoc, where, writeBatch } from 'firebase/firestore';
 import { useAccess, accessCommand } from '../lib/access';
+import { warmSharedRaceChipReads, warmSharedRaceRunners } from '../lib/raceDataStore';
 import { useWorkspaceHeader } from '../lib/workspaceHeader';
 import {
   ADMIN_NAV_ITEM_META,
   ADMIN_TAB_ORDER,
   buildPermittedAdminNavGroups,
   partitionAdminMobileNav,
+  readStoredAdminTab,
+  writeStoredAdminTab,
   type AdminTab,
 } from '../lib/adminNav';
 import { db } from '../firebase';
-import { RunnerProfile, UserProfile } from '../types';
+import { RunnerProfile, Race, UserProfile } from '../types';
+import type { PersonalNavigationIntent } from '../lib/workspaceModes';
 import WorkspaceShell from './WorkspaceShell';
 import type { WorkspaceNavItem } from './BottomNav';
 import type { WorkspaceSwitchProps } from './DesktopSidebar';
@@ -25,13 +29,17 @@ import type { RaceSetupLaunchRequest } from './RaceSetupPanel';
 import type { LiveBroadcastLaunchRequest } from './LiveBroadcastPanel';
 import type { EngravingLaunchRequest } from './OperatorDashboard';
 import {
-  Award, Building2, CalendarDays, Timer, Tv, Flag, Frame, LayoutGrid, MapPinned, Medal, UserCog, Users, CheckCircle, X, XCircle, ShieldAlert, ShieldCheck, Search, Trash2, Printer, Sparkles, Sliders,
+  Award, Building2, CalendarDays, Timer, Tv, Flag, Frame, LayoutGrid, MapPinned, Medal, RefreshCw, UserCog, Users, CheckCircle, X, XCircle, ShieldAlert, ShieldCheck, Search, Trash2, Printer, Sparkles, Sliders,
 } from 'lucide-react';
 
-const LiveBroadcastPanel = lazy(() => import('./LiveBroadcastPanel'));
-const MyRaceEventsPanel = lazy(() => import('./MyRaceEventsPanel'));
-const OperatorDashboard = lazy(() => import('./OperatorDashboard'));
-const TimingConsole = lazy(() => import('./TimingConsole'));
+const loadLiveBroadcastPanel = () => import('./LiveBroadcastPanel');
+const loadMyRaceEventsPanel = () => import('./MyRaceEventsPanel');
+const loadOperatorDashboard = () => import('./OperatorDashboard');
+const loadTimingConsole = () => import('./TimingConsole');
+const LiveBroadcastPanel = lazy(loadLiveBroadcastPanel);
+const MyRaceEventsPanel = lazy(loadMyRaceEventsPanel);
+const OperatorDashboard = lazy(loadOperatorDashboard);
+const TimingConsole = lazy(loadTimingConsole);
 const RaceSetupPanel = lazy(() => import('./RaceSetupPanel'));
 const RouteStudioPanel = lazy(() => import('./routes/RouteStudioPanel'));
 const AccessPanel = lazy(() => import('./AccessPanel'));
@@ -46,11 +54,14 @@ interface AdminDashboardProps {
   profile: UserProfile;
   workspaceSwitch?: WorkspaceSwitchProps;
   pendingApprovalNotice?: boolean;
+  onOpenPersonalTarget?: (intent: Omit<PersonalNavigationIntent, 'nonce'>) => void;
 }
 
-export default function AdminDashboard({ profile, workspaceSwitch, pendingApprovalNotice }: AdminDashboardProps) {
+export default function AdminDashboard({ profile, workspaceSwitch, pendingApprovalNotice, onOpenPersonalTarget }: AdminDashboardProps) {
   const { can, authority: isSuperAdmin } = useAccess();
-  const [tab, setTab] = useState<AdminTab>('events');
+  const [tab, setTab] = useState<AdminTab>(() =>
+    readStoredAdminTab(typeof window !== 'undefined' ? window.sessionStorage : null),
+  );
   const [tabDirection, setTabDirection] = useState<NavDirection>('forward');
   const [moreSheetOpen, setMoreSheetOpen] = useState(false);
   const [showAccountPrivacy, setShowAccountPrivacy] = useState(false);
@@ -64,6 +75,7 @@ export default function AdminDashboard({ profile, workspaceSwitch, pendingApprov
   const selectTab = (next: AdminTab, explicitDirection?: NavDirection) => {
     setTabDirection(explicitDirection ?? resolveTabDirection(ADMIN_TAB_ORDER, tabRefOrCurrent(activeRef.current), next));
     setTab(next);
+    writeStoredAdminTab(next, typeof window !== 'undefined' ? window.sessionStorage : null);
   };
   const tabRefOrCurrent = (current: AdminTab) => current;
 
@@ -71,9 +83,9 @@ export default function AdminDashboard({ profile, workspaceSwitch, pendingApprov
     launchSeqRef.current += 1;
     return launchSeqRef.current;
   };
-  const openRaceTiming = (raceId: string, mode: 'record' | 'roster' = 'record') => {
+  const openRaceTiming = (raceId: string, mode: 'record' | 'roster' | 'rollcall' = 'record', waveSettingsKey?: string) => {
     localStorage.setItem('racepulse_active_race', raceId);
-    setTimingLaunch({ raceId, mode, nonce: nextNonce() });
+    setTimingLaunch({ raceId, mode, ...(waveSettingsKey ? { waveSettingsKey } : {}), nonce: nextNonce() });
     selectTab('timing');
   };
   const openRaceEngraving = (raceId: string) => {
@@ -97,6 +109,16 @@ export default function AdminDashboard({ profile, workspaceSwitch, pendingApprov
     setAccessTargetUid(uid);
     selectTab('access');
   };
+  const handleSimulateRunnerPage = (race: Race) => {
+    onOpenPersonalTarget?.({
+      tab: race.isMysteryRace ? 'explore' : 'you',
+      exploreSection: 'races',
+      exploreRacesFilter: race.isMysteryRace ? 'all' : 'open',
+      youSection: 'passes',
+      raceId: race.id,
+      simulateTestRaceId: race.id,
+    });
+  };
   const allowed: Record<AdminTab, boolean> = { engraving: can('engraving.view'), timing: can('timing.view') || can('roster.view') || can('payment.confirm'), race: can('race.view') || can('race.create'), routes: can('routes.view'), bibstudio: can('bibs.studio'), frames: can('race.artwork'), highlights: can('highlights.view'), badges: can('badges.view'), clubs: can('clubs.view'), moderation: can('moderation.manage'), organizers: can('users.view'), runners: can('users.view'), access: isSuperAdmin, events: can('race.view'), hub: can('hub.manage') || can('hub.publish') };
   const firstAllowedTab: AdminTab = ADMIN_TAB_ORDER.find(key => allowed[key]) || 'events';
   const active = allowed[tab] ? tab : firstAllowedTab;
@@ -107,6 +129,10 @@ export default function AdminDashboard({ profile, workspaceSwitch, pendingApprov
   homeTabRef.current = homeTab;
 
   useEffect(() => {
+    writeStoredAdminTab(active, typeof window !== 'undefined' ? window.sessionStorage : null);
+  }, [active]);
+
+  useEffect(() => {
     const goHome = (event: Event) => {
       const isHardware = (event as CustomEvent<{ hardware?: boolean }>).detail?.hardware === true;
       if (isHardware) {
@@ -115,6 +141,7 @@ export default function AdminDashboard({ profile, workspaceSwitch, pendingApprov
       }
       setTabDirection('back');
       setTab(homeTabRef.current);
+      writeStoredAdminTab(homeTabRef.current, typeof window !== 'undefined' ? window.sessionStorage : null);
     };
     window.addEventListener('racepulse:back', goHome);
     return () => window.removeEventListener('racepulse:back', goHome);
@@ -164,6 +191,27 @@ export default function AdminDashboard({ profile, workspaceSwitch, pendingApprov
     allowed.access,
   ]);
 
+  const preloadAdminTab = (tabKey: AdminTab) => {
+    if (tabKey === 'timing') {
+      void loadTimingConsole();
+      if (typeof window !== 'undefined') {
+        const activeRaceId = localStorage.getItem('racepulse_active_race') || '';
+        if (activeRaceId) {
+          warmSharedRaceRunners(activeRaceId);
+          warmSharedRaceChipReads(activeRaceId);
+        }
+      }
+      return;
+    }
+    if (tabKey === 'events') {
+      void loadMyRaceEventsPanel();
+    } else if (tabKey === 'hub') {
+      void loadLiveBroadcastPanel();
+    } else if (tabKey === 'engraving') {
+      void loadOperatorDashboard();
+    }
+  };
+
   const desktopNavItems: WorkspaceNavItem[] = permittedGroups.flatMap((group) =>
     group.items.map((item) => ({
       key: item.key,
@@ -175,6 +223,10 @@ export default function AdminDashboard({ profile, workspaceSwitch, pendingApprov
       groupDefaultCollapsed: group.defaultCollapsed,
       active: active === item.key,
       onClick: () => selectTab(item.key),
+      onPreload:
+        item.key === 'timing' || item.key === 'events' || item.key === 'hub' || item.key === 'engraving'
+          ? () => preloadAdminTab(item.key)
+          : undefined,
     })),
   );
 
@@ -191,6 +243,10 @@ export default function AdminDashboard({ profile, workspaceSwitch, pendingApprov
         shortLabel: meta.shortLabel,
         active: active === meta.key,
         onClick: () => selectTab(meta.key),
+        onPreload:
+          meta.key === 'timing' || meta.key === 'events' || meta.key === 'hub' || meta.key === 'engraving'
+            ? () => preloadAdminTab(meta.key)
+            : undefined,
       };
     }),
     ...(mobileOverflowTabs.length > 0
@@ -369,7 +425,16 @@ export default function AdminDashboard({ profile, workspaceSwitch, pendingApprov
         <Suspense fallback={<ViewLoadingSkeleton label="Loading module" compact />}>
           {active === 'engraving' && <OperatorDashboard launchRequest={engravingLaunch} />}
           {active === 'timing' && <TimingConsole uid={profile.uid} canSeeAllRaces launchRequest={timingLaunch} />}
-          {active === 'race' && <RaceSetupPanel uid={profile.uid} canSeeAllRaces canDeleteRaces={isSuperAdmin} launchRequest={setupLaunch} />}
+          {active === 'race' && (
+            <RaceSetupPanel
+              uid={profile.uid}
+              actorDisplayName={profile.displayName}
+              canSeeAllRaces
+              canDeleteRaces={isSuperAdmin}
+              launchRequest={setupLaunch}
+              onSimulateRunnerPage={onOpenPersonalTarget ? handleSimulateRunnerPage : undefined}
+            />
+          )}
           {active === 'routes' && (
             <RouteStudioPanel
               profile={profile}
@@ -387,11 +452,14 @@ export default function AdminDashboard({ profile, workspaceSwitch, pendingApprov
               uid={profile.uid}
               onManageRace={(id) => openRaceTiming(id, 'record')}
               onOpenTiming={(id) => openRaceTiming(id, 'record')}
+              onPreloadTiming={() => { void loadTimingConsole(); }}
+              onOpenWaveSettings={(id, waveKey) => openRaceTiming(id, 'rollcall', waveKey)}
               onOpenRunners={(id) => openRaceTiming(id, 'roster')}
               onOpenEngraving={openRaceEngraving}
               onOpenSetup={(id) => openRaceSetup(id)}
               onOpenLiveHub={openRaceHub}
               onCreateEvent={() => openRaceSetup()}
+              onSimulateRunnerPage={onOpenPersonalTarget ? handleSimulateRunnerPage : undefined}
             />
           )}
           {active === 'hub' && <LiveBroadcastPanel uid={profile.uid} launchRequest={hubLaunch} />}
@@ -509,12 +577,16 @@ export function OrganizersPanel({
       setUsers(fixtureUsers.filter((user) => !user.accessRemoved));
       return;
     }
-    const unsubscribe = onSnapshot(collection(db, 'users'), (snapshot) => {
-      const list: UserProfile[] = [];
-      snapshot.forEach((docSnap) => list.push(docSnap.data() as UserProfile));
-      list.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-      setUsers(list.filter(user => !user.accessRemoved));
-    }, (err) => console.warn('Users listener failed:', err.message));
+    const unsubscribe = onSnapshot(
+      query(collection(db, 'users'), where('role', 'in', ['organizer', 'admin', 'superadmin'])),
+      (snapshot) => {
+        const list: UserProfile[] = [];
+        snapshot.forEach((docSnap) => list.push(docSnap.data() as UserProfile));
+        list.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+        setUsers(list.filter(user => !user.accessRemoved));
+      },
+      (err) => console.warn('Users listener failed:', err.message),
+    );
     return () => unsubscribe();
   }, [fixtureUsers]);
 
@@ -775,6 +847,8 @@ export function OrganizersPanel({
 
 // ========== RUNNERS DIRECTORY ==========
 
+const RUNNERS_PAGE_SIZE = 50;
+
 export function RunnersPanel({
   canManageAccounts,
   currentUserId,
@@ -793,7 +867,13 @@ export function RunnersPanel({
   const [usersLoaded, setUsersLoaded] = useState(Boolean(fixtureUsers));
   const [registrationCounts, setRegistrationCounts] = useState<Record<string, number>>(() => fixtureRegistrationCounts || {});
   const [registrationsLoaded, setRegistrationsLoaded] = useState(Boolean(fixtureRegistrationCounts));
+  const [countsRefreshNonce, setCountsRefreshNonce] = useState(0);
   const [search, setSearch] = useState('');
+  const [visibleCount, setVisibleCount] = useState(RUNNERS_PAGE_SIZE);
+
+  useEffect(() => {
+    setVisibleCount(RUNNERS_PAGE_SIZE);
+  }, [search]);
 
   useEffect(() => {
     if (fixtureUsers) {
@@ -801,40 +881,53 @@ export function RunnersPanel({
       setUsersLoaded(true);
       return;
     }
-    const unsubscribe = onSnapshot(collection(db, 'users'), (snapshot) => {
-      const list: UserProfile[] = [];
-      snapshot.forEach((docSnap) => list.push(docSnap.data() as UserProfile));
-      setUsers(list.filter(user => !user.accessRemoved));
-      setUsersLoaded(true);
-    }, (err) => {
-      console.warn('Users listener failed:', err.message);
-      setUsersLoaded(true);
-    });
+    const unsubscribe = onSnapshot(
+      query(collection(db, 'users'), where('role', '==', 'runner')),
+      (snapshot) => {
+        const list: UserProfile[] = [];
+        snapshot.forEach((docSnap) => list.push(docSnap.data() as UserProfile));
+        setUsers(list.filter(user => !user.accessRemoved));
+        setUsersLoaded(true);
+      },
+      (err) => {
+        console.warn('Users listener failed:', err.message);
+        setUsersLoaded(true);
+      },
+    );
     return () => unsubscribe();
   }, [fixtureUsers]);
 
-  // Registration count per uid across every race - the real "who's actually
-  // using the app" signal, not just who created an account.
+  // Registration count per uid across every race - fetched on load and on demand
+  // instead of holding an unbounded collection-wide real-time listener open.
   useEffect(() => {
     if (fixtureRegistrationCounts) {
       setRegistrationCounts(fixtureRegistrationCounts);
       setRegistrationsLoaded(true);
       return;
     }
-    const unsubscribe = onSnapshot(collection(db, 'runners'), (snapshot) => {
-      const counts: Record<string, number> = {};
-      snapshot.forEach((docSnap) => {
-        const data = docSnap.data() as RunnerProfile;
-        counts[data.uid] = (counts[data.uid] || 0) + 1;
+    let active = true;
+    setRegistrationsLoaded(false);
+    void getDocs(collection(db, 'runners'))
+      .then((snapshot) => {
+        if (!active) return;
+        const counts: Record<string, number> = {};
+        snapshot.forEach((docSnap) => {
+          const data = docSnap.data() as RunnerProfile;
+          counts[data.uid] = (counts[data.uid] || 0) + 1;
+        });
+        setRegistrationCounts(counts);
+        setRegistrationsLoaded(true);
+      })
+      .catch((err: unknown) => {
+        if (!active) return;
+        const msg = err instanceof Error ? err.message : String(err);
+        console.warn('Runner registrations load failed:', msg);
+        setRegistrationsLoaded(true);
       });
-      setRegistrationCounts(counts);
-      setRegistrationsLoaded(true);
-    }, (err) => {
-      console.warn('Runner registrations listener failed:', err.message);
-      setRegistrationsLoaded(true);
-    });
-    return () => unsubscribe();
-  }, [fixtureRegistrationCounts]);
+    return () => {
+      active = false;
+    };
+  }, [fixtureRegistrationCounts, countsRefreshNonce]);
 
   const allRunners = useMemo(
     () => users.filter((u) => u.role === 'runner').sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()),
@@ -936,19 +1029,32 @@ export function RunnersPanel({
             <span>All Runners ({allRunners.length})</span>
           </h2>
           {allRunners.length > 0 && (
-            <div className="relative sm:w-80">
-              <label htmlFor="admin-runner-search" className="sr-only">
-                Search runners by name or email
-              </label>
-              <Search className="w-4 h-4 text-[var(--text-secondary)] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" aria-hidden="true" />
-              <input
-                id="admin-runner-search"
-                type="search"
-                placeholder="Search runners by name or email..."
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                className="w-full min-h-11 rounded-xl border border-[var(--border-control)] bg-[var(--surface-inset)] pl-10 pr-4 text-sm text-[var(--text-primary)] placeholder-[var(--text-secondary)] focus:outline-none focus:ring-2 focus:ring-red-700/50 dark:focus:ring-red-400/50"
-              />
+            <div className="flex flex-col sm:flex-row sm:items-center gap-2 sm:w-auto">
+              <div className="relative sm:w-80">
+                <label htmlFor="admin-runner-search" className="sr-only">
+                  Search runners by name or email
+                </label>
+                <Search className="w-4 h-4 text-[var(--text-secondary)] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" aria-hidden="true" />
+                <input
+                  id="admin-runner-search"
+                  type="search"
+                  placeholder="Search runners by name or email..."
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  className="w-full min-h-11 rounded-xl border border-[var(--border-control)] bg-[var(--surface-inset)] pl-10 pr-4 text-sm text-[var(--text-primary)] placeholder-[var(--text-secondary)] focus:outline-none focus:ring-2 focus:ring-red-700/50 dark:focus:ring-red-400/50"
+                />
+              </div>
+              {!fixtureRegistrationCounts && (
+                <button
+                  type="button"
+                  onClick={() => setCountsRefreshNonce((n) => n + 1)}
+                  disabled={!registrationsLoaded}
+                  className="min-h-11 px-3 rounded-xl border border-[var(--border-control)] bg-[var(--surface-card)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-primary)] inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-60"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${!registrationsLoaded ? 'animate-spin' : ''}`} aria-hidden="true" />
+                  <span>Refresh counts</span>
+                </button>
+              )}
             </div>
           )}
         </div>
@@ -968,7 +1074,7 @@ export function RunnersPanel({
           </div>
         ) : (
           <div className="space-y-2 max-h-[34rem] overflow-y-auto pr-1">
-            {filteredRunners.map((u) => {
+            {filteredRunners.slice(0, visibleCount).map((u) => {
               const count = registrationCounts[u.uid] || 0;
               return (
                 <div
@@ -1027,6 +1133,17 @@ export function RunnersPanel({
                 </div>
               );
             })}
+            {filteredRunners.length > visibleCount && (
+              <div className="pt-2 flex justify-center">
+                <button
+                  type="button"
+                  onClick={() => setVisibleCount((prev) => prev + RUNNERS_PAGE_SIZE)}
+                  className="min-h-11 px-4 rounded-xl border border-[var(--border-control)] bg-[var(--surface-card)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-primary)] cursor-pointer transition-colors"
+                >
+                  Show more runners ({filteredRunners.length - visibleCount} remaining)
+                </button>
+              </div>
+            )}
           </div>
         )}
       </div>

@@ -6,6 +6,7 @@ import {
 import { parseRaceDurationSeconds } from './preciseTime';
 import { entryCategoryLabels, entryMemberCount, isUnnamedFreeSlot } from './raceEntry';
 import { isRaceRegistrationOpen, philippineDate } from './raceRegistration';
+import { filterPublicRaces } from './raceModes';
 import type { RaceRouteCatalogEntry } from './routes/types';
 import type {
   CheckpointType,
@@ -16,6 +17,7 @@ import type {
   Race,
   RaceEntryCategory,
   RunnerProfile,
+  RunnerResult,
 } from '../types';
 
 export type PublicStatsCategory = 'performance' | 'demographics' | 'operations' | 'events';
@@ -438,6 +440,7 @@ export function buildPublicRaceStats({
   completed,
   canPublishTiming,
   todayStr = philippineDate(),
+  precomputedResults,
 }: {
   race: Race;
   raceRunners: RunnerProfile[];
@@ -445,6 +448,7 @@ export function buildPublicRaceStats({
   completed: boolean;
   canPublishTiming: boolean;
   todayStr?: string;
+  precomputedResults?: RunnerResult[];
 }): PublicRaceStats {
   const effectiveReads = canPublishTiming ? chipReads : [];
   const effectiveCompleted = canPublishTiming && completed;
@@ -457,6 +461,7 @@ export function buildPublicRaceStats({
     chipReads: effectiveReads,
     completed: effectiveCompleted,
     todayStr,
+    ...(canPublishTiming && precomputedResults ? { precomputedResults } : {}),
   });
 
   const allFinishSecs: number[] = [];
@@ -524,17 +529,6 @@ export function buildPublicRaceStats({
     };
   });
 
-  // Compute registration velocity from runner createdAt dates (pure anonymous counts)
-  const regSeriesOnly = buildEventViewerBundle({
-    race,
-    raceRunners,
-    allRaces: [race],
-    runnersByRace: new Map([[race.id, raceRunners]]),
-    chipReads: [],
-    completed: false,
-    todayStr,
-  });
-
   const regPct = (count: number) => (totalRunners > 0 ? Math.round((count / totalRunners) * 100) : 0);
 
   const rawStats: PublicRaceStats = {
@@ -551,8 +545,8 @@ export function buildPublicRaceStats({
     finishBuckets: bundle.telemetry.finishBuckets,
     registrationVelocity: {
       recent7dCount: bundle.telemetry.recent7dRunners,
-      series: regSeriesOnly.telemetry.velocityData,
-      labels: regSeriesOnly.telemetry.velocityLabels,
+      series: bundle.telemetry.registrationSeries,
+      labels: bundle.telemetry.registrationLabels,
     },
     timingMix: {
       chip: bundle.telemetry.chipTimedCount,
@@ -647,7 +641,7 @@ export function buildPublicRaceStats({
  * client-side aggregation over `races`, `liveResults.officialResults`, and `raceRouteCatalog`.
  */
 export function computePublicLandingBundle({
-  races,
+  races: rawRaces,
   resultsByRaceId,
   routes = [],
   selectedRaceId = 'all',
@@ -663,6 +657,7 @@ export function computePublicLandingBundle({
   entryCategoryFilter?: PublicStatsEntryFilter;
   todayStr?: string;
 }): PublicLandingAnalyticsBundle {
+  const races = filterPublicRaces(rawRaces);
   const normalizedSelectedRaceId =
     selectedRaceId && selectedRaceId !== 'all' && races.some((r) => r.id === selectedRaceId)
       ? selectedRaceId

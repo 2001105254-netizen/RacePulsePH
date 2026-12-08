@@ -13,12 +13,14 @@ import {
   X,
 } from 'lucide-react';
 import { isRaceRegistrationOpen } from '../../lib/raceRegistration';
+import { isMysteryRace, isTestRace } from '../../lib/raceModes';
+import { MysteryRaceArtwork } from '../ui/MysteryRaceArtwork';
 import { buildRaceFrameDefaultCaption } from '../../lib/frames/frameCompose';
 import type { FriendProfile, Race } from '../../types';
 import { useAndroidBackHandler } from '../../lib/capacitorAndroid';
 import PublicRaceResults from '../PublicRaceResults';
 import RaceFramesCard from '../frames/RaceFramesCard';
-import EventCourseRunnerPanel from '../routes/EventCourseRunnerPanel';
+import EventCourseRunnerPanel from '../routes/LazyEventCourseRunnerPanel';
 import DialogSurface from '../ui/DialogSurface';
 import { Select } from '../ui/Select';
 import InviteFriendSheet from './InviteFriendSheet';
@@ -81,9 +83,11 @@ function CatalogRaceCanvasView({
   onBack: () => void;
 }) {
   const [detent, setDetent] = useState<SheetDetent>('half');
+  const mystery = isMysteryRace(race);
+  const testRace = isTestRace(race);
   const dists = sortedRaceDistances(race);
-  const statusLabel = isDone ? 'Finished' : regOpen ? 'Reg Open' : 'Upcoming';
-  const statusTone: QueueStatusTone = isDone ? 'done' : regOpen ? 'open' : 'upcoming';
+  const statusLabel = mystery ? 'Mystery Race' : isDone ? 'Finished' : regOpen ? 'Reg Open' : 'Upcoming';
+  const statusTone: QueueStatusTone = isDone ? 'done' : regOpen && !mystery ? 'open' : 'upcoming';
 
   return (
     <div
@@ -91,14 +95,14 @@ function CatalogRaceCanvasView({
       className="fixed inset-0 z-[45] h-dvh overflow-hidden flex flex-col bg-[var(--surface-page)]"
     >
       <RunnerFloatingStatusPill
-        idBadge={dists[0]?.label}
+        idBadge={mystery ? '?' : dists[0]?.label}
         title={race.name}
         statusLabel={statusLabel}
         statusTone={statusTone}
         onBack={onBack}
         backLabel="Back to All Races"
         rightSlot={
-          race.posterImage ? (
+          !mystery && race.posterImage ? (
             <button
               type="button"
               onClick={onOpenPoster}
@@ -118,17 +122,21 @@ function CatalogRaceCanvasView({
           className="rounded-xl border border-[var(--border-default)]"
           items={[
             { key: 'date', label: 'Race Date', value: race.date },
-            { key: 'cats', label: 'Categories', value: String(dists.length || 1) },
+            { key: 'cats', label: 'Categories', value: mystery ? '?' : String(dists.length || 1) },
             {
               key: 'entry',
               label: 'Entry',
-              value: isJoined ? 'Joined' : regOpen ? 'Open' : isDone ? 'Closed' : 'Soon',
-              accent: regOpen ? 'emerald' : isJoined ? 'red' : 'default',
+              value: mystery ? 'Locked' : isJoined ? 'Joined' : regOpen ? 'Open' : isDone ? 'Closed' : 'Soon',
+              accent: regOpen && !mystery ? 'emerald' : isJoined ? 'red' : 'default',
             },
           ]}
         />
 
-        {race.posterImage && (
+        {mystery ? (
+          <div className="aspect-video w-full rounded-xl border border-[var(--border-default)] overflow-hidden">
+            <MysteryRaceArtwork raceName={race.name} compact />
+          </div>
+        ) : race.posterImage ? (
           <button
             type="button"
             onClick={onOpenPoster}
@@ -143,17 +151,19 @@ function CatalogRaceCanvasView({
               className="w-full h-full object-contain block"
             />
           </button>
-        )}
+        ) : null}
 
-        <EventCourseRunnerPanel race={race} preferredDistance={dists[0]?.label} compact />
-        <RaceFramesCard
-          race={race}
-          defaultCaption={buildRaceFrameDefaultCaption({
-            raceName: race.name,
-            distance: dists[0]?.label,
-          })}
-          compact
-        />
+        <EventCourseRunnerPanel race={race} preferredDistance={mystery ? undefined : dists[0]?.label} compact />
+        {!mystery && (
+          <RaceFramesCard
+            race={race}
+            defaultCaption={buildRaceFrameDefaultCaption({
+              raceName: race.name,
+              distance: dists[0]?.label,
+            })}
+            compact
+          />
+        )}
       </div>
 
       {/* 3-Detent Bottom Sheet: Official Leaderboards & Registration Action */}
@@ -163,16 +173,18 @@ function CatalogRaceCanvasView({
         ariaLabel="Race standings and registration"
         peekSummary={
           <div className="min-w-0">
-            <p className="text-xs font-semibold text-[var(--text-primary)] truncate">{race.name}</p>
+            <p className="text-xs font-semibold text-[var(--text-primary)] truncate">
+              {race.name}{testRace ? ' (Test)' : ''}
+            </p>
             <p className="text-xs text-[var(--text-secondary)] truncate tabular-nums">
               {race.date}
-              {dists.length > 0 ? ` · ${dists.map((d) => d.label).join(' · ')}` : ''}
+              {mystery ? ' · Mystery Race · Details locked' : dists.length > 0 ? ` · ${dists.map((d) => d.label).join(' · ')}` : ''}
             </p>
           </div>
         }
         primaryAction={
           <div className="flex items-center gap-2">
-            {regOpen ? (
+            {regOpen && !mystery ? (
               <button
                 type="button"
                 onClick={() => onRegister(race.id)}
@@ -259,7 +271,10 @@ export default function RunnerAllRacesPanel({
 
   const availableDistances = useMemo(() => {
     const labels = new Set<string>();
-    sortedRaces.forEach((race) => sortedRaceDistances(race).forEach((d) => labels.add(d.label)));
+    sortedRaces.forEach((race) => {
+      if (isMysteryRace(race)) return;
+      sortedRaceDistances(race).forEach((d) => labels.add(d.label));
+    });
     return Array.from(labels).sort((a, b) => {
       const na = parseFloat(a);
       const nb = parseFloat(b);
@@ -278,6 +293,7 @@ export default function RunnerAllRacesPanel({
   const filteredRaces = useMemo(() => {
     const term = deferredSearchQuery.trim().toLowerCase();
     return sortedRaces.filter((race) => {
+      const mystery = isMysteryRace(race);
       const isDone = !!race.completedAt || race.date < today;
       const matchesStatus =
         statusFilter === 'all' ||
@@ -287,9 +303,9 @@ export default function RunnerAllRacesPanel({
         !term ||
         race.name.toLowerCase().includes(term) ||
         race.date.includes(term) ||
-        (race.distances || []).some((d) => d.label.toLowerCase().includes(term));
+        (!mystery && (race.distances || []).some((d) => d.label.toLowerCase().includes(term)));
       const matchesDistance =
-        distanceFilter === 'all' || (race.distances || []).some((d) => d.label === distanceFilter);
+        distanceFilter === 'all' || (!mystery && (race.distances || []).some((d) => d.label === distanceFilter));
       return matchesStatus && matchesSearch && matchesDistance;
     });
   }, [sortedRaces, statusFilter, deferredSearchQuery, distanceFilter, today]);
@@ -374,6 +390,7 @@ export default function RunnerAllRacesPanel({
     return () => onCanvasModeChange?.(false);
   }, [showCompactCanvas, onCanvasModeChange]);
 
+  const selectedMystery = selectedRace ? isMysteryRace(selectedRace) : false;
   const selectedIsCompleted = selectedRace ? !!selectedRace.completedAt || selectedRace.date < today : false;
   const selectedRegOpen = selectedRace ? isRaceRegistrationOpen(selectedRace) : false;
   const selectedJoined = selectedRace ? registeredRaceIds.has(selectedRace.id) : false;
@@ -501,11 +518,13 @@ export default function RunnerAllRacesPanel({
                     <div className="grid grid-cols-1 @xl:grid-cols-2 gap-3">
                       {filteredRaces.map((race, raceIdx) => {
                         const isSelected = selectedRace?.id === race.id;
+                        const mystery = isMysteryRace(race);
+                        const testRace = isTestRace(race);
                         const isDone = !!race.completedAt || race.date < today;
                         const regOpen = isRaceRegistrationOpen(race);
                         const isJoined = registeredRaceIds.has(race.id);
                         const dists = sortedRaceDistances(race);
-                        const distSummary = dists.map((d) => d.label).join(' · ');
+                        const distSummary = mystery ? 'Distances & route hidden' : dists.map((d) => d.label).join(' · ');
 
                         return (
                           <article
@@ -519,7 +538,20 @@ export default function RunnerAllRacesPanel({
                             }`}
                           >
                             <div className="relative aspect-video w-full bg-[#141416] border-b border-[var(--border-default)] overflow-hidden">
-                              {race.posterImage ? (
+                              {mystery ? (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setSelectedRaceId(race.id);
+                                    if (isCompact) setMobileInspecting(true);
+                                  }}
+                                  aria-label={`Select ${race.name}`}
+                                  aria-pressed={isSelected}
+                                  className="block w-full h-full cursor-pointer"
+                                >
+                                  <MysteryRaceArtwork raceName={race.name} compact />
+                                </button>
+                              ) : race.posterImage ? (
                                 <>
                                   <button
                                     type="button"
@@ -579,16 +611,28 @@ export default function RunnerAllRacesPanel({
                             >
                               <div className="flex flex-wrap items-center justify-between gap-2">
                                 <div className="flex items-center gap-1.5 flex-wrap">
+                                  {mystery && (
+                                    <span className="inline-flex items-center px-2 py-0.5 rounded-lg border border-violet-500/35 bg-violet-500/10 text-xs font-semibold text-violet-800 dark:text-violet-300">
+                                      Mystery Race
+                                    </span>
+                                  )}
+                                  {testRace && (
+                                    <span className="inline-flex items-center px-2 py-0.5 rounded-lg border border-amber-500/35 bg-amber-500/10 text-xs font-semibold text-amber-800 dark:text-amber-300">
+                                      Test
+                                    </span>
+                                  )}
                                   <span
                                     className={`inline-flex items-center px-2 py-0.5 rounded-lg border text-xs font-semibold ${
                                       isDone
                                         ? 'bg-[var(--surface-inset)] text-[var(--text-secondary)] border-[var(--border-default)]'
-                                        : regOpen
-                                          ? 'bg-emerald-100 text-emerald-900 border-emerald-400 dark:bg-emerald-950/60 dark:text-emerald-300 dark:border-emerald-700'
-                                          : 'bg-amber-500/10 text-amber-800 dark:text-amber-300 border-amber-500/30'
+                                        : mystery
+                                          ? 'bg-[var(--surface-inset)] text-[var(--text-secondary)] border-[var(--border-default)]'
+                                          : regOpen
+                                            ? 'bg-emerald-100 text-emerald-900 border-emerald-400 dark:bg-emerald-950/60 dark:text-emerald-300 dark:border-emerald-700'
+                                            : 'bg-amber-500/10 text-amber-800 dark:text-amber-300 border-amber-500/30'
                                     }`}
                                   >
-                                    {isDone ? 'Finished' : regOpen ? 'Open' : 'Upcoming'}
+                                    {isDone ? 'Finished' : mystery ? 'Locked' : regOpen ? 'Open' : 'Upcoming'}
                                   </span>
                                   {isJoined && (
                                     <span className="inline-flex items-center px-2 py-0.5 rounded-lg border border-red-500/30 bg-red-500/10 text-xs font-semibold text-red-700 dark:text-red-300">
@@ -643,22 +687,34 @@ export default function RunnerAllRacesPanel({
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="min-w-0 flex-1">
                           <div className="flex items-center gap-2 flex-wrap">
+                            {selectedMystery && (
+                              <span className="inline-flex items-center px-2 py-0.5 rounded-full border border-violet-500/35 bg-violet-500/10 text-violet-800 dark:text-violet-300 text-xs font-semibold">
+                                Mystery Race
+                              </span>
+                            )}
+                            {isTestRace(selectedRace) && (
+                              <span className="inline-flex items-center px-2 py-0.5 rounded-full border border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-300 text-xs font-semibold">
+                                Test Race
+                              </span>
+                            )}
                             <span
                               className={`inline-flex items-center px-2 py-0.5 rounded-full border text-xs font-semibold ${
                                 selectedIsCompleted
                                   ? 'bg-[var(--surface-card)] text-[var(--text-secondary)] border-[var(--border-default)]'
-                                  : selectedRegOpen
-                                    ? 'bg-emerald-100 text-emerald-900 border-emerald-400 dark:bg-emerald-950/60 dark:text-emerald-300 dark:border-emerald-700'
-                                    : 'bg-amber-500/10 text-amber-800 dark:text-amber-300 border-amber-500/30'
+                                  : selectedMystery
+                                    ? 'bg-[var(--surface-card)] text-[var(--text-secondary)] border-[var(--border-default)]'
+                                    : selectedRegOpen
+                                      ? 'bg-emerald-100 text-emerald-900 border-emerald-400 dark:bg-emerald-950/60 dark:text-emerald-300 dark:border-emerald-700'
+                                      : 'bg-amber-500/10 text-amber-800 dark:text-amber-300 border-amber-500/30'
                               }`}
                             >
-                              {selectedIsCompleted ? 'Completed' : selectedRegOpen ? 'Reg Open' : 'Upcoming'}
+                              {selectedIsCompleted ? 'Completed' : selectedMystery ? 'Locked' : selectedRegOpen ? 'Reg Open' : 'Upcoming'}
                             </span>
                             <span className="inline-flex items-center gap-1 text-xs font-mono font-semibold tabular-nums text-[var(--text-secondary)]">
                               <Calendar className="w-3.5 h-3.5 text-red-700 dark:text-red-400" aria-hidden="true" />
                               {selectedRace.date}
                             </span>
-                            {selectedRace.liveBroadcastEnabled && (
+                            {selectedRace.liveBroadcastEnabled && !selectedMystery && (
                               <span className="inline-flex items-center px-2 py-0.5 rounded-full border border-red-600/35 bg-red-500/10 text-red-700 dark:text-red-400 text-xs font-semibold">
                                 Live Hub Active
                               </span>
@@ -670,7 +726,7 @@ export default function RunnerAllRacesPanel({
                         </div>
 
                         <div className="flex items-center gap-1.5 shrink-0">
-                          {selectedRegOpen && (
+                          {selectedRegOpen && !selectedMystery && (
                             <button
                               type="button"
                               onClick={() => onRegister(selectedRace.id)}
@@ -680,7 +736,7 @@ export default function RunnerAllRacesPanel({
                               <span>{selectedJoined ? 'Edit Entry' : 'Register'}</span>
                             </button>
                           )}
-                          {selectedRace.posterImage && (
+                          {selectedRace.posterImage && !selectedMystery && (
                             <button
                               type="button"
                               onClick={() => setPosterLightbox(selectedRace)}
@@ -719,7 +775,11 @@ export default function RunnerAllRacesPanel({
                     </div>
 
                     <div className="flex-1 min-h-0 overflow-y-auto overscroll-y-contain p-3 sm:p-4 space-y-4">
-                      {selectedRace.posterImage && (
+                      {selectedMystery ? (
+                        <div className="aspect-video w-full rounded-xl border border-[var(--border-default)] overflow-hidden">
+                          <MysteryRaceArtwork raceName={selectedRace.name} />
+                        </div>
+                      ) : selectedRace.posterImage ? (
                         <button
                           type="button"
                           onClick={() => setPosterLightbox(selectedRace)}
@@ -734,14 +794,16 @@ export default function RunnerAllRacesPanel({
                             className="w-full h-full object-contain block"
                           />
                         </button>
-                      )}
+                      ) : null}
 
-                      <RaceFramesCard
-                        race={selectedRace}
-                        defaultCaption={buildRaceFrameDefaultCaption({
-                          raceName: selectedRace.name,
-                        })}
-                      />
+                      {!selectedMystery && (
+                        <RaceFramesCard
+                          race={selectedRace}
+                          defaultCaption={buildRaceFrameDefaultCaption({
+                            raceName: selectedRace.name,
+                          })}
+                        />
+                      )}
 
                       <PublicRaceResults
                         embedded
@@ -766,7 +828,7 @@ export default function RunnerAllRacesPanel({
         </div>
       )}
 
-      {posterLightbox && posterLightbox.posterImage && (
+      {posterLightbox && !isMysteryRace(posterLightbox) && posterLightbox.posterImage && (
         <DialogSurface
           variant="sheet"
           dismissOnBackdropClick

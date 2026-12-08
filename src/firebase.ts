@@ -25,6 +25,8 @@ import {
 import { Capacitor } from '@capacitor/core';
 import { initFirebaseAppCheck } from './lib/botProtection';
 import { NATIVE_GOOGLE_LOGIN_OPTIONS, mapNativeGoogleSignInError } from './lib/nativeGoogleAuth';
+import { clearUserAccessCache } from './lib/userAccessStore';
+import { clearSharedRaceDataCache } from './lib/raceDataStore';
 
 // Configuration for the racepulseph Firebase project
 const firebaseConfig = {
@@ -207,6 +209,8 @@ export async function signOutUser(): Promise<void> {
       // Ignore storage cleanup restrictions.
     }
   }
+  clearUserAccessCache();
+  clearSharedRaceDataCache();
   await firebaseSignOut(auth);
   if (Capacitor.isNativePlatform()) {
     const SocialLogin = await getSocialLogin();

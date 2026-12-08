@@ -3,7 +3,7 @@ import { doc, setDoc } from 'firebase/firestore';
 import { RefreshCw, Users2 } from 'lucide-react';
 import { db } from '../../firebase';
 import { useAccess } from '../../lib/access';
-import { entryCategoryLabels, entryMemberCount, raceEntryCategories } from '../../lib/raceEntry';
+import { entryCategoryLabels, entryMemberCount, isUnnamedFreeSlot, raceEntryCategories } from '../../lib/raceEntry';
 import { importedRunnerUid, normalizeImportBib } from '../../lib/rosterImport';
 import type { Race, RaceEntryCategory, RunnerProfile } from '../../types';
 import { Select } from '../ui/Select';
@@ -58,6 +58,10 @@ export default function ManualRunnerPanel({ race, runnerProfiles }: ManualRunner
     }
     if (!normalizedName || normalizedName.length > 100) {
       setFeedback({ type: 'error', text: 'Enter the runner name (up to 100 characters).' });
+      return;
+    }
+    if (isUnnamedFreeSlot({ fullName: normalizedName, isFreeSlot: true })) {
+      setFeedback({ type: 'error', text: 'Enter the actual runner name rather than a generic Free-slot placeholder.' });
       return;
     }
     if (!Number.isInteger(parsedAge) || parsedAge < 1 || parsedAge > 120) {

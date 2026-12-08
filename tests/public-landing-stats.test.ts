@@ -494,4 +494,44 @@ test('computePublicLandingBundle combines legacy liveResults and rich publicStat
   assertNoFinancialOrPiiKeys(filteredBundle, { disallowUndefined: false });
   assert.equal(filteredBundle.overview.totalFinished, 1);
   assert.equal(filteredBundle.performance.topFinishers[0]?.bibNumber, '502');
+
+  const testRace = makeRace({
+    id: 'race_test_only',
+    name: 'Private Test Race',
+    date: '2026-10-12',
+    isTestRace: true,
+    distances: [{ id: 'd_test', label: '99K', km: 99, price: 0 }],
+  });
+  const bundleWithTest = computePublicLandingBundle({
+    races: [raceWithPub, legacyRace, upcomingRace, testRace],
+    resultsByRaceId: {
+      ...resultsByRaceId,
+      [testRace.id]: {
+        raceId: testRace.id,
+        raceName: testRace.name,
+        status: 'completed',
+        totalRegistered: 1,
+        totalStarted: 1,
+        totalFinished: 1,
+        leaders: [],
+        officialResults: [
+          {
+            bibNumber: '99-001',
+            fullName: 'Secret Test Runner',
+            distance: '99K',
+            finishTime: '00:10:00.00',
+            rank: 1,
+          },
+        ],
+        updatedAt: '2026-10-12T10:00:00.000Z',
+      },
+    },
+    routes,
+    selectedRaceId: 'all',
+    distanceFilter: 'all',
+    entryCategoryFilter: 'all',
+    todayStr: '2026-10-18',
+  });
+  assert.equal(bundleWithTest.overview.totalEvents, 3);
+  assert.equal(bundleWithTest.availableDistances.includes('99K'), false);
 });

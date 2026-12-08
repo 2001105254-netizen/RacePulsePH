@@ -697,27 +697,73 @@ function createSocialService(db, storage = null, options = {}) {
     }
 
     const signedUrls = {};
-    for (const storagePath of authorizedPaths) {
-      try {
-        const [url] = await bucket.file(storagePath).getSignedUrl({
-          version: 'v4',
-          action: 'read',
-          expires: effectiveExpiresMs,
-        });
-        if (!url || typeof url !== 'string') {
+    const signedEntries = await Promise.all(
+      authorizedPaths.map(async (storagePath) => {
+        try {
+          const [url] = await bucket.file(storagePath).getSignedUrl({
+            version: 'v4',
+            action: 'read',
+            expires: effectiveExpiresMs,
+          });
+          if (!url || typeof url !== 'string') {
+            fail('Media signing is temporarily unavailable.', 503);
+          }
+          return [storagePath, url];
+        } catch (err) {
+          if (err && typeof err.status === 'number') throw err;
           fail('Media signing is temporarily unavailable.', 503);
         }
-        signedUrls[storagePath] = url;
-      } catch (err) {
-        if (err && typeof err.status === 'number') throw err;
-        fail('Media signing is temporarily unavailable.', 503);
-      }
+      }),
+    );
+    for (const [storagePath, url] of signedEntries) {
+      signedUrls[storagePath] = url;
     }
 
     return {
       signedUrls,
       expiresAt: new Date(effectiveExpiresMs).toISOString(),
       denied,
+    };
+  }
+
+  async function signAuthorizedFeedMediaBestEffort(authorizedPaths, now) {
+    if (
+      !Array.isArray(authorizedPaths) ||
+      authorizedPaths.length === 0 ||
+      !storage ||
+      typeof storage.bucket !== 'function'
+    ) {
+      return null;
+    }
+    const bucket = storage.bucket();
+    const fallbackExpiresMs =
+      (typeof options.nowMs === 'function' ? options.nowMs() : Date.now.call(Date)) + SIGNED_URL_TTL_MS;
+    const effectiveExpiresMs = Number.isFinite(Date.parse(now))
+      ? Date.parse(now) + SIGNED_URL_TTL_MS
+      : fallbackExpiresMs;
+
+    const signedUrls = {};
+    await Promise.all(
+      authorizedPaths.slice(0, MAX_MEDIA_SIGN_PATHS).map(async (storagePath) => {
+        try {
+          const [url] = await bucket.file(storagePath).getSignedUrl({
+            version: 'v4',
+            action: 'read',
+            expires: effectiveExpiresMs,
+          });
+          if (typeof url === 'string' && url) {
+            signedUrls[storagePath] = url;
+          }
+        } catch {
+          // Best-effort inline signing: client can still retry via /media/sign if storage hiccups.
+        }
+      }),
+    );
+
+    if (Object.keys(signedUrls).length === 0) return null;
+    return {
+      signedUrls,
+      signedUrlsExpiresAt: new Date(effectiveExpiresMs).toISOString(),
     };
   }
 
@@ -1001,31 +1047,55 @@ function createSocialService(db, storage = null, options = {}) {
         ? assertValidEntityId(input.authorUid, 'authorUid', VALID_UID_RE)
         : null;
 
-      const graph = await loadSocialGraphForViewer(db, actorUid);
+      let graph;
       let candidatePosts = [];
 
       if (authorFilterUid) {
-        const snaps = await queryCollectionDocs(db, 'socialPosts', (c) =>
-          c.where('uid', '==', authorFilterUid).orderBy('createdAt', 'desc').limit(limit * 3 + 15),
-        );
+        const [loadedGraph, snaps] = await Promise.all([
+          loadSocialGraphForViewer(db, actorUid),
+          queryCollectionDocs(db, 'socialPosts', (c) => {
+            let q = c.where('uid', '==', authorFilterUid);
+            if (cursor?.createdAt) q = q.where('createdAt', '<=', cursor.createdAt);
+            return q.orderBy('createdAt', 'desc').limit(limit * 3 + 15);
+          }),
+        ]);
+        graph = loadedGraph;
         candidatePosts = snaps.map((s) => s.data()).filter(Boolean);
       } else if (mode === 'discover') {
-        const snaps = await queryCollectionDocs(db, 'socialPosts', (c) =>
-          c.where('visibility', '==', 'public').orderBy('createdAt', 'desc').limit(limit * 3 + 15),
-        );
+        const [loadedGraph, snaps] = await Promise.all([
+          loadSocialGraphForViewer(db, actorUid),
+          queryCollectionDocs(db, 'socialPosts', (c) => {
+            let q = c.where('visibility', '==', 'public');
+            if (cursor?.createdAt) q = q.where('createdAt', '<=', cursor.createdAt);
+            return q.orderBy('createdAt', 'desc').limit(limit * 3 + 15);
+          }),
+        ]);
+        graph = loadedGraph;
         candidatePosts = snaps.map((s) => s.data()).filter(Boolean);
       } else {
+        graph = await loadSocialGraphForViewer(db, actorUid);
         const targetUids = [actorUid, ...Array.from(graph.friendUidSet)]
           .filter((u) => !graph.blockedUidSet.has(u))
           .slice(0, 60);
-        const perUidLists = await Promise.all(
-          targetUids.map((uid) =>
-            queryCollectionDocs(db, 'socialPosts', (c) =>
-              c.where('uid', '==', uid).orderBy('createdAt', 'desc').limit(limit + 15),
-            ),
+        // Batch into Firestore `in` chunks of up to 30 UIDs (at most 2 queries instead of 60).
+        const uidChunks = [];
+        for (let i = 0; i < targetUids.length; i += 30) {
+          uidChunks.push(targetUids.slice(i, i + 30));
+        }
+        const perChunkLimit = Math.min(120, Math.max(limit * 3 + 15, 45));
+        const chunkLists = await Promise.all(
+          uidChunks.map((chunk) =>
+            queryCollectionDocs(db, 'socialPosts', (c) => {
+              let q =
+                chunk.length === 1
+                  ? c.where('uid', '==', chunk[0])
+                  : c.where('uid', 'in', chunk);
+              if (cursor?.createdAt) q = q.where('createdAt', '<=', cursor.createdAt);
+              return q.orderBy('createdAt', 'desc').limit(perChunkLimit);
+            }),
           ),
         );
-        for (const list of perUidLists) {
+        for (const list of chunkLists) {
           for (const snap of list) {
             const p = snap.data();
             if (p) candidatePosts.push(p);
@@ -1064,17 +1134,36 @@ function createSocialService(db, storage = null, options = {}) {
           : null;
 
       const repostIds = [...new Set(page.map((p) => p.repostOfPostId).filter(Boolean))];
+      const authorUidsForPrestige = Array.from(
+        new Set(page.filter((p) => !p.authorLevel).map((p) => p.uid).filter(Boolean)),
+      );
+
+      const [sourceSnaps, kudoSnaps, pubSnaps] = await Promise.all([
+        repostIds.length > 0
+          ? getDocsByRefs(
+              db,
+              repostIds.map((id) => db.doc(`socialPosts/${id}`)),
+            )
+          : Promise.resolve([]),
+        page.length > 0
+          ? getDocsByRefs(
+              db,
+              page.map((p) => db.doc(`socialKudos/${p.postId}_${actorUid}`)),
+            )
+          : Promise.resolve([]),
+        authorUidsForPrestige.length > 0
+          ? getDocsByRefs(
+              db,
+              authorUidsForPrestige.map((id) => publicProfileRef(id)),
+            )
+          : Promise.resolve([]),
+      ]);
+
       const liveSourceMap = new Map();
-      if (repostIds.length > 0) {
-        const sourceSnaps = await getDocsByRefs(
-          db,
-          repostIds.map((id) => db.doc(`socialPosts/${id}`)),
-        );
-        for (const snap of sourceSnaps) {
-          if (snap?.exists) {
-            const data = snap.data();
-            if (data?.postId) liveSourceMap.set(data.postId, data);
-          }
+      for (const snap of sourceSnaps) {
+        if (snap?.exists) {
+          const data = snap.data();
+          if (data?.postId) liveSourceMap.set(data.postId, data);
         }
       }
 
@@ -1117,13 +1206,6 @@ function createSocialService(db, storage = null, options = {}) {
         return buildSafeRunSummary(liveRun);
       };
 
-      const kudoSnaps =
-        page.length > 0
-          ? await getDocsByRefs(
-              db,
-              page.map((p) => db.doc(`socialKudos/${p.postId}_${actorUid}`)),
-            )
-          : [];
       const viewerReactionByPostId = new Map();
       for (const ks of kudoSnaps) {
         if (ks?.exists) {
@@ -1140,20 +1222,11 @@ function createSocialService(db, storage = null, options = {}) {
         }
       }
 
-      const authorUidsForPrestige = Array.from(
-        new Set(page.filter((p) => !p.authorLevel).map((p) => p.uid).filter(Boolean)),
-      );
       const authorPublicMap = new Map();
-      if (authorUidsForPrestige.length > 0) {
-        const pubSnaps = await getDocsByRefs(
-          db,
-          authorUidsForPrestige.map((id) => publicProfileRef(id)),
-        );
-        for (const ps of pubSnaps) {
-          if (ps?.exists) {
-            const pd = ps.data();
-            if (pd?.uid) authorPublicMap.set(pd.uid, pd);
-          }
+      for (const ps of pubSnaps) {
+        if (ps?.exists) {
+          const pd = ps.data();
+          if (pd?.uid) authorPublicMap.set(pd.uid, pd);
         }
       }
 
@@ -1199,7 +1272,53 @@ function createSocialService(db, storage = null, options = {}) {
         return next;
       });
 
-      return { posts: hydratedPage, nextCursor };
+      const authorizedPrivatePaths = new Set();
+      for (const p of hydratedPage) {
+        if (Array.isArray(p.mediaItems)) {
+          const expectedPrefix = `social-media/${p.uid}/${p.postId}/`;
+          for (const item of p.mediaItems) {
+            const sp = typeof item?.storagePath === 'string' ? item.storagePath.trim() : '';
+            if (
+              sp &&
+              !item.url &&
+              ALLOWED_SOCIAL_MEDIA_PATH_RE.test(sp) &&
+              sp.startsWith(expectedPrefix)
+            ) {
+              authorizedPrivatePaths.add(sp);
+            }
+          }
+        }
+        const preview = p.repostPreview;
+        if (
+          preview &&
+          !preview.unavailable &&
+          preview.firstMediaThumbnailPath &&
+          !preview.firstMediaThumbnailUrl &&
+          p.repostOfPostId
+        ) {
+          const liveSrc = liveSourceMap.get(p.repostOfPostId);
+          const sp = String(preview.firstMediaThumbnailPath).trim();
+          if (
+            liveSrc &&
+            canViewerReadPost(liveSrc, actorUid, graph) &&
+            ALLOWED_SOCIAL_MEDIA_PATH_RE.test(sp) &&
+            sp.startsWith(`social-media/${liveSrc.uid}/${liveSrc.postId}/`)
+          ) {
+            authorizedPrivatePaths.add(sp);
+          }
+        }
+      }
+
+      const inlineSigned = await signAuthorizedFeedMediaBestEffort(
+        Array.from(authorizedPrivatePaths),
+        now,
+      );
+
+      return {
+        posts: hydratedPage,
+        nextCursor,
+        ...(inlineSigned || {}),
+      };
     }
 
     if (path === '/social/snaps') {

@@ -6,9 +6,8 @@ import {
   query,
   where,
 } from 'firebase/firestore';
-import { getBytes, ref, uploadBytes } from 'firebase/storage';
 import { auth, db } from '../../firebase';
-import { storage } from '../../firebaseStorage';
+import { loadFirebaseStorage } from '../lazyStorage';
 import { authenticatedFetch } from '../access';
 import { resolveCloudFunctionBaseUrl } from '../devFunctionsProxy';
 import { CircuitOpenError, parseRetryAfterSeconds } from '../resilientFetch';
@@ -479,6 +478,7 @@ export async function uploadRunTrackJsonToStorage(
       return undefined;
     }
 
+    const { ref, storage, uploadBytes } = await loadFirebaseStorage();
     const uploadPromise = uploadBytes(ref(storage, objectPath), blob, {
       contentType: 'application/json',
     });
@@ -812,7 +812,9 @@ export async function loadRecordedRunTrackPoints(
   try {
     const fetchPromise = options.fetchBytes
       ? options.fetchBytes(storagePath, MAX_STORAGE_TRACK_BYTES)
-      : getBytes(ref(storage, storagePath), MAX_STORAGE_TRACK_BYTES);
+      : loadFirebaseStorage().then(({ getBytes, ref, storage }) =>
+          getBytes(ref(storage, storagePath), MAX_STORAGE_TRACK_BYTES),
+        );
     const timeoutPromise = new Promise<never>((_, reject) => {
       timer = globalThis.setTimeout(() => {
         reject(new Error('Storage track download timed out.'));

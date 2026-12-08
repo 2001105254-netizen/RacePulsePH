@@ -372,13 +372,24 @@ function createRaceBibClaimApp({
   };
 }
 
+let cachedRaceBibClaimHandler = null;
+function getRaceBibClaimHandler() {
+  if (!cachedRaceBibClaimHandler) {
+    cachedRaceBibClaimHandler = createRaceBibClaimApp({ admin, db: admin.firestore() });
+  }
+  return cachedRaceBibClaimHandler;
+}
+
 exports.createRaceBibClaimApp = createRaceBibClaimApp;
 exports.raceBibClaimApi = onRequest(
   {
     region: 'asia-southeast1',
-    maxInstances: 20,
+    memory: '512MiB',
+    cpu: 1,
+    minInstances: 0,
+    maxInstances: 40,
     concurrency: 80,
     timeoutSeconds: 30,
   },
-  (request, response) => createRaceBibClaimApp({ admin, db: admin.firestore() })(request, response),
+  (request, response) => getRaceBibClaimHandler()(request, response),
 );

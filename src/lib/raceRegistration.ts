@@ -12,6 +12,7 @@ export function philippineDate(today = new Date()): string {
 }
 
 export function isRaceRegistrationOpen(race: Race, today = philippineDate()): boolean {
+  if (race.isMysteryRace === true) return false;
   if (race.registrationOpen === false) return false;
   return (race.registrationCloseDate || race.date) >= today;
 }

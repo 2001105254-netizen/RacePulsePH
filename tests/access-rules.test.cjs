@@ -2900,6 +2900,840 @@ test('waveTimingSettings enforces timing.start/timing.correct/race.categories pe
   }));
 });
 
+test('runners/{regId} with isFreeSlot: true rejects blank, whitespace, and placeholder names while allowing real names on create and update', async () => {
+  await env.withSecurityRulesDisabled(async (ctx) => {
+    const root = ctx.firestore();
+    await setDoc(doc(root, 'races', 'race_freeslot'), {
+      id: 'race_freeslot',
+      createdBy: 'organizer',
+      createdAt: '2026-01-01',
+      name: 'Free Slot Naming Race',
+      date: '2026-12-07',
+      registrationOpen: true,
+      checkpoints: [],
+      distances: [{ id: '5K', label: '5K', km: 5, price: 0 }],
+    });
+  });
+
+  const orgDb = db('organizer');
+  const baseFreeSlot = (uid, fullName, bibNumber) => ({
+    uid,
+    raceId: 'race_freeslot',
+    fullName,
+    bibNumber,
+    distance: '5K',
+    gender: 'male',
+    age: 28,
+    isFreeSlot: true,
+    createdAt: '2026-12-07T00:00:00Z',
+  });
+
+  // Reject blank, whitespace-only, single-char, and generic placeholder names on create.
+  for (const [suffix, badName] of [
+    ['blank', ''],
+    ['ws', '   '],
+    ['short', 'A'],
+    ['solo_ph', 'FREE SOLO SLOT'],
+    ['slot_num', 'Free Slot #101'],
+    ['slots_ph', 'free slots'],
+    ['bib_hash', 'BIB #101'],
+    ['bib_plain', 'Bib 15-155'],
+  ]) {
+    const uid = `free_bad_${suffix}`;
+    await assertFails(setDoc(doc(orgDb, 'runners', `${uid}_race_freeslot`), baseFreeSlot(uid, badName, `5-${suffix}`)));
+  }
+
+  // Real runner name succeeds on create and update.
+  const validUid = 'free_valid_1';
+  const validRef = doc(orgDb, 'runners', `${validUid}_race_freeslot`);
+  await assertSucceeds(setDoc(validRef, baseFreeSlot(validUid, 'Juan Dela Cruz', '5-901')));
+  await assertSucceeds(updateDoc(validRef, { fullName: 'Maria Clara Santos' }));
+
+  // Update back to a placeholder or whitespace name is rejected.
+  await assertFails(updateDoc(validRef, { fullName: '   ' }));
+  await assertFails(updateDoc(validRef, { fullName: 'FREE SOLO SLOT' }));
+  await assertFails(updateDoc(validRef, { fullName: 'BIB #101' }));
+
+  // Non-free-slot registrations continue to work normally without triggering placeholder rejection.
+  await assertSucceeds(setDoc(doc(orgDb, 'runners', 'non_free_1_race_freeslot'), {
+    uid: 'non_free_1',
+    raceId: 'race_freeslot',
+    fullName: 'Biboy Cruz',
+    bibNumber: '5-902',
+    distance: '5K',
+    gender: 'male',
+    age: 30,
+    isFreeSlot: false,
+    createdAt: '2026-12-07T00:00:00Z',
+  }));
+});
+
+test('testRuns/{sessionId} requires timing.scan, race scope, and testMode == true while rejecting testMode: false and out-of-scope access', async () => {
+  await env.withSecurityRulesDisabled(async (ctx) => {
+    const root = ctx.firestore();
+    const users = [
+      { uid: 'tr_scanner', role: 'organizer', approved: true, scope: 'selected', raceIds: ['race_tr_a'], overrides: { 'timing.scan': true, 'timing.view': false } },
+      { uid: 'tr_viewer_only', role: 'organizer', approved: true, scope: 'selected', raceIds: ['race_tr_a'], overrides: { 'timing.scan': false, 'timing.view': true } },
+    ];
+    for (const u of users) {
+      const userDoc = { uid: u.uid, role: u.role, approved: u.approved, email: `${u.uid}@example.com`, displayName: u.uid, createdAt: '2026-01-01' };
+      await setDoc(doc(root, 'users', u.uid), userDoc);
+      const state = { status: 'active', scope: u.scope, raceIds: u.raceIds, overrides: u.overrides };
+      await setDoc(doc(root, 'userAccess', u.uid), {
+        ...state,
+        permissions: Object.fromEntries(policy.keys.map((key) => [key, policy.can(userDoc, state, key)])),
+      });
+    }
+    await setDoc(doc(root, 'races', 'race_tr_a'), {
+      id: 'race_tr_a',
+      createdBy: 'organizer',
+      createdAt: '2026-01-01',
+      name: 'Test Run Race A',
+      date: '2026-12-07',
+      completedAt: '2026-12-07T10:00:00Z',
+      checkpoints: [],
+      distances: [],
+    });
+    await setDoc(doc(root, 'races', 'race_tr_b'), {
+      id: 'race_tr_b',
+      createdBy: 'other',
+      createdAt: '2026-01-01',
+      name: 'Test Run Race B',
+      date: '2026-12-07',
+      checkpoints: [],
+      distances: [],
+    });
+  });
+
+  const scannerDb = db('tr_scanner');
+  const viewerDb = db('tr_viewer_only');
+  const runnerDb = db('runner');
+  const anonDb = env.unauthenticatedContext().firestore();
+  const orgDb = db('organizer');
+
+  const validSession = {
+    sessionId: 'sandbox_1',
+    raceId: 'race_tr_a',
+    testMode: true,
+    chipReads: [{ bibNumber: '5-001', checkpointId: 'finish', timestamp: '2026-12-07T06:00:00Z' }],
+    updatedAt: '2026-12-07T06:00:00Z',
+  };
+
+  // In-scope caller with timing.scan can create, read, update, and delete when testMode == true.
+  await assertSucceeds(setDoc(doc(scannerDb, 'testRuns', 'sandbox_1'), validSession));
+  await assertSucceeds(getDoc(doc(scannerDb, 'testRuns', 'sandbox_1')));
+  await assertSucceeds(getDocs(query(collection(scannerDb, 'testRuns'), where('raceId', '==', 'race_tr_a'))));
+  await assertSucceeds(updateDoc(doc(scannerDb, 'testRuns', 'sandbox_1'), { updatedAt: '2026-12-07T06:05:00Z' }));
+
+  // Reject testMode: false, missing testMode, non-bool testMode, invalid sessionId, and raceId mutation on update.
+  await assertFails(setDoc(doc(scannerDb, 'testRuns', 'sandbox_false'), { ...validSession, sessionId: 'sandbox_false', testMode: false }));
+  await assertFails(setDoc(doc(scannerDb, 'testRuns', 'sandbox_missing'), { raceId: 'race_tr_a', updatedAt: '2026-12-07T06:00:00Z' }));
+  await assertFails(setDoc(doc(scannerDb, 'testRuns', 'sandbox_str'), { ...validSession, sessionId: 'sandbox_str', testMode: 'true' }));
+  await assertFails(setDoc(doc(scannerDb, 'testRuns', 'bad.session.id'), validSession));
+  await assertFails(updateDoc(doc(scannerDb, 'testRuns', 'sandbox_1'), { testMode: false }));
+  await assertFails(updateDoc(doc(scannerDb, 'testRuns', 'sandbox_1'), { raceId: 'race_tr_b' }));
+
+  // Reject missing timing.scan permission, out-of-scope races, runners, and unauthenticated callers.
+  await assertFails(setDoc(doc(viewerDb, 'testRuns', 'sandbox_no_perm'), validSession));
+  await assertFails(getDoc(doc(viewerDb, 'testRuns', 'sandbox_1')));
+  await assertFails(getDocs(query(collection(viewerDb, 'testRuns'), where('raceId', '==', 'race_tr_a'))));
+  await assertFails(updateDoc(doc(viewerDb, 'testRuns', 'sandbox_1'), { updatedAt: '2026-12-07T06:10:00Z' }));
+  await assertFails(deleteDoc(doc(viewerDb, 'testRuns', 'sandbox_1')));
+
+  await assertFails(setDoc(doc(scannerDb, 'testRuns', 'sandbox_oob'), { ...validSession, raceId: 'race_tr_b' }));
+  await assertFails(getDocs(query(collection(scannerDb, 'testRuns'), where('raceId', '==', 'race_tr_b'))));
+  await assertFails(setDoc(doc(orgDb, 'testRuns', 'sandbox_oob_org'), { ...validSession, raceId: 'race_tr_b' }));
+  await assertFails(setDoc(doc(runnerDb, 'testRuns', 'sandbox_runner'), validSession));
+  await assertFails(getDoc(doc(runnerDb, 'testRuns', 'sandbox_1')));
+  await assertFails(setDoc(doc(anonDb, 'testRuns', 'sandbox_anon'), validSession));
+  await assertFails(getDoc(doc(anonDb, 'testRuns', 'sandbox_1')));
+
+  // Cleanup delete succeeds for authorized in-scope scanner.
+  await assertSucceeds(deleteDoc(doc(scannerDb, 'testRuns', 'sandbox_1')));
+});
+
+test('races/{raceId} validates boolean types and race.edit permission for isMysteryRace and isTestRace', async () => {
+  await env.withSecurityRulesDisabled(async (ctx) => {
+    const root = ctx.firestore();
+    const noEditUser = { uid: 'org_no_edit', role: 'organizer', approved: true };
+    const noEditState = { status: 'active', scope: 'owned-assigned', raceIds: [], overrides: { 'race.edit': false } };
+    await setDoc(doc(root, 'users', noEditUser.uid), {
+      ...noEditUser,
+      email: 'org_no_edit@example.com',
+      displayName: 'Org No Edit',
+      createdAt: '2026-01-01',
+    });
+    await setDoc(doc(root, 'userAccess', noEditUser.uid), {
+      ...noEditState,
+      permissions: Object.fromEntries(policy.keys.map((key) => [key, policy.can(noEditUser, noEditState, key)])),
+    });
+  });
+
+  const orgDb = db('organizer');
+  const noEditDb = db('org_no_edit');
+  const runnerDb = db('runner');
+
+  // Create succeeds with valid booleans for isMysteryRace and isTestRace.
+  await assertSucceeds(setDoc(doc(orgDb, 'races', 'race_mode_valid'), {
+    id: 'race_mode_valid',
+    createdBy: 'organizer',
+    createdAt: '2026-12-08T00:00:00Z',
+    name: 'Mystery Test Race',
+    date: '2026-12-20',
+    registrationOpen: true,
+    isMysteryRace: true,
+    isTestRace: true,
+    checkpoints: [],
+    distances: [{ id: '5K', label: '5K', km: 5, price: 0 }],
+  }));
+
+  // Create rejects non-boolean values for isMysteryRace / isTestRace.
+  await assertFails(setDoc(doc(orgDb, 'races', 'race_mode_bad_mystery_str'), {
+    id: 'race_mode_bad_mystery_str',
+    createdBy: 'organizer',
+    createdAt: '2026-12-08T00:00:00Z',
+    name: 'Bad Mystery',
+    date: '2026-12-20',
+    isMysteryRace: 'true',
+  }));
+  await assertFails(setDoc(doc(orgDb, 'races', 'race_mode_bad_mystery_null'), {
+    id: 'race_mode_bad_mystery_null',
+    createdBy: 'organizer',
+    createdAt: '2026-12-08T00:00:00Z',
+    name: 'Bad Mystery Null',
+    date: '2026-12-20',
+    isMysteryRace: null,
+  }));
+  await assertFails(setDoc(doc(orgDb, 'races', 'race_mode_bad_test_num'), {
+    id: 'race_mode_bad_test_num',
+    createdBy: 'organizer',
+    createdAt: '2026-12-08T00:00:00Z',
+    name: 'Bad Test',
+    date: '2026-12-20',
+    isTestRace: 1,
+  }));
+
+  // Update succeeds with race.edit and valid booleans; rejects non-booleans.
+  await assertSucceeds(updateDoc(doc(orgDb, 'races', 'race_mode_valid'), { isMysteryRace: false, isTestRace: false }));
+  await assertSucceeds(updateDoc(doc(orgDb, 'races', 'race_mode_valid'), { isMysteryRace: true }));
+  await assertFails(updateDoc(doc(orgDb, 'races', 'race_mode_valid'), { isMysteryRace: 'yes' }));
+  await assertFails(updateDoc(doc(orgDb, 'races', 'race_mode_valid'), { isTestRace: 'no' }));
+  await assertFails(updateDoc(doc(orgDb, 'races', 'race_mode_valid'), { isTestRace: null }));
+
+  // Update without race.edit (override or runner or out-of-scope) is rejected.
+  await assertSucceeds(setDoc(doc(noEditDb, 'races', 'race_no_edit_owned'), {
+    id: 'race_no_edit_owned',
+    createdBy: 'org_no_edit',
+    createdAt: '2026-12-08T00:00:00Z',
+    name: 'No Edit Owned',
+    date: '2026-12-20',
+    isMysteryRace: false,
+    isTestRace: false,
+  }));
+  await assertFails(updateDoc(doc(noEditDb, 'races', 'race_no_edit_owned'), { isMysteryRace: true }));
+  await assertFails(updateDoc(doc(noEditDb, 'races', 'race_no_edit_owned'), { isTestRace: true }));
+  await assertFails(updateDoc(doc(runnerDb, 'races', 'race_mode_valid'), { isMysteryRace: false }));
+  await assertFails(updateDoc(doc(orgDb, 'races', 'race_b'), { isTestRace: true }));
+});
+
+test('runners/{regId} blocks self-registration on Mystery Races and Test Races and allows race creator test-runner seeding only on own Test Race', async () => {
+  await env.withSecurityRulesDisabled(async (ctx) => {
+    const root = ctx.firestore();
+    const users = [
+      { uid: 'creator_only', role: 'organizer', approved: true, overrides: { 'roster.add': false, 'roster.import': false, 'roster.slots': false, 'personal.register': false } },
+      { uid: 'other_org', role: 'organizer', approved: true, overrides: {} },
+    ];
+    for (const u of users) {
+      const userDoc = { uid: u.uid, role: u.role, approved: u.approved, email: `${u.uid}@example.com`, displayName: u.uid, createdAt: '2026-01-01' };
+      await setDoc(doc(root, 'users', u.uid), userDoc);
+      const state = { status: 'active', scope: 'owned-assigned', raceIds: [], overrides: u.overrides };
+      await setDoc(doc(root, 'userAccess', u.uid), {
+        ...state,
+        permissions: Object.fromEntries(policy.keys.map((key) => [key, policy.can(userDoc, state, key)])),
+      });
+    }
+
+    await setDoc(doc(root, 'races', 'race_mystery_open'), {
+      id: 'race_mystery_open',
+      createdBy: 'creator_only',
+      createdAt: '2026-01-01',
+      name: 'Mystery Event',
+      date: '2026-12-20',
+      registrationOpen: true,
+      isMysteryRace: true,
+      isTestRace: false,
+      checkpoints: [],
+      distances: [{ id: '5K', label: '5K', km: 5, price: 0 }],
+    });
+
+    await setDoc(doc(root, 'races', 'race_test_only'), {
+      id: 'race_test_only',
+      createdBy: 'creator_only',
+      createdAt: '2026-01-01',
+      name: 'Sandbox Test Event',
+      date: '2026-12-20',
+      registrationOpen: true,
+      isMysteryRace: false,
+      isTestRace: true,
+      checkpoints: [],
+      distances: [{ id: '5K', label: '5K', km: 5, price: 0 }],
+    });
+
+    await setDoc(doc(root, 'races', 'race_normal_creator'), {
+      id: 'race_normal_creator',
+      createdBy: 'creator_only',
+      createdAt: '2026-01-01',
+      name: 'Normal Creator Event',
+      date: '2026-12-20',
+      registrationOpen: true,
+      isMysteryRace: false,
+      isTestRace: false,
+      checkpoints: [],
+      distances: [{ id: '5K', label: '5K', km: 5, price: 0 }],
+    });
+  });
+
+  const runnerDb = db('runner');
+  const creatorDb = db('creator_only');
+  const otherOrgDb = db('other_org');
+  const orgDb = db('organizer');
+
+  // 1. Regular runner is blocked from self-registering on a Mystery Race (direct and transactional).
+  await assertFails(setDoc(doc(runnerDb, 'runners', 'runner_race_mystery_open'), {
+    uid: 'runner',
+    raceId: 'race_mystery_open',
+    fullName: 'Runner One',
+    bibNumber: '5-001',
+    distance: '5K',
+    gender: 'male',
+    age: 26,
+    createdAt: '2026-12-08T00:00:00Z',
+  }));
+  await assertFails(runTransaction(runnerDb, async (tx) => {
+    tx.set(doc(runnerDb, 'bibCounters', 'race_mystery_open_5K_solo'), { raceId: 'race_mystery_open', count: 1 });
+    tx.set(doc(runnerDb, 'runners', 'runner_race_mystery_open'), {
+      uid: 'runner',
+      raceId: 'race_mystery_open',
+      fullName: 'Runner One',
+      bibNumber: '5-001',
+      distance: '5K',
+      gender: 'male',
+      age: 26,
+      createdAt: '2026-12-08T00:00:00Z',
+    });
+  }));
+
+  // 2. Regular runner is blocked from self-registering on a Test Race (even with isTestRunner: true).
+  await assertFails(setDoc(doc(runnerDb, 'runners', 'runner_race_test_only'), {
+    uid: 'runner',
+    raceId: 'race_test_only',
+    fullName: 'Runner One',
+    bibNumber: '5-001',
+    distance: '5K',
+    gender: 'male',
+    age: 26,
+    createdAt: '2026-12-08T00:00:00Z',
+  }));
+  await assertFails(setDoc(doc(runnerDb, 'runners', 'runner_race_test_only'), {
+    uid: 'runner',
+    raceId: 'race_test_only',
+    fullName: 'Forged Test Runner',
+    bibNumber: '5-001',
+    distance: '5K',
+    gender: 'male',
+    age: 26,
+    isTestRunner: true,
+    createdAt: '2026-12-08T00:00:00Z',
+  }));
+
+  // 3. Non-boolean isTestRunner is rejected by isValidRunnerProfile.
+  await assertFails(setDoc(doc(runnerDb, 'runners', 'runner_race_normal_creator'), {
+    uid: 'runner',
+    raceId: 'race_normal_creator',
+    fullName: 'Runner One',
+    bibNumber: '5-001',
+    distance: '5K',
+    gender: 'male',
+    age: 26,
+    isTestRunner: 'yes',
+    createdAt: '2026-12-08T00:00:00Z',
+  }));
+
+  // 4. Non-creator organizer cannot seed isTestRunner: true on another creator's Test Race.
+  await assertFails(setDoc(doc(otherOrgDb, 'runners', 'other_org_race_test_only'), {
+    uid: 'other_org',
+    raceId: 'race_test_only',
+    fullName: 'Other Org (Test Runner)',
+    bibNumber: '5-001',
+    distance: '5K',
+    gender: 'male',
+    age: 25,
+    isTestRunner: true,
+    createdAt: '2026-12-08T00:00:00Z',
+  }));
+
+  // 5. Creator with race.create (even without roster.add / personal.register) cannot seed on non-Test Race or attach payment metadata.
+  await assertFails(setDoc(doc(creatorDb, 'runners', 'creator_only_race_normal_creator'), {
+    uid: 'creator_only',
+    raceId: 'race_normal_creator',
+    fullName: 'Creator (Test Runner)',
+    bibNumber: '5-001',
+    distance: '5K',
+    gender: 'male',
+    age: 25,
+    isTestRunner: true,
+    createdAt: '2026-12-08T00:00:00Z',
+  }));
+  await assertFails(setDoc(doc(creatorDb, 'runners', 'creator_only_race_test_only'), {
+    uid: 'creator_only',
+    raceId: 'race_test_only',
+    fullName: 'Creator (Test Runner)',
+    bibNumber: '5-001',
+    distance: '5K',
+    gender: 'male',
+    age: 25,
+    isTestRunner: true,
+    paymentStatus: 'paid',
+    paymentMethod: 'manual',
+    paymentAmount: 0,
+    paymentId: 'pay_forged_1234',
+    paymentPaidAt: '2026-12-08T00:00:00Z',
+    createdAt: '2026-12-08T00:00:00Z',
+  }));
+
+  // 6. Race creator with race.create can read bibCounters and transactionally seed 1 isTestRunner: true registration on their Test Race.
+  await assertSucceeds(getDoc(doc(creatorDb, 'bibCounters', 'race_test_only_5K_solo')));
+  await assertSucceeds(runTransaction(creatorDb, async (tx) => {
+    tx.set(doc(creatorDb, 'bibCounters', 'race_test_only_5K_solo'), { raceId: 'race_test_only', count: 1 });
+    tx.set(doc(creatorDb, 'runners', 'creator_only_race_test_only'), {
+      uid: 'creator_only',
+      raceId: 'race_test_only',
+      fullName: 'Creator Only (Test Runner)',
+      bibNumber: '5-001',
+      distance: '5K',
+      gender: 'male',
+      age: 25,
+      isTestRunner: true,
+      createdAt: '2026-12-08T00:00:00Z',
+    });
+  }));
+
+  // 7. Standard organizer creating their own Test Race can also seed 1 isTestRunner: true registration transactionally.
+  await assertSucceeds(setDoc(doc(orgDb, 'races', 'race_org_test_seed'), {
+    id: 'race_org_test_seed',
+    createdBy: 'organizer',
+    createdAt: '2026-12-08T00:00:00Z',
+    name: 'Organizer Test Seed',
+    date: '2026-12-20',
+    registrationOpen: true,
+    isTestRace: true,
+    checkpoints: [],
+    distances: [{ id: '5K', label: '5K', km: 5, price: 0 }],
+  }));
+  await assertSucceeds(runTransaction(orgDb, async (tx) => {
+    tx.set(doc(orgDb, 'bibCounters', 'race_org_test_seed_5K_solo'), { raceId: 'race_org_test_seed', count: 1 });
+    tx.set(doc(orgDb, 'runners', 'organizer_race_org_test_seed'), {
+      uid: 'organizer',
+      raceId: 'race_org_test_seed',
+      fullName: 'Organizer (Test Runner)',
+      bibNumber: '5-001',
+      distance: '5K',
+      gender: 'male',
+      age: 25,
+      isTestRunner: true,
+      createdAt: '2026-12-08T00:00:00Z',
+    });
+  }));
+});
+
+test('races/{raceId}/coupons/{couponId} enforces payment RBAC, race scope, strict schema, and immutable usage counters', async () => {
+  await env.withSecurityRulesDisabled(async (ctx) => {
+    const root = ctx.firestore();
+    const extraUsers = [
+      { uid: 'coupon_rev_only', role: 'organizer', approved: true, scope: 'selected', raceIds: ['race_coupon_a'], overrides: { 'revenue.view': true, 'payment.configure': false, 'payment.confirm': false } },
+      { uid: 'coupon_confirm_only', role: 'organizer', approved: true, scope: 'selected', raceIds: ['race_coupon_a'], overrides: { 'payment.confirm': true, 'payment.configure': false, 'revenue.view': false } },
+      { uid: 'coupon_no_pay', role: 'organizer', approved: true, scope: 'selected', raceIds: ['race_coupon_a'], overrides: { 'payment.configure': false, 'payment.confirm': false, 'revenue.view': false } },
+      { uid: 'coupon_admin_sel', role: 'admin', approved: true, scope: 'selected', raceIds: ['race_coupon_a'], overrides: {} },
+    ];
+    for (const u of extraUsers) {
+      const userDoc = { uid: u.uid, role: u.role, approved: u.approved, email: `${u.uid}@example.com`, displayName: u.uid, createdAt: '2026-01-01' };
+      await setDoc(doc(root, 'users', u.uid), userDoc);
+      const state = { status: 'active', scope: u.scope, raceIds: u.raceIds, overrides: u.overrides };
+      await setDoc(doc(root, 'userAccess', u.uid), {
+        ...state,
+        permissions: Object.fromEntries(policy.keys.map((key) => [key, policy.can(userDoc, state, key)])),
+      });
+    }
+
+    await setDoc(doc(root, 'races', 'race_coupon_a'), {
+      id: 'race_coupon_a',
+      createdBy: 'organizer',
+      createdAt: '2026-01-01',
+      name: 'Coupon Race A',
+      date: '2026-12-20',
+      registrationOpen: true,
+      manualPaymentEnabled: true,
+      checkpoints: [],
+      distances: [
+        { id: 'dist_5k', label: '5K', km: 5, price: 0 },
+        { id: 'dist_21k', label: '21K', km: 21, price: 1500, hasCoupons: true },
+      ],
+    });
+    await setDoc(doc(root, 'races', 'race_coupon_b'), {
+      id: 'race_coupon_b',
+      createdBy: 'other',
+      createdAt: '2026-01-01',
+      name: 'Coupon Race B',
+      date: '2026-12-20',
+      registrationOpen: true,
+      manualPaymentEnabled: true,
+      checkpoints: [],
+      distances: [{ id: 'dist_21k', label: '21K', km: 21, price: 1500, hasCoupons: true }],
+    });
+    await setDoc(doc(root, 'races', 'race_coupon_b', 'coupons', '21K__SECRET_B'), {
+      id: '21K__SECRET_B',
+      raceId: 'race_coupon_b',
+      distanceId: 'dist_21k',
+      distanceLabel: '21K',
+      code: 'SECRET_B',
+      discountCentavos: 20000,
+      discountAmount: 200,
+      active: true,
+      maxUses: 50,
+      usedCount: 0,
+      expiresAt: '2026-12-31',
+      createdAt: '2026-12-08T00:00:00Z',
+      updatedAt: '2026-12-08T00:00:00Z',
+    });
+  });
+
+  const anonDb = env.unauthenticatedContext().firestore();
+  const runnerDb = db('runner');
+  const orgDb = db('organizer');
+  const pendingDb = db('pending');
+  const revOnlyDb = db('coupon_rev_only');
+  const confirmOnlyDb = db('coupon_confirm_only');
+  const noPayDb = db('coupon_no_pay');
+  const adminSelDb = db('coupon_admin_sel');
+  const superAdminDb = db('superadmin');
+
+  const validCoupon = {
+    id: '21K__EARLY300',
+    raceId: 'race_coupon_a',
+    distanceId: 'dist_21k',
+    distanceLabel: '21K',
+    code: 'EARLY300',
+    discountCentavos: 30000,
+    discountAmount: 300,
+    active: true,
+    maxUses: 100,
+    usedCount: 0,
+    expiresAt: '2026-12-31',
+    createdAt: '2026-12-08T00:00:00Z',
+    updatedAt: '2026-12-08T00:00:00Z',
+  };
+
+  // 1. Authorized scoped organizer with payment.configure can create, read, list, update, and delete.
+  const couponRefOrg = doc(orgDb, 'races', 'race_coupon_a', 'coupons', '21K__EARLY300');
+  await assertSucceeds(setDoc(couponRefOrg, validCoupon));
+  await assertSucceeds(getDoc(couponRefOrg));
+  await assertSucceeds(getDocs(collection(orgDb, 'races', 'race_coupon_a', 'coupons')));
+
+  // Scoped admin can create coupon with null maxUses and omitted expiresAt.
+  await assertSucceeds(setDoc(doc(adminSelDb, 'races', 'race_coupon_a', 'coupons', '21K__UNLIM-1'), {
+    id: '21K__UNLIM-1',
+    raceId: 'race_coupon_a',
+    distanceId: 'dist_21k',
+    distanceLabel: '21K',
+    code: 'UNLIM-1',
+    discountCentavos: 150000,
+    discountAmount: 1500,
+    active: true,
+    maxUses: null,
+    usedCount: 0,
+    createdAt: '2026-12-08T00:00:00Z',
+    updatedAt: '2026-12-08T00:00:00Z',
+  }));
+
+  // 2. Unauthenticated, runner, pending organizer, no-payment organizer, and out-of-scope organizer/admin CANNOT read or write.
+  await assertFails(getDoc(doc(anonDb, 'races', 'race_coupon_a', 'coupons', '21K__EARLY300')));
+  await assertFails(getDocs(collection(anonDb, 'races', 'race_coupon_a', 'coupons')));
+  await assertFails(setDoc(doc(anonDb, 'races', 'race_coupon_a', 'coupons', '21K__ANON1'), { ...validCoupon, id: '21K__ANON1', code: 'ANON1' }));
+
+  await assertFails(getDoc(doc(runnerDb, 'races', 'race_coupon_a', 'coupons', '21K__EARLY300')));
+  await assertFails(getDocs(collection(runnerDb, 'races', 'race_coupon_a', 'coupons')));
+  await assertFails(setDoc(doc(runnerDb, 'races', 'race_coupon_a', 'coupons', '21K__RUN1'), { ...validCoupon, id: '21K__RUN1', code: 'RUN1' }));
+  await assertFails(updateDoc(doc(runnerDb, 'races', 'race_coupon_a', 'coupons', '21K__EARLY300'), { active: false }));
+  await assertFails(deleteDoc(doc(runnerDb, 'races', 'race_coupon_a', 'coupons', '21K__EARLY300')));
+
+  await assertFails(getDoc(doc(pendingDb, 'races', 'race_coupon_a', 'coupons', '21K__EARLY300')));
+  await assertFails(getDoc(doc(noPayDb, 'races', 'race_coupon_a', 'coupons', '21K__EARLY300')));
+  await assertFails(getDocs(collection(noPayDb, 'races', 'race_coupon_a', 'coupons')));
+  await assertFails(setDoc(doc(noPayDb, 'races', 'race_coupon_a', 'coupons', '21K__NOPAY'), { ...validCoupon, id: '21K__NOPAY', code: 'NOPAY' }));
+
+  // Out-of-scope race_coupon_b denied for organizer and selected-race admin.
+  await assertFails(getDoc(doc(orgDb, 'races', 'race_coupon_b', 'coupons', '21K__SECRET_B')));
+  await assertFails(getDocs(collection(orgDb, 'races', 'race_coupon_b', 'coupons')));
+  await assertFails(setDoc(doc(orgDb, 'races', 'race_coupon_b', 'coupons', '21K__OOB1'), { ...validCoupon, id: '21K__OOB1', raceId: 'race_coupon_b', code: 'OOB1' }));
+  await assertFails(updateDoc(doc(orgDb, 'races', 'race_coupon_b', 'coupons', '21K__SECRET_B'), { active: false }));
+  await assertFails(deleteDoc(doc(orgDb, 'races', 'race_coupon_b', 'coupons', '21K__SECRET_B')));
+  await assertFails(getDoc(doc(adminSelDb, 'races', 'race_coupon_b', 'coupons', '21K__SECRET_B')));
+  await assertFails(setDoc(doc(adminSelDb, 'races', 'race_coupon_b', 'coupons', '21K__OOB2'), { ...validCoupon, id: '21K__OOB2', raceId: 'race_coupon_b', code: 'OOB2' }));
+
+  // 3. Read-only payment roles (revenue.view / payment.confirm without payment.configure) CAN read/list, CANNOT write/delete.
+  await assertSucceeds(getDoc(doc(revOnlyDb, 'races', 'race_coupon_a', 'coupons', '21K__EARLY300')));
+  await assertSucceeds(getDocs(collection(revOnlyDb, 'races', 'race_coupon_a', 'coupons')));
+  await assertFails(setDoc(doc(revOnlyDb, 'races', 'race_coupon_a', 'coupons', '21K__REV1'), { ...validCoupon, id: '21K__REV1', code: 'REV1' }));
+  await assertFails(updateDoc(doc(revOnlyDb, 'races', 'race_coupon_a', 'coupons', '21K__EARLY300'), { active: false }));
+  await assertFails(deleteDoc(doc(revOnlyDb, 'races', 'race_coupon_a', 'coupons', '21K__EARLY300')));
+
+  await assertSucceeds(getDoc(doc(confirmOnlyDb, 'races', 'race_coupon_a', 'coupons', '21K__EARLY300')));
+  await assertFails(updateDoc(doc(confirmOnlyDb, 'races', 'race_coupon_a', 'coupons', '21K__EARLY300'), { active: false }));
+
+  // 4. Schema & orphan validation rejections on create.
+  await assertFails(setDoc(doc(orgDb, 'races', 'race_coupon_a', 'coupons', '21K__USED1'), { ...validCoupon, id: '21K__USED1', code: 'USED1', usedCount: 1 }));
+  await assertFails(setDoc(doc(orgDb, 'races', 'race_coupon_a', 'coupons', '21K__ZERO'), { ...validCoupon, id: '21K__ZERO', code: 'ZERO', discountCentavos: 0, discountAmount: 0 }));
+  await assertFails(setDoc(doc(orgDb, 'races', 'race_coupon_a', 'coupons', '21K__NEG'), { ...validCoupon, id: '21K__NEG', code: 'NEG', discountCentavos: -100, discountAmount: -1 }));
+  await assertFails(setDoc(doc(orgDb, 'races', 'race_coupon_a', 'coupons', '21K__FLOAT'), { ...validCoupon, id: '21K__FLOAT', code: 'FLOAT', discountCentavos: 100.5, discountAmount: 1.005 }));
+  await assertFails(setDoc(doc(orgDb, 'races', 'race_coupon_a', 'coupons', '21K__HUGE'), { ...validCoupon, id: '21K__HUGE', code: 'HUGE', discountCentavos: 100000001, discountAmount: 1000001 }));
+  await assertFails(setDoc(doc(orgDb, 'races', 'race_coupon_a', 'coupons', '21K__LOW'), { ...validCoupon, id: '21K__LOW', code: 'lower' }));
+  await assertFails(setDoc(doc(orgDb, 'races', 'race_coupon_a', 'coupons', '21K__SP'), { ...validCoupon, id: '21K__SP', code: 'BAD CODE' }));
+  await assertFails(setDoc(doc(orgDb, 'races', 'race_coupon_a', 'coupons', '21K__SH'), { ...validCoupon, id: '21K__SH', code: 'AB' }));
+  await assertFails(setDoc(doc(orgDb, 'races', 'race_coupon_a', 'coupons', '21K__MISMATCH'), { ...validCoupon, id: '21K__OTHER', code: 'MISMATCH' }));
+  await assertFails(setDoc(doc(orgDb, 'races', 'race_coupon_a', 'coupons', '21K__WRONG_RACE'), { ...validCoupon, id: '21K__WRONG_RACE', raceId: 'race_coupon_b', code: 'WRONG_RACE' }));
+  await assertFails(setDoc(doc(orgDb, 'races', 'race_coupon_a', 'coupons', '21K__BADMAX'), { ...validCoupon, id: '21K__BADMAX', code: 'BADMAX', maxUses: 0 }));
+  await assertFails(setDoc(doc(orgDb, 'races', 'race_coupon_a', 'coupons', '21K__BADEXP'), { ...validCoupon, id: '21K__BADEXP', code: 'BADEXP', expiresAt: '2026-12-31T00:00:00Z' }));
+  await assertFails(setDoc(doc(orgDb, 'races', 'race_coupon_a', 'coupons', '21K__EXTRA'), { ...validCoupon, id: '21K__EXTRA', code: 'EXTRA', injectedField: 'nope' }));
+  await assertFails(setDoc(doc(superAdminDb, 'races', 'nonexistent_race_999', 'coupons', '21K__ORPHAN'), { ...validCoupon, id: '21K__ORPHAN', raceId: 'nonexistent_race_999', code: 'ORPHAN' }));
+
+  // 5. Simulate backend incrementing usedCount to 3, then test valid updates and immutable field locks.
+  await env.withSecurityRulesDisabled((ctx) =>
+    updateDoc(doc(ctx.firestore(), 'races', 'race_coupon_a', 'coupons', '21K__EARLY300'), { usedCount: 3 }),
+  );
+  await assertSucceeds(updateDoc(couponRefOrg, {
+    distanceId: 'dist_21k_v2',
+    discountCentavos: 25000,
+    discountAmount: 250,
+    active: false,
+    maxUses: 200,
+    expiresAt: null,
+    updatedAt: '2026-12-08T01:00:00Z',
+  }));
+  await assertFails(updateDoc(couponRefOrg, { usedCount: 0 }));
+  await assertFails(updateDoc(couponRefOrg, { usedCount: 4 }));
+  await assertFails(updateDoc(couponRefOrg, { code: 'RENAMED' }));
+  await assertFails(updateDoc(couponRefOrg, { distanceLabel: '10K' }));
+  await assertFails(updateDoc(couponRefOrg, { createdAt: '2026-12-09T00:00:00Z' }));
+  await assertFails(updateDoc(couponRefOrg, { id: '21K__HIJACK' }));
+  await assertFails(updateDoc(couponRefOrg, { raceId: 'race_coupon_b' }));
+  await assertFails(updateDoc(couponRefOrg, { discountCentavos: 0, discountAmount: 0 }));
+  await assertFails(updateDoc(couponRefOrg, { extraBypass: true }));
+
+  // 6. Authorized organizer can delete coupon.
+  await assertSucceeds(deleteDoc(couponRefOrg));
+  await assertSucceeds(deleteDoc(doc(adminSelDb, 'races', 'race_coupon_a', 'coupons', '21K__UNLIM-1')));
+});
+
+test('runners/{regId} blocks client coupon forgery, supports backend coupon registrations, and preserves coupon audit fields on manual confirmation', async () => {
+  await env.withSecurityRulesDisabled(async (ctx) => {
+    const root = ctx.firestore();
+    for (const uid of ['cpn_runner_1', 'cpn_runner_2', 'cpn_runner_3']) {
+      const userDoc = { uid, role: 'runner', approved: true, email: `${uid}@example.com`, displayName: uid, createdAt: '2026-01-01' };
+      await setDoc(doc(root, 'users', uid), userDoc);
+      const state = policy.accessFor(userDoc);
+      await setDoc(doc(root, 'userAccess', uid), {
+        ...state,
+        permissions: Object.fromEntries(policy.keys.map((key) => [key, policy.can(userDoc, state, key)])),
+      });
+    }
+
+    // Backend-created discounted pending manual registration (written by paymentsApi via Admin SDK).
+    await setDoc(doc(root, 'runners', 'cpn_runner_2_race_coupon_a'), {
+      uid: 'cpn_runner_2',
+      raceId: 'race_coupon_a',
+      fullName: 'Discounted Manual Runner',
+      bibNumber: '21-010',
+      distance: '21K',
+      gender: 'female',
+      age: 29,
+      shirtSize: 'S',
+      emergencyContactPhone: '09170001111',
+      paymentStatus: 'pending',
+      paymentMethod: 'manual',
+      paymentAmount: 1200,
+      amountCentavos: 120000,
+      originalAmount: 1500,
+      originalAmountCentavos: 150000,
+      discountAmount: 300,
+      discountCentavos: 30000,
+      couponCode: 'EARLY300',
+      paymentReference: 'GCASH-887766',
+      createdAt: '2026-12-08T00:00:00Z',
+    });
+
+    // Backend-created 100%-off comp registration (paymentMethod: 'coupon', paymentStatus: 'paid').
+    await setDoc(doc(root, 'runners', 'cpn_runner_3_race_coupon_a'), {
+      uid: 'cpn_runner_3',
+      raceId: 'race_coupon_a',
+      fullName: 'Comp Coupon Runner',
+      bibNumber: '21-011',
+      distance: '21K',
+      gender: 'male',
+      age: 31,
+      shirtSize: 'M',
+      emergencyContactPhone: '09172223333',
+      paymentStatus: 'paid',
+      paymentId: 'coupon_1733600000_abcdef',
+      paymentMethod: 'coupon',
+      paymentAmount: 0,
+      amountCentavos: 0,
+      originalAmount: 1500,
+      originalAmountCentavos: 150000,
+      discountAmount: 1500,
+      discountCentavos: 150000,
+      couponCode: 'FREE21K',
+      paymentPaidAt: '2026-12-08T00:05:00Z',
+      createdAt: '2026-12-08T00:05:00Z',
+    });
+  });
+
+  const r1Db = db('cpn_runner_1');
+  const r2Db = db('cpn_runner_2');
+  const r3Db = db('cpn_runner_3');
+  const orgDb = db('organizer');
+  const revOnlyDb = db('coupon_rev_only');
+  const confirmOnlyDb = db('coupon_confirm_only');
+
+  const baseReg = {
+    uid: 'cpn_runner_1',
+    raceId: 'race_coupon_a',
+    fullName: 'Runner One',
+    bibNumber: '21-001',
+    distance: '21K',
+    gender: 'male',
+    age: 26,
+    createdAt: '2026-12-08T00:00:00Z',
+  };
+
+  // 1. Runner CANNOT forge coupon fields, discounted paymentAmount, or comp paymentMethod via direct create.
+  await assertFails(setDoc(doc(r1Db, 'runners', 'cpn_runner_1_race_coupon_a'), {
+    ...baseReg,
+    paymentStatus: 'pending',
+    paymentMethod: 'manual',
+    paymentAmount: 1200,
+    paymentReference: 'REF-1234',
+  }));
+  await assertFails(setDoc(doc(r1Db, 'runners', 'cpn_runner_1_race_coupon_a'), {
+    ...baseReg,
+    paymentStatus: 'pending',
+    paymentMethod: 'manual',
+    paymentAmount: 1200,
+    amountCentavos: 120000,
+    originalAmount: 1500,
+    originalAmountCentavos: 150000,
+    discountAmount: 300,
+    discountCentavos: 30000,
+    couponCode: 'EARLY300',
+    paymentReference: 'REF-1234',
+  }));
+  // Even at full price (1500), direct client create cannot attach forged coupon audit metadata.
+  await assertFails(setDoc(doc(r1Db, 'runners', 'cpn_runner_1_race_coupon_a'), {
+    ...baseReg,
+    paymentStatus: 'pending',
+    paymentMethod: 'manual',
+    paymentAmount: 1500,
+    couponCode: 'EARLY300',
+    paymentReference: 'REF-1234',
+  }));
+  await assertFails(setDoc(doc(r1Db, 'runners', 'cpn_runner_1_race_coupon_a'), {
+    ...baseReg,
+    paymentStatus: 'pending',
+    paymentMethod: 'manual',
+    paymentAmount: 1500,
+    amountCentavos: 150000,
+    paymentReference: 'REF-1234',
+  }));
+  // Direct comp creation is forbidden from browser.
+  await assertFails(setDoc(doc(r1Db, 'runners', 'cpn_runner_1_race_coupon_a'), {
+    ...baseReg,
+    paymentStatus: 'paid',
+    paymentId: 'coupon_forged_123456',
+    paymentMethod: 'coupon',
+    paymentAmount: 0,
+    couponCode: 'FREE21K',
+    paymentPaidAt: '2026-12-08T00:00:00Z',
+  }));
+  // Direct free-distance create cannot smuggle couponCode.
+  await assertFails(setDoc(doc(r1Db, 'runners', 'cpn_runner_1_race_coupon_a'), {
+    ...baseReg,
+    distance: '5K',
+    couponCode: 'EARLY300',
+  }));
+  // Direct full-price manual reservation without coupon fields continues working.
+  await assertSucceeds(setDoc(doc(r1Db, 'runners', 'cpn_runner_1_race_coupon_a'), {
+    ...baseReg,
+    paymentStatus: 'pending',
+    paymentMethod: 'manual',
+    paymentAmount: 1500,
+    paymentReference: 'REF-FULL-1500',
+  }));
+  // Runner cannot inject couponCode or discountAmount via update either.
+  await assertFails(updateDoc(doc(r1Db, 'runners', 'cpn_runner_1_race_coupon_a'), { couponCode: 'EARLY300' }));
+  await assertFails(updateDoc(doc(r1Db, 'runners', 'cpn_runner_1_race_coupon_a'), { paymentAmount: 1200, discountAmount: 300 }));
+
+  // 2. Runner CAN update shirtSize & emergencyContactPhone on backend-created discounted manual AND comp coupon registrations,
+  //    but CANNOT alter coupon/payment fields or switch distance.
+  const pendingManualRef = doc(r2Db, 'runners', 'cpn_runner_2_race_coupon_a');
+  await assertSucceeds(updateDoc(pendingManualRef, { shirtSize: 'M', emergencyContactPhone: '09179998888' }));
+  await assertFails(updateDoc(pendingManualRef, { couponCode: 'TAMPERED' }));
+  await assertFails(updateDoc(pendingManualRef, { discountAmount: 1500 }));
+  await assertFails(updateDoc(pendingManualRef, { discountCentavos: 150000 }));
+  await assertFails(updateDoc(pendingManualRef, { amountCentavos: 0 }));
+  await assertFails(updateDoc(pendingManualRef, { couponCode: deleteField() }));
+  await assertFails(updateDoc(pendingManualRef, { distance: '5K' }));
+
+  const compRunnerRef = doc(r3Db, 'runners', 'cpn_runner_3_race_coupon_a');
+  await assertSucceeds(updateDoc(compRunnerRef, { shirtSize: 'XL', emergencyContactPhone: '09174445555' }));
+  await assertFails(updateDoc(compRunnerRef, { couponCode: 'TAMPERED' }));
+  await assertFails(updateDoc(compRunnerRef, { discountAmount: 0 }));
+  await assertFails(updateDoc(compRunnerRef, { originalAmount: 0 }));
+  await assertFails(updateDoc(compRunnerRef, { distance: '5K' }));
+
+  // 3. Scoped organizer / payment.confirm CANNOT tamper with coupon audit fields or paymentAmount during confirmation,
+  //    and unauthorized callers cannot confirm.
+  const confirmPayload = {
+    paymentStatus: 'paid',
+    paymentMethod: 'manual',
+    paymentId: 'manual_race_coupon_a_cpn_runner_2',
+    paymentPaidAt: '2026-12-08T02:00:00Z',
+  };
+  await assertFails(updateDoc(doc(r2Db, 'runners', 'cpn_runner_2_race_coupon_a'), confirmPayload));
+  await assertFails(updateDoc(doc(revOnlyDb, 'runners', 'cpn_runner_2_race_coupon_a'), confirmPayload));
+  await assertFails(updateDoc(doc(orgDb, 'runners', 'cpn_runner_2_race_coupon_a'), { ...confirmPayload, couponCode: 'OTHER999' }));
+  await assertFails(updateDoc(doc(orgDb, 'runners', 'cpn_runner_2_race_coupon_a'), { ...confirmPayload, couponCode: deleteField() }));
+  await assertFails(updateDoc(doc(orgDb, 'runners', 'cpn_runner_2_race_coupon_a'), { ...confirmPayload, discountAmount: 0, discountCentavos: 0 }));
+  await assertFails(updateDoc(doc(orgDb, 'runners', 'cpn_runner_2_race_coupon_a'), { ...confirmPayload, originalAmount: 1200, originalAmountCentavos: 120000 }));
+  await assertFails(updateDoc(doc(orgDb, 'runners', 'cpn_runner_2_race_coupon_a'), { ...confirmPayload, paymentAmount: 1500, amountCentavos: 150000 }));
+  await assertFails(updateDoc(doc(orgDb, 'runners', 'cpn_runner_2_race_coupon_a'), { ...confirmPayload, paymentReference: 'FORGED-REF' }));
+  await assertFails(updateDoc(doc(orgDb, 'runners', 'cpn_runner_2_race_coupon_a'), { ...confirmPayload, fullName: 'Hijacked Name' }));
+
+  // 4. Scoped caller with payment.confirm CAN confirm the pending discounted manual registration intact.
+  await assertSucceeds(updateDoc(doc(confirmOnlyDb, 'runners', 'cpn_runner_2_race_coupon_a'), confirmPayload));
+  // Runner can still update shirtSize after manual confirmation, organizer can perform multi-field roster ops without touching payment fields, and re-confirmation is blocked.
+  await assertSucceeds(updateDoc(pendingManualRef, { shirtSize: 'L' }));
+  await assertSucceeds(updateDoc(doc(orgDb, 'runners', 'cpn_runner_2_race_coupon_a'), {
+    fullName: 'Discounted Manual Runner Verified',
+    bibNumber: '21-012',
+    chipId: 'E200COUPON01',
+    kitClaimedAt: '2026-12-08T03:00:00Z',
+  }));
+  await assertFails(updateDoc(doc(orgDb, 'runners', 'cpn_runner_2_race_coupon_a'), {
+    ...confirmPayload,
+    paymentId: 'manual_reconfirm_attempt_2',
+  }));
+});
+
+
 
 
 

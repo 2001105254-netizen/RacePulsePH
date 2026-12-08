@@ -1,5 +1,10 @@
 import { formatEngravingDistance, formatEngravingTime, normalizeEngravingBib } from './src/lib/engraving';
 import { DEV_FUNCTIONS_PROXY_PREFIX, resolveDevProxyUpstreamUrl } from './src/lib/devFunctionsProxyCore';
+import { resolveWaveTimingSettings } from './src/lib/rfidAutoArm';
+import { validateScanSequence } from './src/lib/scanSequenceValidator';
+import { normalizeUploadedImageBuffer } from './src/lib/serverImageNormalizer';
+import { filterScopedSpoolEvents } from './src/lib/spoolScope';
+import type { SequenceAnomalyCode, WaveTimingSettings } from './src/types';
 import express from "express";
 import path from "path";
 import fs from "fs";
@@ -93,6 +98,8 @@ interface BridgeRaceSummary {
   status?: string;
   activeCheckpoint?: string;
   operatorLabel?: string;
+  readerProfile?: 'start' | 'finish';
+  waveTimingSettings?: Record<string, WaveTimingSettings>;
   waveClocks?: BridgeRaceWaveClock[];
   counts?: BridgeRaceSummaryCounts;
   updatedAt?: string;
@@ -211,7 +218,10 @@ const CHIP_READS_WAL_FILE = path.join(DATA_DIRECTORY, "local_chip_reads.ndjson")
 const RFID_EVENTS_DB_FILE = path.join(DATA_DIRECTORY, "local_rfid_events.json");
 const RFID_EVENTS_WAL_FILE = path.join(DATA_DIRECTORY, "local_rfid_events.ndjson");
 const WAVE_STARTS_DB_FILE = path.join(DATA_DIRECTORY, "local_wave_starts.json");
+const WAVE_TIMING_SETTINGS_DB_FILE = path.join(DATA_DIRECTORY, "local_wave_timing_settings.json");
+const WAVE_TIMING_SETTINGS_WAL_FILE = path.join(DATA_DIRECTORY, "local_wave_timing_settings.ndjson");
 const BRIDGE_RACE_BINDING_FILE = path.join(DATA_DIRECTORY, "bridge_race_binding.json");
+const SPOOL_TRANSFER_ACK_FILE = path.join(DATA_DIRECTORY, "spool_transfer_ack.json");
 const LAN_LEASE_KEY_FILE = path.join(DATA_DIRECTORY, ".lan_lease.key");
 
 function loadOrCreateLanLeaseSecret(): Buffer {
@@ -303,11 +313,85 @@ const withOrdersLock = createAsyncMutex();
 const withChipReadsLock = createAsyncMutex();
 const withRfidEventsLock = createAsyncMutex();
 const withWaveStartsLock = createAsyncMutex();
+const withWaveTimingSettingsLock = createAsyncMutex();
+const withTestRunsLock = createAsyncMutex();
+const withSpoolAckLock = createAsyncMutex();
+
+interface RaceSpoolAckEntry {
+  raceId: string;
+  ackedSpoolIds: string[];
+  ackedWalMaxSeq: number;
+  transferredCount: number;
+  lastSnapshotSignature?: string;
+  transferredAt: string;
+}
+
+const spoolTransferAckByRace: Record<string, RaceSpoolAckEntry> = loadJsonStore<RaceSpoolAckEntry>(
+  SPOOL_TRANSFER_ACK_FILE,
+  "[Local Server DB SpoolAck]",
+);
+const spoolAckIdSets = new Map<string, Set<string>>();
+for (const [raceId, entry] of Object.entries(spoolTransferAckByRace)) {
+  const ids = Array.isArray(entry.ackedSpoolIds)
+    ? entry.ackedSpoolIds.filter((id): id is string => typeof id === 'string' && id.length > 0)
+    : [];
+  spoolAckIdSets.set(raceId, new Set(ids));
+}
+const persistSpoolTransferAck = createSerializedStorePersister(
+  SPOOL_TRANSFER_ACK_FILE,
+  () => spoolTransferAckByRace,
+  false,
+);
 
 let waveStarts: Record<string, Record<string, string>> = loadJsonStore<Record<string, string>>(WAVE_STARTS_DB_FILE, "[Local Server DB WaveStarts]");
 const persistWaveStarts = createSerializedStorePersister(WAVE_STARTS_DB_FILE, () => waveStarts, true);
 async function saveWaveStartsDB(): Promise<void> {
   await persistWaveStarts();
+}
+
+let waveTimingSettingsStore: Record<string, Record<string, WaveTimingSettings>> = loadJsonStore<Record<string, WaveTimingSettings>>(WAVE_TIMING_SETTINGS_DB_FILE, "[Local Server DB WaveTimingSettings]");
+
+type WaveTimingSettingsWalEntry = {
+  raceId: string;
+  waveKey: string;
+  settings: WaveTimingSettings;
+};
+
+if (fs.existsSync(WAVE_TIMING_SETTINGS_WAL_FILE)) {
+  try {
+    const walRaw = fs.readFileSync(WAVE_TIMING_SETTINGS_WAL_FILE, 'utf8');
+    let replayedOps = 0;
+    for (const line of walRaw.split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      try {
+        const parsed = JSON.parse(line) as unknown;
+        if (!isPlainRecord(parsed) || !isValidRecordId(parsed.raceId, 128) || typeof parsed.waveKey !== 'string' || !parsed.waveKey.trim() || !isPlainRecord(parsed.settings)) continue;
+        const raceId = parsed.raceId;
+        const waveKey = parsed.waveKey.trim();
+        if (FORBIDDEN_IDS.has(waveKey)) continue;
+        const existingRaceMap = waveTimingSettingsStore[raceId] || {};
+        existingRaceMap[waveKey] = resolveWaveTimingSettings({ waveTimingSettings: { [waveKey]: parsed.settings as unknown as WaveTimingSettings } }, waveKey);
+        waveTimingSettingsStore[raceId] = existingRaceMap;
+        replayedOps += 1;
+      } catch {
+        // Ignore truncated trailing WAL line
+      }
+    }
+    if (replayedOps > 0) {
+      console.log(`[Local Server WAL WaveTimingSettings] Replayed ${replayedOps} settings operations.`);
+    }
+  } catch (err) {
+    console.warn('[Local Server WAL WaveTimingSettings] Failed to replay WAL:', err);
+  }
+}
+
+const persistWaveTimingSettings = createSerializedStorePersister(WAVE_TIMING_SETTINGS_DB_FILE, () => waveTimingSettingsStore, true);
+async function saveWaveTimingSettingsDB(): Promise<void> {
+  await persistWaveTimingSettings();
+}
+async function appendWaveTimingSettingsWalLocked(entry: WaveTimingSettingsWalEntry): Promise<void> {
+  await fs.promises.appendFile(WAVE_TIMING_SETTINGS_WAL_FILE, `${JSON.stringify(entry)}\n`, 'utf8');
+  await saveWaveTimingSettingsDB();
 }
 
 function createSerializedStorePersister(
@@ -946,9 +1030,33 @@ async function startServer() {
       (req as express.Request & { rawBody?: string }).rawBody = buf.toString('utf8');
     },
   });
+  const mediaNormalizeJsonParser = express.json({
+    limit: "7mb",
+    verify: (req, _res, buf) => {
+      (req as express.Request & { rawBody?: string }).rawBody = buf.toString('utf8');
+    },
+  });
+  const spoolJsonParser = express.json({
+    limit: "512kb",
+    verify: (req, _res, buf) => {
+      (req as express.Request & { rawBody?: string }).rawBody = buf.toString('utf8');
+    },
+  });
   app.use((req, res, next) => {
     if (req.path.startsWith(`${DEV_FUNCTIONS_PROXY_PREFIX}/communityApi/`)) {
       next();
+      return;
+    }
+    if (req.path === '/api/media/normalize') {
+      mediaNormalizeJsonParser(req, res, next);
+      return;
+    }
+    if (
+      req.path === '/api/bridge/spool/summary'
+      || req.path === '/api/bridge/spool/events'
+      || req.path === '/api/bridge/spool/ack'
+    ) {
+      spoolJsonParser(req, res, next);
       return;
     }
     if (req.path === '/api/rfid-events/batch' || req.path === '/api/chip-reads/batch') {
@@ -986,7 +1094,7 @@ async function startServer() {
       res.setHeader("Access-Control-Allow-Origin", origin);
       res.vary("Origin");
       res.setHeader("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
-      res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, X-RacePulse-Bridge-Key, X-RacePulse-Bridge-Timestamp, X-RacePulse-Bridge-Nonce, X-RacePulse-Bridge-Signature, X-RacePulse-Lan-Lease, X-Firebase-AppCheck, X-Turnstile-Token, Idempotency-Key, X-Request-Id");
+      res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, X-RacePulse-Bridge-Key, X-RacePulse-Bridge-Timestamp, X-RacePulse-Bridge-Nonce, X-RacePulse-Bridge-Signature, X-RacePulse-Lan-Lease, X-RacePulse-Test-Mode, X-Firebase-AppCheck, X-Turnstile-Token, Idempotency-Key, X-Request-Id");
       res.setHeader("Access-Control-Expose-Headers", "Retry-After, X-Request-Id, X-RacePulse-Lan-Lease, X-RacePulse-Auth-Mode");
     }
     if (req.method === "OPTIONS") {
@@ -1032,20 +1140,40 @@ async function startServer() {
         flagged: sanitizeBridgeCount(raw.counts.flagged),
       };
     }
+    const rawReaderProfile = typeof raw.readerProfile === 'string' ? raw.readerProfile.trim().toLowerCase() : '';
+    const readerProfile = rawReaderProfile === 'start' || rawReaderProfile === 'finish' ? rawReaderProfile : undefined;
+    let waveTimingSettings: Record<string, WaveTimingSettings> | undefined;
+    if (isPlainRecord(raw.waveTimingSettings)) {
+      const cleaned: Record<string, WaveTimingSettings> = {};
+      for (const [k, v] of Object.entries(raw.waveTimingSettings).slice(0, 32)) {
+        const key = k.trim().slice(0, 80);
+        if (!key || FORBIDDEN_IDS.has(key) || !isPlainRecord(v)) continue;
+        cleaned[key] = resolveWaveTimingSettings({ waveTimingSettings: { [key]: v as unknown as WaveTimingSettings } }, key);
+      }
+      if (Object.keys(cleaned).length > 0) waveTimingSettings = cleaned;
+    }
     return {
       raceId,
       ...(sanitizeBridgeText(raw.raceName, 160) ? { raceName: sanitizeBridgeText(raw.raceName, 160) } : {}),
       ...(allowedStatus.has(rawStatus) ? { status: rawStatus } : {}),
       ...(sanitizeBridgeText(raw.activeCheckpoint, 80) ? { activeCheckpoint: sanitizeBridgeText(raw.activeCheckpoint, 80) } : {}),
       ...(sanitizeBridgeText(raw.operatorLabel, 80) ? { operatorLabel: sanitizeBridgeText(raw.operatorLabel, 80) } : {}),
+      ...(readerProfile ? { readerProfile } : {}),
+      ...(waveTimingSettings ? { waveTimingSettings } : {}),
       ...(waveClocks.length > 0 ? { waveClocks } : {}),
       ...(counts ? { counts } : {}),
       updatedAt: new Date().toISOString(),
     };
   };
 
+  const bridgeBindingFingerprint = (summary: BridgeRaceSummary): string => {
+    const { updatedAt: _ignoredUpdatedAt, ...stableFields } = summary;
+    return JSON.stringify(stableFields);
+  };
+
   let runtimeBridgeRaceId = '';
   let runtimeBridgeSummary: BridgeRaceSummary | null = null;
+  let lastPersistedBridgeBindingFingerprint = '';
   if (!process.env.RACEPULSE_BRIDGE_RACE_ID && fs.existsSync(BRIDGE_RACE_BINDING_FILE)) {
     try {
       const saved = JSON.parse(fs.readFileSync(BRIDGE_RACE_BINDING_FILE, 'utf8')) as Record<string, unknown>;
@@ -1053,11 +1181,25 @@ async function startServer() {
         runtimeBridgeRaceId = saved.raceId;
         runtimeBridgeSummary = sanitizeBridgeSummaryInput(saved.raceId, saved);
         if (typeof saved.updatedAt === 'string') runtimeBridgeSummary.updatedAt = saved.updatedAt;
+        lastPersistedBridgeBindingFingerprint = bridgeBindingFingerprint(runtimeBridgeSummary);
       }
     } catch {
       // Ignore corrupt persisted race binding and wait for Timing Console bind.
     }
   }
+  const persistBridgeBindingIfChanged = (summary: BridgeRaceSummary) => {
+    if (process.env.RACEPULSE_BRIDGE_RACE_ID) return;
+    const nextFingerprint = bridgeBindingFingerprint(summary);
+    if (nextFingerprint === lastPersistedBridgeBindingFingerprint && fs.existsSync(BRIDGE_RACE_BINDING_FILE)) {
+      return;
+    }
+    try {
+      writeJsonAtomicSync(BRIDGE_RACE_BINDING_FILE, JSON.stringify(summary));
+      lastPersistedBridgeBindingFingerprint = nextFingerprint;
+    } catch {
+      // Non-fatal: in-memory race binding still succeeds.
+    }
+  };
   const getEffectiveBridgeRaceId = () => (process.env.RACEPULSE_BRIDGE_RACE_ID || runtimeBridgeRaceId || '').trim();
   const getEffectiveBridgeSummary = (): BridgeRaceSummary => {
     const effectiveId = getEffectiveBridgeRaceId();
@@ -1322,7 +1464,11 @@ async function startServer() {
         ? ownRecord(orders, id) || ownRecord(orders, bodyId)
         : route === '/api/wave-starts'
           ? ownRecord(waveStarts, queryRaceId || bodyRaceId)
-          : ownRecord(chipReads, id) || ownRecord(chipReads, bodyId);
+          : route === '/api/wave-timing-settings'
+            ? ownRecord(waveTimingSettingsStore, queryRaceId || bodyRaceId)
+            : (route.startsWith('/api/test-runs/') || route === '/api/media/normalize')
+              ? undefined
+              : ownRecord(chipReads, id) || ownRecord(chipReads, bodyId);
       if (!lanPolicy.authorize(session, req.method, route, { ...(isPlainRecord(req.body) ? req.body : {}), raceId: queryRaceId || req.body?.raceId }, existing)) return res.status(403).json({ error: 'This action is disabled for your account or race.' });
       res.locals.accessSession = session;
       res.locals.authMode = resolvedAuthMode;
@@ -1363,11 +1509,7 @@ async function startServer() {
     }
     if (!process.env.RACEPULSE_BRIDGE_RACE_ID) {
       runtimeBridgeRaceId = raceId;
-      try {
-        writeJsonAtomicSync(BRIDGE_RACE_BINDING_FILE, JSON.stringify(runtimeBridgeSummary));
-      } catch {
-        // Non-fatal: in-memory race binding still succeeds.
-      }
+      persistBridgeBindingIfChanged(runtimeBridgeSummary);
     }
     res.json({
       success: true,
@@ -1400,6 +1542,7 @@ async function startServer() {
   interface StationSpoolEvent {
     id: string;
     epc: string;
+    raceId?: string;
     antenna: number;
     timestamp: string;
     readerSequence?: number;
@@ -1444,6 +1587,13 @@ async function startServer() {
       const timestamp = rawTs.trim();
       if (!timestamp || timestamp.length > 64 || Number.isNaN(Date.parse(timestamp))) return null;
 
+      const rawRaceId = typeof target.raceId === 'string'
+        ? target.raceId.trim()
+        : typeof target.RaceId === 'string'
+          ? target.RaceId.trim()
+          : '';
+      const raceId = rawRaceId && isValidRecordId(rawRaceId, 128) ? rawRaceId : undefined;
+
       const rawAnt = Number(target.antenna ?? target.Antenna);
       const antenna = Number.isInteger(rawAnt) && rawAnt >= 1 && rawAnt <= 8 ? rawAnt : 1;
 
@@ -1478,6 +1628,7 @@ async function startServer() {
       return {
         id,
         epc,
+        ...(raceId ? { raceId } : {}),
         antenna,
         timestamp,
         ...(readerSequence !== undefined ? { readerSequence } : {}),
@@ -1570,47 +1721,149 @@ async function startServer() {
     return stationSpoolCache;
   }
 
-  app.get('/api/bridge/spool/summary', async (req, res) => {
-    res.setHeader('Cache-Control', 'no-store');
-    pruneRfidEvents();
-    const raceId = typeof req.query.raceId === 'string' ? req.query.raceId : '';
+  function sanitizeHexEpcList(raw: unknown): string[] | undefined {
+    if (raw === undefined) return undefined;
+    const list = Array.isArray(raw)
+      ? raw
+      : typeof raw === 'string'
+        ? raw.split(',')
+        : null;
+    if (!list) return undefined;
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const item of list) {
+      if (typeof item !== 'string') continue;
+      const epc = item.trim().toUpperCase();
+      if (!SPOOL_VALID_HEX_EPC_RE.test(epc) || seen.has(epc)) continue;
+      seen.add(epc);
+      out.push(epc);
+      if (out.length >= 25_000) break;
+    }
+    return out;
+  }
+
+  function sanitizeSpoolIdList(raw: unknown): string[] {
+    if (!Array.isArray(raw)) return [];
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const item of raw) {
+      if (typeof item !== 'string') continue;
+      const clean = item.trim().slice(0, 128);
+      if (!clean || seen.has(clean)) continue;
+      seen.add(clean);
+      out.push(clean);
+      if (out.length >= 50_000) break;
+    }
+    return out;
+  }
+
+  function buildRaceSpoolSummaryPayload(
+    raceId: string,
+    snapshot: StationSpoolSnapshot | null,
+    allowedEpcs?: string[],
+    recordedBridgeEventIds?: string[],
+  ) {
+    const ackEntry = ownRecord(spoolTransferAckByRace, raceId);
+    const ackedIds = spoolAckIdSets.get(raceId);
+    const recordedSet = recordedBridgeEventIds && recordedBridgeEventIds.length > 0
+      ? new Set(recordedBridgeEventIds)
+      : undefined;
+    const ackedWalMaxSeq = ackEntry?.ackedWalMaxSeq ?? 0;
+
     let serverWalCount = 0;
     for (let i = 0; i < rfidEventsOrdered.length; i += 1) {
-      if (rfidEventsOrdered[i].raceId === raceId) serverWalCount += 1;
+      const ev = rfidEventsOrdered[i];
+      if (ev.raceId !== raceId) continue;
+      if ((ev.serverSeq ?? 0) <= ackedWalMaxSeq) continue;
+      if (ackedIds?.has(ev.id) || recordedSet?.has(ev.id)) continue;
+      serverWalCount += 1;
     }
-    const snapshot = await loadStationSpoolSnapshotReadOnly();
+
     if (!snapshot) {
-      res.json({
+      const transferredCount = ackEntry?.transferredCount ?? 0;
+      return {
         available: Boolean(BRIDGE_SPOOL_DIR),
+        raceId,
         spoolCount: 0,
         deadLetterCount: 0,
         totalCount: 0,
+        transferredCount,
         malformedLines: 0,
         fileBytes: 0,
         serverWalCount,
         spoolDirLabel: BRIDGE_SPOOL_DIR ? 'RacePulseRfidBridge/spool' : '',
-      });
-      return;
+      };
     }
-    res.json({
+
+    const scoped = filterScopedSpoolEvents(snapshot.spoolEvents, snapshot.deadLetterEvents, {
+      raceId,
+      allowedEpcs,
+      ackedEventIds: ackedIds,
+      recordedBridgeEventIds,
+      includeTransferred: false,
+    });
+    const transferredCount = Math.max(ackEntry?.transferredCount ?? 0, scoped.transferredMatchedCount);
+
+    return {
       available: true,
-      spoolCount: snapshot.spoolEvents.length,
-      deadLetterCount: snapshot.deadLetterEvents.length,
-      totalCount: snapshot.spoolEvents.length + snapshot.deadLetterEvents.length,
+      raceId,
+      spoolCount: scoped.pendingSpoolEvents.length,
+      deadLetterCount: scoped.pendingDeadLetterEvents.length,
+      totalCount: scoped.pendingSpoolEvents.length + scoped.pendingDeadLetterEvents.length,
+      transferredCount,
       malformedLines: snapshot.spoolMalformed + snapshot.deadLetterMalformed,
       fileBytes: snapshot.fileBytes,
       serverWalCount,
       spoolDirLabel: 'RacePulseRfidBridge/spool',
-    });
-  });
+      snapshotSignature: snapshot.signature,
+    };
+  }
 
-  app.get('/api/bridge/spool/events', async (req, res) => {
+  async function handleBridgeSpoolSummary(req: express.Request, res: express.Response) {
     res.setHeader('Cache-Control', 'no-store');
-    const offsetRaw = typeof req.query.offset === 'string' ? Number.parseInt(req.query.offset, 10) : 0;
+    pruneRfidEvents();
+    const raceId = typeof req.body?.raceId === 'string'
+      ? req.body.raceId.trim()
+      : typeof req.query.raceId === 'string'
+        ? req.query.raceId.trim()
+        : '';
+    const allowedEpcs = sanitizeHexEpcList(req.body?.epcs ?? req.query.epcs);
+    const recordedBridgeEventIds = sanitizeSpoolIdList(req.body?.recordedBridgeEventIds);
+    const snapshot = await loadStationSpoolSnapshotReadOnly();
+    res.json(buildRaceSpoolSummaryPayload(raceId, snapshot, allowedEpcs, recordedBridgeEventIds));
+  }
+
+  app.get('/api/bridge/spool/summary', handleBridgeSpoolSummary);
+  app.post('/api/bridge/spool/summary', handleBridgeSpoolSummary);
+
+  async function handleBridgeSpoolEvents(req: express.Request, res: express.Response) {
+    res.setHeader('Cache-Control', 'no-store');
+    const raceId = typeof req.body?.raceId === 'string'
+      ? req.body.raceId.trim()
+      : typeof req.query.raceId === 'string'
+        ? req.query.raceId.trim()
+        : '';
+    const offsetRaw = req.body?.offset !== undefined
+      ? Number(req.body.offset)
+      : typeof req.query.offset === 'string'
+        ? Number.parseInt(req.query.offset, 10)
+        : 0;
     const offset = Number.isInteger(offsetRaw) && offsetRaw >= 0 ? offsetRaw : 0;
-    const limitRaw = typeof req.query.limit === 'string' ? Number.parseInt(req.query.limit, 10) : 5000;
+    const limitRaw = req.body?.limit !== undefined
+      ? Number(req.body.limit)
+      : typeof req.query.limit === 'string'
+        ? Number.parseInt(req.query.limit, 10)
+        : 5000;
     const limit = Number.isInteger(limitRaw) && limitRaw > 0 ? Math.min(limitRaw, 10_000) : 5000;
-    const includeDeadLetter = req.query.includeDeadLetter !== '0' && req.query.includeDeadLetter !== 'false';
+    const rawIncludeDead = req.body?.includeDeadLetter !== undefined
+      ? req.body.includeDeadLetter
+      : req.query.includeDeadLetter;
+    const includeDeadLetter = rawIncludeDead !== '0' && rawIncludeDead !== 'false' && rawIncludeDead !== false;
+    const includeTransferred = req.body?.includeTransferred === true
+      || req.query.includeTransferred === '1'
+      || req.query.includeTransferred === 'true';
+    const allowedEpcs = sanitizeHexEpcList(req.body?.epcs ?? req.query.epcs);
+    const recordedBridgeEventIds = sanitizeSpoolIdList(req.body?.recordedBridgeEventIds);
 
     const snapshot = await loadStationSpoolSnapshotReadOnly();
     if (!snapshot) {
@@ -1626,21 +1879,30 @@ async function startServer() {
       return;
     }
 
+    const ackedIds = spoolAckIdSets.get(raceId);
+    const scoped = filterScopedSpoolEvents(snapshot.spoolEvents, snapshot.deadLetterEvents, {
+      raceId,
+      allowedEpcs,
+      ackedEventIds: ackedIds,
+      recordedBridgeEventIds,
+      includeTransferred,
+    });
+
     const totalEvents = includeDeadLetter
-      ? snapshot.spoolEvents.length + snapshot.deadLetterEvents.length
-      : snapshot.spoolEvents.length;
+      ? scoped.pendingSpoolEvents.length + scoped.pendingDeadLetterEvents.length
+      : scoped.pendingSpoolEvents.length;
     const malformedLines = includeDeadLetter
       ? snapshot.spoolMalformed + snapshot.deadLetterMalformed
       : snapshot.spoolMalformed;
 
     const events: StationSpoolEvent[] = [];
-    const spoolLen = snapshot.spoolEvents.length;
+    const spoolLen = scoped.pendingSpoolEvents.length;
     const end = Math.min(totalEvents, offset + limit);
     for (let idx = offset; idx < end; idx += 1) {
       if (idx < spoolLen) {
-        events.push(snapshot.spoolEvents[idx]);
+        events.push(scoped.pendingSpoolEvents[idx]);
       } else {
-        events.push(snapshot.deadLetterEvents[idx - spoolLen]);
+        events.push(scoped.pendingDeadLetterEvents[idx - spoolLen]);
       }
     }
 
@@ -1653,6 +1915,76 @@ async function startServer() {
       malformedLines,
       source: 'station-spool',
     });
+  }
+
+  app.get('/api/bridge/spool/events', handleBridgeSpoolEvents);
+  app.post('/api/bridge/spool/events', handleBridgeSpoolEvents);
+
+  app.post('/api/bridge/spool/ack', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const raceId = typeof req.body?.raceId === 'string' ? req.body.raceId.trim() : '';
+    if (!isValidRecordId(raceId, 128)) {
+      res.status(400).json({ error: 'Valid raceId is required.' });
+      return;
+    }
+
+    const allowedEpcs = sanitizeHexEpcList(req.body?.epcs);
+    const explicitEventIds = sanitizeSpoolIdList(req.body?.eventIds);
+    const ackAllMatchingForRace = req.body?.ackAllMatchingForRace !== false;
+
+    const summary = await withSpoolAckLock(async () => {
+      pruneRfidEvents();
+      const snapshot = await loadStationSpoolSnapshotReadOnly();
+      const existingEntry = ownRecord(spoolTransferAckByRace, raceId);
+      const mergedIds = new Set<string>(spoolAckIdSets.get(raceId) || []);
+
+      for (const id of explicitEventIds) {
+        mergedIds.add(id);
+      }
+
+      if (snapshot && ackAllMatchingForRace) {
+        const scoped = filterScopedSpoolEvents(snapshot.spoolEvents, snapshot.deadLetterEvents, {
+          raceId,
+          allowedEpcs,
+          includeTransferred: true,
+        });
+        for (const ev of scoped.pendingSpoolEvents) mergedIds.add(ev.id);
+        for (const ev of scoped.pendingDeadLetterEvents) mergedIds.add(ev.id);
+      }
+
+      let maxWalSeq = existingEntry?.ackedWalMaxSeq ?? 0;
+      for (let i = 0; i < rfidEventsOrdered.length; i += 1) {
+        const ev = rfidEventsOrdered[i];
+        if (ev.raceId !== raceId) continue;
+        if ((ev.serverSeq ?? 0) > maxWalSeq) {
+          maxWalSeq = ev.serverSeq ?? maxWalSeq;
+        }
+        if (ackAllMatchingForRace) {
+          mergedIds.add(ev.id);
+        }
+      }
+
+      const nextIdList = [...mergedIds];
+      const cappedIds = nextIdList.length > MAX_RFID_EVENTS
+        ? nextIdList.slice(nextIdList.length - MAX_RFID_EVENTS)
+        : nextIdList;
+      const nextSet = new Set(cappedIds);
+      spoolAckIdSets.set(raceId, nextSet);
+
+      spoolTransferAckByRace[raceId] = {
+        raceId,
+        ackedSpoolIds: cappedIds,
+        ackedWalMaxSeq: maxWalSeq,
+        transferredCount: Math.max(existingEntry?.transferredCount ?? 0, cappedIds.length),
+        ...(snapshot?.signature ? { lastSnapshotSignature: snapshot.signature } : {}),
+        transferredAt: new Date().toISOString(),
+      };
+      await persistSpoolTransferAck();
+
+      return buildRaceSpoolSummaryPayload(raceId, snapshot, allowedEpcs);
+    });
+
+    res.json({ success: true, ...summary });
   });
 
   // ========== LOCAL SYNC APIS ==========
@@ -1834,9 +2166,127 @@ async function startServer() {
     };
   }
 
+  function isTestModeRequest(req: express.Request): boolean {
+    if (req.get('X-RacePulse-Test-Mode') === 'true') return true;
+    if (req.query.testMode === 'true') return true;
+    if (isPlainRecord(req.body) && req.body.testMode === true) return true;
+    return false;
+  }
+
+  function validateWaveTimingSettingsInput(raw: unknown): { ok: true; value: WaveTimingSettings } | { ok: false; error: string } {
+    if (!isPlainRecord(raw)) {
+      return { ok: false, error: 'settings must be a JSON object.' };
+    }
+    const preStartLeadMinutes = raw.preStartLeadMinutes === undefined ? 5 : Number(raw.preStartLeadMinutes);
+    const autoArmLeadSeconds = raw.autoArmLeadSeconds === undefined ? 5 : Number(raw.autoArmLeadSeconds);
+    const lateStartWindowMinutes = raw.lateStartWindowMinutes === undefined ? 10 : Number(raw.lateStartWindowMinutes);
+    const minExpectedFinishMinutes = raw.minExpectedFinishMinutes === undefined || raw.minExpectedFinishMinutes === null || raw.minExpectedFinishMinutes === ''
+      ? undefined
+      : Number(raw.minExpectedFinishMinutes);
+
+    if (!Number.isFinite(preStartLeadMinutes) || preStartLeadMinutes < 0 || preStartLeadMinutes > 120) {
+      return { ok: false, error: 'preStartLeadMinutes must be between 0 and 120.' };
+    }
+    if (!Number.isFinite(autoArmLeadSeconds) || autoArmLeadSeconds < 0 || autoArmLeadSeconds > 120) {
+      return { ok: false, error: 'autoArmLeadSeconds must be between 0 and 120.' };
+    }
+    if (!Number.isFinite(lateStartWindowMinutes) || lateStartWindowMinutes < 1 || lateStartWindowMinutes > 180) {
+      return { ok: false, error: 'lateStartWindowMinutes must be between 1 and 180.' };
+    }
+    if (minExpectedFinishMinutes !== undefined && (!Number.isFinite(minExpectedFinishMinutes) || minExpectedFinishMinutes < 1 || minExpectedFinishMinutes > 1440)) {
+      return { ok: false, error: 'minExpectedFinishMinutes must be between 1 and 1440.' };
+    }
+
+    return {
+      ok: true,
+      value: {
+        preStartLeadMinutes: Math.round(preStartLeadMinutes),
+        autoArmStartRfid: typeof raw.autoArmStartRfid === 'boolean' ? raw.autoArmStartRfid : true,
+        autoArmLeadSeconds: Math.round(autoArmLeadSeconds),
+        lateStartWindowMinutes: Math.round(lateStartWindowMinutes),
+        autoArmFinishAfterLateWindow: typeof raw.autoArmFinishAfterLateWindow === 'boolean' ? raw.autoArmFinishAfterLateWindow : true,
+        ...(minExpectedFinishMinutes !== undefined ? { minExpectedFinishMinutes: Math.round(minExpectedFinishMinutes) } : {}),
+      },
+    };
+  }
+
+  function evaluateChipReadSequenceAnomalies(params: {
+    raceId: string;
+    bibNumber: string;
+    checkpointId: string;
+    timestamp: string;
+    checkpointType?: unknown;
+    hasCheckInCheckpoint?: unknown;
+    hasStartCheckpoint?: unknown;
+    waveKey?: unknown;
+    existingReads: ChipRead[];
+    waveStartsMap: Record<string, string>;
+    waveTimingMap: Record<string, WaveTimingSettings>;
+  }): SequenceAnomalyCode[] {
+    const bibNorm = params.bibNumber.trim().toUpperCase();
+    const runnerReads = params.existingReads.filter(
+      (r) => r.raceId === params.raceId && r.bibNumber.trim().toUpperCase() === bibNorm,
+    );
+    const cpType = typeof params.checkpointType === 'string' ? params.checkpointType.trim().toLowerCase() : '';
+    const cpIdLower = params.checkpointId.trim().toLowerCase();
+    const inferredType = cpType || (cpIdLower.includes('check') ? 'checkin' : cpIdLower.includes('start') ? 'start' : cpIdLower.includes('finish') ? 'finish' : 'intermediate');
+
+    let checkInTs: string | undefined;
+    let startTs: string | undefined;
+    let intermediateTs: string | undefined;
+    let finishTs: string | undefined;
+
+    for (const r of runnerReads) {
+      const idLow = r.checkpointId.trim().toLowerCase();
+      if (idLow.includes('check')) checkInTs = checkInTs ?? r.timestamp;
+      else if (idLow.includes('start')) startTs = startTs ?? r.timestamp;
+      else if (idLow.includes('finish')) finishTs = finishTs ?? r.timestamp;
+      else intermediateTs = intermediateTs ?? r.timestamp;
+    }
+
+    if (inferredType === 'checkin') checkInTs = checkInTs ?? params.timestamp;
+    else if (inferredType === 'start') startTs = startTs ?? params.timestamp;
+    else if (inferredType === 'finish') finishTs = finishTs ?? params.timestamp;
+    else intermediateTs = intermediateTs ?? params.timestamp;
+
+    const waveKey = typeof params.waveKey === 'string' && params.waveKey.trim() ? params.waveKey.trim() : 'Overall';
+    const baseWave = waveKey.replace(/\s+(Solo|Duo|Trio|Group|Free Slots)$/i, '').trim();
+    const gunIso = params.waveStartsMap[waveKey] || (baseWave ? params.waveStartsMap[baseWave] : undefined);
+    const settings = resolveWaveTimingSettings({ waveTimingSettings: params.waveTimingMap }, waveKey);
+
+    const hasCheckInCheckpoint = typeof params.hasCheckInCheckpoint === 'boolean'
+      ? params.hasCheckInCheckpoint
+      : Boolean(checkInTs);
+    const hasStartCheckpoint = typeof params.hasStartCheckpoint === 'boolean'
+      ? params.hasStartCheckpoint
+      : true;
+
+    const validation = validateScanSequence({
+      hasCheckInCheckpoint,
+      hasStartCheckpoint,
+      checkInTimestampIso: checkInTs,
+      startTimestampIso: startTs,
+      intermediateTimestampIso: intermediateTs,
+      finishTimestampIso: finishTs,
+      gunStartIso: gunIso,
+      lateFlagThresholdMs: settings.lateStartWindowMinutes * 60_000,
+      ...(settings.minExpectedFinishMinutes !== undefined ? { minExpectedFinishMs: settings.minExpectedFinishMinutes * 60_000 } : {}),
+    });
+    return validation.anomalies;
+  }
+
   // POST/Create a new chip read
   app.post("/api/chip-reads", async (req, res) => {
-    const readData = req.body as Partial<ChipRead>;
+    if (isTestModeRequest(req)) {
+      res.status(409).json({ error: 'Blocked: testMode requests cannot write to production timing stores.', testModeBlocked: true });
+      return;
+    }
+    const readData = req.body as Partial<ChipRead> & {
+      checkpointType?: unknown;
+      hasCheckInCheckpoint?: unknown;
+      hasStartCheckpoint?: unknown;
+      waveKey?: unknown;
+    };
     if (!validateChipReadPayload(readData)) {
       res.status(400).json({ error: "Missing or invalid required fields (id, raceId, bibNumber, checkpointId, timestamp)" });
       return;
@@ -1850,6 +2300,19 @@ async function startServer() {
 
       const timestamp = new Date().toISOString();
       const record = buildChipReadRecord(readData, timestamp);
+      const sequenceAnomalies = evaluateChipReadSequenceAnomalies({
+        raceId: record.raceId,
+        bibNumber: record.bibNumber,
+        checkpointId: record.checkpointId,
+        timestamp: record.timestamp,
+        checkpointType: readData.checkpointType,
+        hasCheckInCheckpoint: readData.hasCheckInCheckpoint,
+        hasStartCheckpoint: readData.hasStartCheckpoint,
+        waveKey: readData.waveKey,
+        existingReads: Object.values(chipReads),
+        waveStartsMap: ownRecord(waveStarts, record.raceId) || {},
+        waveTimingMap: ownRecord(waveTimingSettingsStore, record.raceId) || {},
+      });
 
       chipReads[record.id] = record;
       if (!previous) chipReadCount += 1;
@@ -1864,7 +2327,7 @@ async function startServer() {
         return { ok: false as const, status: 503, error: "Failed to persist chip read locally." };
       }
       chipReadsVersion += 1;
-      return { ok: true as const, chipRead: record };
+      return { ok: true as const, chipRead: record, sequenceAnomalies };
     });
 
     if (!outcome.ok) {
@@ -1872,11 +2335,15 @@ async function startServer() {
       return;
     }
 
-    res.json({ success: true, chipRead: outcome.chipRead });
+    res.json({ success: true, chipRead: outcome.chipRead, sequenceAnomalies: outcome.sequenceAnomalies });
   });
 
   // POST/Batch create chip reads in one atomic local write (up to 250 per batch)
   app.post("/api/chip-reads/batch", async (req, res) => {
+    if (isTestModeRequest(req)) {
+      res.status(409).json({ error: 'Blocked: testMode requests cannot write to production timing stores.', testModeBlocked: true });
+      return;
+    }
     const rawList = (req.body as { chipReads?: Partial<ChipRead>[] })?.chipReads;
     if (!Array.isArray(rawList) || rawList.length === 0 || rawList.length > 250) {
       res.status(400).json({ error: "Expected chipReads array with 1 to 250 items." });
@@ -1962,6 +2429,10 @@ async function startServer() {
   const MAX_WAVE_START_RACES = 500;
   const MAX_WAVE_DISTANCES_PER_RACE = 100;
   app.post("/api/wave-starts", async (req, res) => {
+    if (isTestModeRequest(req)) {
+      res.status(409).json({ error: 'Blocked: testMode requests cannot write to production wave starts.', testModeBlocked: true });
+      return;
+    }
     const body = req.body as { raceId?: unknown; distance?: unknown; startedAt?: unknown; action?: unknown };
     const raceId = typeof body.raceId === 'string' ? body.raceId.trim() : '';
     const distance = typeof body.distance === 'string' ? body.distance.trim() : '';
@@ -2012,6 +2483,276 @@ async function startServer() {
       waveStartTimes: outcome.waveStartTimes,
       ...(gunStartTime ? { gunStartTime } : {}),
     });
+  });
+
+  // ========== LOCAL PER-WAVE TIMING SETTINGS (OFFLINE LAN & WAL DURABILITY) ==========
+  app.get('/api/wave-timing-settings', (req, res) => {
+    const raceId = typeof req.query.raceId === 'string' ? req.query.raceId.trim() : '';
+    if (!isValidRecordId(raceId, 128)) {
+      res.status(400).json({ error: 'Valid raceId is required.' });
+      return;
+    }
+    const map = ownRecord(waveTimingSettingsStore, raceId) || {};
+    res.json({ raceId, waveTimingSettings: map });
+  });
+
+  app.post('/api/wave-timing-settings', async (req, res) => {
+    const body = req.body as { raceId?: unknown; waveKey?: unknown; settings?: unknown };
+    const raceId = typeof body?.raceId === 'string' ? body.raceId.trim() : '';
+    const waveKey = typeof body?.waveKey === 'string' ? body.waveKey.trim() : '';
+    if (!isValidRecordId(raceId, 128) || !waveKey || waveKey.length > 80 || FORBIDDEN_IDS.has(waveKey)) {
+      res.status(400).json({ error: 'Valid raceId and waveKey are required.' });
+      return;
+    }
+    const parsed = validateWaveTimingSettingsInput(body?.settings);
+    if (!parsed.ok) {
+      res.status(400).json({ error: parsed.error });
+      return;
+    }
+
+    const outcome = await withWaveTimingSettingsLock(async () => {
+      const prevMap = ownRecord(waveTimingSettingsStore, raceId);
+      const nextMap = { ...(prevMap || {}), [waveKey]: parsed.value };
+      if (Object.keys(nextMap).length > 32) {
+        return { ok: false as const, status: 400, error: 'Wave timing settings limit per race reached (32).' };
+      }
+      waveTimingSettingsStore[raceId] = nextMap;
+      try {
+        await appendWaveTimingSettingsWalLocked({ raceId, waveKey, settings: parsed.value });
+      } catch {
+        if (prevMap) waveTimingSettingsStore[raceId] = prevMap;
+        else delete waveTimingSettingsStore[raceId];
+        return { ok: false as const, status: 503, error: 'Failed to persist wave timing settings locally.' };
+      }
+
+      if (runtimeBridgeSummary && runtimeBridgeSummary.raceId === raceId) {
+        runtimeBridgeSummary = {
+          ...runtimeBridgeSummary,
+          waveTimingSettings: nextMap,
+          updatedAt: new Date().toISOString(),
+        };
+        persistBridgeBindingIfChanged(runtimeBridgeSummary);
+      }
+      return { ok: true as const, waveTimingSettings: nextMap };
+    });
+
+    if (!outcome.ok) {
+      res.status(outcome.status).json({ error: outcome.error });
+      return;
+    }
+    res.json({ success: true, raceId, waveTimingSettings: outcome.waveTimingSettings });
+  });
+
+  // ========== ISOLATED TESTING MODE SANDBOX (NEVER WRITES TO LIVE/WAL) ==========
+  interface TestRunSandboxSession {
+    sessionId: string;
+    raceId: string;
+    chipReads: ChipRead[];
+    waveStartTimes: Record<string, string>;
+    waveTimingSettings: Record<string, WaveTimingSettings>;
+    updatedAt: string;
+  }
+  const MAX_TEST_RUN_SESSIONS = 64;
+  const MAX_TEST_RUN_READS = 10_000;
+  const testRunsStore = new Map<string, TestRunSandboxSession>();
+
+  function getOrCreateTestRunSession(sessionId: string, raceId: string): TestRunSandboxSession {
+    let existing = testRunsStore.get(sessionId);
+    if (!existing) {
+      if (testRunsStore.size >= MAX_TEST_RUN_SESSIONS) {
+        const oldestKey = testRunsStore.keys().next().value;
+        if (oldestKey) testRunsStore.delete(oldestKey);
+      }
+      existing = {
+        sessionId,
+        raceId,
+        chipReads: [],
+        waveStartTimes: {},
+        waveTimingSettings: {},
+        updatedAt: new Date().toISOString(),
+      };
+      testRunsStore.set(sessionId, existing);
+    } else if (raceId && !existing.raceId) {
+      existing.raceId = raceId;
+    }
+    return existing;
+  }
+
+  app.get('/api/test-runs/:sessionId', async (req, res) => {
+    const sessionId = String(req.params.sessionId || '').trim();
+    if (!isValidRecordId(sessionId, 128)) {
+      res.status(400).json({ error: 'Valid sessionId is required.' });
+      return;
+    }
+    const session = await withTestRunsLock(async () => testRunsStore.get(sessionId) || null);
+    res.json({
+      sandboxed: true,
+      sessionId,
+      raceId: session?.raceId || '',
+      chipReads: session?.chipReads || [],
+      waveStartTimes: session?.waveStartTimes || {},
+      waveTimingSettings: session?.waveTimingSettings || {},
+      updatedAt: session?.updatedAt || null,
+    });
+  });
+
+  app.post('/api/test-runs/:sessionId/scans', async (req, res) => {
+    const sessionId = String(req.params.sessionId || '').trim();
+    if (!isValidRecordId(sessionId, 128)) {
+      res.status(400).json({ error: 'Valid sessionId is required.' });
+      return;
+    }
+    const body = req.body as Partial<ChipRead> & {
+      checkpointType?: unknown;
+      hasCheckInCheckpoint?: unknown;
+      hasStartCheckpoint?: unknown;
+      waveKey?: unknown;
+    };
+    const raceId = typeof body.raceId === 'string' ? body.raceId.trim() : '';
+    const bibNumber = typeof body.bibNumber === 'string' ? body.bibNumber.trim() : '';
+    const checkpointId = typeof body.checkpointId === 'string' ? body.checkpointId.trim() : '';
+    const timestamp = typeof body.timestamp === 'string' && !Number.isNaN(Date.parse(body.timestamp))
+      ? body.timestamp
+      : new Date().toISOString();
+    if (!isValidRecordId(raceId, 128) || !bibNumber || bibNumber.length > 20 || !checkpointId || checkpointId.length > 64) {
+      res.status(400).json({ error: 'Valid raceId, bibNumber, and checkpointId are required.' });
+      return;
+    }
+
+    const result = await withTestRunsLock(async () => {
+      const sess = getOrCreateTestRunSession(sessionId, raceId);
+      const id = isValidRecordId(body.id, 128) ? body.id : `test_scan_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`;
+      const authUser = res.locals.accessSession as { uid?: unknown } | undefined;
+      const record: ChipRead = {
+        id,
+        raceId,
+        bibNumber,
+        checkpointId,
+        timestamp,
+        source: body.source === 'rfid-bridge' ? 'rfid-bridge' : 'manual',
+        recordedBy: typeof authUser?.uid === 'string' ? authUser.uid : 'sandbox',
+        createdAt: new Date().toISOString(),
+        ...(typeof body.chipId === 'string' && body.chipId.trim() ? { chipId: body.chipId.trim() } : {}),
+        ...(typeof body.clockSource === 'string' && body.clockSource.trim() ? { clockSource: body.clockSource.trim() } : {}),
+      };
+      const sequenceAnomalies = evaluateChipReadSequenceAnomalies({
+        raceId,
+        bibNumber,
+        checkpointId,
+        timestamp,
+        checkpointType: body.checkpointType,
+        hasCheckInCheckpoint: body.hasCheckInCheckpoint,
+        hasStartCheckpoint: body.hasStartCheckpoint,
+        waveKey: body.waveKey,
+        existingReads: sess.chipReads,
+        waveStartsMap: sess.waveStartTimes,
+        waveTimingMap: sess.waveTimingSettings,
+      });
+      if (sess.chipReads.length >= MAX_TEST_RUN_READS) {
+        sess.chipReads.shift();
+      }
+      sess.chipReads.push(record);
+      sess.updatedAt = new Date().toISOString();
+      return { record, sequenceAnomalies };
+    });
+
+    res.json({ success: true, sandboxed: true, sessionId, chipRead: result.record, sequenceAnomalies: result.sequenceAnomalies });
+  });
+
+  app.post('/api/test-runs/:sessionId/waves', async (req, res) => {
+    const sessionId = String(req.params.sessionId || '').trim();
+    if (!isValidRecordId(sessionId, 128)) {
+      res.status(400).json({ error: 'Valid sessionId is required.' });
+      return;
+    }
+    const body = req.body as { raceId?: unknown; distance?: unknown; startedAt?: unknown; action?: unknown; settings?: unknown };
+    const raceId = typeof body.raceId === 'string' ? body.raceId.trim() : '';
+    const distance = typeof body.distance === 'string' ? body.distance.trim() : '';
+    const action = body.action === 'reset' ? 'reset' : 'start';
+    const startedAt = typeof body.startedAt === 'string' ? body.startedAt.trim() : '';
+    if (!isValidRecordId(raceId, 128) || !distance || distance.length > 80 || FORBIDDEN_IDS.has(distance)) {
+      res.status(400).json({ error: 'Valid raceId and distance are required.' });
+      return;
+    }
+    if (action === 'start' && body.startedAt !== undefined && (!startedAt || Number.isNaN(Date.parse(startedAt)))) {
+      res.status(400).json({ error: 'Valid ISO startedAt timestamp is required.' });
+      return;
+    }
+
+    let parsedSettings: WaveTimingSettings | undefined;
+    if (body.settings !== undefined) {
+      const check = validateWaveTimingSettingsInput(body.settings);
+      if (!check.ok) {
+        res.status(400).json({ error: check.error });
+        return;
+      }
+      parsedSettings = check.value;
+    }
+
+    const updated = await withTestRunsLock(async () => {
+      const sess = getOrCreateTestRunSession(sessionId, raceId);
+      if (action === 'reset') {
+        delete sess.waveStartTimes[distance];
+      } else if (startedAt) {
+        sess.waveStartTimes[distance] = startedAt;
+      }
+      if (parsedSettings) {
+        sess.waveTimingSettings[distance] = parsedSettings;
+      }
+      sess.updatedAt = new Date().toISOString();
+      return sess;
+    });
+
+    res.json({
+      success: true,
+      sandboxed: true,
+      sessionId,
+      waveStartTimes: updated.waveStartTimes,
+      waveTimingSettings: updated.waveTimingSettings,
+    });
+  });
+
+  app.post('/api/test-runs/:sessionId/reset', async (req, res) => {
+    const sessionId = String(req.params.sessionId || '').trim();
+    if (!isValidRecordId(sessionId, 128)) {
+      res.status(400).json({ error: 'Valid sessionId is required.' });
+      return;
+    }
+    await withTestRunsLock(async () => {
+      testRunsStore.delete(sessionId);
+    });
+    res.json({ success: true, sandboxed: true, sessionId });
+  });
+
+  // ========== SERVER-SIDE IMAGE NORMALIZATION (MIME VALIDATION, EXIF STRIP, NO DOUBLE-COMPRESS) ==========
+  app.post('/api/media/normalize', async (req, res) => {
+    const body = req.body as { mimeType?: unknown; dataBase64?: unknown; forPdfCertificate?: unknown };
+    const rawBase64 = typeof body?.dataBase64 === 'string' ? body.dataBase64.trim() : '';
+    if (!rawBase64 || rawBase64.length > 7_000_000) {
+      res.status(400).json({ error: 'Valid base64 image payload (up to 5 MB) is required.' });
+      return;
+    }
+    const declaredMime = typeof body?.mimeType === 'string' ? body.mimeType.trim() : undefined;
+    const forPdfCertificate = body?.forPdfCertificate === true;
+    try {
+      const inputBuf = Buffer.from(rawBase64, 'base64');
+      const result = await normalizeUploadedImageBuffer(inputBuf, {
+        declaredMime,
+        forPdfCertificate,
+      });
+      res.json({
+        success: true,
+        mimeType: result.mimeType,
+        dataBase64: result.buffer.toString('base64'),
+        originalBytes: result.originalBytes,
+        normalizedBytes: result.normalizedBytes,
+        skippedRecompression: result.skippedRecompression,
+        strippedMetadataSegments: result.strippedMetadataSegments,
+        pdfFallbackApplied: result.pdfFallbackApplied,
+      });
+    } catch (err: unknown) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid image upload payload.' });
+    }
   });
 
   // DELETE single chip read
@@ -2360,6 +3101,10 @@ async function startServer() {
   });
 
   app.post("/api/rfid-events", async (req, res) => {
+    if (isTestModeRequest(req)) {
+      res.status(409).json({ error: 'Blocked: testMode requests cannot write to production RFID events.', testModeBlocked: true });
+      return;
+    }
     const parsed = parseRfidBridgeInput(req.body as Partial<RfidBridgeEvent>);
     if (!parsed.ok) {
       res.status(400).json({ error: parsed.error });
@@ -2422,6 +3167,10 @@ async function startServer() {
   });
 
   app.post("/api/rfid-events/batch", async (req, res) => {
+    if (isTestModeRequest(req)) {
+      res.status(409).json({ error: 'Blocked: testMode requests cannot write to production RFID events.', testModeBlocked: true });
+      return;
+    }
     const rawEvents = (req.body as { events?: Partial<RfidBridgeEvent>[] })?.events;
     if (!Array.isArray(rawEvents) || rawEvents.length === 0 || rawEvents.length > 500) {
       res.status(400).json({ error: 'Expected events array with 1 to 500 items.' });

@@ -1,14 +1,15 @@
 import { formatRaceTime } from '../lib/preciseTime';
 import { useEffect, useMemo, useState } from 'react';
-import { doc, onSnapshot } from 'firebase/firestore';
-import { subscribeSharedRaces } from '../lib/racesStore';
+import { subscribeSharedLiveResults } from '../lib/liveResultsStore';
+import { getSharedRacesSnapshot, subscribeSharedRaces } from '../lib/racesStore';
+import { isTestRace } from '../lib/raceModes';
 import { Bell, BellRing, CalendarDays, CheckCircle2, PackageCheck, Trophy, X } from 'lucide-react';
-import { db } from '../firebase';
 import { PublicLiveResults, Race, RunnerProfile } from '../types';
 
 const DISMISSED_KEY = 'racepulse_dismissed_runner_reminders_v1';
 const ALERTED_KEY = 'racepulse_sent_runner_alerts_v1';
 const EMPTY_RUNNER_PROFILES: RunnerProfile[] = [];
+const PH_DATE_FORMATTER = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Manila' });
 
 export interface RunnerReminder {
   id: string;
@@ -19,7 +20,7 @@ export interface RunnerReminder {
 }
 
 function philippineDate(): string {
-  return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Manila' }).format(new Date());
+  return PH_DATE_FORMATTER.format(new Date());
 }
 
 function daysBetween(from: string, to: string): number {
@@ -45,7 +46,10 @@ function loadAlerted(): string[] {
 }
 
 export function useRunnerReminders(runnerProfiles: RunnerProfile[] | undefined) {
-  const [races, setRaces] = useState<Race[]>([]);
+  const [races, setRaces] = useState<Race[]>(() => {
+    const snap = getSharedRacesSnapshot();
+    return snap.loaded ? snap.races : [];
+  });
   const [liveResults, setLiveResults] = useState<Record<string, PublicLiveResults>>({});
   const [dismissed, setDismissed] = useState<string[]>(loadDismissed);
   const [notificationPermission, setNotificationPermission] = useState<NotificationPermission | 'unsupported'>(() => {
@@ -64,33 +68,38 @@ export function useRunnerReminders(runnerProfiles: RunnerProfile[] | undefined) 
   }, []);
 
   const profiles = runnerProfiles ?? EMPTY_RUNNER_PROFILES;
-  const profileKey = useMemo(
-    () => profiles.map((p) => `${p.raceId}:${p.bibNumber}`).sort().join('|'),
+  const raceIdsKey = useMemo(
+    () => Array.from(new Set(profiles.map((p) => p.raceId).filter(Boolean))).sort().join('|'),
     [profiles],
   );
 
   useEffect(() => {
-    if (profiles.length === 0) {
+    if (!raceIdsKey) {
       setLiveResults((current) => (Object.keys(current).length === 0 ? current : {}));
-      return;
+      return undefined;
     }
-    const unsubscribes = profiles.map((profile) =>
-      onSnapshot(
-        doc(db, 'liveResults', profile.raceId),
-        (resultDoc) => {
-          setLiveResults((current) => {
-            const next = { ...current };
-            if (resultDoc.exists()) next[profile.raceId] = resultDoc.data() as PublicLiveResults;
-            else delete next[profile.raceId];
-            return next;
-          });
-        },
-        () => undefined,
-      ),
-    );
-    return () => unsubscribes.forEach((unsubscribe) => unsubscribe());
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [profileKey]);
+    const trackedRaceIds = raceIdsKey.split('|');
+    return subscribeSharedLiveResults((sharedMap, loaded) => {
+      if (!loaded) return;
+      setLiveResults((current) => {
+        let changed = false;
+        const next: Record<string, PublicLiveResults> = {};
+        for (const raceId of trackedRaceIds) {
+          const entry = sharedMap[raceId];
+          if (entry) {
+            next[raceId] = entry;
+            if (current[raceId] !== entry) changed = true;
+          } else if (raceId in current) {
+            changed = true;
+          }
+        }
+        if (!changed && Object.keys(current).length === Object.keys(next).length) {
+          return current;
+        }
+        return next;
+      });
+    });
+  }, [raceIdsKey]);
 
   const reminders = useMemo<RunnerReminder[]>(() => {
     if (profiles.length === 0) return [];
@@ -101,6 +110,7 @@ export function useRunnerReminders(runnerProfiles: RunnerProfile[] | undefined) 
     for (const profile of profiles) {
       const race = raceById.get(profile.raceId);
       if (!race) continue;
+      if (isTestRace(race) && !profiles.some((item) => item.raceId === race.id)) continue;
       const resultsArePublic = !!race.completedAt || Object.keys(race.waveStartTimes || {}).length > 0 || !!race.gunStartTime;
       const officialEntry = resultsArePublic
         ? liveResults[profile.raceId]?.officialResults?.find((entry) => entry.bibNumber === profile.bibNumber)
