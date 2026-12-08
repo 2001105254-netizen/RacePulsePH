@@ -17,7 +17,7 @@ import {
 } from 'lucide-react';
 import { db } from '../../firebase';
 import { useAccess } from '../../lib/access';
-import { evaluateCertificateEligibility } from '../../lib/finisherCertificate';
+import { evaluateCertificateEligibility, hasAnyRaceDayScan } from '../../lib/finisherCertificate';
 import { buildBroadcastShortcutGuide, getDistanceLabelsForRace } from '../../lib/liveRankings';
 import { formatClockTime, formatRaceTime } from '../../lib/preciseTime';
 import { isUnnamedFreeSlot, runnerDivisionLabel } from '../../lib/raceEntry';
@@ -85,7 +85,7 @@ export function RaceRankingsPanel({
   const [reviewError, setReviewError] = useState('');
   const [savingReview, setSavingReview] = useState(false);
   const [rankingSearch, setRankingSearch] = useState('');
-  const [rankingFilter, setRankingFilter] = useState<'all' | 'flagged' | 'dnf' | 'invalidated'>('all');
+  const [rankingFilter, setRankingFilter] = useState<'all' | 'flagged' | 'dnf' | 'dns' | 'invalidated'>('all');
   const [downloadingCertBib, setDownloadingCertBib] = useState<string | null>(null);
   const [managingFinisher, setManagingFinisher] = useState<RunnerResult | null>(null);
   const [editingRunner, setEditingRunner] = useState<RunnerProfile | null>(null);
@@ -165,6 +165,8 @@ export function RaceRankingsPanel({
     () => results.filter((result) => result.disqualified),
     [results],
   );
+  const raceHasStarted = Boolean(race.completedAt) || Object.keys(race.waveStartTimes || {}).length > 0 || Boolean(race.gunStartTime);
+
   const dnfResults = useMemo(
     () =>
       results
@@ -174,6 +176,14 @@ export function RaceRankingsPanel({
         }))
         .filter((item) => item.eval.eligible && item.eval.isDnf && !item.result.disqualified),
     [race, results],
+  );
+
+  const dnsResults = useMemo(
+    () =>
+      raceHasStarted
+        ? results.filter((result) => !result.disqualified && !hasAnyRaceDayScan(race, result))
+        : [],
+    [race, raceHasStarted, results],
   );
 
   const searchTerm = rankingSearch.trim().toLowerCase().replace(/^#/, '');
@@ -197,6 +207,10 @@ export function RaceRankingsPanel({
   const filteredDnf = useMemo(
     () => dnfResults.filter(({ result }) => matchesFinisherSearch(result.bibNumber, result.runnerProfile)),
     [dnfResults, searchTerm],
+  );
+  const filteredDns = useMemo(
+    () => dnsResults.filter((result) => matchesFinisherSearch(result.bibNumber, result.runnerProfile)),
+    [dnsResults, searchTerm],
   );
   const filteredDequeued = useMemo(
     () => recentlyDequeued.filter((entry) => matchesFinisherSearch(entry.bibNumber, undefined, entry.runnerName)),
@@ -266,6 +280,7 @@ export function RaceRankingsPanel({
 
   const showRankedFolders = rankingFilter === 'all' || rankingFilter === 'flagged';
   const showDnfTray = rankingFilter === 'dnf';
+  const showDnsTray = rankingFilter === 'dns';
   const showInvalidatedTray = rankingFilter === 'invalidated'
     || (rankingFilter === 'all' && (isSearching ? (filteredDisqualified.length > 0 || filteredDequeued.length > 0) : invalidatedCount > 0));
 
@@ -273,7 +288,7 @@ export function RaceRankingsPanel({
     <div className="flex flex-col lg:flex-1 lg:min-h-0 lg:grid lg:grid-cols-[minmax(0,64fr)_minmax(0,36fr)] gap-3 lg:gap-4 lg:overflow-hidden">
       {/* Left 64% Desktop / Bottom Mobile: Ranked Folders & Results */}
       <section className="order-2 lg:order-1 flex flex-col glass-panel p-4 gap-3 lg:min-h-0 lg:flex-1">
-        {(rankingFolders.length > 0 || dnfResults.length > 0 || invalidatedCount > 0) ? (
+        {(rankingFolders.length > 0 || dnfResults.length > 0 || dnsResults.length > 0 || invalidatedCount > 0) ? (
           <>
             <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center gap-2 shrink-0">
               <div className="relative flex-1 min-w-[200px]">
@@ -322,6 +337,14 @@ export function RaceRankingsPanel({
                   className={`min-h-11 px-3 rounded-xl text-xs font-semibold border transition-colors flex items-center gap-2 ${rankingFilter === 'dnf' ? 'border-red-700 bg-red-700 text-white' : dnfResults.length > 0 ? 'border-red-700/35 bg-red-500/10 text-red-700 dark:text-red-400' : 'glass-inset border-[var(--border-default)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'}`}
                 >
                   DNF ({dnfResults.length})
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={rankingFilter === 'dns'}
+                  onClick={() => setRankingFilter('dns')}
+                  className={`min-h-11 px-3 rounded-xl text-xs font-semibold border transition-colors flex items-center gap-2 ${rankingFilter === 'dns' ? 'border-slate-700 bg-slate-700 text-white dark:border-slate-500 dark:bg-slate-600' : dnsResults.length > 0 ? 'border-slate-500/40 bg-slate-500/10 text-slate-700 dark:text-slate-300' : 'glass-inset border-[var(--border-default)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'}`}
+                >
+                  DNS ({dnsResults.length})
                 </button>
                 <button
                   type="button"
@@ -386,20 +409,32 @@ export function RaceRankingsPanel({
                             </summary>
                             <ol aria-label={`${folder.distance} ${category.label}`} className="space-y-2 pb-3">
                               {category.results.map((r) => {
-                                const rank = category.ranks?.[r.bibNumber]
-                                  ?? (category.ranking === 'age' ? r.categoryRank! : category.ranking === 'special' ? 1 : (r.overallRank ?? r.rank!));
+                                const isPodiumIneligible = Boolean(r.podiumIneligible);
+                                const rank = isPodiumIneligible
+                                  ? undefined
+                                  : (category.ranks?.[r.bibNumber]
+                                    ?? (category.ranking === 'age' ? r.categoryRank : category.ranking === 'special' ? 1 : (r.overallRank ?? r.rank)));
                                 const anomalies = finisherAnomalyLabels(r);
                                 const isBusy = busyFinisherBib === r.bibNumber;
                                 return (
                                   <li key={r.bibNumber} className="flex flex-col sm:flex-row sm:items-center justify-between p-3 rounded-xl bg-[var(--surface-inset)]/40 text-xs gap-2">
                                     <div className="flex items-start sm:items-center gap-3 min-w-0 flex-1">
-                                      <span className={`font-mono font-semibold w-9 shrink-0 tabular-nums ${rank === 1 ? 'text-amber-700 dark:text-amber-400' : rank === 2 ? 'text-[var(--text-secondary)]' : rank === 3 ? 'text-orange-700 dark:text-orange-400' : 'text-red-700 dark:text-red-400'}`}>#{rank}</span>
+                                      {rank !== undefined ? (
+                                        <span className={`font-mono font-semibold w-9 shrink-0 tabular-nums ${rank === 1 ? 'text-amber-700 dark:text-amber-400' : rank === 2 ? 'text-[var(--text-secondary)]' : rank === 3 ? 'text-orange-700 dark:text-orange-400' : 'text-red-700 dark:text-red-400'}`}>#{rank}</span>
+                                      ) : (
+                                        <span className="font-mono font-semibold w-9 shrink-0 text-center rounded bg-amber-500/15 text-amber-800 dark:text-amber-300 py-0.5 uppercase">NR</span>
+                                      )}
                                       <div className="min-w-0 flex-1" title={runnerTimingName(r.runnerProfile, r.bibNumber)}>
                                         <span className="block truncate font-semibold text-[var(--text-primary)]">{runnerTimingName(r.runnerProfile, r.bibNumber)}</span>
                                         <span className="block text-[var(--text-secondary)] font-mono tabular-nums">
                                           Bib #{r.bibNumber}
                                           {runnerBasicMetaLabel(r.runnerProfile) ? ` • ${runnerBasicMetaLabel(r.runnerProfile)}` : ''}
                                         </span>
+                                        {isPodiumIneligible && (
+                                          <p className="mt-1 text-xs font-medium text-amber-800 dark:text-amber-300">
+                                            {r.podiumIneligibleReason || 'Not eligible for podium'}
+                                          </p>
+                                        )}
                                         {anomalies.length > 0 && (
                                           <div className="flex flex-wrap gap-2 mt-2">
                                             {anomalies.map((label) => (
@@ -485,6 +520,40 @@ export function RaceRankingsPanel({
                               <FileDown className="w-3.5 h-3.5" aria-hidden="true" />
                               <span>{downloadingCertBib === r.bibNumber ? 'Preparing...' : 'DNF Certificate'}</span>
                             </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {showDnsTray && (
+                <div className="space-y-3 pt-1">
+                  <p role="status" className="text-xs text-[var(--text-secondary)]">
+                    {dnsResults.length === 0
+                      ? 'No Did Not Start (DNS) runners right now. Registered runners with no checkpoint or corral scan on race day appear here once a wave starts.'
+                      : `${filteredDns.length} DNS runner${filteredDns.length === 1 ? '' : 's'}${isSearching ? ' matching search' : ''}. No race-day checkpoint or corral scan recorded.`}
+                  </p>
+                  {filteredDns.length > 0 && (
+                    <div className="space-y-2">
+                      {filteredDns.map((r) => (
+                        <div key={r.bibNumber} className="glass-inset p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 border border-[var(--border-default)]">
+                          <div className="min-w-0 flex-1 space-y-1">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="font-mono text-xs font-semibold uppercase tracking-wider text-slate-700 dark:text-slate-300 px-2 py-1 rounded bg-slate-500/15">DNS</span>
+                              <span className="font-semibold text-xs text-[var(--text-primary)] truncate">{runnerTimingName(r.runnerProfile, r.bibNumber)}</span>
+                              <span className="font-mono text-xs text-[var(--text-secondary)] tabular-nums">
+                                Bib #{r.bibNumber} &bull; {runnerDivisionLabel(r.runnerProfile)}
+                                {runnerBasicMetaLabel(r.runnerProfile) ? ` • ${runnerBasicMetaLabel(r.runnerProfile)}` : ''}
+                              </span>
+                            </div>
+                            <p className="text-xs text-[var(--text-secondary)] tabular-nums">
+                              Did Not Start · No race-day scan recorded
+                            </p>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-2 shrink-0">
+                            {renderEditRunnerButton(r)}
                           </div>
                         </div>
                       ))}

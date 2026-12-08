@@ -3,8 +3,10 @@ import assert from 'node:assert/strict';
 import {
   createFinisherCertificate,
   evaluateCertificateEligibility,
+  hasAnyRaceDayScan,
   type CertificateRunner,
 } from '../src/lib/finisherCertificate.ts';
+import { buildPublicDnfEntries } from '../src/lib/liveResultsPayload.ts';
 import type { Race, RunnerResult } from '../src/types.ts';
 
 function makeRace(overrides: Partial<Race> = {}): Race {
@@ -297,4 +299,86 @@ test('createFinisherCertificate renders finisher and DNF stamp PDFs without em d
   const publishedUnnamedText = Buffer.from(publishedUnnamedFreeSlotPdf.output('arraybuffer')).toString('latin1');
   assert.match(publishedUnnamedText, /BIB #15-156 FINISHER/);
   assert.match(publishedUnnamedText, /Free Slot Entry/);
+});
+
+test('evaluateCertificateEligibility classifies zero-scan runners as DNS when race is completed', async () => {
+  const race = makeRace({ completedAt: '2026-11-30T11:00:00+08:00' });
+  const runner = makeRunner({ bibNumber: '21-404', fullName: 'No Show Runner' });
+  const result = makeResult({
+    bibNumber: '21-404',
+    splits: [],
+    finishTime: undefined,
+    finishSeconds: undefined,
+    rank: undefined,
+    overallRank: undefined,
+    corralVerified: undefined,
+    startStatus: 'pending',
+  });
+
+  assert.equal(hasAnyRaceDayScan(race, result), false);
+
+  const evalRes = evaluateCertificateEligibility(race, runner, result);
+  assert.equal(evalRes.eligible, false);
+  assert.equal(evalRes.isDnf, false);
+  assert.equal(evalRes.isDns, true);
+  assert.equal(evalRes.status, 'dns');
+  assert.equal(evalRes.reason, 'No race-day scan recorded');
+
+  const pdf = await createFinisherCertificate(race, runner, result);
+  assert.equal(pdf, null);
+});
+
+test('buildPublicDnfEntries separates DNS zero-scan runners from DNF started runners', () => {
+  const race = makeRace({ completedAt: '2026-11-30T11:00:00+08:00' });
+  const dnsResult: RunnerResult = makeResult({
+    bibNumber: '21-404',
+    runnerProfile: {
+      uid: 'u_dns',
+      raceId: race.id,
+      fullName: 'No Show Runner',
+      age: 30,
+      gender: 'male',
+      distance: '21K',
+      entryCategory: 'solo',
+      bibNumber: '21-404',
+      createdAt: '2026-10-05T00:00:00.000Z',
+    },
+    splits: [],
+    finishTime: undefined,
+    finishSeconds: undefined,
+    rank: undefined,
+    overallRank: undefined,
+    corralVerified: undefined,
+    startStatus: 'pending',
+  });
+  const dnfResult: RunnerResult = makeResult({
+    bibNumber: '21-405',
+    runnerProfile: {
+      uid: 'u_dnf',
+      raceId: race.id,
+      fullName: 'Started Runner',
+      age: 29,
+      gender: 'female',
+      distance: '21K',
+      entryCategory: 'solo',
+      bibNumber: '21-405',
+      createdAt: '2026-10-05T00:00:00.000Z',
+    },
+    splits: [{ checkpointId: 'cp_start', timestamp: '2026-11-30T04:00:10+08:00' }],
+    finishTime: undefined,
+    finishSeconds: undefined,
+    rank: undefined,
+    overallRank: undefined,
+    startStatus: 'scanned',
+  });
+
+  const entries = buildPublicDnfEntries(race, [dnsResult, dnfResult]);
+  assert.equal(entries.length, 2);
+  const dnsEntry = entries.find((entry) => entry.bibNumber === '21-404');
+  const dnfEntry = entries.find((entry) => entry.bibNumber === '21-405');
+  assert.ok(dnsEntry);
+  assert.equal(dnsEntry.status, 'dns');
+  assert.equal(dnsEntry.reason, 'No race-day scan recorded');
+  assert.ok(dnfEntry);
+  assert.equal(dnfEntry.status, 'dnf');
 });

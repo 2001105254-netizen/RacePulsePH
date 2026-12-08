@@ -30,8 +30,11 @@ function appendFooter(pdf: JsPDFInstance): void {
 // already visible in the timing console, so the report cannot diverge from
 // the live leaderboard.
 export async function generateRankingsReportPdf(race: Race, results: RunnerResult[], distanceFilter?: string): Promise<boolean> {
-  const finishers = results.filter((result) => (result.overallRank !== undefined || result.rank !== undefined)
-    && (!distanceFilter || result.runnerProfile?.distance === distanceFilter));
+  const finishers = results.filter((result) => (
+    result.overallRank !== undefined
+    || result.rank !== undefined
+    || (result.podiumIneligible && Boolean(result.finishTime) && !result.disqualified)
+  ) && (!distanceFilter || result.runnerProfile?.distance === distanceFilter));
   if (finishers.length === 0) return false;
 
   const [{ jsPDF }, { default: autoTable }] = await Promise.all([
@@ -82,12 +85,19 @@ export async function generateRankingsReportPdf(race: Race, results: RunnerResul
         startY: cursorY + 4,
         head: [['Rank', 'Bib', 'Runner / Team', 'Finish Time', 'Method']],
         body: group
-          .sort((a, b) => (a.overallRank ?? a.rank ?? 999999) - (b.overallRank ?? b.rank ?? 999999))
+          .sort((a, b) => {
+            if (a.finishSeconds !== undefined && b.finishSeconds !== undefined && a.finishSeconds !== b.finishSeconds) {
+              return a.finishSeconds - b.finishSeconds;
+            }
+            return (a.overallRank ?? a.rank ?? 999999) - (b.overallRank ?? b.rank ?? 999999);
+          })
           .map((result) => [
-            `#${result.overallRank ?? result.rank}`,
+            result.podiumIneligible ? 'NR' : `#${result.overallRank ?? result.rank}`,
             result.bibNumber,
-            runnerName(result),
-            result.finishTime || '—',
+            result.podiumIneligible
+              ? `${runnerName(result)} (${result.podiumIneligibleReason || 'Not eligible for podium'})`
+              : runnerName(result),
+            result.finishTime || '-',
             result.timingMethod === 'gun' ? 'Gun time' : 'Chip time',
           ]),
         styles: { fontSize: 8, cellPadding: 2.5, textColor: [40, 40, 40] },
@@ -101,7 +111,7 @@ export async function generateRankingsReportPdf(race: Race, results: RunnerResul
 
   const ageGroups = new Map<string, RunnerResult[]>();
   for (const result of finishers) {
-    if (!result.categoryLabel || result.categoryRank === undefined) continue;
+    if (result.podiumIneligible || !result.categoryLabel || result.categoryRank === undefined) continue;
     const key = `${runnerDivisionLabel(result.runnerProfile)}|||${result.categoryLabel}`;
     const group = ageGroups.get(key) || [];
     group.push(result);
@@ -150,6 +160,7 @@ export async function generateRankingsReportPdf(race: Race, results: RunnerResul
 
   const specialAgeAwardGroups = new Map<string, RunnerResult[]>();
   for (const result of finishers) {
+    if (result.podiumIneligible) continue;
     for (const award of result.specialAgeAwards || []) {
       const key = `${runnerDivisionLabel(result.runnerProfile)}|||${award}`;
       const group = specialAgeAwardGroups.get(key) || [];
@@ -190,6 +201,7 @@ export async function generateRankingsReportPdf(race: Race, results: RunnerResul
 
   const femaleGroups = new Map<string, RunnerResult[]>();
   for (const result of finishers) {
+    if (result.podiumIneligible) continue;
     if (result.runnerProfile?.gender !== 'female') continue;
     if (runnerEntryCategory(result.runnerProfile) !== 'solo') continue;
     const division = runnerDivisionLabel(result.runnerProfile);

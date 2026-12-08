@@ -98,7 +98,7 @@ function buildProgressSteps(
   const startSplit = splitFor(start?.id);
   const finishSplit = splitFor(finish?.id);
   const certEval = evaluateCertificateEligibility(race, runnerProfile, result);
-  const hasOfficialResult = !certEval.isDnf && !!result?.finishTime && !!result.rank;
+  const hasOfficialResult = !certEval.isDnf && !!result?.finishTime && (!!result.rank || Boolean(result.podiumIneligible));
 
   return [
     { id: 'registered', label: 'Registered', detail: 'Slot confirmed', completed: true, timestamp: runnerProfile.createdAt },
@@ -135,12 +135,18 @@ function buildProgressSteps(
     ...(finish ? [{ id: 'finish', label: 'Finished', detail: finish.label, completed: !!finishSplit && !certEval.isDnf, timestamp: finishSplit?.timestamp }] : []),
     {
       id: 'result',
-      label: certEval.isDnf ? 'Did Not Finish (DNF)' : 'Official result',
+      label: certEval.isDnf
+        ? 'Did Not Finish (DNF)'
+        : certEval.isDns
+          ? 'Did Not Start (DNS)'
+          : 'Official result',
       detail: hasOfficialResult
         ? `Rank #${result!.rank} · ${formatRaceTime(result!.finishTime)}`
         : certEval.isDnf
           ? `Did Not Finish (DNF)${certEval.reason ? ` · ${certEval.reason}` : ''}`
-          : 'Pending finish',
+          : certEval.isDns
+            ? `Did Not Start (DNS)${certEval.reason ? ` · ${certEval.reason}` : ''}`
+            : 'Pending finish',
       completed: hasOfficialResult,
       timestamp: hasOfficialResult ? finishSplit?.timestamp : undefined,
     },
@@ -395,10 +401,12 @@ function useLivePassTelemetry(runnerProfile: RunnerProfile, race: Race | undefin
       chipTime: officialEntry.chipTime ? formatRaceTime(officialEntry.chipTime) : undefined,
       gunTime: officialEntry.gunTime ? formatRaceTime(officialEntry.gunTime) : undefined,
       sequenceStartTime: officialEntry.sequenceStartTime,
-      rank: officialEntry.overallRank ?? officialEntry.rank,
-      overallRank: officialEntry.overallRank ?? officialEntry.rank,
-      categoryRank: officialEntry.categoryRank,
-      categoryLabel: officialEntry.categoryLabel,
+      rank: officialEntry.podiumIneligible ? undefined : (officialEntry.overallRank ?? (officialEntry.rank > 0 ? officialEntry.rank : undefined)),
+      overallRank: officialEntry.podiumIneligible ? undefined : (officialEntry.overallRank ?? (officialEntry.rank > 0 ? officialEntry.rank : undefined)),
+      categoryRank: officialEntry.podiumIneligible ? undefined : officialEntry.categoryRank,
+      categoryLabel: officialEntry.podiumIneligible ? undefined : officialEntry.categoryLabel,
+      podiumIneligible: officialEntry.podiumIneligible,
+      podiumIneligibleReason: officialEntry.podiumIneligibleReason,
       timingMethod: officialEntry.timingMethod || localResult.timingMethod,
     };
   }, [localResult, officialEntry, resultsArePublic]);
@@ -598,13 +606,15 @@ function ActiveRunMobileView({
             { key: 'dist', label: 'Distance', value: runnerProfile.distance },
             {
               key: 'step',
-              label: result?.finishTime && !certEval?.isDnf ? 'Finish' : certEval?.isDnf ? 'Status' : 'Progress',
+              label: result?.finishTime && !certEval?.isDnf ? 'Finish' : certEval?.isDnf || certEval?.isDns ? 'Status' : 'Progress',
               value:
                 result?.finishTime && !certEval?.isDnf
                   ? formatRaceTime(result.finishTime)
                   : certEval?.isDnf
                     ? (certEval.status === 'disqualified' ? 'DQ' : 'DNF')
-                    : `${completedCount}/${steps.length || 1}`,
+                    : certEval?.isDns
+                      ? 'DNS'
+                      : `${completedCount}/${steps.length || 1}`,
               accent: result?.finishTime && !certEval?.isDnf ? 'emerald' : certEval?.isDnf ? 'red' : 'default',
             },
           ]}
@@ -654,6 +664,10 @@ function ActiveRunMobileView({
                 <>
                   Status <span className="font-mono tabular-nums text-red-700 dark:text-red-400">Did Not Finish (DNF)</span>
                   {certEval.lastCheckpointLabel ? ` · Last: ${certEval.lastCheckpointLabel}` : ''}
+                </>
+              ) : certEval?.isDns ? (
+                <>
+                  Status <span className="font-mono tabular-nums text-[var(--text-secondary)]">Did Not Start (DNS)</span>
                 </>
               ) : (
                 <>
@@ -756,6 +770,21 @@ function ActiveRunMobileView({
           orderedCheckpoints={orderedCheckpoints}
         />
 
+        {certEval?.isDns && (
+          <div className="border-t border-[var(--border-subtle)] pt-3 space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
+                Did Not Start (DNS)
+              </span>
+              <span className="font-mono text-sm font-semibold tabular-nums text-[var(--text-secondary)]">
+                DNS
+              </span>
+            </div>
+            <p className="text-xs text-[var(--text-secondary)]">
+              {certEval.reason || 'No race-day scan recorded'}
+            </p>
+          </div>
+        )}
         {certEval?.isDnf && (
           <div className="border-t border-[var(--border-subtle)] pt-3 space-y-1.5">
             <div className="flex items-center justify-between gap-2">
@@ -781,12 +810,16 @@ function ActiveRunMobileView({
                 <RaceTimeText value={result.finishTime} />
               </span>
             </div>
-            {result.overallRank && (
+            {result.podiumIneligible ? (
+              <p className="text-xs font-medium text-amber-800 dark:text-amber-300">
+                {result.podiumIneligibleReason || 'Not eligible for podium'}
+              </p>
+            ) : result.overallRank ? (
               <p className="text-xs text-[var(--text-secondary)] tabular-nums">
                 Overall #{result.overallRank} in {runnerDivisionLabel(runnerProfile)}
                 {result.categoryRank ? ` · ${result.categoryLabel || 'Category'} #${result.categoryRank}` : ''}
               </p>
-            )}
+            ) : null}
           </div>
         )}
 
@@ -854,7 +887,9 @@ function RunnerPassInspector({
                 ? formatRaceTime(result.finishTime)
                 : certEval?.isDnf
                   ? (certEval.status === 'disqualified' ? 'DQ' : 'DNF')
-                  : 'Pending',
+                  : certEval?.isDns
+                    ? 'DNS'
+                    : 'Pending',
             accent: result?.finishTime && !certEval?.isDnf ? 'emerald' : certEval?.isDnf ? 'red' : 'default',
           },
         ]}
@@ -896,6 +931,20 @@ function RunnerPassInspector({
               orderedCheckpoints={orderedCheckpoints}
             />
 
+            {certEval?.isDns && (
+              <div className="border-t border-[var(--border-subtle)] pt-3">
+                <p className="text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
+                  Did Not Start (DNS)
+                </p>
+                <p className="text-xl font-mono font-semibold tabular-nums text-[var(--text-secondary)]">
+                  DNS
+                </p>
+                <p className="text-xs text-[var(--text-secondary)] tabular-nums">
+                  {certEval.reason || 'No race-day scan recorded'}
+                </p>
+              </div>
+            )}
+
             {certEval?.eligible && (
               <div className="border-t border-[var(--border-subtle)] pt-3 flex flex-wrap items-center justify-between gap-3">
                 <div>
@@ -920,12 +969,16 @@ function RunnerPassInspector({
                       <p className="text-xl font-mono font-semibold tabular-nums text-emerald-800 dark:text-emerald-300">
                         <RaceTimeText value={result!.finishTime} />
                       </p>
-                      {result?.overallRank && (
+                      {result?.podiumIneligible ? (
+                        <p className="text-xs font-medium text-amber-800 dark:text-amber-300">
+                          {result.podiumIneligibleReason || 'Not eligible for podium'}
+                        </p>
+                      ) : result?.overallRank ? (
                         <p className="text-xs text-[var(--text-secondary)] tabular-nums">
                           Overall #{result.overallRank} in {runnerDivisionLabel(runnerProfile)}
                           {result.categoryRank ? ` · ${result.categoryLabel || 'Category'} #${result.categoryRank}` : ''}
                         </p>
-                      )}
+                      ) : null}
                     </>
                   )}
                 </div>

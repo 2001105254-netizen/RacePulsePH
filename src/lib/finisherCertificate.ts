@@ -4,11 +4,12 @@ import { formatClockTime, formatRaceTime } from './preciseTime';
 import { entryCategoryLabels, isUnnamedFreeSlot, runnerDivisionLabel, runnerEntryCategory } from './raceEntry';
 import { checkpointType, getWaveStartTime } from './timing';
 
-export type CertificateStatus = 'finisher' | 'dnf' | 'disqualified' | 'pending';
+export type CertificateStatus = 'finisher' | 'dnf' | 'dns' | 'disqualified' | 'pending';
 
 export interface CertificateEvaluation {
   eligible: boolean;
   isDnf: boolean;
+  isDns: boolean;
   status: CertificateStatus;
   reason?: string;
   lastCheckpointLabel?: string;
@@ -96,6 +97,30 @@ function formatSafeClockTime(value?: string | null): string {
   return sanitizeAsciiLabel(formatted) || '--';
 }
 
+export function hasAnyRaceDayScan(
+  race: Pick<Race, 'checkpoints'>,
+  result: RunnerResult | null | undefined,
+): boolean {
+  if (!result) return false;
+  if (result.finishTime) return true;
+  if (result.corralVerified) return true;
+  if (
+    result.startStatus === 'scanned' ||
+    result.startStatus === 'course-fallback' ||
+    result.startStatus === 'corral-fallback'
+  ) {
+    return true;
+  }
+  const orderedCheckpoints = [...(race.checkpoints || [])].sort((a, b) => a.order - b.order);
+  const finishCheckpointIds = new Set(
+    orderedCheckpoints
+      .filter((cp, index) => checkpointType(cp, index, orderedCheckpoints.length) === 'finish')
+      .map((cp) => cp.id),
+  );
+  const validSplits = (result.splits ?? []).filter((split) => !finishCheckpointIds.has(split.checkpointId));
+  return validSplits.length > 0;
+}
+
 export function evaluateCertificateEligibility(
   race: Pick<Race, 'checkpoints' | 'completedAt' | 'gunStartTime' | 'waveStartTimes' | 'finishReviewWindowMs'>,
   runner: Pick<CertificateRunner, 'bibNumber' | 'distance' | 'entryCategory'> | undefined,
@@ -161,6 +186,7 @@ export function evaluateCertificateEligibility(
     return {
       eligible: true,
       isDnf: true,
+      isDns: false,
       status: 'disqualified',
       reason: sanitizeAsciiLabel(result.dqReason || options?.dnfReason || 'Disqualified by race official'),
       ...baseFields,
@@ -171,6 +197,7 @@ export function evaluateCertificateEligibility(
     return {
       eligible: true,
       isDnf: false,
+      isDns: false,
       status: 'finisher',
       ...baseFields,
     };
@@ -180,6 +207,7 @@ export function evaluateCertificateEligibility(
     return {
       eligible: true,
       isDnf: true,
+      isDns: false,
       status: 'dnf',
       reason: sanitizeAsciiLabel(options.dnfReason || 'Did Not Finish'),
       ...baseFields,
@@ -210,6 +238,7 @@ export function evaluateCertificateEligibility(
         return {
           eligible: true,
           isDnf: true,
+          isDns: false,
           status: 'dnf',
           reason: `Missed ${cp.label} cutoff (${cp.cutoffMinutes}m)`,
           ...baseFields,
@@ -220,6 +249,7 @@ export function evaluateCertificateEligibility(
         return {
           eligible: true,
           isDnf: true,
+          isDns: false,
           status: 'dnf',
           reason: `Missed ${cp.label} cutoff (${cp.cutoffMinutes}m)`,
           ...baseFields,
@@ -229,14 +259,22 @@ export function evaluateCertificateEligibility(
   }
 
   if (race.completedAt) {
-    const fallbackReason = hasStartedCourseOrCorral
-      ? 'Did not reach finish line before race closure'
-      : 'Did not finish event';
+    if (!hasStartedCourseOrCorral) {
+      return {
+        eligible: false,
+        isDnf: false,
+        isDns: true,
+        status: 'dns',
+        reason: 'No race-day scan recorded',
+        ...baseFields,
+      };
+    }
     return {
       eligible: true,
       isDnf: true,
+      isDns: false,
       status: 'dnf',
-      reason: sanitizeAsciiLabel(options?.dnfReason || fallbackReason),
+      reason: sanitizeAsciiLabel(options?.dnfReason || 'Did not reach finish line before race closure'),
       ...baseFields,
     };
   }
@@ -244,6 +282,7 @@ export function evaluateCertificateEligibility(
   return {
     eligible: false,
     isDnf: false,
+    isDns: false,
     status: 'pending',
     ...baseFields,
   };
@@ -672,23 +711,30 @@ export async function createFinisherCertificate(
         pdf.text(line, centerX, cardTop + 26.8 + idx * 3.8, { align: 'center' });
       });
     } else {
-      const rankNum = result?.overallRank ?? result?.rank;
-      const rankText = typeof rankNum === 'number' && Number.isFinite(rankNum) ? `#${rankNum}` : 'Unranked';
+      const isPodiumIneligible = Boolean(result?.podiumIneligible);
+      const rankNum = isPodiumIneligible ? undefined : (result?.overallRank ?? result?.rank);
+      const rankText =
+        !isPodiumIneligible && typeof rankNum === 'number' && Number.isFinite(rankNum) && rankNum > 0
+          ? `#${rankNum}`
+          : 'Unranked';
       pdf.setFont('helvetica', 'bold');
-      pdf.setFontSize(15);
+      pdf.setFontSize(isPodiumIneligible ? 13.5 : 15);
       pdf.setTextColor(15, 23, 42);
-      pdf.text(rankText, centerX, cardTop + 19.5, { align: 'center' });
+      pdf.text(rankText, centerX, isPodiumIneligible ? cardTop + 17.5 : cardTop + 19.5, { align: 'center' });
 
-      const rankSub =
-        result?.categoryLabel && typeof result?.categoryRank === 'number'
+      const rankSub = isPodiumIneligible
+        ? sanitizeAsciiLabel(result?.podiumIneligibleReason || 'Not eligible for podium')
+        : result?.categoryLabel && typeof result?.categoryRank === 'number'
           ? `${sanitizeAsciiLabel(result.categoryLabel)} (#${result.categoryRank})`
           : `${sanitizeAsciiLabel(rawDistance || 'Open')} Overall`;
-      const subLines = (pdf.splitTextToSize(rankSub, cardWidth - 8) as string[]).slice(0, 2);
       pdf.setFont('helvetica', 'normal');
-      pdf.setFontSize(7.4);
-      pdf.setTextColor(82, 82, 91);
+      pdf.setFontSize(isPodiumIneligible ? 6.6 : 7.4);
+      pdf.setTextColor(isPodiumIneligible ? 146 : 82, isPodiumIneligible ? 64 : 82, isPodiumIneligible ? 14 : 91);
+      const subLines = (pdf.splitTextToSize(rankSub, cardWidth - 7) as string[]).slice(0, isPodiumIneligible ? 3 : 2);
+      const subStartY = isPodiumIneligible ? cardTop + 23.5 : cardTop + 27.5;
+      const subStepY = isPodiumIneligible ? 3.4 : 3.8;
       subLines.forEach((line, idx) => {
-        pdf.text(line, centerX, cardTop + 27.5 + idx * 3.8, { align: 'center' });
+        pdf.text(line, centerX, subStartY + idx * subStepY, { align: 'center' });
       });
     }
   }

@@ -156,6 +156,7 @@ export function orderFemaleOverallResults(
   const automatic = [...results]
     .filter((result) => result.finishSeconds !== undefined
       && !result.disqualified
+      && !result.podiumIneligible
       && Boolean(result.runnerProfile)
       && runnerEntryCategory(result.runnerProfile!) === 'solo'
       && result.runnerProfile!.gender === 'female')
@@ -212,7 +213,7 @@ export function computeResults(
   chipReads: ChipRead[],
   runnerProfiles: RunnerProfile[],
   ageCategories: AgeCategory[] = [],
-  raceTiming?: Pick<Race, 'gunStartTime' | 'waveStartTimes' | 'finishReviewWindowMs' | 'femaleOverallRankOverrides' | 'youngestRunnerAwardEnabled' | 'oldestRunnerAwardEnabled' | 'disqualifiedBibs'>
+  raceTiming?: Pick<Race, 'gunStartTime' | 'waveStartTimes' | 'finishReviewWindowMs' | 'femaleOverallRankOverrides' | 'youngestRunnerAwardEnabled' | 'oldestRunnerAwardEnabled' | 'disqualifiedBibs' | 'podiumIneligibleBibs'>
 ): RunnerResult[] {
   const orderedCheckpoints = [...checkpoints].sort((a, b) => a.order - b.order);
   // Check-in is operational only. It must never become the timing start just
@@ -424,6 +425,12 @@ export function computeResults(
     const dqReason = disqualified
       ? (raceDqReason || dqRead?.chipId || 'Invalidated by race official').trim()
       : undefined;
+    const racePodiumIneligibleReason = raceTiming?.podiumIneligibleBibs?.[bibNumber]
+      ?? raceTiming?.podiumIneligibleBibs?.[bibKey];
+    const podiumIneligible = racePodiumIneligibleReason !== undefined;
+    const podiumIneligibleReason = podiumIneligible
+      ? (String(racePodiumIneligibleReason || '').trim() || 'Not eligible for podium')
+      : undefined;
     const hasValidStart = Boolean(validStartRead);
     const corralVerified = checkInCheckpoints.some((cp) => checkpointMap.has(cp.id));
     const hasPostStartActivity = Boolean(validFinishRead)
@@ -455,6 +462,7 @@ export function computeResults(
       ...(corralVerified ? { corralVerified: true } : {}),
       startStatus,
       ...(disqualified ? { disqualified: true, dqReason } : {}),
+      ...(podiumIneligible ? { podiumIneligible: true, podiumIneligibleReason } : {}),
       ...(missingStartScan ? { missingStartScan: true } : {}),
       ...(missingIntermediateLabels.length > 0 ? { missingIntermediateLabels } : {}),
       ...(chipTime ? { chipTime, chipSeconds } : {}),
@@ -483,7 +491,7 @@ export function computeResults(
   }
   const thresholdTicks = BigInt(Math.max(0, Math.round((raceTiming?.finishReviewWindowMs ?? 0) * 10000)));
   for (const list of byDivision.values()) {
-    const ranked = list.filter(r => r.finishSeconds !== undefined && !r.disqualified)
+    const ranked = list.filter(r => r.finishSeconds !== undefined && !r.disqualified && !r.podiumIneligible)
       .sort((a, b) => compareFinishMeasurements(a, b) || compareResultFinishOrder(a, b));
     ranked.forEach((r, idx) => {
       const previous = ranked[idx - 1];
@@ -506,7 +514,7 @@ export function computeResults(
   const ageCategoryAwardExclusions = new Set<string>();
   for (const [division, list] of byDivision.entries()) {
     const eligibleSolo = list
-      .filter((result) => result.finishSeconds !== undefined && !result.disqualified && runnerEntryCategory(result.runnerProfile) === 'solo')
+      .filter((result) => result.finishSeconds !== undefined && !result.disqualified && !result.podiumIneligible && runnerEntryCategory(result.runnerProfile) === 'solo')
       .sort((a, b) => compareFinishMeasurements(a, b) || compareResultFinishOrder(a, b));
     let soloRank = 0;
     eligibleSolo.forEach((result, idx) => {
@@ -533,7 +541,7 @@ export function computeResults(
   // distance/entry division, so a 5K runner can never rank against a 10K one.
   const byAgeCategory = new Map<string, RunnerResult[]>();
   for (const result of results) {
-    if (result.finishSeconds === undefined || result.disqualified || !result.runnerProfile) continue;
+    if (result.finishSeconds === undefined || result.disqualified || result.podiumIneligible || !result.runnerProfile) continue;
     // Duo and Trio are team divisions: the representative/captain's age must
     // not decide the team's ranking. They receive their own overall division
     // rank only (e.g. 10K Duo #1), while age categories stay Solo-only.
@@ -568,7 +576,7 @@ export function computeResults(
     const candidatesByDivisionAndGender = new Map<string, RunnerResult[]>();
     for (const result of results) {
       const runner = result.runnerProfile;
-      if (!runner || result.finishSeconds === undefined || result.disqualified || runner.ageNotProvided || runnerEntryCategory(runner) !== 'solo') continue;
+      if (!runner || result.finishSeconds === undefined || result.disqualified || result.podiumIneligible || runner.ageNotProvided || runnerEntryCategory(runner) !== 'solo') continue;
       const key = `${runnerDivisionLabel(runner)}|${runner.gender}`;
       const list = candidatesByDivisionAndGender.get(key) || [];
       list.push(result);
@@ -604,7 +612,7 @@ export function getResultForBib(
   runnerProfiles: RunnerProfile[],
   bibNumber: string,
   ageCategories: AgeCategory[] = [],
-  raceTiming?: Pick<Race, 'gunStartTime' | 'waveStartTimes' | 'finishReviewWindowMs' | 'femaleOverallRankOverrides' | 'youngestRunnerAwardEnabled' | 'oldestRunnerAwardEnabled' | 'disqualifiedBibs'>
+  raceTiming?: Pick<Race, 'gunStartTime' | 'waveStartTimes' | 'finishReviewWindowMs' | 'femaleOverallRankOverrides' | 'youngestRunnerAwardEnabled' | 'oldestRunnerAwardEnabled' | 'disqualifiedBibs' | 'podiumIneligibleBibs'>
 ): RunnerResult | undefined {
   const targetKey = normalizeBibKey(bibNumber);
   return computeResults(checkpoints, chipReads, runnerProfiles, ageCategories, raceTiming).find((r) => normalizeBibKey(r.bibNumber) === targetKey);

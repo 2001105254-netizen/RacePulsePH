@@ -2175,7 +2175,7 @@ export default function HighlightsStudioPanel({
                           draft.bibNumber.trim().toUpperCase() === entry.bibNumber.trim().toUpperCase();
                         const isHighlighted = idx === runnerActiveIndex;
                         const rankLabel =
-                          entry.rank != null ? `#${entry.rank}` : entry.disqualified ? 'DQ' : 'REG';
+                          entry.rank != null && entry.rank > 0 ? `#${entry.rank}` : entry.disqualified ? 'DQ' : 'REG';
                         return (
                           <button
                             key={`${runner.key}:${entry.raceId}:${entry.bibNumber}`}
@@ -2196,7 +2196,7 @@ export default function HighlightsStudioPanel({
                               <div className="flex items-center gap-2 min-w-0">
                                 <span
                                   className={`shrink-0 px-1.5 py-0.5 rounded text-xs font-mono font-semibold ${
-                                    entry.rank != null && entry.rank <= 3
+                                    entry.rank != null && entry.rank > 0 && entry.rank <= 3
                                       ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
                                       : 'bg-[var(--surface-inset)] text-[var(--text-secondary)] border border-[var(--border-default)]'
                                   }`}

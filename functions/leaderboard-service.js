@@ -1085,7 +1085,7 @@ async function syncOfficialRaceLeaderboards(
     const seenRaceBib = new Set();
 
     for (const entry of officialResults) {
-      if (!entry || entry.isFreeSlot === true || entry.disqualified === true || entry.finishReviewRequired === true) {
+      if (!entry || entry.isFreeSlot === true || entry.disqualified === true || entry.finishReviewRequired === true || entry.podiumIneligible === true) {
         continue;
       }
       const bibNumber = String(entry.bibNumber || '').trim().toUpperCase();
