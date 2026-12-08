@@ -25,7 +25,7 @@ import type { RaceSetupLaunchRequest } from './RaceSetupPanel';
 import type { LiveBroadcastLaunchRequest } from './LiveBroadcastPanel';
 import type { EngravingLaunchRequest } from './OperatorDashboard';
 import {
-  Award, Building2, CalendarDays, Timer, Tv, Flag, LayoutGrid, MapPinned, Medal, UserCog, Users, CheckCircle, X, XCircle, ShieldAlert, ShieldCheck, Search, Trash2, Printer, Sparkles, Sliders,
+  Award, Building2, CalendarDays, Timer, Tv, Flag, Frame, LayoutGrid, MapPinned, Medal, UserCog, Users, CheckCircle, X, XCircle, ShieldAlert, ShieldCheck, Search, Trash2, Printer, Sparkles, Sliders,
 } from 'lucide-react';
 
 const LiveBroadcastPanel = lazy(() => import('./LiveBroadcastPanel'));
@@ -36,6 +36,7 @@ const RaceSetupPanel = lazy(() => import('./RaceSetupPanel'));
 const RouteStudioPanel = lazy(() => import('./routes/RouteStudioPanel'));
 const AccessPanel = lazy(() => import('./AccessPanel'));
 const BibStudioPanel = lazy(() => import('./BibStudioPanel'));
+const FrameStudioPanel = lazy(() => import('./admin/FrameStudioPanel'));
 const HighlightsStudioPanel = lazy(() => import('./HighlightsStudioPanel'));
 const BadgeStudioPanel = lazy(() => import('./admin/BadgeStudioPanel'));
 const ClubStudioPanel = lazy(() => import('./admin/ClubStudioPanel'));
@@ -96,7 +97,7 @@ export default function AdminDashboard({ profile, workspaceSwitch, pendingApprov
     setAccessTargetUid(uid);
     selectTab('access');
   };
-  const allowed: Record<AdminTab, boolean> = { engraving: can('engraving.view'), timing: can('timing.view') || can('roster.view') || can('payment.confirm'), race: can('race.view') || can('race.create'), routes: can('routes.view'), bibstudio: can('bibs.studio'), highlights: can('highlights.view'), badges: can('badges.view'), clubs: can('clubs.view'), moderation: can('moderation.manage'), organizers: can('users.view'), runners: can('users.view'), access: isSuperAdmin, events: can('race.view'), hub: can('hub.manage') || can('hub.publish') };
+  const allowed: Record<AdminTab, boolean> = { engraving: can('engraving.view'), timing: can('timing.view') || can('roster.view') || can('payment.confirm'), race: can('race.view') || can('race.create'), routes: can('routes.view'), bibstudio: can('bibs.studio'), frames: can('race.artwork'), highlights: can('highlights.view'), badges: can('badges.view'), clubs: can('clubs.view'), moderation: can('moderation.manage'), organizers: can('users.view'), runners: can('users.view'), access: isSuperAdmin, events: can('race.view'), hub: can('hub.manage') || can('hub.publish') };
   const firstAllowedTab: AdminTab = ADMIN_TAB_ORDER.find(key => allowed[key]) || 'events';
   const active = allowed[tab] ? tab : firstAllowedTab;
   const homeTab: AdminTab = allowed.events ? 'events' : firstAllowedTab;
@@ -135,6 +136,7 @@ export default function AdminDashboard({ profile, workspaceSwitch, pendingApprov
     race: <Flag className="w-4 h-4" />,
     routes: <MapPinned className="w-4 h-4" />,
     bibstudio: <Printer className="w-4 h-4" />,
+    frames: <Frame className="w-4 h-4" />,
     highlights: <Sparkles className="w-4 h-4" />,
     badges: <Medal className="w-4 h-4" />,
     clubs: <Building2 className="w-4 h-4" />,
@@ -152,6 +154,7 @@ export default function AdminDashboard({ profile, workspaceSwitch, pendingApprov
     allowed.race,
     allowed.routes,
     allowed.bibstudio,
+    allowed.frames,
     allowed.highlights,
     allowed.badges,
     allowed.clubs,
@@ -229,6 +232,7 @@ export default function AdminDashboard({ profile, workspaceSwitch, pendingApprov
     active === 'race' ||
     active === 'routes' ||
     active === 'bibstudio' ||
+    active === 'frames' ||
     active === 'badges' ||
     active === 'clubs' ||
     active === 'moderation' ||
@@ -373,6 +377,7 @@ export default function AdminDashboard({ profile, workspaceSwitch, pendingApprov
             />
           )}
           {active === 'bibstudio' && <BibStudioPanel draftUid={profile.uid} />}
+          {active === 'frames' && <FrameStudioPanel profile={profile} />}
           {active === 'highlights' && <HighlightsStudioPanel profile={profile} />}
           {active === 'badges' && <BadgeStudioPanel profile={profile} />}
           {active === 'clubs' && <ClubStudioPanel profile={profile} />}

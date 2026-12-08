@@ -1,6 +1,15 @@
 import type { jsPDF as JsPDFInstance } from 'jspdf';
-import { Race, RaceEntryCategory, RunnerProfile, RunnerResult } from '../types';
-import { formatClockTime, formatRaceTime } from './preciseTime';
+import { Gender, Race, RaceEntryCategory, RunnerProfile, RunnerResult } from '../types';
+import { computeRunnerPace } from './liveRankings';
+import {
+  MANDATORY_GEAR_PENALTY_LABEL,
+  buildResultVerificationUrl,
+  formatCertificateClockDuration,
+  formatPenaltyDuration,
+  formatPenaltyNoticeLabel,
+  sanitizeMissingGearNote,
+} from './penalties';
+import { formatClockTime, formatRaceTime, parseRaceDurationSeconds } from './preciseTime';
 import { entryCategoryLabels, isUnnamedFreeSlot, runnerDivisionLabel, runnerEntryCategory } from './raceEntry';
 import { checkpointType, getWaveStartTime } from './timing';
 
@@ -27,12 +36,33 @@ export interface CertificateOptions {
   checkpointsCompleted?: number;
   totalCheckpoints?: number;
   logoDataUrl?: string | null;
+  verificationOrigin?: string;
 }
 
 export type CertificateRunner = Pick<RunnerProfile, 'fullName' | 'bibNumber' | 'distance'> & {
   isFreeSlot?: boolean;
   entryCategory?: RaceEntryCategory;
+  gender?: Gender;
 };
+
+export interface FinisherCertificateViewModel {
+  hasPenalty: boolean;
+  penaltySeconds: number;
+  penaltyLabel?: string;
+  missingGearNote?: string;
+  primaryStatLabel: string;
+  primaryStatValue: string;
+  timeBreakdownSubLine: string;
+  secondaryChipTimeLine: string | null;
+  penaltyNoticeBadge: string | null;
+  averagePace: string;
+  movingPace?: string;
+  overallRankLabel: string;
+  genderRankLabel: string;
+  ageRankLabel: string;
+  ageCategoryLabel: string;
+  verificationUrl: string;
+}
 
 const CERTIFICATE_LOGO_PATH = '/assets/racepulse-mark-192.png';
 
@@ -85,12 +115,6 @@ function formatCertificateDate(value?: string): string {
   return sanitizeAsciiLabel(value);
 }
 
-function formatSafeRaceTime(value?: string | null): string {
-  if (!value) return '--';
-  const formatted = formatRaceTime(value);
-  return sanitizeAsciiLabel(formatted) || '--';
-}
-
 function formatSafeClockTime(value?: string | null): string {
   if (!value) return '--';
   const formatted = formatClockTime(value);
@@ -119,6 +143,191 @@ export function hasAnyRaceDayScan(
   );
   const validSplits = (result.splits ?? []).filter((split) => !finishCheckpointIds.has(split.checkpointId));
   return validSplits.length > 0;
+}
+
+function resolveCertificateDistanceKm(
+  race: Pick<Race, 'distances'>,
+  rawDistance?: string,
+): number | undefined {
+  if (!rawDistance) return undefined;
+  const cleanedBase = rawDistance
+    .replace(/\s+(solo|duo|trio|group)(\s+free slots?)?$/i, '')
+    .trim()
+    .toLowerCase();
+  const configured = race.distances?.find(
+    (item) =>
+      item.label.trim().toLowerCase() === cleanedBase
+      || item.label.trim().toLowerCase() === rawDistance.trim().toLowerCase(),
+  );
+  if (configured && Number.isFinite(configured.km) && configured.km > 0) {
+    return configured.km;
+  }
+  const match = /(\d+(?:\.\d+)?)\s*(?:k|km)\b/i.exec(rawDistance.trim());
+  if (!match) return undefined;
+  const parsed = Number(match[1]);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+function inferCertificateGender(
+  runner: CertificateRunner,
+  result: RunnerResult | null | undefined,
+): Gender | undefined {
+  if (runner.gender === 'male' || runner.gender === 'female') return runner.gender;
+  const profileGender = result?.runnerProfile?.gender;
+  if (profileGender === 'male' || profileGender === 'female') return profileGender;
+  const label = result?.categoryLabel?.trim().toLowerCase() || '';
+  if (label.startsWith('female') || /\bfemale\b/.test(label)) return 'female';
+  if (label.startsWith('male') || /\bmale\b/.test(label)) return 'male';
+  return undefined;
+}
+
+export function buildFinisherCertificateViewModel(
+  race: Pick<Race, 'id' | 'distances'>,
+  runner: CertificateRunner,
+  result: RunnerResult | null | undefined,
+  options?: Pick<CertificateOptions, 'verificationOrigin'>,
+): FinisherCertificateViewModel {
+  const penaltySeconds =
+    result?.penaltySeconds && Number.isFinite(result.penaltySeconds) && result.penaltySeconds > 0
+      ? Math.round(result.penaltySeconds)
+      : 0;
+  const hasPenalty = penaltySeconds > 0;
+  const penaltyLabel = hasPenalty
+    ? sanitizeAsciiLabel(result?.penaltyLabel || MANDATORY_GEAR_PENALTY_LABEL)
+    : undefined;
+  const missingGearNote = hasPenalty ? sanitizeMissingGearNote(result?.missingGearNote) : undefined;
+
+  const primaryStatLabel = result?.finishReviewRequired ? 'PROVISIONAL TIME' : 'OFFICIAL TIME';
+  const primaryStatValue = formatCertificateClockDuration(result?.finishTime);
+
+  const rawTimeSource = result?.rawFinishTime || result?.gunTime || result?.finishTime;
+  const rawTimeDisplay = formatCertificateClockDuration(rawTimeSource);
+  const chipTimeDisplay = result?.chipTime ? formatCertificateClockDuration(result.chipTime) : undefined;
+  const gunTimeDisplay = result?.gunTime ? formatCertificateClockDuration(result.gunTime) : undefined;
+
+  const timeBreakdownSubLine = hasPenalty
+    ? `Raw Time: ${rawTimeDisplay}  \u2022  Penalty: ${formatPenaltyDuration(penaltySeconds)}`
+    : chipTimeDisplay
+      ? `Chip Time: ${chipTimeDisplay}`
+      : gunTimeDisplay
+        ? `Gun Time: ${gunTimeDisplay}`
+        : 'Verified RacePulse Timing';
+
+  const secondaryChipTimeLine = hasPenalty && chipTimeDisplay ? `Chip Time: ${chipTimeDisplay}` : null;
+  const penaltyNoticeBadge = hasPenalty ? formatPenaltyNoticeLabel(penaltySeconds, penaltyLabel) : null;
+
+  const distanceKm = resolveCertificateDistanceKm(race, runner.distance);
+  const officialSeconds =
+    typeof result?.finishSeconds === 'number' && Number.isFinite(result.finishSeconds) && result.finishSeconds > 0
+      ? result.finishSeconds
+      : parseRaceDurationSeconds(result?.finishTime) ?? undefined;
+  const rawSeconds =
+    typeof result?.rawFinishSeconds === 'number' && Number.isFinite(result.rawFinishSeconds) && result.rawFinishSeconds > 0
+      ? result.rawFinishSeconds
+      : parseRaceDurationSeconds(rawTimeSource) ?? undefined;
+
+  const averagePace = computeRunnerPace(officialSeconds, distanceKm) || '--';
+  const movingPace = hasPenalty ? (computeRunnerPace(rawSeconds, distanceKm) || undefined) : undefined;
+
+  const isPodiumIneligible = Boolean(result?.podiumIneligible);
+  const overallRankNum = isPodiumIneligible ? undefined : (result?.overallRank ?? result?.rank);
+  const overallRankLabel =
+    !isPodiumIneligible && typeof overallRankNum === 'number' && Number.isFinite(overallRankNum) && overallRankNum > 0
+      ? `#${overallRankNum}`
+      : isPodiumIneligible
+        ? 'Unranked'
+        : '--';
+
+  const gender = inferCertificateGender(runner, result);
+  const genderRankLabel =
+    !isPodiumIneligible && typeof result?.genderRank === 'number' && Number.isFinite(result.genderRank)
+      ? `${gender === 'female' ? 'F ' : gender === 'male' ? 'M ' : ''}#${result.genderRank}`
+      : '--';
+
+  const ageRankLabel =
+    !isPodiumIneligible && typeof result?.categoryRank === 'number' && Number.isFinite(result.categoryRank)
+      ? `#${result.categoryRank}`
+      : '--';
+  const ageCategoryLabel = isPodiumIneligible
+    ? sanitizeAsciiLabel(result?.podiumIneligibleReason || 'Not eligible for podium')
+    : result?.categoryLabel
+      ? sanitizeAsciiLabel(result.categoryLabel)
+      : 'Open';
+
+  const verificationUrl = buildResultVerificationUrl(race.id, runner.bibNumber, options?.verificationOrigin);
+
+  return {
+    hasPenalty,
+    penaltySeconds,
+    penaltyLabel,
+    missingGearNote,
+    primaryStatLabel,
+    primaryStatValue,
+    timeBreakdownSubLine,
+    secondaryChipTimeLine,
+    penaltyNoticeBadge,
+    averagePace,
+    movingPace,
+    overallRankLabel,
+    genderRankLabel,
+    ageRankLabel,
+    ageCategoryLabel,
+    verificationUrl,
+  };
+}
+
+async function drawVectorQrCode(
+  pdf: JsPDFInstance,
+  value: string,
+  x: number,
+  y: number,
+  sizeMm: number,
+): Promise<boolean> {
+  try {
+    const [{ default: React }, { renderToStaticMarkup }, { QRCodeSVG }] = await Promise.all([
+      import('react'),
+      import('react-dom/server'),
+      import('qrcode.react'),
+    ]);
+    const svgMarkup = renderToStaticMarkup(
+      React.createElement(QRCodeSVG, {
+        value,
+        size: 128,
+        level: 'M',
+        marginSize: 2,
+        bgColor: '#FFFFFF',
+        fgColor: '#111827',
+      }),
+    );
+    const viewBoxMatch = /viewBox="0 0 (\d+) (\d+)"/.exec(svgMarkup);
+    const numCells = viewBoxMatch ? Number(viewBoxMatch[1]) : 0;
+    if (!Number.isFinite(numCells) || numCells <= 0) return false;
+
+    const pathMatches = [...svgMarkup.matchAll(/<path[^>]*\bd="([^"]+)"/g)];
+    const fgPath = pathMatches[1]?.[1] || pathMatches[0]?.[1];
+    if (!fgPath) return false;
+
+    const cellMm = sizeMm / numCells;
+    pdf.setFillColor(255, 255, 255);
+    pdf.rect(x, y, sizeMm, sizeMm, 'F');
+    pdf.setFillColor(17, 24, 39);
+
+    const runPattern = /M(\d+)[,\s]+(\d+)\s*h(\d+)v1H\1z/g;
+    let drawnRuns = 0;
+    let match: RegExpExecArray | null;
+    while ((match = runPattern.exec(fgPath)) !== null) {
+      const col = Number(match[1]);
+      const row = Number(match[2]);
+      const span = Number(match[3]);
+      if (span <= 0) continue;
+      // Add a tiny sub-millimeter bleed (0.015mm) so PDF viewers never show hairline seams between adjacent runs.
+      pdf.rect(x + col * cellMm, y + row * cellMm, span * cellMm + 0.015, cellMm + 0.015, 'F');
+      drawnRuns += 1;
+    }
+    return drawnRuns > 0;
+  } catch {
+    return false;
+  }
 }
 
 export function evaluateCertificateEligibility(
@@ -189,6 +398,21 @@ export function evaluateCertificateEligibility(
       isDns: false,
       status: 'disqualified',
       reason: sanitizeAsciiLabel(result.dqReason || options?.dnfReason || 'Disqualified by race official'),
+      ...baseFields,
+    };
+  }
+
+  if (result?.cutoffExceeded) {
+    const cutoffText = result.cutoffMinutes ? `${result.cutoffMinutes}m ` : '';
+    const defaultCutoffReason = result.cutoffExceededByPenalty
+      ? `Exceeded ${cutoffText}category cut-off after +30:00 mandatory gear penalty`
+      : `Exceeded ${cutoffText}category cut-off`;
+    return {
+      eligible: true,
+      isDnf: true,
+      isDns: false,
+      status: 'dnf',
+      reason: sanitizeAsciiLabel(options?.dnfReason || defaultCutoffReason),
       ...baseFields,
     };
   }
@@ -368,7 +592,6 @@ function drawDnfStamp(pdf: JsPDFInstance, status: CertificateStatus): void {
     pdf.setGState(new GStateCtor({ opacity: 0.9 }));
   }
 
-  // Soft paper tint behind the stamp so it reads with crisp official ink contrast.
   pdf.setDrawColor(185, 28, 28);
   pdf.setTextColor(185, 28, 28);
 
@@ -473,16 +696,12 @@ export async function createFinisherCertificate(
   pdf.setDrawColor(185, 28, 28);
   pdf.setLineWidth(0.8);
   const arm = 6;
-  // Top-left
   pdf.line(12.5, 12.5 + arm, 12.5, 12.5);
   pdf.line(12.5, 12.5, 12.5 + arm, 12.5);
-  // Top-right
   pdf.line(284.5 - arm, 12.5, 284.5, 12.5);
   pdf.line(284.5, 12.5, 284.5, 12.5 + arm);
-  // Bottom-left
   pdf.line(12.5, 197.5 - arm, 12.5, 197.5);
   pdf.line(12.5, 197.5, 12.5 + arm, 197.5);
-  // Bottom-right
   pdf.line(284.5 - arm, 197.5, 284.5, 197.5);
   pdf.line(284.5, 197.5, 284.5, 197.5 - arm);
 
@@ -492,7 +711,6 @@ export async function createFinisherCertificate(
   pdf.setFillColor(185, 28, 28);
   pdf.rect(16, 45, 265, 1.3, 'F');
 
-  // Emblem frame inside header
   pdf.setFillColor(17, 19, 23);
   pdf.setDrawColor(63, 63, 70);
   pdf.setLineWidth(0.35);
@@ -534,50 +752,49 @@ export async function createFinisherCertificate(
   pdf.setFontSize(8.5);
   if (evaluation.isDnf) {
     pdf.setTextColor(113, 113, 122);
-    pdf.text('OFFICIAL PARTICIPATION RECORD', cx, 55.5, { align: 'center' });
+    pdf.text('OFFICIAL PARTICIPATION RECORD', cx, 55, { align: 'center' });
   } else {
     pdf.setTextColor(185, 28, 28);
-    pdf.text('OFFICIAL FINISHER RECORD', cx, 55.5, { align: 'center' });
+    pdf.text('OFFICIAL FINISHER RECORD', cx, 55, { align: 'center' });
   }
 
   pdf.setFont('times', 'bold');
-  pdf.setFontSize(25);
+  pdf.setFontSize(24.5);
   pdf.setTextColor(17, 24, 39);
-  pdf.text('CERTIFICATE OF COMPLETION', cx, 66, { align: 'center' });
+  pdf.text('CERTIFICATE OF COMPLETION', cx, 65, { align: 'center' });
 
-  // Divided accent underline
   pdf.setDrawColor(212, 212, 216);
   pdf.setLineWidth(0.35);
-  pdf.line(cx - 56, 70, cx + 56, 70);
+  pdf.line(cx - 56, 68.5, cx + 56, 68.5);
   pdf.setDrawColor(185, 28, 28);
   pdf.setLineWidth(0.9);
-  pdf.line(cx - 14, 70, cx + 14, 70);
+  pdf.line(cx - 14, 68.5, cx + 14, 68.5);
 
   pdf.setFont('helvetica', 'normal');
-  pdf.setFontSize(8.8);
+  pdf.setFontSize(8.6);
   pdf.setTextColor(82, 82, 91);
   pdf.text(
     evaluation.isDnf ? 'THIS RECORDS THE OFFICIAL PARTICIPATION OF' : 'THIS CERTIFIES THAT',
     cx,
-    77.5,
+    75.5,
     { align: 'center' },
   );
 
-  // 4. Runner Name Block (safely bounded when DNF stamp sits at right)
+  // 4. Runner Name Block
   const nameMaxWidth = evaluation.isDnf ? 136 : 228;
   const { lines: nameLines, fontSize: nameFontSize } = fitRunnerNameLines(pdf, displayName, nameMaxWidth);
   pdf.setFont('times', 'bold');
   pdf.setFontSize(nameFontSize);
   pdf.setTextColor(15, 23, 42);
 
-  let dividerY = 97;
+  let dividerY = 93.5;
   if (nameLines.length === 1) {
-    pdf.text(nameLines[0], cx, 91, { align: 'center' });
-    dividerY = 96.5;
+    pdf.text(nameLines[0], cx, 88.5, { align: 'center' });
+    dividerY = 93.5;
   } else {
-    pdf.text(nameLines[0], cx, 87.5, { align: 'center' });
-    pdf.text(nameLines[1], cx, 95, { align: 'center' });
-    dividerY = 100.5;
+    pdf.text(nameLines[0], cx, 85, { align: 'center' });
+    pdf.text(nameLines[1], cx, 92, { align: 'center' });
+    dividerY = 96.5;
   }
 
   pdf.setDrawColor(212, 212, 216);
@@ -585,71 +802,71 @@ export async function createFinisherCertificate(
   pdf.line(cx - 58, dividerY, cx + 58, dividerY);
 
   pdf.setFont('helvetica', 'bold');
-  pdf.setFontSize(8.5);
+  pdf.setFontSize(8.4);
   pdf.setTextColor(82, 82, 91);
-  pdf.text(`${divisionText}  |  BIB #${bibText}`, cx, dividerY + 5.5, { align: 'center' });
+  pdf.text(`${divisionText}  |  BIB #${bibText}`, cx, dividerY + 5, { align: 'center' });
 
   const citationText = evaluation.isDnf
     ? `participated in ${raceTitle} (did not complete full course)`
     : `successfully completed ${raceTitle}`;
   pdf.setFont('times', 'italic');
-  pdf.setFontSize(11);
+  pdf.setFontSize(10.8);
   pdf.setTextColor(39, 39, 42);
   const citationLines = (pdf.splitTextToSize(citationText, evaluation.isDnf ? 148 : 220) as string[]).slice(0, 2);
   citationLines.forEach((line, idx) => {
-    pdf.text(line, cx, dividerY + 12 + idx * 5.2, { align: 'center' });
+    pdf.text(line, cx, dividerY + 11 + idx * 4.8, { align: 'center' });
   });
 
-  // 5. Four Telemetry Cards (y=127..163, x=16..281)
-  const cardTop = 127;
-  const cardHeight = 36;
-  const cardWidth = 62.5;
-  const cardGap = 5;
+  // 5. Zone 3: Timing & Rank Grid (Conditionally formatted for Standard vs Penalized Finisher or DNF)
+  if (evaluation.isDnf) {
+    const cardTop = 127;
+    const cardHeight = 36;
+    const cardWidth = 62.5;
+    const cardGap = 5;
 
-  const drawCardShell = (colIndex: number, accentCrimson = false) => {
-    const x = 16 + colIndex * (cardWidth + cardGap);
-    pdf.setFillColor(255, 255, 255);
-    pdf.setDrawColor(212, 212, 216);
-    pdf.setLineWidth(0.35);
-    pdf.rect(x, cardTop, cardWidth, cardHeight, 'FD');
+    const drawCardShell = (colIndex: number, accentCrimson = false) => {
+      const x = 16 + colIndex * (cardWidth + cardGap);
+      pdf.setFillColor(255, 255, 255);
+      pdf.setDrawColor(212, 212, 216);
+      pdf.setLineWidth(0.35);
+      pdf.rect(x, cardTop, cardWidth, cardHeight, 'FD');
 
-    if (accentCrimson) {
-      pdf.setFillColor(185, 28, 28);
-    } else {
-      pdf.setFillColor(24, 24, 27);
+      if (accentCrimson) {
+        pdf.setFillColor(185, 28, 28);
+      } else {
+        pdf.setFillColor(24, 24, 27);
+      }
+      pdf.rect(x, cardTop, cardWidth, 1.5, 'F');
+      return { x, centerX: x + cardWidth / 2 };
+    };
+
+    // Card 1: Distance / Division
+    {
+      const { centerX } = drawCardShell(0, false);
+      pdf.setFont('helvetica', 'bold');
+      pdf.setFontSize(7.2);
+      pdf.setTextColor(113, 113, 122);
+      pdf.text('DISTANCE / DIVISION', centerX, cardTop + 8.5, { align: 'center' });
+
+      pdf.setFont('helvetica', 'bold');
+      pdf.setFontSize(baseDistance.length > 10 ? 12 : 15);
+      pdf.setTextColor(15, 23, 42);
+      pdf.text(baseDistance, centerX, cardTop + 19.5, { align: 'center' });
+
+      pdf.setFont('helvetica', 'normal');
+      pdf.setFontSize(7.8);
+      pdf.setTextColor(82, 82, 91);
+      pdf.text(entryLabel, centerX, cardTop + 29, { align: 'center' });
     }
-    pdf.rect(x, cardTop, cardWidth, 1.5, 'F');
-    return { x, centerX: x + cardWidth / 2 };
-  };
 
-  // Card 1: Distance / Division
-  {
-    const { centerX } = drawCardShell(0, false);
-    pdf.setFont('helvetica', 'bold');
-    pdf.setFontSize(7.2);
-    pdf.setTextColor(113, 113, 122);
-    pdf.text('DISTANCE / DIVISION', centerX, cardTop + 8.5, { align: 'center' });
+    // Card 2: Finish Status (DNF / DQ)
+    {
+      const { centerX } = drawCardShell(1, true);
+      pdf.setFont('helvetica', 'bold');
+      pdf.setFontSize(7.2);
+      pdf.setTextColor(113, 113, 122);
+      pdf.text('FINISH STATUS', centerX, cardTop + 8.5, { align: 'center' });
 
-    pdf.setFont('helvetica', 'bold');
-    pdf.setFontSize(baseDistance.length > 10 ? 12 : 15);
-    pdf.setTextColor(15, 23, 42);
-    pdf.text(baseDistance, centerX, cardTop + 19.5, { align: 'center' });
-
-    pdf.setFont('helvetica', 'normal');
-    pdf.setFontSize(7.8);
-    pdf.setTextColor(82, 82, 91);
-    pdf.text(entryLabel, centerX, cardTop + 29, { align: 'center' });
-  }
-
-  // Card 2: Official Time OR Finish Status (DNF)
-  {
-    const { centerX } = drawCardShell(1, evaluation.isDnf);
-    pdf.setFont('helvetica', 'bold');
-    pdf.setFontSize(7.2);
-    pdf.setTextColor(113, 113, 122);
-    pdf.text(evaluation.isDnf ? 'FINISH STATUS' : 'OFFICIAL TIME', centerX, cardTop + 8.5, { align: 'center' });
-
-    if (evaluation.isDnf) {
       pdf.setFont('helvetica', 'bold');
       pdf.setFontSize(16);
       pdf.setTextColor(185, 28, 28);
@@ -662,35 +879,16 @@ export async function createFinisherCertificate(
       reasonLines.forEach((line, idx) => {
         pdf.text(line, centerX, cardTop + 26.8 + idx * 3.8, { align: 'center' });
       });
-    } else {
-      const timeVal = formatSafeRaceTime(result?.finishTime);
-      pdf.setFont('helvetica', 'bold');
-      pdf.setFontSize(timeVal.length > 11 ? 13 : 15);
-      pdf.setTextColor(15, 23, 42);
-      pdf.text(timeVal, centerX, cardTop + 19.5, { align: 'center' });
-
-      const methodLabel =
-        result?.timingMethod === 'chip'
-          ? 'Chip timing'
-          : result?.timingMethod === 'transition'
-            ? 'Relay transition'
-            : 'Gun timing';
-      pdf.setFont('helvetica', 'normal');
-      pdf.setFontSize(7.8);
-      pdf.setTextColor(82, 82, 91);
-      pdf.text(methodLabel, centerX, cardTop + 29, { align: 'center' });
     }
-  }
 
-  // Card 3: Official Ranking OR Course Progress
-  {
-    const { centerX } = drawCardShell(2, false);
-    pdf.setFont('helvetica', 'bold');
-    pdf.setFontSize(7.2);
-    pdf.setTextColor(113, 113, 122);
-    pdf.text(evaluation.isDnf ? 'COURSE PROGRESS' : 'OFFICIAL RANKING', centerX, cardTop + 8.5, { align: 'center' });
+    // Card 3: Course Progress
+    {
+      const { centerX } = drawCardShell(2, false);
+      pdf.setFont('helvetica', 'bold');
+      pdf.setFontSize(7.2);
+      pdf.setTextColor(113, 113, 122);
+      pdf.text('COURSE PROGRESS', centerX, cardTop + 8.5, { align: 'center' });
 
-    if (evaluation.isDnf) {
       const progressText =
         evaluation.totalCheckpoints > 0
           ? `${evaluation.checkpointsCompleted}/${evaluation.totalCheckpoints} CPs`
@@ -710,104 +908,252 @@ export async function createFinisherCertificate(
       lastLines.forEach((line, idx) => {
         pdf.text(line, centerX, cardTop + 26.8 + idx * 3.8, { align: 'center' });
       });
-    } else {
-      const isPodiumIneligible = Boolean(result?.podiumIneligible);
-      const rankNum = isPodiumIneligible ? undefined : (result?.overallRank ?? result?.rank);
-      const rankText =
-        !isPodiumIneligible && typeof rankNum === 'number' && Number.isFinite(rankNum) && rankNum > 0
-          ? `#${rankNum}`
-          : 'Unranked';
-      pdf.setFont('helvetica', 'bold');
-      pdf.setFontSize(isPodiumIneligible ? 13.5 : 15);
-      pdf.setTextColor(15, 23, 42);
-      pdf.text(rankText, centerX, isPodiumIneligible ? cardTop + 17.5 : cardTop + 19.5, { align: 'center' });
+    }
 
-      const rankSub = isPodiumIneligible
-        ? sanitizeAsciiLabel(result?.podiumIneligibleReason || 'Not eligible for podium')
-        : result?.categoryLabel && typeof result?.categoryRank === 'number'
-          ? `${sanitizeAsciiLabel(result.categoryLabel)} (#${result.categoryRank})`
-          : `${sanitizeAsciiLabel(rawDistance || 'Open')} Overall`;
+    // Card 4: Event Date
+    {
+      const { centerX } = drawCardShell(3, false);
+      pdf.setFont('helvetica', 'bold');
+      pdf.setFontSize(7.2);
+      pdf.setTextColor(113, 113, 122);
+      pdf.text('EVENT DATE', centerX, cardTop + 8.5, { align: 'center' });
+
+      pdf.setFont('helvetica', 'bold');
+      pdf.setFontSize(formattedEventDate.length > 13 ? 11.5 : 13.5);
+      pdf.setTextColor(15, 23, 42);
+      pdf.text(formattedEventDate, centerX, cardTop + 19.5, { align: 'center' });
+
+      const card4Sub = evaluation.lastCheckpointTime
+        ? `Last scan ${formatSafeClockTime(evaluation.lastCheckpointTime)}`
+        : 'Non-Finisher Record';
       pdf.setFont('helvetica', 'normal');
-      pdf.setFontSize(isPodiumIneligible ? 6.6 : 7.4);
-      pdf.setTextColor(isPodiumIneligible ? 146 : 82, isPodiumIneligible ? 64 : 82, isPodiumIneligible ? 14 : 91);
-      const subLines = (pdf.splitTextToSize(rankSub, cardWidth - 7) as string[]).slice(0, isPodiumIneligible ? 3 : 2);
-      const subStartY = isPodiumIneligible ? cardTop + 23.5 : cardTop + 27.5;
-      const subStepY = isPodiumIneligible ? 3.4 : 3.8;
-      subLines.forEach((line, idx) => {
-        pdf.text(line, centerX, subStartY + idx * subStepY, { align: 'center' });
-      });
+      pdf.setFontSize(7.4);
+      pdf.setTextColor(82, 82, 91);
+      pdf.text(card4Sub, centerX, cardTop + 29, { align: 'center' });
+    }
+  } else {
+    const vm = buildFinisherCertificateViewModel(race, runner, result, options);
+    const zoneTop = 120;
+    const zoneHeight = 47;
+
+    // Module A: Primary Official Time Hero Card (x=16..130, w=114)
+    {
+      const heroX = 16;
+      const heroW = 114;
+      const heroCx = heroX + heroW / 2;
+
+      pdf.setFillColor(255, 255, 255);
+      pdf.setDrawColor(vm.hasPenalty ? 234 : 212, vm.hasPenalty ? 88 : 212, vm.hasPenalty ? 12 : 216);
+      pdf.setLineWidth(vm.hasPenalty ? 0.5 : 0.35);
+      pdf.rect(heroX, zoneTop, heroW, zoneHeight, 'FD');
+
+      if (vm.hasPenalty) {
+        pdf.setFillColor(234, 88, 12);
+      } else {
+        pdf.setFillColor(24, 24, 27);
+      }
+      pdf.rect(heroX, zoneTop, heroW, 1.8, 'F');
+
+      pdf.setFont('helvetica', 'bold');
+      pdf.setFontSize(7.4);
+      pdf.setTextColor(113, 113, 122);
+      pdf.text(vm.primaryStatLabel, heroCx, zoneTop + 7.5, { align: 'center' });
+
+      pdf.setFont('helvetica', 'bold');
+      pdf.setFontSize(22);
+      pdf.setTextColor(15, 23, 42);
+      pdf.text(vm.primaryStatValue, heroCx, vm.hasPenalty ? zoneTop + 17.5 : zoneTop + 20, { align: 'center' });
+
+      pdf.setFont('helvetica', 'normal');
+      pdf.setFontSize(8);
+      pdf.setTextColor(82, 82, 91);
+      pdf.text(vm.timeBreakdownSubLine, heroCx, vm.hasPenalty ? zoneTop + 24.5 : zoneTop + 29.5, { align: 'center' });
+
+      if (vm.hasPenalty && vm.penaltyNoticeBadge) {
+        // Coral/amber outline pill below time breakdown
+        const pillX = heroX + 5;
+        const pillY = zoneTop + 28.5;
+        const pillW = heroW - 10;
+        const pillH = 8.4;
+        pdf.setFillColor(255, 247, 237);
+        pdf.setDrawColor(234, 88, 12);
+        pdf.setLineWidth(0.55);
+        pdf.roundedRect(pillX, pillY, pillW, pillH, 4.2, 4.2, 'FD');
+
+        pdf.setFont('helvetica', 'bold');
+        pdf.setFontSize(6.2);
+        pdf.setTextColor(194, 65, 12);
+        pdf.text(vm.penaltyNoticeBadge, heroCx, pillY + 5.4, { align: 'center' });
+
+        const footerNoteParts: string[] = [];
+        if (vm.missingGearNote) footerNoteParts.push(`Missing: ${vm.missingGearNote}`);
+        if (vm.secondaryChipTimeLine) footerNoteParts.push(vm.secondaryChipTimeLine);
+        if (footerNoteParts.length > 0) {
+          pdf.setFont('helvetica', 'normal');
+          pdf.setFontSize(6.7);
+          pdf.setTextColor(113, 113, 122);
+          const fitted = (pdf.splitTextToSize(footerNoteParts.join('  \u2022  '), heroW - 8) as string[])[0];
+          pdf.text(fitted, heroCx, zoneTop + 42.8, { align: 'center' });
+        }
+      } else {
+        pdf.setFont('helvetica', 'normal');
+        pdf.setFontSize(7.5);
+        pdf.setTextColor(113, 113, 122);
+        pdf.text(`${baseDistance}  \u2022  ${entryLabel}`, heroCx, zoneTop + 38.5, { align: 'center' });
+      }
+    }
+
+    // Module B: 2x2 Pace & Standings Grid (x=134..238, w=104)
+    {
+      const gridX = 134;
+      const cellW = 50;
+      const cellH = 22;
+      const colGap = 4;
+      const rowGap = 3;
+
+      const statCells = [
+        {
+          col: 0,
+          row: 0,
+          label: 'AVERAGE PACE',
+          value: vm.averagePace,
+          sub: vm.hasPenalty ? 'Adjusted official pace' : `${baseDistance} official pace`,
+        },
+        {
+          col: 1,
+          row: 0,
+          label: 'OVERALL RANK',
+          value: vm.overallRankLabel,
+          sub: divisionText,
+        },
+        {
+          col: 0,
+          row: 1,
+          label: 'GENDER RANK',
+          value: vm.genderRankLabel,
+          sub: vm.hasPenalty ? 'Adjusted standing' : 'Gender standing',
+        },
+        {
+          col: 1,
+          row: 1,
+          label: 'AGE RANK',
+          value: vm.ageRankLabel,
+          sub: vm.ageCategoryLabel,
+        },
+      ];
+
+      for (const cell of statCells) {
+        const x = gridX + cell.col * (cellW + colGap);
+        const y = zoneTop + cell.row * (cellH + rowGap);
+        const cellCx = x + cellW / 2;
+
+        pdf.setFillColor(255, 255, 255);
+        pdf.setDrawColor(212, 212, 216);
+        pdf.setLineWidth(0.35);
+        pdf.rect(x, y, cellW, cellH, 'FD');
+
+        pdf.setFillColor(24, 24, 27);
+        pdf.rect(x, y, cellW, 1.3, 'F');
+
+        pdf.setFont('helvetica', 'bold');
+        pdf.setFontSize(6.6);
+        pdf.setTextColor(113, 113, 122);
+        pdf.text(cell.label, cellCx, y + 6.2, { align: 'center' });
+
+        pdf.setFont('helvetica', 'bold');
+        pdf.setFontSize(cell.value.length > 9 ? 11 : 13);
+        pdf.setTextColor(15, 23, 42);
+        pdf.text(cell.value, cellCx, y + 13.8, { align: 'center' });
+
+        pdf.setFont('helvetica', 'normal');
+        pdf.setFontSize(6.6);
+        pdf.setTextColor(82, 82, 91);
+        const subLine = (pdf.splitTextToSize(cell.sub, cellW - 6) as string[])[0] || '';
+        pdf.text(subLine, cellCx, y + 19.2, { align: 'center' });
+      }
+    }
+
+    // Module C: QR Result Verification Card (x=242..281, w=39)
+    {
+      const qrBoxX = 242;
+      const qrBoxW = 39;
+      const qrBoxCx = qrBoxX + qrBoxW / 2;
+
+      pdf.setFillColor(255, 255, 255);
+      pdf.setDrawColor(212, 212, 216);
+      pdf.setLineWidth(0.35);
+      pdf.rect(qrBoxX, zoneTop, qrBoxW, zoneHeight, 'FD');
+
+      pdf.setFillColor(185, 28, 28);
+      pdf.rect(qrBoxX, zoneTop, qrBoxW, 1.8, 'F');
+
+      pdf.setFont('helvetica', 'bold');
+      pdf.setFontSize(6.4);
+      pdf.setTextColor(113, 113, 122);
+      pdf.text('VERIFY RESULT', qrBoxCx, zoneTop + 6.6, { align: 'center' });
+
+      const qrSizeMm = 27.5;
+      const qrDrawX = qrBoxCx - qrSizeMm / 2;
+      const qrDrawY = zoneTop + 8.8;
+      await drawVectorQrCode(pdf, vm.verificationUrl, qrDrawX, qrDrawY, qrSizeMm);
+      pdf.link(qrBoxX, zoneTop, qrBoxW, zoneHeight, { url: vm.verificationUrl });
+
+      pdf.setFont('helvetica', 'bold');
+      pdf.setFontSize(6);
+      pdf.setTextColor(63, 63, 70);
+      pdf.text(vm.hasPenalty ? 'SPLITS + GEAR LOG' : 'LIVE SPLIT RECORD', qrBoxCx, zoneTop + 40.5, { align: 'center' });
+
+      pdf.setFont('helvetica', 'normal');
+      pdf.setFontSize(5.6);
+      pdf.setTextColor(113, 113, 122);
+      pdf.text('Scan QR to verify', qrBoxCx, zoneTop + 44.2, { align: 'center' });
     }
   }
 
-  // Card 4: Event Date & Verification
-  {
-    const { centerX } = drawCardShell(3, false);
-    pdf.setFont('helvetica', 'bold');
-    pdf.setFontSize(7.2);
-    pdf.setTextColor(113, 113, 122);
-    pdf.text('EVENT DATE', centerX, cardTop + 8.5, { align: 'center' });
-
-    pdf.setFont('helvetica', 'bold');
-    pdf.setFontSize(formattedEventDate.length > 13 ? 11.5 : 13.5);
-    pdf.setTextColor(15, 23, 42);
-    pdf.text(formattedEventDate, centerX, cardTop + 19.5, { align: 'center' });
-
-    const card4Sub = evaluation.isDnf
-      ? (evaluation.lastCheckpointTime ? `Last scan ${formatSafeClockTime(evaluation.lastCheckpointTime)}` : 'Non-Finisher Record')
-      : 'Status: Verified Finisher';
-    pdf.setFont('helvetica', 'normal');
-    pdf.setFontSize(7.4);
-    pdf.setTextColor(82, 82, 91);
-    pdf.text(card4Sub, centerX, cardTop + 29, { align: 'center' });
-  }
-
-  // 6. Footer Bar & Signature Line (y=170..194)
+  // 6. Footer Bar & Signature Line (y=172..194)
   pdf.setDrawColor(228, 228, 231);
   pdf.setLineWidth(0.35);
-  pdf.line(16, 170, 281, 170);
+  pdf.line(16, 172, 281, 172);
 
-  // Left signature block
   pdf.setDrawColor(113, 113, 122);
   pdf.setLineWidth(0.4);
-  pdf.line(18, 181.5, 72, 181.5);
+  pdf.line(18, 182.5, 72, 182.5);
   pdf.setFont('helvetica', 'bold');
   pdf.setFontSize(7);
   pdf.setTextColor(63, 63, 70);
-  pdf.text('RACE TIMING DIRECTOR', 18, 186);
+  pdf.text('RACE TIMING DIRECTOR', 18, 187);
   pdf.setFont('helvetica', 'normal');
   pdf.setFontSize(7);
   pdf.setTextColor(113, 113, 122);
-  pdf.text('RacePulse PH Official Timing', 18, 190);
+  pdf.text('RacePulse PH Official Timing', 18, 191);
 
-  // Center brand sign-off
   const issuedDate = formatCertificateDate(new Date().toISOString().slice(0, 10));
   pdf.setFont('times', 'italic');
   pdf.setFontSize(9.5);
   pdf.setTextColor(82, 82, 91);
-  pdf.text('Happy running ka Racepulse!', cx, 181.5, { align: 'center' });
+  pdf.text('Happy running ka Racepulse!', cx, 182.5, { align: 'center' });
   pdf.setFont('helvetica', 'normal');
   pdf.setFontSize(7);
   pdf.setTextColor(113, 113, 122);
-  pdf.text(`Issued ${issuedDate}`, cx, 187.5, { align: 'center' });
+  pdf.text(`Issued ${issuedDate}`, cx, 188.5, { align: 'center' });
 
-  // Right verification badge
   const raceTag = safeFilename(race.id || race.name).slice(0, 8).toUpperCase();
   const certId = `CERT-${raceTag}-${safeFilename(bibText).toUpperCase()}`;
   pdf.setFont('helvetica', 'bold');
   pdf.setFontSize(7.2);
   pdf.setTextColor(63, 63, 70);
-  pdf.text(certId, 279, 181.5, { align: 'right' });
+  pdf.text(certId, 279, 182.5, { align: 'right' });
 
   pdf.setFont('helvetica', 'bold');
   pdf.setFontSize(7.4);
   if (evaluation.isDnf) {
     pdf.setTextColor(185, 28, 28);
-    pdf.text(evaluation.status === 'disqualified' ? 'STATUS: DISQUALIFIED (DNF)' : 'STATUS: DID NOT FINISH (DNF)', 279, 187.5, {
+    pdf.text(evaluation.status === 'disqualified' ? 'STATUS: DISQUALIFIED (DNF)' : 'STATUS: DID NOT FINISH (DNF)', 279, 188.5, {
       align: 'right',
     });
   } else {
     pdf.setTextColor(21, 128, 61);
-    pdf.text('STATUS: OFFICIAL FINISHER', 279, 187.5, { align: 'right' });
+    pdf.text('STATUS: OFFICIAL FINISHER', 279, 188.5, { align: 'right' });
   }
 
   // 7. Overlay angled official DNF rubber stamp on top when runner did not finish

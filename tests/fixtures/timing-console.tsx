@@ -10,10 +10,11 @@ import WorkspaceShell from '../../src/components/WorkspaceShell';
 import type { WorkspaceNavItem } from '../../src/components/BottomNav';
 import { AnimatedTabView } from '../../src/components/ui/MotionPrimitives';
 import { TimingConsoleForRace } from '../../src/components/TimingConsole';
+import { DashboardScheduleCalendar } from '../../src/components/DashboardScheduleCalendar';
 import type { ChipRead, Race, RunnerProfile, UserProfile } from '../../src/types';
 import { CalendarDays, Flag, LayoutGrid, LogOut, Moon, Sun, Timer, Tv } from 'lucide-react';
 
-type TimingMode = 'record' | 'mobile-checkin' | 'assign' | 'roster' | 'payments' | 'rankings' | 'rollcall';
+type TimingMode = 'record' | 'mobile-checkin' | 'assign' | 'roster' | 'payments' | 'rankings' | 'rollcall' | 'zone-test';
 
 const VALID_MODES: TimingMode[] = [
   'record',
@@ -23,13 +24,15 @@ const VALID_MODES: TimingMode[] = [
   'payments',
   'rankings',
   'rollcall',
+  'zone-test',
 ];
 
 const params = new URLSearchParams(window.location.search);
 const initialTheme = params.get('theme') === 'light' ? 'light' : 'dark';
+const requestedView = params.get('view');
 const requestedMode = params.get('mode') as TimingMode | null;
 const initialMode: TimingMode = requestedMode && VALID_MODES.includes(requestedMode) ? requestedMode : 'record';
-const isLiveFixture = params.get('live') === '1';
+const isLiveMode = params.get('live') === '1';
 
 const syntheticProfile: UserProfile = {
   uid: 'fixture-superadmin',
@@ -53,11 +56,21 @@ const syntheticRace: Race = {
   },
   completedAt: '2026-11-30T08:00:00.000Z',
   finishReviewWindowMs: 0,
+  penaltyAffectsCutoff: false,
+  gearPenalties: {
+    '5-104': {
+      penaltySeconds: 1800,
+      penaltyLabel: 'Without Mandatory Gear',
+      missingGearNote: 'Headlamp',
+      checkpointId: 'cp-finish',
+      flaggedAt: '2026-11-29T22:38:20.000Z',
+    },
+  },
   manualPaymentEnabled: true,
   distances: [
-    { id: 'd-5k', km: 5, label: '5K', price: 750 },
-    { id: 'd-10k', km: 10, label: '10K', price: 950 },
-    { id: 'd-21k', km: 21, label: '21K', price: 1450 },
+    { id: 'd-5k', km: 5, label: '5K', price: 750, cutoffMinutes: 90 },
+    { id: 'd-10k', km: 10, label: '10K', price: 950, cutoffMinutes: 150 },
+    { id: 'd-21k', km: 21, label: '21K', price: 1450, cutoffMinutes: 270 },
   ],
   entryCategories: ['solo', 'duo'],
   inclusions: ['Singlet', 'Timing Chip', 'Finisher Medal'],
@@ -81,9 +94,12 @@ const syntheticRunners: RunnerProfile[] = Array.from({ length: 36 }, (_, idx) =>
   const bibPrefix = dist.replace('K', '');
   const bibNumber = `${bibPrefix}-${String(idx + 101).padStart(3, '0')}`;
   const isLongName = idx % 5 === 0;
-  const fullName = isLongName
-    ? `CHRISTOPHER ALEXANDER MONTENEGRO-VILLANUEVA ${idx + 1}`
-    : `MARIA CLARA DELOS SANTOS ${idx + 1}`;
+  const isFreeSlot = idx === 2 || idx === 7;
+  const fullName = isFreeSlot
+    ? (idx === 2 ? 'JUAN DELA CRUZ' : 'MARIA SANTOS')
+    : isLongName
+      ? `CHRISTOPHER ALEXANDER MONTENEGRO-VILLANUEVA ${idx + 1}`
+      : `MARIA CLARA DELOS SANTOS ${idx + 1}`;
   const hasChip = idx % 3 !== 0;
   const chipId = hasChip ? `E28068940000401A7B3C${String(1000 + idx)}` : undefined;
   const isPaid = idx % 2 === 0;
@@ -93,6 +109,7 @@ const syntheticRunners: RunnerProfile[] = Array.from({ length: 36 }, (_, idx) =>
     fullName,
     bibNumber,
     chipId,
+    isFreeSlot: isFreeSlot || undefined,
     kitClaimedAt: idx % 4 === 0 ? '2026-11-29T10:00:00.000Z' : undefined,
     shirtSize: idx % 2 === 0 ? 'M' : 'L',
     distance: dist,
@@ -166,11 +183,34 @@ const syntheticChipReads: ChipRead[] = syntheticRunners.slice(0, 20).flatMap((ru
   return reads;
 });
 
+const liveRace: Race = isLiveMode ? { ...syntheticRace, completedAt: undefined } : syntheticRace;
+const liveRunners: RunnerProfile[] = isLiveMode
+  ? syntheticRunners.map((runner, idx) => (idx === 18 ? { ...runner, startsAfterBib: '5-101' } : runner))
+  : syntheticRunners;
+const liveChipReads: ChipRead[] = isLiveMode
+  ? [
+      ...syntheticChipReads.filter((read) => read.bibNumber !== '5-119' || read.checkpointId === 'cp-checkin'),
+      ...[21, 24, 27, 22, 25].map((idx) => {
+        const runner = liveRunners[idx];
+        return {
+          id: `read-ci-live-${runner.bibNumber}`,
+          raceId: syntheticRace.id,
+          bibNumber: runner.bibNumber,
+          chipId: runner.chipId,
+          checkpointId: 'cp-checkin',
+          timestamp: `2026-11-29T21:${String(30 + idx).padStart(2, '0')}:00.0000000Z`,
+          source: 'manual' as const,
+          recordedBy: 'fixture-superadmin',
+          createdAt: `2026-11-29T21:${String(30 + idx).padStart(2, '0')}:00.000Z`,
+        };
+      }),
+    ]
+  : syntheticChipReads;
+
 function TimingFixtureShell() {
   const [dark, setDark] = useState(initialTheme === 'dark');
-  const [fixtureRunners, setFixtureRunners] = useState<RunnerProfile[]>(syntheticRunners);
-  const [fixtureReads, setFixtureReads] = useState<ChipRead[]>(syntheticChipReads);
-  const activeRace: Race = isLiveFixture ? { ...syntheticRace, completedAt: undefined } : syntheticRace;
+  const [fixtureRunners, setFixtureRunners] = useState<RunnerProfile[]>(liveRunners);
+  const [fixtureReads, setFixtureReads] = useState<ChipRead[]>(liveChipReads);
   const modeNonce = 1;
   const headerCtx = useWorkspaceHeader();
 
@@ -279,18 +319,32 @@ function TimingFixtureShell() {
               </div>
             </div>
 
-            <TimingConsoleForRace
-              race={activeRace}
-              races={[activeRace]}
-              onSelectRace={() => {}}
-              uid={syntheticProfile.uid}
-              initialMode={initialMode}
-              initialModeNonce={modeNonce}
-              fixtureRunners={fixtureRunners}
-              fixtureChipReads={fixtureReads}
-              onFixtureRunnersChange={setFixtureRunners}
-              onFixtureChipReadsChange={isLiveFixture ? setFixtureReads : undefined}
-            />
+            {requestedView === 'calendar' ? (
+              <DashboardScheduleCalendar
+                races={[
+                  liveRace,
+                  { ...liveRace, id: 'race-cebu-2026', name: 'CEBU COASTAL HALF MARATHON', date: '2026-11-15', completedAt: undefined },
+                  { ...liveRace, id: 'race-davao-2026', name: 'DAVAO HIGHLANDS 50K', date: '2026-11-22', completedAt: undefined },
+                ]}
+                runnerCountByRaceId={{ 'race-sumilao-2026': 36, 'race-cebu-2026': 412, 'race-davao-2026': 185 }}
+                onOpenTiming={() => {}}
+                onOpenSetup={() => {}}
+                onOpenLiveHub={() => {}}
+              />
+            ) : (
+              <TimingConsoleForRace
+                race={liveRace}
+                races={[liveRace]}
+                onSelectRace={() => {}}
+                uid={syntheticProfile.uid}
+                initialMode={initialMode}
+                initialModeNonce={modeNonce}
+                fixtureRunners={fixtureRunners}
+                fixtureChipReads={fixtureReads}
+                onFixtureRunnersChange={setFixtureRunners}
+                onFixtureChipReadsChange={isLiveMode ? setFixtureReads : undefined}
+              />
+            )}
           </AnimatedTabView>
         </WorkspaceShell>
       </div>

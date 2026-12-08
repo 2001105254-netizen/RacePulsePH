@@ -2,12 +2,14 @@ import type {
   ChipRead,
   PublicDnfEntry,
   PublicLeaderboardEntry,
+  PublicLeaderboardSplit,
   PublicLiveResults,
   Race,
   RunnerProfile,
   RunnerResult,
 } from '../types';
 import { evaluateCertificateEligibility } from './finisherCertificate';
+import { MANDATORY_GEAR_PENALTY_LABEL } from './penalties';
 import { buildPublicRaceStats } from './publicLandingStats';
 import { isUnnamedFreeSlot, runnerDivisionLabel, runnerEntryCategory } from './raceEntry';
 import { getCheckpointsByType } from './timing';
@@ -29,17 +31,28 @@ export function publicLeaderboardDisplayName(
 export function buildPublicLeaderboardEntry(
   result: RunnerResult,
   divisionOverride?: string,
+  checkpoints?: Race['checkpoints'],
 ): PublicLeaderboardEntry {
   const unnamedFreeSlot = isUnnamedFreeSlot(result.runnerProfile);
   const podiumIneligible = Boolean(result.podiumIneligible);
   const effectiveOverallRank = podiumIneligible ? undefined : (result.overallRank ?? result.rank);
+  const labelById = checkpoints ? new Map(checkpoints.map((cp) => [cp.id, cp.label])) : null;
+  const splits: PublicLeaderboardSplit[] = labelById
+    ? result.splits.map((split) => ({
+        checkpointId: split.checkpointId,
+        label: labelById.get(split.checkpointId) || split.checkpointId,
+        timestamp: split.timestamp,
+      }))
+    : [];
   return {
     bibNumber: result.bibNumber,
     fullName: publicLeaderboardDisplayName(result.runnerProfile, result.bibNumber),
     ...(unnamedFreeSlot ? { isFreeSlot: true } : {}),
+    ...(result.runnerProfile && !unnamedFreeSlot ? { gender: result.runnerProfile.gender } : {}),
     distance: divisionOverride ?? runnerDivisionLabel(result.runnerProfile),
     rank: podiumIneligible ? 0 : (result.rank ?? 0),
     ...(effectiveOverallRank !== undefined ? { overallRank: effectiveOverallRank } : {}),
+    ...(!podiumIneligible && result.genderRank ? { genderRank: result.genderRank } : {}),
     ...(!podiumIneligible && result.categoryRank ? { categoryRank: result.categoryRank } : {}),
     ...(!podiumIneligible && result.categoryLabel ? { categoryLabel: result.categoryLabel } : {}),
     ...(!podiumIneligible && result.specialAgeAwards?.length ? { specialAgeAwards: result.specialAgeAwards } : {}),
@@ -49,35 +62,47 @@ export function buildPublicLeaderboardEntry(
     ...(result.sequenceStartTime ? { sequenceStartTime: result.sequenceStartTime } : {}),
     ...(result.chipTime ? { chipTime: result.chipTime } : {}),
     ...(result.gunTime ? { gunTime: result.gunTime } : {}),
+    ...(result.rawFinishTime ? { rawFinishTime: result.rawFinishTime } : {}),
     finishTime: result.finishTime!,
+    ...(result.penaltySeconds ? { penaltySeconds: result.penaltySeconds, penaltyLabel: result.penaltyLabel || MANDATORY_GEAR_PENALTY_LABEL } : {}),
+    ...(result.missingGearNote ? { missingGearNote: result.missingGearNote } : {}),
+    ...(splits.length > 0 ? { splits } : {}),
     finishReviewRequired: !!result.finishReviewRequired,
+    ...(result.missingStartScan ? { missingStartScan: true } : {}),
+    ...(result.missingIntermediateLabels?.length ? { missingIntermediateLabels: result.missingIntermediateLabels } : {}),
   };
 }
 
-export function buildPublicLeaders(results: RunnerResult[]): PublicLeaderboardEntry[] {
+export function buildPublicLeaders(
+  results: RunnerResult[],
+  checkpoints?: Race['checkpoints'],
+): PublicLeaderboardEntry[] {
   const byDivision = new Map<string, PublicLeaderboardEntry[]>();
   for (const result of results) {
     if (!result.finishTime || !result.rank || result.disqualified || result.podiumIneligible) continue;
     const division = runnerDivisionLabel(result.runnerProfile);
     const list = byDivision.get(division) ?? [];
     if (list.length >= 5) continue;
-    list.push(buildPublicLeaderboardEntry(result, division));
+    list.push(buildPublicLeaderboardEntry(result, division, checkpoints));
     byDivision.set(division, list);
   }
   return Array.from(byDivision.values()).flat();
 }
 
-export function buildPublicOfficialResults(results: RunnerResult[]): PublicLeaderboardEntry[] {
+export function buildPublicOfficialResults(
+  results: RunnerResult[],
+  checkpoints?: Race['checkpoints'],
+): PublicLeaderboardEntry[] {
   return results
     .map((result, sourceIndex) => ({ result, sourceIndex }))
     .filter(({ result }) => Boolean(result.finishTime) && !result.disqualified && (Boolean(result.rank) || Boolean(result.podiumIneligible)))
     .map(({ result, sourceIndex }) => ({
-      entry: buildPublicLeaderboardEntry(result),
+      entry: buildPublicLeaderboardEntry(result, undefined, checkpoints),
       sourceIndex,
       finishSeconds: result.finishSeconds,
     }))
     .sort((a, b) => {
-      const divCmp = a.entry.distance.localeCompare(b.entry.distance);
+      const divCmp = a.entry.distance.localeCompare(b.entry.distance, undefined, { numeric: true });
       if (divCmp !== 0) return divCmp;
       if (a.finishSeconds !== undefined && b.finishSeconds !== undefined && a.finishSeconds !== b.finishSeconds) {
         return a.finishSeconds - b.finishSeconds;
@@ -116,10 +141,14 @@ export function buildPublicDnfEntries(
         checkpointsCompleted: evalResult.checkpointsCompleted,
         totalCheckpoints: evalResult.totalCheckpoints,
         ...(evalResult.startedAt && !evalResult.isDns ? { startedAt: evalResult.startedAt } : {}),
+        ...(result.rawFinishTime ? { rawFinishTime: result.rawFinishTime } : {}),
+        ...(result.finishTime ? { finishTime: result.finishTime } : {}),
+        ...(result.penaltySeconds ? { penaltySeconds: result.penaltySeconds, penaltyLabel: result.penaltyLabel || MANDATORY_GEAR_PENALTY_LABEL } : {}),
+        ...(result.missingGearNote ? { missingGearNote: result.missingGearNote } : {}),
       };
     })
     .filter((entry): entry is PublicDnfEntry => entry !== null)
-    .sort((a, b) => a.distance.localeCompare(b.distance) || a.bibNumber.localeCompare(b.bibNumber));
+    .sort((a, b) => a.distance.localeCompare(b.distance, undefined, { numeric: true }) || a.bibNumber.localeCompare(b.bibNumber));
 }
 
 export function fitLiveResultsPayload(initial: PublicLiveResults): PublicLiveResults {
@@ -133,6 +162,12 @@ export function fitLiveResultsPayload(initial: PublicLiveResults): PublicLiveRes
     officialResults: [...initial.officialResults],
     ...(initial.dnfResults ? { dnfResults: [...initial.dnfResults] } : {}),
   };
+  if (measureBytes(next) > 850_000) {
+    next = {
+      ...next,
+      officialResults: next.officialResults.map(({ splits: _splits, ...entry }) => entry),
+    };
+  }
   while (measureBytes(next) > 850_000 && next.dnfResults && next.dnfResults.length > 0) {
     const nextLen = Math.max(0, Math.floor(next.dnfResults.length * 0.8) - 1);
     const trimmedDnf = next.dnfResults.slice(0, nextLen);
@@ -196,9 +231,9 @@ export function buildPublicLiveResultsSnapshot(params: {
     0,
   );
 
-  const leaders = canPublishTiming ? (params.leaders ?? buildPublicLeaders(results)) : [];
+  const leaders = canPublishTiming ? (params.leaders ?? buildPublicLeaders(results, race.checkpoints)) : [];
   const officialResults = canPublishTiming
-    ? [...(params.officialResults ?? buildPublicOfficialResults(results))]
+    ? [...(params.officialResults ?? buildPublicOfficialResults(results, race.checkpoints))]
     : [];
   const dnfResults = canPublishTiming && completed
     ? [...(params.dnfResults ?? buildPublicDnfEntries(race, results))]

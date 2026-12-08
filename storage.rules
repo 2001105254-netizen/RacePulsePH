@@ -69,6 +69,14 @@ service firebase.storage {
         );
       allow delete: if writeAllowed();
     }
+    match /frame-assets/{ownerUid}/{file} {
+      allow read: if true;
+      allow create, update: if request.auth != null && request.auth.uid == ownerUid && can('race.artwork')
+        && file.matches('^[a-zA-Z0-9_-]{1,80}\\.(png|webp)$')
+        && request.resource.contentType != null && request.resource.contentType.matches('image/(png|webp)')
+        && request.resource.size < 8 * 1024 * 1024;
+      allow delete: if request.auth != null && request.auth.uid == ownerUid && can('race.artwork');
+    }
     function canHighlight(action) {
       let role = profile().role;
       let fallback = role in ['admin','superadmin'];

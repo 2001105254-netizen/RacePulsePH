@@ -24,6 +24,24 @@ export type RunnerGeolocationStatus =
   | 'unavailable'
   | 'error';
 
+export type GeolocationProfile = 'viewer' | 'tracking';
+
+export function resolveGeolocationFilterConfig(profile: GeolocationProfile = 'viewer'): {
+  maxAccuracyM: number;
+  initialCoarseLimitM: number;
+} {
+  if (profile === 'tracking') {
+    return { maxAccuracyM: 35, initialCoarseLimitM: 100 };
+  }
+  return { maxAccuracyM: 35, initialCoarseLimitM: 5000 };
+}
+
+export function formatAccuracy(meters: number): string {
+  const safe = Number.isFinite(meters) && meters > 0 ? meters : 0;
+  if (safe < 1000) return `±${Math.round(safe)} m`;
+  return `±${(safe / 1000).toFixed(1)} km`;
+}
+
 export interface RunnerLivePosition {
   lat: number;
   lon: number;
@@ -213,14 +231,16 @@ export function selectPublishedCourseForDistance<
  * Manages live browser/Capacitor runner geolocation with accuracy gating,
  * Kalman/EMA jitter suppression, continuous high-accuracy GNSS lock, and stale-fix tracking.
  */
-export function useRunnerGeolocation() {
+export function useRunnerGeolocation(options?: { profile?: GeolocationProfile }) {
+  const profile = options?.profile ?? 'viewer';
   const [status, setStatus] = useState<RunnerGeolocationStatus>('idle');
   const [position, setPosition] = useState<RunnerLivePosition | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [autoFollow, setAutoFollow] = useState(true);
   const cleanupWatchRef = useRef<(() => void) | null>(null);
   const staleIntervalRef = useRef<number | null>(null);
-  const filterRef = useRef<GpsFilterState>(createGpsFilterState({ maxAccuracyM: 35, initialCoarseLimitM: 100 }));
+  const filterRef = useRef<GpsFilterState>(createGpsFilterState(resolveGeolocationFilterConfig(profile)));
   const lastRawFixMsRef = useRef<number>(0);
 
   const clearTimersAndWatch = useCallback(() => {
@@ -236,12 +256,13 @@ export function useRunnerGeolocation() {
 
   const stopTracking = useCallback(() => {
     clearTimersAndWatch();
-    filterRef.current = createGpsFilterState({ maxAccuracyM: 35, initialCoarseLimitM: 100 });
+    filterRef.current = createGpsFilterState(resolveGeolocationFilterConfig(profile));
     lastRawFixMsRef.current = 0;
     setStatus('idle');
     setPosition(null);
     setError(null);
-  }, [clearTimersAndWatch]);
+    setNotice(null);
+  }, [clearTimersAndWatch, profile]);
 
   const applyRawFix = useCallback((fix: DeviceRawFix) => {
     const nowMs = Date.now();
@@ -279,9 +300,10 @@ export function useRunnerGeolocation() {
       });
       setStatus('active');
       setError(null);
+      setNotice(c.quality === 'coarse' ? 'Approximate location. Move outdoors for a sharper GPS fix.' : null);
     } else if (nextFilter.lastRejectReason) {
       setStatus('locating');
-      setError(nextFilter.lastRejectReason);
+      setNotice(nextFilter.lastRejectReason);
     }
   }, []);
 
@@ -289,6 +311,7 @@ export function useRunnerGeolocation() {
     if (!isGeolocationAvailable()) {
       setStatus('unavailable');
       setError('Device location is not supported in this environment.');
+      setNotice(null);
       return;
     }
 
@@ -304,26 +327,38 @@ export function useRunnerGeolocation() {
     if (!isSecure) {
       setStatus('unavailable');
       setError('Live GPS requires a secure HTTPS connection or native Android.');
+      setNotice(null);
       return;
     }
 
     clearTimersAndWatch();
     setError(null);
+    setNotice(null);
     setStatus('locating');
 
     cleanupWatchRef.current = watchDeviceLocation({
       enableHighAccuracy: true,
       onFix: applyRawFix,
+      onStatusNotice: (msg) => {
+        setNotice(msg);
+      },
       onError: (err) => {
         if (err.code === 1) {
           clearTimersAndWatch();
           setStatus('denied');
           setPosition(null);
           setError('Location access was denied. Enable location permission to see your spot on the map.');
+          setNotice(null);
+        } else if (err.code === 3) {
+          if (!filterRef.current.current) {
+            setStatus('locating');
+          }
+          setNotice('Still searching for GPS. Step outdoors or near a window.');
         } else {
           if (!filterRef.current.current) {
-            setStatus(err.code === 2 ? 'unavailable' : 'error');
-            setError(err.message || 'Waiting for clear GPS satellite lock. Keep moving or step outdoors.');
+            setStatus('unavailable');
+            setError(err.message || 'Location is unavailable right now. Turn on GPS and tap Retry.');
+            setNotice(null);
           }
         }
       },
@@ -342,10 +377,10 @@ export function useRunnerGeolocation() {
   }, [applyRawFix, clearTimersAndWatch]);
 
   const startTracking = useCallback(() => {
-    filterRef.current = createGpsFilterState({ maxAccuracyM: 35, initialCoarseLimitM: 100 });
+    filterRef.current = createGpsFilterState(resolveGeolocationFilterConfig(profile));
     lastRawFixMsRef.current = 0;
     startWatch();
-  }, [startWatch]);
+  }, [profile, startWatch]);
 
   useEffect(() => clearTimersAndWatch, [clearTimersAndWatch]);
 
@@ -353,6 +388,7 @@ export function useRunnerGeolocation() {
     status,
     position,
     error,
+    notice,
     autoFollow,
     setAutoFollow,
     startTracking,

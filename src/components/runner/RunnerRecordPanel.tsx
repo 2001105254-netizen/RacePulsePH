@@ -162,7 +162,7 @@ export default function RunnerRecordPanel({
   const runPickerTitleId = `${baseId}-run-picker-title`;
 
   const { confirm, notify } = useFeedback();
-  const geo = useRunnerGeolocation();
+  const geo = useRunnerGeolocation({ profile: 'tracking' });
 
   const [phase, setPhase] = useState<RecordPhase>('setup');
   const [mapStyleTheme, setMapStyleTheme] = useState<MapThemeMode>('light');
@@ -2928,6 +2928,15 @@ export default function RunnerRecordPanel({
               >
                 <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
                 <span>{geo.error}</span>
+              </div>
+            )}
+
+            {!geo.error && geo.notice && (
+              <div
+                role="status"
+                className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-inset)] px-3 py-2 text-xs text-[var(--text-secondary)]"
+              >
+                {geo.notice}
               </div>
             )}
 

@@ -1,10 +1,13 @@
 import { formatClockTime, formatRaceTime } from '../lib/preciseTime';
+import GearPenaltyBadge from './ui/GearPenaltyBadge';
 import { useEffect, useMemo, useState } from 'react';
 import { CirclePlay, ExternalLink, MapPinned, Radio, RefreshCw, Search, Trophy, Users2 } from 'lucide-react';
 import { subscribeLiveResultByRace } from '../lib/liveResultsStore';
 import { embeddableMapUrl, safeExternalUrl, youtubeEmbedUrl } from '../lib/liveBroadcast';
 import { isUnnamedFreeSlot } from '../lib/raceEntry';
+import { FreeSlotName } from './ui/FreeSlotName';
 import { SAFE_IFRAME_SANDBOX } from '../lib/security';
+import { filterPublicLeaderboardByAgeCategory } from '../lib/rankingFolders';
 import { PublicLiveResults, Race } from '../types';
 import { Select } from './ui/Select';
 
@@ -18,6 +21,8 @@ export default function PublicLiveRaceHub({ races }: PublicLiveRaceHubProps) {
   const [activeRaceId, setActiveRaceId] = useState(races[0]?.id || '');
   const [summary, setSummary] = useState<PublicLiveResults | null | undefined>(undefined);
   const [resultSearch, setResultSearch] = useState('');
+  const [distanceFilter, setDistanceFilter] = useState('all');
+  const [ageCategoryFilter, setAgeCategoryFilter] = useState('all');
 
   useEffect(() => {
     setActiveRaceId((current) => current && races.some((race) => race.id === current) ? current : (races[0]?.id || ''));
@@ -31,6 +36,9 @@ export default function PublicLiveRaceHub({ races }: PublicLiveRaceHubProps) {
       return;
     }
     setSummary(undefined);
+    setDistanceFilter('all');
+    setAgeCategoryFilter('all');
+    setResultSearch('');
     return subscribeLiveResultByRace(activeRace.id, setSummary);
   }, [activeRace?.id]);
 
@@ -54,9 +62,20 @@ export default function PublicLiveRaceHub({ races }: PublicLiveRaceHubProps) {
   const officialResults = resultsArePublic
     ? (summary?.officialResults || []).filter((entry) => entry.distance !== 'Unknown')
     : [];
-  const filteredOfficialResults = officialResults.filter((result) => {
-    const term = resultSearch.trim().toLowerCase();
-    return !term || result.fullName.toLowerCase().includes(term) || result.bibNumber.toLowerCase().includes(term);
+  const availableDistances = [...new Set(officialResults.map((entry) => entry.distance))]
+    .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+  const availableAgeCategories = [...new Set(
+    officialResults
+      .filter((entry) => (distanceFilter === 'all' || entry.distance === distanceFilter) && entry.categoryLabel)
+      .map((entry) => entry.categoryLabel!),
+  )].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+  const effectiveCategoryFilter = ageCategoryFilter !== 'all' && availableAgeCategories.includes(ageCategoryFilter)
+    ? ageCategoryFilter
+    : 'all';
+  const filteredOfficialResults = filterPublicLeaderboardByAgeCategory(officialResults, {
+    distance: distanceFilter,
+    categoryLabel: effectiveCategoryFilter,
+    search: resultSearch,
   });
 
   return (
@@ -165,8 +184,22 @@ export default function PublicLiveRaceHub({ races }: PublicLiveRaceHubProps) {
                   {summary.leaders.map((leader) => (
                     <div key={`${leader.distance}_${leader.rank}_${leader.bibNumber}`} className="glass-inset px-4 py-3 flex items-center gap-3">
                       <span className="w-7 h-7 rounded-full bg-red-700/10 text-red-700 dark:bg-red-500/15 dark:text-red-400 flex items-center justify-center text-xs font-mono font-semibold shrink-0">{leader.rank}</span>
-                      <span className="min-w-0 flex-1"><span className="block text-sm font-semibold text-[var(--text-primary)] truncate">{isUnnamedFreeSlot(leader) ? `Bib ${leader.bibNumber}` : leader.fullName}</span><span className="block text-xs text-[var(--text-secondary)]">{leader.distance} · #{leader.bibNumber}</span></span>
-                      <span className="font-mono font-semibold text-sm text-emerald-700 dark:text-emerald-400 shrink-0">{formatRaceTime(leader.finishTime)}{leader.finishReviewRequired && " · Provisional"}</span>
+                      <span className="min-w-0 flex-1">
+                        <FreeSlotName runner={leader} nameClassName="block text-sm font-semibold text-[var(--text-primary)] truncate" />
+                        <span className="block text-xs text-[var(--text-secondary)] truncate">
+                          {leader.distance} · #{leader.bibNumber}
+                          {leader.categoryLabel ? ` · ${leader.categoryLabel}${leader.categoryRank ? ` #${leader.categoryRank}` : ''}` : ''}
+                          {leader.specialAgeAwards?.length ? ` · ${leader.specialAgeAwards.join(' / ')}` : ''}
+                        </span>
+                      </span>
+                      <span className="inline-flex flex-wrap items-center justify-end gap-1.5 shrink-0">
+                        <span className="font-mono font-semibold text-sm text-emerald-700 dark:text-emerald-400">{formatRaceTime(leader.finishTime)}{leader.finishReviewRequired && " · Provisional"}</span>
+                        <GearPenaltyBadge
+                          penaltySeconds={leader.penaltySeconds}
+                          penaltyLabel={leader.penaltyLabel}
+                          missingGearNote={leader.missingGearNote}
+                        />
+                      </span>
                     </div>
                   ))}
                 </div>
@@ -175,38 +208,106 @@ export default function PublicLiveRaceHub({ races }: PublicLiveRaceHubProps) {
               <div className="pt-5 mt-5 border-t border-[var(--border-default)] space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <h4 className="text-sm font-semibold text-[var(--text-primary)]">Full official results</h4>
-                  <span className="text-xs font-semibold text-[var(--text-secondary)]">{officialResults.length} finishers</span>
+                  <span className="text-xs font-semibold text-[var(--text-secondary)]">{filteredOfficialResults.length} finishers</span>
                 </div>
-                <div className="relative">
-                  <Search className="w-4 h-4 text-[var(--text-secondary)] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" aria-hidden="true" />
-                  <input value={resultSearch} onChange={(event) => setResultSearch(event.target.value)} placeholder="Search name or bib number" className="w-full min-h-11 glass-inset pl-10 pr-4 py-2 text-sm text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-red-700/50 dark:focus:ring-red-400/50" aria-label="Search official results" />
+                <div className="grid grid-cols-1 sm:grid-cols-[1fr_auto] gap-2">
+                  <div className="relative">
+                    <Search className="w-4 h-4 text-[var(--text-secondary)] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" aria-hidden="true" />
+                    <input value={resultSearch} onChange={(event) => setResultSearch(event.target.value)} placeholder="Search name, bib, or age category" className="w-full min-h-11 glass-inset pl-10 pr-4 py-2 text-sm text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-red-700/50 dark:focus:ring-red-400/50" aria-label="Search official results" />
+                  </div>
+                  {availableDistances.length > 1 && (
+                    <Select
+                      aria-label="Filter live leaderboard by distance"
+                      value={distanceFilter}
+                      onChange={setDistanceFilter}
+                      surface="inset"
+                      size="md"
+                      className="sm:w-auto sm:min-w-[148px]"
+                      triggerClassName="text-xs"
+                      options={[
+                        { value: 'all', label: 'All distances' },
+                        ...availableDistances.map((item) => ({ value: item, label: item })),
+                      ]}
+                    />
+                  )}
                 </div>
+                {availableAgeCategories.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Filter live leaderboard by age category">
+                    <button
+                      type="button"
+                      aria-pressed={effectiveCategoryFilter === 'all'}
+                      onClick={() => setAgeCategoryFilter('all')}
+                      className={`min-h-9 px-3 rounded-full border text-xs font-semibold transition-colors ${
+                        effectiveCategoryFilter === 'all'
+                          ? 'border-red-700 bg-red-700 text-white'
+                          : 'border-[var(--border-default)] bg-[var(--surface-inset)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                      }`}
+                    >
+                      All Age Categories
+                    </button>
+                    {availableAgeCategories.map((cat) => (
+                      <button
+                        key={cat}
+                        type="button"
+                        aria-pressed={effectiveCategoryFilter === cat}
+                        onClick={() => setAgeCategoryFilter(cat)}
+                        className={`min-h-9 px-3 rounded-full border text-xs font-semibold transition-colors ${
+                          effectiveCategoryFilter === cat
+                            ? 'border-red-700 bg-red-700 text-white'
+                            : 'border-[var(--border-default)] bg-[var(--surface-inset)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                        }`}
+                      >
+                        {cat}
+                      </button>
+                    ))}
+                  </div>
+                )}
                 {officialResults.length === 0 ? (
                   <p className="glass-inset px-4 py-5 text-center text-xs text-[var(--text-secondary)]">Official finisher results will appear after the first Finish scan.</p>
                 ) : filteredOfficialResults.length === 0 ? (
-                  <p className="glass-inset px-4 py-5 text-center text-xs text-[var(--text-secondary)]">No official result matches “{resultSearch}”.</p>
+                  <p className="glass-inset px-4 py-5 text-center text-xs text-[var(--text-secondary)]">No official result matches your filter.</p>
                 ) : (
                   <div className="space-y-2 max-h-[30rem] overflow-y-auto pr-1">
                     {filteredOfficialResults.map((result) => {
                       const isPodiumIneligible = Boolean(result.podiumIneligible);
-                      const displayRank = isPodiumIneligible ? undefined : (result.overallRank ?? (result.rank > 0 ? result.rank : undefined));
+                      const showingCat = !isPodiumIneligible && effectiveCategoryFilter !== 'all' && result.categoryRank !== undefined;
+                      const shownRank = isPodiumIneligible
+                        ? undefined
+                        : showingCat
+                          ? result.categoryRank!
+                          : (result.overallRank ?? (result.rank > 0 ? result.rank : undefined));
                       return (
                         <div key={`${result.distance}_${result.rank}_${result.bibNumber}`} className="glass-inset px-4 py-3 flex items-center gap-3">
-                          {displayRank !== undefined ? (
-                            <span className="w-7 text-center font-mono font-semibold text-red-700 dark:text-red-400 shrink-0">#{displayRank}</span>
+                          {shownRank !== undefined ? (
+                            <span className="w-7 text-center font-mono font-semibold text-red-700 dark:text-red-400 shrink-0">#{shownRank}</span>
                           ) : (
                             <span className="w-7 text-center font-mono text-[11px] font-semibold uppercase rounded bg-amber-500/15 text-amber-800 dark:text-amber-300 py-0.5 shrink-0">NR</span>
                           )}
                           <span className="min-w-0 flex-1">
-                            <span className="block text-sm font-semibold text-[var(--text-primary)] truncate">{isUnnamedFreeSlot(result) ? `Bib ${result.bibNumber}` : result.fullName}</span>
-                            <span className="block text-xs text-[var(--text-secondary)]">{result.distance} · Bib #{result.bibNumber}</span>
+                            <FreeSlotName runner={result} nameClassName="block text-sm font-semibold text-[var(--text-primary)] truncate" />
+                            <span className="block text-xs text-[var(--text-secondary)] truncate">
+                              {result.distance} · Bib #{result.bibNumber}
+                              {!isPodiumIneligible && (showingCat
+                                ? ` · Overall #${result.overallRank ?? result.rank}`
+                                : result.categoryLabel
+                                  ? ` · ${result.categoryLabel}${result.categoryRank ? ` #${result.categoryRank}` : ''}`
+                                  : '')}
+                              {!isPodiumIneligible && result.specialAgeAwards?.length ? ` · ${result.specialAgeAwards.join(' / ')}` : ''}
+                            </span>
                             {isPodiumIneligible && (
                               <span className="block text-xs font-medium text-amber-800 dark:text-amber-300 mt-0.5">
                                 {result.podiumIneligibleReason || 'Not eligible for podium'}
                               </span>
                             )}
                           </span>
-                          <span className="font-mono font-semibold text-sm text-emerald-700 dark:text-emerald-400 shrink-0">{formatRaceTime(result.finishTime)}{result.finishReviewRequired && " · Provisional"}</span>
+                          <span className="inline-flex flex-wrap items-center justify-end gap-1.5 shrink-0">
+                            <span className="font-mono font-semibold text-sm text-emerald-700 dark:text-emerald-400">{formatRaceTime(result.finishTime)}{result.finishReviewRequired && " · Provisional"}</span>
+                            <GearPenaltyBadge
+                              penaltySeconds={result.penaltySeconds}
+                              penaltyLabel={result.penaltyLabel}
+                              missingGearNote={result.missingGearNote}
+                            />
+                          </span>
                         </div>
                       );
                     })}

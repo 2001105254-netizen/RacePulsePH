@@ -39,7 +39,12 @@ import type { RouteSnapPin } from '../../lib/social/types';
 import { subscribeSharedRaces } from '../../lib/racesStore';
 import { locateAtChainage } from '../../lib/routes/anchoring';
 import { buildCourseAnalytics } from '../../lib/routes/courseAnalytics';
-import { exportSanitizedGpx, processCanonicalGeometry, type ProcessedRoute } from '../../lib/routes/geometry';
+import {
+  exportSanitizedGpx,
+  geodesicDistanceM,
+  processCanonicalGeometry,
+  type ProcessedRoute,
+} from '../../lib/routes/geometry';
 import type { MapThemeMode } from '../../lib/routes/mapProviders';
 import {
   getOfflineCoursePack,
@@ -47,6 +52,7 @@ import {
   saveOfflineCoursePack,
   type OfflineCoursePack,
 } from '../../lib/routes/offlinePacks';
+import { predownloadOfflineMapArea } from '../../lib/routes/offlineMapCache';
 import { resetTileTelemetry } from '../../lib/routes/philippinesMapTiles';
 import {
   DEMO_BAGUIO_RACE,
@@ -61,6 +67,7 @@ import {
 import { buildRaceCoursePath, type RoutePageMatch } from '../../lib/routes/routing';
 import {
   computeRunnerLocationRelativeToRoute,
+  formatAccuracy,
   useRunnerGeolocation,
 } from '../../lib/routes/useRunnerGeolocation';
 import type {
@@ -662,6 +669,18 @@ export default function RouteExplorerPage({
         };
         await saveOfflineCoursePack(pack);
         setOfflinePack(pack);
+        try {
+          await predownloadOfflineMapArea({
+            area: { bounds: activeRoute.bounds },
+            scopeId: `${publication.raceId}_${publication.distanceId}`,
+            label: `${publication.raceName} (${publication.distanceLabel})`,
+            include3DTerrain: true,
+            maxVectorTiles: 64,
+            maxDemTiles: 24,
+          });
+        } catch {
+          // Non-fatal: route manifest and GPX remain cached in IndexedDB even if tiles fail offline.
+        }
         setOfflineNotice(
           'Saved course manifest, elevation profile, and checkpoints for offline reference.',
         );
@@ -2077,108 +2096,136 @@ export default function RouteExplorerPage({
 
             {/* Live GPS Runner Status Banner */}
             {geo.status !== 'idle' && (
-              <div
-                role={geo.error ? 'alert' : 'status'}
-                aria-live="polite"
-                className={`shrink-0 flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-1.5 text-xs ${
-                  geo.error
-                    ? 'border-amber-500/50 bg-amber-500/10 text-[var(--text-primary)]'
-                    : 'border-sky-600/40 bg-sky-600/10 text-[var(--text-primary)]'
-                }`}
-              >
-                {geo.error ? (
-                  <>
-                    <span>{geo.error}</span>
-                    <div className="flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        onClick={handleLocateMe}
-                        className="min-h-11 lg:min-h-9 rounded-lg border border-[var(--border-default)] bg-[var(--surface-card)] px-2.5 font-semibold"
-                      >
-                        Retry GPS
-                      </button>
+              <div className="shrink-0 space-y-1">
+                <div
+                  role={geo.error ? 'alert' : 'status'}
+                  aria-live="polite"
+                  className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-1.5 text-xs ${
+                    geo.error
+                      ? 'border-red-600/40 bg-red-500/10 text-red-800 dark:text-red-300'
+                      : geo.status === 'locating'
+                        ? 'border-[var(--border-default)] bg-[var(--surface-inset)] text-[var(--text-secondary)]'
+                        : 'border-sky-600/40 bg-sky-600/10 text-[var(--text-primary)]'
+                  }`}
+                >
+                  {geo.error ? (
+                    <>
+                      <span>{geo.error}</span>
+                      <div className="flex items-center gap-1.5">
+                        {(geo.status === 'denied' || geo.status === 'unavailable' || geo.status === 'error') && (
+                          <button
+                            type="button"
+                            onClick={geo.startTracking}
+                            className="min-h-11 lg:min-h-9 rounded-lg border border-[var(--border-default)] bg-[var(--surface-card)] px-2.5 font-semibold text-[var(--text-primary)]"
+                          >
+                            Retry
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={geo.stopTracking}
+                          className="min-h-11 lg:min-h-9 rounded-lg px-2 font-semibold text-[var(--text-secondary)]"
+                        >
+                          Dismiss
+                        </button>
+                      </div>
+                    </>
+                  ) : geo.status === 'locating' ? (
+                    <>
+                      <span>{geo.notice || 'Acquiring high-accuracy GNSS fix...'}</span>
                       <button
                         type="button"
                         onClick={geo.stopTracking}
-                        className="min-h-11 lg:min-h-9 rounded-lg px-2 font-semibold text-[var(--text-secondary)]"
+                        className="min-h-11 lg:min-h-9 rounded-lg border border-[var(--border-default)] bg-[var(--surface-card)] px-2.5 font-semibold text-[var(--text-primary)]"
                       >
-                        Dismiss
+                        Cancel
                       </button>
-                    </div>
-                  </>
-                ) : geo.status === 'locating' ? (
-                  <>
-                    <span>Acquiring high-accuracy GNSS fix...</span>
-                    <button
-                      type="button"
-                      onClick={geo.stopTracking}
-                      className="min-h-11 lg:min-h-9 rounded-lg border border-[var(--border-default)] bg-[var(--surface-card)] px-2.5 font-semibold"
-                    >
-                      Cancel
-                    </button>
-                  </>
-                ) : locationProjection && geo.position ? (
-                  <>
-                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-                      <span className="rounded bg-sky-600/20 px-1.5 py-0.5 font-semibold text-sky-800 dark:text-sky-200">
-                        {gpsQualityLabel(geo.position.quality || 'coarse', Boolean(geo.position.isStale))}
-                      </span>
-                      <span className="inline-flex items-center gap-1 font-semibold text-sky-700 dark:text-sky-300">
-                        <span className="h-2 w-2 rounded-full bg-sky-600" aria-hidden="true" />
-                        {locationProjection.onCourse
-                          ? `On course (±${geo.position.accuracyM}m)`
-                          : `${Math.round(locationProjection.offRouteMeters)} m from route (±${geo.position.accuracyM}m)`}
-                      </span>
-                      <span className="font-mono text-[var(--text-secondary)]">
-                        Nearest {(locationProjection.chainageM / 1000).toFixed(2)} km
-                        {locationProjection.nearestElevationM !== undefined
-                          ? ` · ${Math.round(locationProjection.nearestElevationM)} m`
-                          : ''}
-                      </span>
-                      {locationProjection.nextMarker && (
-                        <span className="text-[var(--text-secondary)]">
-                          Next:{' '}
-                          <strong className="text-[var(--text-primary)]">
-                            {locationProjection.nextMarker.name}
-                          </strong>
+                    </>
+                  ) : locationProjection && geo.position ? (
+                    <>
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                        <span className="rounded bg-sky-600/20 px-1.5 py-0.5 font-semibold text-sky-800 dark:text-sky-200">
+                          {gpsQualityLabel(geo.position.quality || 'coarse', Boolean(geo.position.isStale))}
                         </span>
-                      )}
-                    </div>
-                    <div className="flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        aria-pressed={geo.autoFollow}
-                        onClick={() => geo.setAutoFollow(!geo.autoFollow)}
-                        className={`min-h-11 lg:min-h-9 rounded-lg border px-2.5 font-semibold ${
-                          geo.autoFollow
-                            ? 'border-sky-600 bg-sky-600 text-white'
-                            : 'border-[var(--border-default)] bg-[var(--surface-card)] text-[var(--text-primary)]'
-                        }`}
-                      >
-                        Follow
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          handleSelectChainage(
-                            locationProjection.chainageM,
-                            locationProjection.passNumber,
-                          )
-                        }
-                        className="min-h-11 lg:min-h-9 rounded-lg border border-sky-600/40 bg-[var(--surface-card)] px-2.5 font-semibold text-sky-700 dark:text-sky-300"
-                      >
-                        Jump cursor
-                      </button>
-                      <button
-                        type="button"
-                        onClick={geo.stopTracking}
-                        className="min-h-11 lg:min-h-9 rounded-lg border border-[var(--border-default)] bg-[var(--surface-card)] px-2.5 font-semibold text-[var(--text-secondary)]"
-                      >
-                        Stop
-                      </button>
-                    </div>
-                  </>
-                ) : null}
+                        <span className="inline-flex items-center gap-1 font-semibold text-sky-700 dark:text-sky-300">
+                          <span className="h-2 w-2 rounded-full bg-sky-600" aria-hidden="true" />
+                          {(() => {
+                            const accText = formatAccuracy(geo.position.accuracyM);
+                            if (locationProjection.onCourse) {
+                              return `On course (${accText})`;
+                            }
+                            if (locationProjection.offRouteMeters > 1000 && activeRoute && activeRoute.points.length > 0) {
+                              const startLineDistM = geodesicDistanceM(
+                                { latitude: geo.position.lat, longitude: geo.position.lon },
+                                {
+                                  latitude: activeRoute.points[0].latitude,
+                                  longitude: activeRoute.points[0].longitude,
+                                },
+                              );
+                              return `${(locationProjection.offRouteMeters / 1000).toFixed(1)} km from the course · ${(startLineDistM / 1000).toFixed(1)} km to the start line (${accText})`;
+                            }
+                            return `${Math.round(locationProjection.offRouteMeters)} m from route (${accText})`;
+                          })()}
+                        </span>
+                        <span className="font-mono text-[var(--text-secondary)]">
+                          Nearest {(locationProjection.chainageM / 1000).toFixed(2)} km
+                          {locationProjection.nearestElevationM !== undefined
+                            ? ` · ${Math.round(locationProjection.nearestElevationM)} m`
+                            : ''}
+                        </span>
+                        {locationProjection.nextMarker && (
+                          <span className="text-[var(--text-secondary)]">
+                            Next:{' '}
+                            <strong className="text-[var(--text-primary)]">
+                              {locationProjection.nextMarker.name}
+                            </strong>
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          aria-pressed={geo.autoFollow}
+                          onClick={() => geo.setAutoFollow(!geo.autoFollow)}
+                          className={`min-h-11 lg:min-h-9 rounded-lg border px-2.5 font-semibold ${
+                            geo.autoFollow
+                              ? 'border-sky-600 bg-sky-600 text-white'
+                              : 'border-[var(--border-default)] bg-[var(--surface-card)] text-[var(--text-primary)]'
+                          }`}
+                        >
+                          Follow
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleSelectChainage(
+                              locationProjection.chainageM,
+                              locationProjection.passNumber,
+                            )
+                          }
+                          className="min-h-11 lg:min-h-9 rounded-lg border border-sky-600/40 bg-[var(--surface-card)] px-2.5 font-semibold text-sky-700 dark:text-sky-300"
+                        >
+                          Jump cursor
+                        </button>
+                        <button
+                          type="button"
+                          onClick={geo.stopTracking}
+                          className="min-h-11 lg:min-h-9 rounded-lg border border-[var(--border-default)] bg-[var(--surface-card)] px-2.5 font-semibold text-[var(--text-secondary)]"
+                        >
+                          Stop
+                        </button>
+                      </div>
+                    </>
+                  ) : null}
+                </div>
+                {!geo.error && geo.status === 'active' && geo.notice && (
+                  <div
+                    role="status"
+                    className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-inset)] px-3 py-1.5 text-xs text-[var(--text-secondary)]"
+                  >
+                    {geo.notice}
+                  </div>
+                )}
               </div>
             )}
 

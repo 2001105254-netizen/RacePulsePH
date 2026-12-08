@@ -48,10 +48,13 @@ import {
   ResultsSkeletonList,
 } from './ui/MotionPrimitives';
 import RaceTimeText from './ui/RaceTimeText';
+import GearPenaltyBadge from './ui/GearPenaltyBadge';
 import { Tabs, TabsList, TabsTrigger } from './ui/tabs';
+import { buildRaceFrameDefaultCaption } from '../lib/frames/frameCompose';
 
 const PublicLiveRaceHub = lazy(() => import('./PublicLiveRaceHub'));
 const PublicRaceResults = lazy(() => import('./PublicRaceResults'));
+const RaceFramesCard = lazy(() => import('./frames/RaceFramesCard'));
 const RouteMap3D = lazy(() => import('./RouteMap3D'));
 
 interface PublicRaceLandingProps {
@@ -80,6 +83,11 @@ function initialRaceIdFromUrl(): string {
   return new URLSearchParams(window.location.search).get('race')?.trim() || '';
 }
 
+function initialBibFromUrl(): string {
+  if (typeof window === 'undefined') return '';
+  return new URLSearchParams(window.location.search).get('bib')?.trim() || '';
+}
+
 function syncRaceIdToUrl(raceId: string) {
   if (typeof window === 'undefined') return;
   const url = new URL(window.location.href);
@@ -87,6 +95,8 @@ function syncRaceIdToUrl(raceId: string) {
     url.searchParams.set('race', raceId);
   } else {
     url.searchParams.delete('race');
+    url.searchParams.delete('bib');
+    url.searchParams.delete('verify');
   }
   window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`);
 }
@@ -135,9 +145,13 @@ function toRunnerResult(entry: PublicLeaderboardEntry): RunnerResult {
   return {
     bibNumber: entry.bibNumber,
     finishTime: entry.finishTime,
+    ...(entry.rawFinishTime ? { rawFinishTime: entry.rawFinishTime } : {}),
+    ...(entry.penaltySeconds ? { penaltySeconds: entry.penaltySeconds, penaltyLabel: entry.penaltyLabel } : {}),
+    ...(entry.missingGearNote ? { missingGearNote: entry.missingGearNote } : {}),
     finishReviewRequired: entry.finishReviewRequired,
     rank: podiumIneligible ? undefined : (entry.rank > 0 ? entry.rank : undefined),
     overallRank: podiumIneligible ? undefined : (entry.overallRank ?? (entry.rank > 0 ? entry.rank : undefined)),
+    ...(!podiumIneligible && entry.genderRank ? { genderRank: entry.genderRank } : {}),
     categoryRank: podiumIneligible ? undefined : entry.categoryRank,
     categoryLabel: podiumIneligible ? undefined : entry.categoryLabel,
     specialAgeAwards: podiumIneligible ? undefined : entry.specialAgeAwards,
@@ -147,7 +161,10 @@ function toRunnerResult(entry: PublicLeaderboardEntry): RunnerResult {
     sequenceStartTime: entry.sequenceStartTime,
     chipTime: entry.chipTime,
     gunTime: entry.gunTime,
-    splits: [],
+    splits: (entry.splits || []).map((split) => ({
+      checkpointId: split.checkpointId,
+      timestamp: split.timestamp,
+    })),
   };
 }
 
@@ -191,6 +208,7 @@ export default function PublicRaceLanding({
   const [resultsLoadState, setResultsLoadState] = useState<'loading' | 'ready' | 'error'>('loading');
   const [loadState, setLoadState] = useState<'loading' | 'ready' | 'error'>('loading');
   const [selectedRaceId, setSelectedRaceId] = useState<string>(() => initialRaceIdFromUrl());
+  const [verifiedBibFromUrl, setVerifiedBibFromUrl] = useState<string>(() => initialBibFromUrl());
   const [catalogTab, setCatalogTab] = useState<'upcoming' | 'completed' | 'all'>('upcoming');
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedDistanceFilter, setSelectedDistanceFilter] = useState<string>('all');
@@ -528,6 +546,7 @@ export default function PublicRaceLanding({
 
   const handleCloseSelectedRace = () => {
     setSelectedRaceId('');
+    setVerifiedBibFromUrl('');
     syncRaceIdToUrl('');
   };
 
@@ -662,8 +681,15 @@ export default function PublicRaceLanding({
                       {entrySuffix}
                     </div>
                   </div>
-                  <span className="font-mono text-xs font-semibold tabular-nums text-[var(--text-primary)] shrink-0">
-                    <RaceTimeText value={entry.finishTime} />
+                  <span className="inline-flex items-center gap-1.5 shrink-0">
+                    <span className="font-mono text-xs font-semibold tabular-nums text-[var(--text-primary)]">
+                      <RaceTimeText value={entry.finishTime} />
+                    </span>
+                    <GearPenaltyBadge
+                      penaltySeconds={entry.penaltySeconds}
+                      penaltyLabel={entry.penaltyLabel}
+                      missingGearNote={entry.missingGearNote}
+                    />
                   </span>
                 </button>
               </li>
@@ -1496,7 +1522,18 @@ export default function PublicRaceLanding({
               </div>
             </div>
             <Suspense fallback={<ResultsSkeletonList rows={5} />}>
-              <PublicRaceResults race={selectedRace} onRegister={onRegister} />
+              <PublicRaceResults
+                race={selectedRace}
+                initialBib={verifiedBibFromUrl || undefined}
+                onRegister={onRegister}
+              />
+            </Suspense>
+            <Suspense fallback={null}>
+              <RaceFramesCard
+                race={selectedRace}
+                defaultCaption={buildRaceFrameDefaultCaption({ raceName: selectedRace.name })}
+                compact
+              />
             </Suspense>
           </div>
         )}
@@ -1773,12 +1810,19 @@ export default function PublicRaceLanding({
                               <span className="font-mono text-3xl sm:text-4xl font-semibold tabular-nums tracking-tight text-[var(--text-primary)]">
                                 {entry.bibNumber}
                               </span>
-                              <span className="inline-flex items-center gap-2 font-mono text-sm font-semibold tabular-nums px-3 py-1 rounded-lg bg-[var(--surface-inset)] text-emerald-700 dark:text-emerald-400 border border-[var(--border-default)]">
-                                <TimingChipDot />
-                                <RaceTimeText
-                                  value={entry.finishTime}
-                                  odometer
-                                  odometerKey={bibGridAnimKey}
+                              <span className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                                <span className="inline-flex items-center gap-2 font-mono text-sm font-semibold tabular-nums px-3 py-1 rounded-lg bg-[var(--surface-inset)] text-emerald-700 dark:text-emerald-400 border border-[var(--border-default)]">
+                                  <TimingChipDot />
+                                  <RaceTimeText
+                                    value={entry.finishTime}
+                                    odometer
+                                    odometerKey={bibGridAnimKey}
+                                  />
+                                </span>
+                                <GearPenaltyBadge
+                                  penaltySeconds={entry.penaltySeconds}
+                                  penaltyLabel={entry.penaltyLabel}
+                                  missingGearNote={entry.missingGearNote}
                                 />
                               </span>
                             </div>

@@ -88,3 +88,16 @@ test('LAN DELETE /api/chip-reads/:id allows idempotent absent-read cleanup in sc
  assert.equal(authorize(operator, 'DELETE', '/api/chip-reads/absent_1', { raceId: 'race_a' }, undefined), false);
  assert.equal(authorize(corrector, 'DELETE', '/api/chip-reads/other_race_read', { raceId: 'race_a' }, { raceId: 'race_b' }), false);
 });
+
+test('LAN read-only bridge spool endpoints require GET, timing.scan, and race scope', () => {
+ const viewerOnly = { uid: 'viewer', permissions: { 'timing.view': true }, scope: 'selected', allowedRaceIds: ['race_a'] };
+ for (const route of ['/api/bridge/spool/summary', '/api/bridge/spool/events']) {
+  assert.equal(authorize(operator, 'GET', route, { raceId: 'race_a' }), true);
+  assert.equal(authorize(operator, 'GET', route, { raceId: 'race_b' }), false);
+  assert.equal(authorize(operator, 'GET', route, {}), false);
+  assert.equal(authorize(operator, 'POST', route, { raceId: 'race_a' }), false);
+  assert.equal(authorize(operator, 'DELETE', route, { raceId: 'race_a' }), false);
+  assert.equal(authorize(viewerOnly, 'GET', route, { raceId: 'race_a' }), false);
+  assert.equal(authorize(null, 'GET', route, { raceId: 'race_a' }), false);
+ }
+});

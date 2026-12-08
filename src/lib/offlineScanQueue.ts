@@ -7,9 +7,35 @@ import { resolveCloudFunctionBaseUrl } from './devFunctionsProxy';
 import { computeBackoffMs, parseRetryAfterSeconds } from './resilientFetch';
 
 const MAX_AUTO_RETRIES_PER_SCAN = 8;
-const FIRESTORE_BATCH_LIMIT = 50;
-const LAN_BATCH_LIMIT = 50;
+export const FIRESTORE_BATCH_LIMIT = 250;
+export const LAN_BATCH_LIMIT = 250;
 const DB_NAME = 'racepulse_offline_scans_v3';
+
+export interface DecoupledWorkersOutcome<TLan, TCloud> {
+  lanOk: boolean;
+  cloudOk: boolean;
+  lanValue?: TLan;
+  cloudValue?: TCloud;
+  lanError?: unknown;
+  cloudError?: unknown;
+}
+
+/**
+ * Runs LAN persistence and Cloud Firestore sync as two independent concurrent workers
+ * so slow cellular/WAN stalls never block fast local LAN batch persistence.
+ */
+export async function runDecoupledLanAndCloudWorkers<TLan, TCloud>(params: {
+  runLan: () => Promise<TLan>;
+  runCloud: () => Promise<TCloud>;
+}): Promise<DecoupledWorkersOutcome<TLan, TCloud>> {
+  const [lanResult, cloudResult] = await Promise.allSettled([params.runLan(), params.runCloud()]);
+  return {
+    lanOk: lanResult.status === 'fulfilled',
+    cloudOk: cloudResult.status === 'fulfilled',
+    ...(lanResult.status === 'fulfilled' ? { lanValue: lanResult.value } : { lanError: lanResult.reason }),
+    ...(cloudResult.status === 'fulfilled' ? { cloudValue: cloudResult.value } : { cloudError: cloudResult.reason }),
+  };
+}
 const DB_VERSION = 1;
 const STORE_NAME = 'scans';
 
@@ -493,9 +519,9 @@ export function useOfflineScanQueue(raceId: string) {
 
       flushing.current = true;
       try {
-        // 1. Best-effort LAN catch-up (works even when WAN internet is down).
         const lanTargets = dueRecords.filter((e) => !e.lanSynced);
-        if (lanTargets.length > 0) {
+        const runLanWorker = async () => {
+          if (lanTargets.length === 0) return 0;
           const lanSyncedIds = await syncLanSubset(lanTargets);
           if (lanSyncedIds.size > 0) {
             const updated = lanTargets
@@ -503,113 +529,127 @@ export function useOfflineScanQueue(raceId: string) {
               .map((e) => ({ ...e, lanSynced: true }));
             await persistUpsert(updated).catch(() => undefined);
           }
-        }
+          return lanSyncedIds.size;
+        };
 
-        // 2. Cloud Firestore catch-up via writeBatch (up to 50 writes per commit).
-        if (!navigator.onLine) return;
+        const runCloudWorker = async () => {
+          if (!navigator.onLine) return 0;
 
-        const cloudTargets = entriesRef.current.filter(
-          (e) =>
-            e.uid === uid &&
-            e.raceId === raceId &&
-            !e.cloudSynced &&
-            (manualTrigger || (e.attempts < MAX_AUTO_RETRIES_PER_SCAN && Date.now() >= e.nextRetryAt)),
-        );
-        if (cloudTargets.length === 0) return;
+          const cloudTargets = activeList.filter(
+            (e) =>
+              e.uid === uid &&
+              e.raceId === raceId &&
+              !e.cloudSynced &&
+              (manualTrigger || (e.attempts < MAX_AUTO_RETRIES_PER_SCAN && Date.now() >= e.nextRetryAt)),
+          );
+          if (cloudTargets.length === 0) return 0;
 
-        const sessionKey = `${uid}:${raceId}:${version}`;
-        const cachedSession = verifiedSessionCacheRef.current;
-        const sessionValidFromCache =
-          !manualTrigger &&
-          cachedSession !== null &&
-          cachedSession.key === sessionKey &&
-          Date.now() < cachedSession.expiresAt;
+          const sessionKey = `${uid}:${raceId}:${version}`;
+          const cachedSession = verifiedSessionCacheRef.current;
+          const sessionValidFromCache =
+            !manualTrigger &&
+            cachedSession !== null &&
+            cachedSession.key === sessionKey &&
+            Date.now() < cachedSession.expiresAt;
 
-        if (!sessionValidFromCache) {
-          const accessBaseUrl = resolveCloudFunctionBaseUrl({
-            configuredUrl: import.meta.env.VITE_ACCESS_API_URL as string | undefined,
-            defaultUrl: 'https://asia-southeast1-racepulseph.cloudfunctions.net/accessApi',
-            functionName: 'accessApi',
-          });
-          const session = await authenticatedFetch(`${accessBaseUrl}/session`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: '{}',
-          });
-
-          if (!session.ok) {
-            verifiedSessionCacheRef.current = null;
-            const retryAfter = parseRetryAfterSeconds(session);
-            const backoffMs = computeBackoffMs(1, {
-              baseMs: 15_000,
-              maxMs: 300_000,
-              retryAfterSec: retryAfter,
+          if (!sessionValidFromCache) {
+            const accessBaseUrl = resolveCloudFunctionBaseUrl({
+              configuredUrl: import.meta.env.VITE_ACCESS_API_URL as string | undefined,
+              defaultUrl: 'https://asia-southeast1-racepulseph.cloudfunctions.net/accessApi',
+              functionName: 'accessApi',
             });
-            batchCooldownUntilRef.current = Date.now() + backoffMs;
-            if (session.status === 401 || session.status === 403) {
-              setQueueError('Session expired or permissions changed. Re-authenticate before replaying queued scans.');
-            } else {
-              setQueueError('Authorization is unavailable. Scans remain queued.');
+            const session = await authenticatedFetch(`${accessBaseUrl}/session`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: '{}',
+            });
+
+            if (!session.ok) {
+              verifiedSessionCacheRef.current = null;
+              const retryAfter = parseRetryAfterSeconds(session);
+              const backoffMs = computeBackoffMs(1, {
+                baseMs: 15_000,
+                maxMs: 300_000,
+                retryAfterSec: retryAfter,
+              });
+              batchCooldownUntilRef.current = Date.now() + backoffMs;
+              if (session.status === 401 || session.status === 403) {
+                setQueueError('Session expired or permissions changed. Re-authenticate before replaying queued scans.');
+              } else {
+                setQueueError('Authorization is unavailable. Scans remain queued.');
+              }
+              return 0;
             }
-            return;
+
+            const value = await session.json();
+            if (!value.permissions?.['timing.scan'] || (value.scope !== 'all' && !value.allowedRaceIds?.includes(raceId))) {
+              verifiedSessionCacheRef.current = null;
+              batchCooldownUntilRef.current = Date.now() + 60_000;
+              setQueueError('Race access changed. Queued scans require review.');
+              return 0;
+            }
+            verifiedSessionCacheRef.current = { key: sessionKey, expiresAt: Date.now() + 30_000 };
           }
 
-          const value = await session.json();
-          if (!value.permissions?.['timing.scan'] || (value.scope !== 'all' && !value.allowedRaceIds?.includes(raceId))) {
-            verifiedSessionCacheRef.current = null;
-            batchCooldownUntilRef.current = Date.now() + 60_000;
-            setQueueError('Race access changed. Queued scans require review.');
-            return;
-          }
-          verifiedSessionCacheRef.current = { key: sessionKey, expiresAt: Date.now() + 30_000 };
-        }
-
-        for (let i = 0; i < cloudTargets.length; i += FIRESTORE_BATCH_LIMIT) {
-          if (auth.currentUser?.uid !== uid) break;
-          const chunk = cloudTargets.slice(i, i + FIRESTORE_BATCH_LIMIT);
-          try {
-            const batch = writeBatch(db);
-            for (const entry of chunk) {
-              batch.set(doc(db, 'chipReads', entry.record.id), entry.record);
-            }
-            await batch.commit();
-            await persistRemoveByIds(chunk.map((entry) => entry.record.id));
-            setQueueError('');
-          } catch {
-            // Fall back to individual writes so one bad record does not block valid scans in the chunk.
-            const succeededIds: string[] = [];
-            const failedUpdates: QueuedScanEntry[] = [];
-            let lastErrMessage = 'Scan remains queued for review.';
-            for (const entry of chunk) {
-              try {
-                await setDoc(doc(db, 'chipReads', entry.record.id), entry.record);
-                succeededIds.push(entry.record.id);
-              } catch (err: unknown) {
-                const attempts = entry.attempts + 1;
-                const delayMs = computeBackoffMs(attempts, { baseMs: 12_000, maxMs: 300_000 });
-                failedUpdates.push({
-                  ...entry,
-                  attempts,
-                  nextRetryAt: Date.now() + delayMs,
-                });
-                lastErrMessage = err instanceof Error && err.message ? err.message : lastErrMessage;
+          let committed = 0;
+          for (let i = 0; i < cloudTargets.length; i += FIRESTORE_BATCH_LIMIT) {
+            if (auth.currentUser?.uid !== uid) break;
+            const chunk = cloudTargets.slice(i, i + FIRESTORE_BATCH_LIMIT);
+            try {
+              const batch = writeBatch(db);
+              for (const entry of chunk) {
+                batch.set(doc(db, 'chipReads', entry.record.id), entry.record);
+              }
+              await batch.commit();
+              await persistRemoveByIds(chunk.map((entry) => entry.record.id));
+              committed += chunk.length;
+              setQueueError('');
+            } catch {
+              // Fall back to individual writes so one bad record does not block valid scans in the chunk.
+              const succeededIds: string[] = [];
+              const failedUpdates: QueuedScanEntry[] = [];
+              let lastErrMessage = 'Scan remains queued for review.';
+              for (const entry of chunk) {
+                try {
+                  await setDoc(doc(db, 'chipReads', entry.record.id), entry.record);
+                  succeededIds.push(entry.record.id);
+                } catch (err: unknown) {
+                  const attempts = entry.attempts + 1;
+                  const delayMs = computeBackoffMs(attempts, { baseMs: 12_000, maxMs: 300_000 });
+                  failedUpdates.push({
+                    ...entry,
+                    attempts,
+                    nextRetryAt: Date.now() + delayMs,
+                  });
+                  lastErrMessage = err instanceof Error && err.message ? err.message : lastErrMessage;
+                }
+              }
+              if (succeededIds.length > 0) {
+                await persistRemoveByIds(succeededIds);
+                committed += succeededIds.length;
+              }
+              if (failedUpdates.length > 0) {
+                await persistUpsert(failedUpdates).catch(() => undefined);
+                const maxAttempts = Math.max(...failedUpdates.map((u) => u.attempts));
+                setQueueError(
+                  maxAttempts >= MAX_AUTO_RETRIES_PER_SCAN
+                    ? `Scan paused after ${MAX_AUTO_RETRIES_PER_SCAN} failed retries: ${lastErrMessage}`
+                    : lastErrMessage,
+                );
+              } else {
+                setQueueError('');
               }
             }
-            if (succeededIds.length > 0) {
-              await persistRemoveByIds(succeededIds);
-            }
-            if (failedUpdates.length > 0) {
-              await persistUpsert(failedUpdates).catch(() => undefined);
-              const maxAttempts = Math.max(...failedUpdates.map((u) => u.attempts));
-              setQueueError(
-                maxAttempts >= MAX_AUTO_RETRIES_PER_SCAN
-                  ? `Scan paused after ${MAX_AUTO_RETRIES_PER_SCAN} failed retries: ${lastErrMessage}`
-                  : lastErrMessage,
-              );
-            } else {
-              setQueueError('');
-            }
           }
+          return committed;
+        };
+
+        const outcome = await runDecoupledLanAndCloudWorkers({
+          runLan: runLanWorker,
+          runCloud: runCloudWorker,
+        });
+        if (!outcome.cloudOk) {
+          throw outcome.cloudError;
         }
       } catch (error: unknown) {
         const message =

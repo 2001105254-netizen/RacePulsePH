@@ -1,4 +1,4 @@
-import React, { useId, useRef, useState } from 'react';
+import React, { Suspense, lazy, useId, useRef, useState } from 'react';
 import {
   Calendar,
   Check,
@@ -6,13 +6,18 @@ import {
   Download,
   ExternalLink,
   Flag,
+  Frame,
   Timer,
   Trophy,
   Users,
   X,
 } from 'lucide-react';
+import { auth } from '../firebase';
+import { buildRaceFrameDefaultCaption } from '../lib/frames/frameCompose';
 import DialogSurface from './ui/DialogSurface';
 import { Button } from './ui/button';
+
+const FrameStudio = lazy(() => import('./frames/FrameStudio'));
 import {
   exportHighlightSocialCardPng,
   formatHighlightShareSummary,
@@ -36,10 +41,12 @@ export default function FinisherDossierModal({
 }: FinisherDossierModalProps) {
   const titleId = useId();
   const descId = useId();
+  const frameTitleId = useId();
   const closeBtnRef = useRef<HTMLButtonElement>(null);
   const [downloadingPng, setDownloadingPng] = useState(false);
   const [downloadError, setDownloadError] = useState<string | null>(null);
   const [copiedSummary, setCopiedSummary] = useState(false);
+  const [frameModalOpen, setFrameModalOpen] = useState(false);
 
   if (!highlight) return null;
 
@@ -388,6 +395,16 @@ export default function FinisherDossierModal({
             <Button
               type="button"
               variant="outline"
+              onClick={() => setFrameModalOpen(true)}
+              className="h-11 px-4 text-xs"
+            >
+              <Frame className="w-4 h-4" aria-hidden="true" />
+              <span>Frame Photo</span>
+            </Button>
+
+            <Button
+              type="button"
+              variant="outline"
               onClick={handleCopySummary}
               className="h-11 px-4 text-xs"
             >
@@ -416,6 +433,54 @@ export default function FinisherDossierModal({
           </div>
         </div>
       </div>
+
+      {frameModalOpen && (
+        <DialogSurface
+          titleId={frameTitleId}
+          onRequestClose={() => setFrameModalOpen(false)}
+          maxWidthCss="1120px"
+          className="w-full rounded-2xl border border-[var(--border-default)] bg-[var(--surface-page)] p-4 sm:p-5 text-[var(--text-primary)] max-h-[90dvh] overflow-y-auto"
+        >
+          <div className="space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h2 id={frameTitleId} className="text-base sm:text-lg font-semibold font-display text-[var(--text-primary)]">
+                  {highlight.raceName} Photo Frames
+                </h2>
+                <p className="text-xs text-[var(--text-secondary)]">
+                  Apply an official race overlay to your finisher photos and download instantly.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setFrameModalOpen(false)}
+                aria-label="Close photo frames"
+                className="min-h-11 min-w-11 inline-flex items-center justify-center rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+              >
+                <X className="w-4 h-4" aria-hidden="true" />
+              </button>
+            </div>
+            <Suspense
+              fallback={
+                <div role="status" className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] p-4 text-xs text-[var(--text-secondary)]">
+                  Loading photo frames...
+                </div>
+              }
+            >
+              <FrameStudio
+                mode="runner"
+                uid={auth.currentUser?.uid || 'runner'}
+                raceId={highlight.raceId || null}
+                initialCaption={buildRaceFrameDefaultCaption({
+                  raceName: highlight.raceName,
+                  distance: highlight.distance,
+                  finishTime: highlight.chipTime,
+                })}
+              />
+            </Suspense>
+          </div>
+        </DialogSurface>
+      )}
     </DialogSurface>
   );
 }

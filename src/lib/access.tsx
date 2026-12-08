@@ -218,6 +218,7 @@ export function clearStoredLanLease(uid?: string): void {
 function resolveLanCircuitKey(url: string): string {
   const path = url.split('?')[0];
   if (path.startsWith('/api/rfid-events')) return '/api/rfid-events';
+  if (path.startsWith('/api/bridge/spool')) return '/api/bridge/spool';
   if (path.startsWith('/api/chip-reads')) return '/api/chip-reads';
   if (path.startsWith('/api/orders')) return '/api/orders';
   if (path.startsWith('/api/wave-starts')) return '/api/wave-starts';

@@ -41,11 +41,13 @@ regex = '''\b(?:mongodb(?:\+srv)?|postgres(?:ql)?|mysql|redis|amqps?|smtp):\/\/[
 tags = ["secret", "password", "uri"]
 
 [allowlist]
-description = "Allowlist documented public Firebase web API keys, benign browser storage keys, WebCrypto doc algorithm name, and initial bootstrap commit"
+description = "Allowlist documented public Firebase web API keys, benign browser storage keys, synthetic test fixtures, WebCrypto doc algorithm name, and initial bootstrap commit"
 regexes = [
   '''AIzaSyBDJINSNOpvVOtichvPKWIKixWvxa5pI9s''',
   '''MLKEM768-X25519''',
   '''racepulse_(?:e2e|hint)_[a-z0-9_]+''',
   '''rp_hint_[a-z0-9_]+''',
+  '''0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef''',
+  '''race-sumilao_2107''',
 ]
 commits = ["0630298297dc012469949fc439df5b4a6f2bdf1d"]

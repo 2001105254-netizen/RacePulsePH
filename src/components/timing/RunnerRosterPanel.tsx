@@ -1,6 +1,12 @@
 import { useMemo, useState } from 'react';
-import { ArrowUp, ArrowDown, Users2, FileDown, Search } from 'lucide-react';
+import { ArrowUp, ArrowDown, Users2, FileDown, Search, CheckCircle2, Circle } from 'lucide-react';
 import { useAccess } from '../../lib/access';
+import {
+  buildCheckInReadMap,
+  normalizeCheckInBib,
+  type CheckInStatusFilter,
+} from '../../lib/mobileCheckIn';
+import { formatClockTime } from '../../lib/preciseTime';
 import {
   formatRosterRegistrationDate,
   generateRunnerRosterPdf,
@@ -8,22 +14,36 @@ import {
   type RosterSortBy,
   type RosterSortDirection,
 } from '../../lib/runnerReport';
-import { Race, RunnerProfile } from '../../types';
+import { ChipRead, Race, RunnerProfile } from '../../types';
 import { useFeedback } from '../ui/FeedbackProvider';
+import { FreeSlotName } from '../ui/FreeSlotName';
 import { Select } from '../ui/Select';
 
 interface RunnerRosterPanelProps {
   race: Race;
   runnerProfiles: RunnerProfile[];
+  chipReads?: ChipRead[];
+  checkInCheckpoint?: Race['checkpoints'][number];
 }
 
-export function RunnerRosterPanel({ race, runnerProfiles }: RunnerRosterPanelProps) {
+export function RunnerRosterPanel({
+  race,
+  runnerProfiles,
+  chipReads,
+  checkInCheckpoint,
+}: RunnerRosterPanelProps) {
   const { can } = useAccess();
   const { notify } = useFeedback();
   const [rosterSearch, setRosterSearch] = useState('');
   const [distanceFilter, setDistanceFilter] = useState('all');
+  const [checkInFilter, setCheckInFilter] = useState<CheckInStatusFilter>('all');
   const [sortBy, setSortBy] = useState<RosterSortBy>('bib');
   const [sortDirection, setSortDirection] = useState<RosterSortDirection>('asc');
+  const hasCheckInTracking = Boolean(checkInCheckpoint && chipReads);
+  const checkInReadByBib = useMemo(
+    () => (hasCheckInTracking ? buildCheckInReadMap(chipReads || [], checkInCheckpoint?.id) : new Map<string, ChipRead>()),
+    [hasCheckInTracking, chipReads, checkInCheckpoint?.id],
+  );
   const distanceGroups = useMemo(
     () => groupRunnersByDistance(runnerProfiles, { sortBy, sortDirection }),
     [runnerProfiles, sortBy, sortDirection],
@@ -32,24 +52,51 @@ export function RunnerRosterPanel({ race, runnerProfiles }: RunnerRosterPanelPro
     () => (distanceFilter === 'all' || distanceGroups.some((g) => g.distance === distanceFilter) ? distanceFilter : 'all'),
     [distanceFilter, distanceGroups],
   );
+  const overallCheckedInCount = useMemo(() => {
+    if (!hasCheckInTracking) return 0;
+    let count = 0;
+    for (const runner of runnerProfiles) {
+      if (checkInReadByBib.has(normalizeCheckInBib(runner.bibNumber))) count += 1;
+    }
+    return count;
+  }, [hasCheckInTracking, runnerProfiles, checkInReadByBib]);
   const visibleGroups = useMemo(() => {
     const term = rosterSearch.trim().toUpperCase().replace(/^#/, '');
     return distanceGroups
       .filter((group) => effectiveDistanceFilter === 'all' || group.distance === effectiveDistanceFilter)
-      .map((group) => ({
-        ...group,
-        runners: group.runners.filter((r) =>
-          !term || r.bibNumber.toUpperCase().includes(term) || r.fullName.toUpperCase().includes(term)
-        ),
-      }))
+      .map((group) => {
+        let groupCheckedIn = 0;
+        if (hasCheckInTracking) {
+          for (const runner of group.runners) {
+            if (checkInReadByBib.has(normalizeCheckInBib(runner.bibNumber))) groupCheckedIn += 1;
+          }
+        }
+        const filteredRunners = group.runners.filter((r) => {
+          if (term && !r.bibNumber.toUpperCase().includes(term) && !r.fullName.toUpperCase().includes(term)) {
+            return false;
+          }
+          if (hasCheckInTracking && checkInFilter !== 'all') {
+            const isCheckedIn = checkInReadByBib.has(normalizeCheckInBib(r.bibNumber));
+            if (checkInFilter === 'checked-in' && !isCheckedIn) return false;
+            if (checkInFilter === 'not-checked-in' && isCheckedIn) return false;
+          }
+          return true;
+        });
+        return {
+          ...group,
+          totalInDistance: group.runners.length,
+          checkedInCount: groupCheckedIn,
+          runners: filteredRunners,
+        };
+      })
       .filter((group) => group.runners.length > 0);
-  }, [distanceGroups, effectiveDistanceFilter, rosterSearch]);
+  }, [distanceGroups, effectiveDistanceFilter, rosterSearch, hasCheckInTracking, checkInFilter, checkInReadByBib]);
 
   const visibleRunnerCount = useMemo(
     () => visibleGroups.reduce((sum, group) => sum + group.runners.length, 0),
     [visibleGroups],
   );
-  const hasActiveFilter = Boolean(rosterSearch.trim()) || effectiveDistanceFilter !== 'all';
+  const hasActiveFilter = Boolean(rosterSearch.trim()) || effectiveDistanceFilter !== 'all' || (hasCheckInTracking && checkInFilter !== 'all');
 
   const handleDownload = async () => {
     if (!(await generateRunnerRosterPdf(race, runnerProfiles))) {
@@ -65,7 +112,9 @@ export function RunnerRosterPanel({ race, runnerProfiles }: RunnerRosterPanelPro
             <Users2 className="w-4 h-4 text-red-700 dark:text-red-400" aria-hidden="true" /> Registered Runners by Distance
           </h3>
           <p className="text-xs text-[var(--text-secondary)] mt-1 tabular-nums">
-            {runnerProfiles.length} total registered{hasActiveFilter ? ` • ${visibleRunnerCount} shown` : ''}
+            {runnerProfiles.length} total registered
+            {hasCheckInTracking ? ` • ${overallCheckedInCount} checked in • ${Math.max(0, runnerProfiles.length - overallCheckedInCount)} not checked in` : ''}
+            {hasActiveFilter ? ` • ${visibleRunnerCount} shown` : ''}
           </p>
         </div>
         <button
@@ -105,6 +154,30 @@ export function RunnerRosterPanel({ race, runnerProfiles }: RunnerRosterPanelPro
           />
         )}
       </div>
+
+      {hasCheckInTracking && (
+        <div role="group" aria-label="Filter roster by check-in status" className="flex flex-wrap items-center gap-2 shrink-0">
+          {([
+            ['all', `All (${runnerProfiles.length})`],
+            ['checked-in', `Checked in (${overallCheckedInCount})`],
+            ['not-checked-in', `Not checked in (${Math.max(0, runnerProfiles.length - overallCheckedInCount)})`],
+          ] as const).map(([value, label]) => (
+            <button
+              key={value}
+              type="button"
+              aria-pressed={checkInFilter === value}
+              onClick={() => setCheckInFilter(value)}
+              className={`min-h-11 rounded-xl border px-3 text-xs font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 ${
+                checkInFilter === value
+                  ? 'border-red-700 bg-red-700 text-white'
+                  : 'border-[var(--border-default)] bg-[var(--surface-inset)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      )}
 
       <div className="flex flex-wrap items-center justify-between gap-2 shrink-0">
         <div className="flex flex-wrap items-center gap-2" role="group" aria-label="Sort roster by">
@@ -165,20 +238,44 @@ export function RunnerRosterPanel({ race, runnerProfiles }: RunnerRosterPanelPro
             <div key={group.distance} className="space-y-2">
               <div className="flex items-center justify-between gap-2 sticky top-0 bg-[var(--surface-card)] py-1 z-10 border-b border-[var(--border-default)]">
                 <h4 className="text-xs font-semibold uppercase tracking-wider text-red-700 dark:text-red-400">{group.distance}</h4>
-                <span className="text-xs font-mono font-semibold text-[var(--text-secondary)] tabular-nums">{group.runners.length} runners</span>
+                <span className="text-xs font-mono font-semibold text-[var(--text-secondary)] tabular-nums">
+                  {hasCheckInTracking
+                    ? `${group.checkedInCount}/${group.totalInDistance} checked in`
+                    : `${group.runners.length} runners`}
+                </span>
               </div>
               <div className="space-y-2">
-                {group.runners.map((r) => (
+                {group.runners.map((r) => {
+                  const checkInRead = hasCheckInTracking
+                    ? checkInReadByBib.get(normalizeCheckInBib(r.bibNumber))
+                    : undefined;
+                  return (
                   <div key={r.uid} data-roster-row="true" className="flex items-center justify-between glass-inset px-3 py-3 text-xs gap-2">
                     <span className="font-mono font-semibold text-[var(--text-primary)] w-16 shrink-0">#{r.bibNumber}</span>
                     <div className="flex-1 min-w-0">
-                      <span className="block truncate text-[var(--text-primary)] font-semibold">{r.fullName}</span>
+                      <FreeSlotName runner={r} nameClassName="block truncate text-[var(--text-primary)] font-semibold" />
                       {sortBy === 'date' && (
                         <span className="block sm:hidden text-[var(--text-secondary)] font-mono tabular-nums mt-0.5">
                           {formatRosterRegistrationDate(r.createdAt)}
                         </span>
                       )}
                     </div>
+                    {hasCheckInTracking && (
+                      checkInRead ? (
+                        <span
+                          title={`Checked in at ${formatClockTime(checkInRead.timestamp)}`}
+                          className="inline-flex items-center gap-1 rounded-lg border border-emerald-700/30 bg-emerald-500/10 px-2 py-1 text-xs font-semibold text-emerald-700 dark:text-emerald-400 shrink-0 tabular-nums"
+                        >
+                          <CheckCircle2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                          <span>Checked in</span>
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--surface-card)] px-2 py-1 text-xs font-semibold text-[var(--text-secondary)] shrink-0">
+                          <Circle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                          <span>Not checked in</span>
+                        </span>
+                      )
+                    )}
                     {sortBy === 'date' && (
                       <span className="hidden sm:inline text-[var(--text-secondary)] font-mono shrink-0 tabular-nums">
                         {formatRosterRegistrationDate(r.createdAt)}
@@ -186,7 +283,8 @@ export function RunnerRosterPanel({ race, runnerProfiles }: RunnerRosterPanelPro
                     )}
                     <span className="text-[var(--text-secondary)] shrink-0 tabular-nums">{r.ageNotProvided ? 'Age --' : `${r.gender === 'male' ? 'M' : 'F'} • ${r.age}`}</span>
                   </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
           ))

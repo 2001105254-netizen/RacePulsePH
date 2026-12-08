@@ -23,6 +23,7 @@ import { db } from '../firebase';
 import { useAccess, useScopedRacesState } from '../lib/access';
 import { embeddableMapUrl, safeExternalUrl, youtubeEmbedUrl } from '../lib/liveBroadcast';
 import { formatClockTime, formatDateTime, formatRaceTime } from '../lib/preciseTime';
+import GearPenaltyBadge from './ui/GearPenaltyBadge';
 import { SAFE_IFRAME_SANDBOX } from '../lib/security';
 import { isUnnamedFreeSlot, runnerDivisionLabel } from '../lib/raceEntry';
 import {
@@ -31,12 +32,14 @@ import {
 } from '../lib/liveResultsPayload';
 import { buildPublicRaceStats } from '../lib/publicLandingStats';
 import { hasAnyLiveWave } from '../lib/liveRankings';
-import { computeResults } from '../lib/timing';
+import { getRunnerCourseStatus } from '../lib/courseTracking';
+import { computeResults, getCheckpointByType } from '../lib/timing';
 import { useWorkspaceHeader } from '../lib/workspaceHeader';
 import {
   ChipRead,
   PublicLeaderboardEntry,
   PublicLiveResults,
+  Race,
   RunnerProfile,
   RunnerResult,
 } from '../types';
@@ -150,6 +153,7 @@ export default function LiveBroadcastPanel({ uid: _uid, launchRequest }: LiveBro
   const [previewTab, setPreviewTab] = useState<PreviewTab>('stream');
   const [searchQuery, setSearchQuery] = useState('');
   const [distanceFilter, setDistanceFilter] = useState<string>('all');
+  const [ageCategoryFilter, setAgeCategoryFilter] = useState<string>('all');
   const [statusFilter, setStatusFilter] = useState<LeaderboardStatusFilter>('all');
   const [checkpointFilter, setCheckpointFilter] = useState<string>('all');
   const [isOnline, setIsOnline] = useState<boolean>(() =>
@@ -370,26 +374,37 @@ export default function LiveBroadcastPanel({ uid: _uid, launchRequest }: LiveBro
     return map;
   }, [runnerProfiles]);
 
+  const finishCheckpointId = useMemo(() => {
+    const ordered = [...(activeRace?.checkpoints || [])].sort((a, b) => a.order - b.order);
+    return getCheckpointByType(ordered, 'finish')?.id ?? ordered.at(-1)?.id;
+  }, [activeRace?.checkpoints]);
+
   const startedBibSet = useMemo(() => {
     return new Set(
       results
-        .filter((result) => result.startStatus === 'scanned')
+        .filter((result) => {
+          const courseStatus = getRunnerCourseStatus(result, finishCheckpointId);
+          return courseStatus === 'on-course' || courseStatus === 'finished';
+        })
         .map((result) => result.bibNumber),
     );
-  }, [results]);
+  }, [results, finishCheckpointId]);
 
   const startedCount = startedBibSet.size;
-  const finishedResults = useMemo(() => results.filter((result) => !!result.finishTime), [results]);
+  const finishedResults = useMemo(
+    () => results.filter((result) => getRunnerCourseStatus(result, finishCheckpointId) === 'finished'),
+    [results, finishCheckpointId],
+  );
   const finishedCount = finishedResults.length;
 
   const missingStartBibs = useMemo(
     () =>
       new Set(
         finishedResults
-          .filter((result) => !startedBibSet.has(result.bibNumber))
+          .filter((result) => Boolean(result.missingStartScan))
           .map((result) => result.bibNumber),
       ),
-    [finishedResults, startedBibSet],
+    [finishedResults],
   );
 
   const dnsCount = useMemo(
@@ -453,8 +468,8 @@ export default function LiveBroadcastPanel({ uid: _uid, launchRequest }: LiveBro
       publishingRef.current = true;
       setPublishing(true);
       try {
-        const leaders: PublicLeaderboardEntry[] = buildPublicLeaders(results);
-        const officialResults: PublicLeaderboardEntry[] = buildPublicOfficialResults(results);
+        const leaders: PublicLeaderboardEntry[] = buildPublicLeaders(results, activeRace.checkpoints);
+        const officialResults: PublicLeaderboardEntry[] = buildPublicOfficialResults(results, activeRace.checkpoints);
 
         const summary: PublicLiveResults = {
           raceId: activeRace.id,
@@ -621,21 +636,41 @@ export default function LiveBroadcastPanel({ uid: _uid, launchRequest }: LiveBro
     }
   };
 
+  const availableAgeCategories = useMemo(() => {
+    const labels = new Set<string>();
+    for (const result of results) {
+      if (!result.categoryLabel) continue;
+      if (distanceFilter !== 'all' && result.runnerProfile?.distance !== distanceFilter) continue;
+      labels.add(result.categoryLabel);
+    }
+    return [...labels].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+  }, [distanceFilter, results]);
+
+  useEffect(() => {
+    if (ageCategoryFilter !== 'all' && !availableAgeCategories.includes(ageCategoryFilter)) {
+      setAgeCategoryFilter('all');
+    }
+  }, [ageCategoryFilter, availableAgeCategories]);
+
   // Filtered rows for the WYSIWYG leaderboard table.
   const filteredResults = useMemo(() => {
     const term = searchQuery.trim().toLowerCase();
-    return results.filter((result) => {
+    const list = results.filter((result) => {
       if (distanceFilter !== 'all' && result.runnerProfile?.distance !== distanceFilter) {
         return false;
       }
+      if (ageCategoryFilter !== 'all' && result.categoryLabel !== ageCategoryFilter) {
+        return false;
+      }
 
-      const isFinished = !!result.finishTime;
-      const hasStarted = startedBibSet.has(result.bibNumber);
-      const isMissingStart = isFinished && !hasStarted;
-      const isDns = !isFinished && !result.disqualified && !hasStarted && !result.corralVerified && result.splits.length === 0;
+      const courseStatus = getRunnerCourseStatus(result, finishCheckpointId);
+      const isFinished = courseStatus === 'finished';
+      const isOnCourse = courseStatus === 'on-course';
+      const isMissingStart = Boolean(result.missingStartScan);
+      const isDns = !isFinished && !result.disqualified && !startedBibSet.has(result.bibNumber) && !result.corralVerified && result.splits.length === 0;
 
       if (statusFilter === 'finished' && !isFinished) return false;
-      if (statusFilter === 'on-course' && (isFinished || !hasStarted)) return false;
+      if (statusFilter === 'on-course' && !isOnCourse) return false;
       if (statusFilter === 'dns' && !isDns) return false;
       if (statusFilter === 'missing-start' && !isMissingStart) return false;
       if (statusFilter === 'review' && !result.finishReviewRequired) return false;
@@ -651,7 +686,15 @@ export default function LiveBroadcastPanel({ uid: _uid, launchRequest }: LiveBro
         category.includes(term)
       );
     });
-  }, [distanceFilter, results, searchQuery, startedBibSet, statusFilter]);
+    if (ageCategoryFilter !== 'all') {
+      return [...list].sort(
+        (a, b) =>
+          (a.categoryRank ?? Number.MAX_SAFE_INTEGER) - (b.categoryRank ?? Number.MAX_SAFE_INTEGER)
+          || a.bibNumber.localeCompare(b.bibNumber, undefined, { numeric: true }),
+      );
+    }
+    return list;
+  }, [ageCategoryFilter, distanceFilter, finishCheckpointId, results, searchQuery, statusFilter]);
 
   // Filtered checkpoint scan stream (newest-first).
   const filteredScans = useMemo(() => {
@@ -676,12 +719,14 @@ export default function LiveBroadcastPanel({ uid: _uid, launchRequest }: LiveBro
   const hasActiveFilters =
     searchQuery.trim() !== '' ||
     distanceFilter !== 'all' ||
+    ageCategoryFilter !== 'all' ||
     statusFilter !== 'all' ||
     checkpointFilter !== 'all';
 
   const clearFilters = () => {
     setSearchQuery('');
     setDistanceFilter('all');
+    setAgeCategoryFilter('all');
     setStatusFilter('all');
     setCheckpointFilter('all');
   };
@@ -1255,6 +1300,39 @@ export default function LiveBroadcastPanel({ uid: _uid, launchRequest }: LiveBro
                   )}
                 </div>
 
+                {masterTab === 'leaderboard' && availableAgeCategories.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Age category filter">
+                    <span className="text-xs font-semibold text-[var(--text-secondary)] mr-1">Age Category:</span>
+                    <button
+                      type="button"
+                      aria-pressed={ageCategoryFilter === 'all'}
+                      onClick={() => setAgeCategoryFilter('all')}
+                      className={`min-h-9 lg:min-h-8 px-3 rounded-lg border text-xs font-semibold transition-colors ${
+                        ageCategoryFilter === 'all'
+                          ? 'bg-amber-600 text-white border-amber-500/40'
+                          : 'bg-[var(--surface-inset)] text-[var(--text-secondary)] border-[var(--border-default)] hover:text-[var(--text-primary)]'
+                      }`}
+                    >
+                      All
+                    </button>
+                    {availableAgeCategories.map((cat) => (
+                      <button
+                        key={cat}
+                        type="button"
+                        aria-pressed={ageCategoryFilter === cat}
+                        onClick={() => setAgeCategoryFilter(cat)}
+                        className={`min-h-9 lg:min-h-8 px-3 rounded-lg border text-xs font-semibold transition-colors ${
+                          ageCategoryFilter === cat
+                            ? 'bg-amber-600 text-white border-amber-500/40'
+                            : 'bg-[var(--surface-inset)] text-[var(--text-secondary)] border-[var(--border-default)] hover:text-[var(--text-primary)]'
+                        }`}
+                      >
+                        {cat}
+                      </button>
+                    ))}
+                  </div>
+                )}
+
                 {/* Operational Advisories */}
                 {!canInspectTiming && (
                   <p className="text-xs text-[var(--text-secondary)] bg-[var(--surface-inset)] border border-[var(--border-default)] rounded-lg px-3 py-2">
@@ -1332,10 +1410,12 @@ export default function LiveBroadcastPanel({ uid: _uid, launchRequest }: LiveBro
                         </thead>
                         <tbody className="divide-y divide-[var(--border-default)] text-xs">
                           {filteredResults.map((result) => {
-                            const hasStarted = startedBibSet.has(result.bibNumber);
-                            const isFinished = !!result.finishTime;
-                            const isMissingStart = isFinished && !hasStarted;
-                            const isDns = !isFinished && !result.disqualified && !hasStarted && !result.corralVerified && result.splits.length === 0;
+                            const courseStatus = getRunnerCourseStatus(result, finishCheckpointId);
+                            const isDisqualified = courseStatus === 'disqualified';
+                            const isFinished = courseStatus === 'finished';
+                            const isOnCourse = courseStatus === 'on-course';
+                            const isMissingStart = Boolean(result.missingStartScan);
+                            const isDns = !isFinished && !result.disqualified && !startedBibSet.has(result.bibNumber) && !result.corralVerified && result.splits.length === 0;
                             const division = runnerDivisionLabel(result.runnerProfile);
 
                             return (
@@ -1385,10 +1465,15 @@ export default function LiveBroadcastPanel({ uid: _uid, launchRequest }: LiveBro
                                 <td className="py-3 px-2">
                                   {isFinished ? (
                                     <div>
-                                      <div className="flex items-center gap-2 whitespace-nowrap">
+                                      <div className="flex flex-wrap items-center gap-1.5 whitespace-nowrap">
                                         <span className="font-mono tabular-nums font-semibold text-[var(--text-primary)]">
                                           {formatDisplayTime(result.finishTime)}
                                         </span>
+                                        <GearPenaltyBadge
+                                          penaltySeconds={result.penaltySeconds}
+                                          penaltyLabel={result.penaltyLabel}
+                                          missingGearNote={result.missingGearNote}
+                                        />
                                         <span className="px-2 py-1 rounded text-xs font-semibold border border-[var(--border-default)] bg-[var(--surface-inset)] text-[var(--text-secondary)]">
                                           {timingMethodLabel(result.timingMethod)}
                                         </span>
@@ -1411,20 +1496,31 @@ export default function LiveBroadcastPanel({ uid: _uid, launchRequest }: LiveBro
                                         Review
                                       </span>
                                     )}
-                                    {isMissingStart ? (
-                                      <span
-                                        title="Finish recorded without a Start checkpoint scan"
-                                        className="px-2 py-1 rounded-full text-xs font-semibold border bg-yellow-100 text-yellow-900 border-yellow-400 dark:bg-yellow-950/60 dark:text-yellow-300 dark:border-yellow-700"
-                                      >
-                                        No Start Scan
+                                    {isDisqualified ? (
+                                      <span className="px-2 py-1 rounded-full text-xs font-semibold border bg-rose-100 text-rose-900 border-rose-300 dark:bg-rose-950/60 dark:text-rose-300 dark:border-rose-800">
+                                        Disqualified
                                       </span>
                                     ) : isFinished ? (
-                                      <span className="px-2 py-1 rounded-full text-xs font-semibold border bg-emerald-700 text-white border-emerald-500/40">
-                                        Finished
+                                      <>
+                                        {isMissingStart && (
+                                          <span
+                                            title="Finish recorded without a Start checkpoint scan"
+                                            className="px-2 py-1 rounded-full text-xs font-semibold border bg-amber-100 text-amber-900 border-amber-400 dark:bg-amber-950/60 dark:text-amber-300 dark:border-amber-700"
+                                          >
+                                            Flagged: No Start Scan
+                                          </span>
+                                        )}
+                                        <span className="px-2 py-1 rounded-full text-xs font-semibold border bg-emerald-700 text-white border-emerald-500/40">
+                                          Finished
+                                        </span>
+                                      </>
+                                    ) : isOnCourse ? (
+                                      <span className={`px-2 py-1 rounded-full text-xs font-semibold border ${result.startStatus === 'course-fallback' ? 'bg-amber-100 text-amber-900 border-amber-400 dark:bg-amber-950/60 dark:text-amber-300 dark:border-amber-700' : 'bg-blue-100 text-blue-900 border-blue-300 dark:bg-blue-950/60 dark:text-blue-300 dark:border-blue-800'}`}>
+                                        {result.startStatus === 'course-fallback' ? 'On Course (No Start)' : 'On Course'}
                                       </span>
-                                    ) : hasStarted ? (
-                                      <span className="px-2 py-1 rounded-full text-xs font-semibold border bg-blue-100 text-blue-900 border-blue-300 dark:bg-blue-950/60 dark:text-blue-300 dark:border-blue-800">
-                                        Started
+                                    ) : courseStatus === 'in-corral' ? (
+                                      <span className="px-2 py-1 rounded-full text-xs font-semibold border bg-sky-100 text-sky-900 border-sky-300 dark:bg-sky-950/60 dark:text-sky-300 dark:border-sky-800">
+                                        Checked In
                                       </span>
                                     ) : isDns && canPublishBoard ? (
                                       <span
@@ -1449,10 +1545,12 @@ export default function LiveBroadcastPanel({ uid: _uid, launchRequest }: LiveBro
                       {/* Mobile / Tablet Stacked Cards (< 1024px) */}
                       <div className="lg:hidden divide-y divide-[var(--border-default)]">
                         {filteredResults.map((result) => {
-                          const hasStarted = startedBibSet.has(result.bibNumber);
-                          const isFinished = !!result.finishTime;
-                          const isMissingStart = isFinished && !hasStarted;
-                          const isDns = !isFinished && !result.disqualified && !hasStarted && !result.corralVerified && result.splits.length === 0;
+                          const courseStatus = getRunnerCourseStatus(result, finishCheckpointId);
+                          const isDisqualified = courseStatus === 'disqualified';
+                          const isFinished = courseStatus === 'finished';
+                          const isOnCourse = courseStatus === 'on-course';
+                          const isMissingStart = Boolean(result.missingStartScan);
+                          const isDns = !isFinished && !result.disqualified && !startedBibSet.has(result.bibNumber) && !result.corralVerified && result.splits.length === 0;
                           return (
                             <div key={result.bibNumber} className="p-4 space-y-2">
                               <div className="flex items-start justify-between gap-2">
@@ -1478,32 +1576,48 @@ export default function LiveBroadcastPanel({ uid: _uid, launchRequest }: LiveBro
                                     </p>
                                   )}
                                 </div>
-                                <div className="text-right shrink-0">
-                                  <p className="font-mono tabular-nums text-sm font-semibold text-[var(--text-primary)]">
-                                    {isFinished ? formatDisplayTime(result.finishTime) : '--'}
+                                <div className="text-right shrink-0 space-y-1">
+                                  <p className="inline-flex flex-wrap items-center justify-end gap-1.5 font-mono tabular-nums text-sm font-semibold text-[var(--text-primary)]">
+                                    <span>{isFinished ? formatDisplayTime(result.finishTime) : '--'}</span>
+                                    <GearPenaltyBadge
+                                      penaltySeconds={result.penaltySeconds}
+                                      penaltyLabel={result.penaltyLabel}
+                                      missingGearNote={result.missingGearNote}
+                                    />
                                   </p>
-                                  <span
-                                    className={`inline-block mt-1 px-2 py-1 rounded-full text-xs font-semibold border ${isMissingStart
-                                        ? 'bg-yellow-100 text-yellow-900 border-yellow-400 dark:bg-yellow-950/60 dark:text-yellow-300 dark:border-yellow-700'
-                                        : isFinished
-                                          ? 'bg-emerald-700 text-white border-emerald-500/40'
-                                          : hasStarted
-                                            ? 'bg-blue-100 text-blue-900 border-blue-300 dark:bg-blue-950/60 dark:text-blue-300 dark:border-blue-800'
-                                            : isDns && canPublishBoard
-                                              ? 'bg-slate-500/15 text-slate-700 border-slate-500/35 dark:text-slate-300'
-                                              : 'bg-[var(--surface-inset)] text-[var(--text-secondary)] border-[var(--border-default)]'
-                                      }`}
-                                  >
-                                    {isMissingStart
-                                      ? 'No Start Scan'
-                                      : isFinished
-                                        ? 'Finished'
-                                        : hasStarted
-                                          ? 'Started'
-                                          : isDns && canPublishBoard
-                                            ? 'DNS'
-                                            : 'Registered'}
-                                  </span>
+                                  <div className="flex flex-wrap items-center justify-end gap-1">
+                                    {isFinished && isMissingStart && (
+                                      <span className="inline-block px-2 py-0.5 rounded-full text-xs font-semibold border bg-amber-100 text-amber-900 border-amber-400 dark:bg-amber-950/60 dark:text-amber-300 dark:border-amber-700">
+                                        Flagged: No Start
+                                      </span>
+                                    )}
+                                    <span
+                                      className={`inline-block px-2 py-1 rounded-full text-xs font-semibold border ${isDisqualified
+                                          ? 'bg-rose-100 text-rose-900 border-rose-300 dark:bg-rose-950/60 dark:text-rose-300 dark:border-rose-800'
+                                          : isFinished
+                                            ? 'bg-emerald-700 text-white border-emerald-500/40'
+                                            : isOnCourse
+                                              ? 'bg-blue-100 text-blue-900 border-blue-300 dark:bg-blue-950/60 dark:text-blue-300 dark:border-blue-800'
+                                                : courseStatus === 'in-corral'
+                                                  ? 'bg-sky-100 text-sky-900 border-sky-300 dark:bg-sky-950/60 dark:text-sky-300 dark:border-sky-800'
+                                                  : isDns && canPublishBoard
+                                                    ? 'bg-slate-500/15 text-slate-700 border-slate-500/35 dark:text-slate-300'
+                                                    : 'bg-[var(--surface-inset)] text-[var(--text-secondary)] border-[var(--border-default)]'
+                                          }`}
+                                      >
+                                        {isDisqualified
+                                          ? 'Disqualified'
+                                          : isFinished
+                                            ? 'Finished'
+                                            : isOnCourse
+                                              ? (result.startStatus === 'course-fallback' ? 'On Course (No Start)' : 'On Course')
+                                              : courseStatus === 'in-corral'
+                                                ? 'Checked In'
+                                                : isDns && canPublishBoard
+                                                  ? 'DNS'
+                                                  : 'Registered'}
+                                      </span>
+                                    </div>
                                 </div>
                               </div>
                             </div>

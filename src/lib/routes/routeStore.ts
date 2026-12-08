@@ -1,5 +1,7 @@
 import { collection, doc, getDoc, getDocs, onSnapshot, query, setDoc, where } from 'firebase/firestore';
+import { getDownloadURL, ref, uploadBytes } from 'firebase/storage';
 import { auth, db } from '../../firebase';
+import { storage } from '../../firebaseStorage';
 import { getAppCheckHeaders } from '../botProtection';
 import { parseRetryAfterSeconds } from '../resilientFetch';
 import type { Race } from '../../types';
@@ -7,6 +9,12 @@ import { fetchGpxText, parseGpxRoute } from '../gpxRoute';
 import { deriveDefaultChapters, evaluateMarkerOffset, reanchorMarkersForRoute } from './anchoring';
 import { createEmptyRouteGeometry, processCanonicalGeometry, type ProcessedRoute } from './geometry';
 import { isDefaultStarterGeometry } from './trailTools';
+import {
+  buildCloudPublication,
+  hydrateCloudPublication,
+  type CloudPublicationReport,
+} from './publicationCodec';
+import { getOfflineCoursePack, listOfflineCoursePacksForRace } from './offlinePacks';
 import {
   DEFAULT_QUARTERLY_MOSAIC_PERIOD,
   prepareCourseMapLayerManifest,
@@ -1359,27 +1367,276 @@ function sanitizeForFirestore<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
 }
 
-function persistPublicationToCloud(params: {
+export type PublicationCloudSyncState = 'pending' | 'synced' | 'failed' | 'skipped';
+
+export interface PublicationCloudSyncEntry {
+  publicationId: string;
+  state: PublicationCloudSyncState;
+  at: string;
+  message?: string;
+  report?: CloudPublicationReport;
+}
+
+export interface PublicationCloudSyncResult {
+  publicationId: string;
+  state: 'synced' | 'failed' | 'skipped';
+  message?: string;
+  report?: CloudPublicationReport;
+}
+
+const cloudSyncState: Record<string, PublicationCloudSyncEntry> = {};
+const cloudSyncListeners = new Set<(state: Record<string, PublicationCloudSyncEntry>) => void>();
+
+function updateCloudSyncState(entry: PublicationCloudSyncEntry): void {
+  cloudSyncState[entry.publicationId] = entry;
+  const snapshot = { ...cloudSyncState };
+  for (const listener of cloudSyncListeners) {
+    listener(snapshot);
+  }
+}
+
+export function getPublicationCloudSyncState(): Record<string, PublicationCloudSyncEntry> {
+  return { ...cloudSyncState };
+}
+
+export function subscribePublicationCloudSync(
+  listener: (state: Record<string, PublicationCloudSyncEntry>) => void,
+): () => void {
+  cloudSyncListeners.add(listener);
+  listener({ ...cloudSyncState });
+  return () => {
+    cloudSyncListeners.delete(listener);
+  };
+}
+
+function safeStorageSegment(raw: string): string {
+  return raw.replace(/[^a-zA-Z0-9._-]/g, '_');
+}
+
+function dataUrlToBlob(dataUrl: string): Blob | null {
+  const match = /^data:([^;,]+)?;base64,(.+)$/i.exec(dataUrl);
+  if (!match) return null;
+  try {
+    const mime = match[1] || 'image/jpeg';
+    const binary = atob(match[2]);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return new Blob([bytes], { type: mime });
+  } catch {
+    return null;
+  }
+}
+
+const ROUTE_PHOTO_UPLOAD_TIMEOUT_MS = 20_000;
+
+async function uploadRoutePhotoDataUrl(
+  uid: string,
+  raceId: string,
+  pubId: string,
+  photoId: string,
+  variant: 'thumb' | 'detail',
+  dataUrl: string,
+): Promise<string> {
+  const blob = dataUrlToBlob(dataUrl);
+  if (!blob) return dataUrl;
+  const safeRaceId = safeStorageSegment(raceId).slice(0, 64) || 'race';
+  const fileName = `routephoto-${safeStorageSegment(pubId).slice(0, 40)}-${safeStorageSegment(photoId).slice(0, 40)}-${variant}.jpg`;
+  const storageRef = ref(storage, `race-assets/${uid}/${safeRaceId}/${fileName}`);
+  let timer: ReturnType<typeof globalThis.setTimeout> | undefined;
+  try {
+    const uploadPromise = uploadBytes(storageRef, blob, { contentType: 'image/jpeg' });
+    uploadPromise.catch(() => undefined);
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      timer = globalThis.setTimeout(() => {
+        reject(new Error('route-photo-upload-timeout'));
+      }, ROUTE_PHOTO_UPLOAD_TIMEOUT_MS);
+    });
+    await Promise.race([uploadPromise, timeoutPromise]);
+    return await getDownloadURL(storageRef);
+  } catch {
+    return dataUrl;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+function mapCloudPublishError(err: unknown): string {
+  const code = typeof err === 'object' && err !== null && 'code' in err ? String((err as { code?: unknown }).code || '') : '';
+  const message = err instanceof Error ? err.message : String(err || '');
+  if (code === 'permission-denied' || /permission-denied|insufficient permissions/i.test(message)) {
+    return 'Cloud publish blocked: your account lacks route publish access for this race.';
+  }
+  if (code === 'invalid-argument' || /exceeds the maximum|maximum size/i.test(message)) {
+    return 'Course document exceeds Firestore size limit after compression.';
+  }
+  return message || 'Cloud publish failed.';
+}
+
+async function syncPublicationToCloud(params: {
   publication: PublishedRaceRoute;
   catalogEntry?: RaceRouteCatalogEntry;
   binding?: RaceRouteBinding;
-}): void {
-  if (typeof window === 'undefined' || !auth.currentUser) return;
+}): Promise<PublicationCloudSyncResult> {
   const { publication, catalogEntry, binding } = params;
-  const pubDocId = toValidFirestoreId(publication.id, 'pub');
-  void setDoc(doc(db, 'publishedRaceRoutes', pubDocId), sanitizeForFirestore(publication), { merge: true }).catch(() => {});
-  if (catalogEntry) {
-    const catDocId = toValidFirestoreId(catalogEntry.id, 'cat');
-    void setDoc(doc(db, 'raceRouteCatalog', catDocId), sanitizeForFirestore(catalogEntry), { merge: true }).catch(() => {});
+  const at = new Date().toISOString();
+  if (typeof window === 'undefined' || !auth.currentUser) {
+    const skipped: PublicationCloudSyncResult = {
+      publicationId: publication.id,
+      state: 'skipped',
+      message: 'Sign in required to sync course to runners.',
+    };
+    updateCloudSyncState({ ...skipped, at });
+    return skipped;
   }
-  if (binding) {
-    const distDocId = toValidFirestoreId(binding.distanceId, 'dist');
-    void setDoc(
-      doc(db, 'races', binding.raceId, 'routeBindings', distDocId),
-      sanitizeForFirestore(binding),
-      { merge: true },
-    ).catch(() => {});
+
+  const uid = auth.currentUser.uid;
+  updateCloudSyncState({
+    publicationId: publication.id,
+    state: 'pending',
+    at,
+  });
+
+  try {
+    let workingPub = publication;
+    let uploadedAnyPhoto = false;
+    const updatedMarkers = await Promise.all(
+      publication.markers.map(async (marker) => {
+        if (!marker.photos || marker.photos.length === 0) return marker;
+        const nextPhotos = await Promise.all(
+          marker.photos.map(async (photo) => {
+            let thumbnailUrl = photo.thumbnailUrl;
+            let detailUrl = photo.detailUrl;
+            if (thumbnailUrl.startsWith('data:')) {
+              const uploaded = await uploadRoutePhotoDataUrl(
+                uid,
+                publication.raceId,
+                publication.id,
+                photo.id,
+                'thumb',
+                thumbnailUrl,
+              );
+              if (uploaded !== thumbnailUrl) {
+                thumbnailUrl = uploaded;
+                uploadedAnyPhoto = true;
+              }
+            }
+            if (detailUrl.startsWith('data:')) {
+              const uploaded = await uploadRoutePhotoDataUrl(
+                uid,
+                publication.raceId,
+                publication.id,
+                photo.id,
+                'detail',
+                detailUrl,
+              );
+              if (uploaded !== detailUrl) {
+                detailUrl = uploaded;
+                uploadedAnyPhoto = true;
+              }
+            }
+            return thumbnailUrl !== photo.thumbnailUrl || detailUrl !== photo.detailUrl
+              ? { ...photo, thumbnailUrl, detailUrl }
+              : photo;
+          }),
+        );
+        return { ...marker, photos: nextPhotos };
+      }),
+    );
+
+    if (uploadedAnyPhoto) {
+      workingPub = { ...publication, markers: updatedMarkers };
+      const currentStore = getRouteStoreSnapshot();
+      if (currentStore.publications[workingPub.id]) {
+        const nextStore = structuredClone(currentStore);
+        nextStore.publications[workingPub.id] = workingPub;
+        saveToStorage(nextStore);
+      }
+    }
+
+    const { doc: cloudDoc, report } = buildCloudPublication(workingPub);
+    const pubDocId = toValidFirestoreId(workingPub.id, 'pub');
+    await setDoc(doc(db, 'publishedRaceRoutes', pubDocId), sanitizeForFirestore(cloudDoc));
+
+    if (catalogEntry) {
+      const catDocId = toValidFirestoreId(catalogEntry.id, 'cat');
+      await setDoc(doc(db, 'raceRouteCatalog', catDocId), sanitizeForFirestore(catalogEntry), { merge: true });
+    }
+    if (binding) {
+      const distDocId = toValidFirestoreId(binding.distanceId, 'dist');
+      await setDoc(
+        doc(db, 'races', binding.raceId, 'routeBindings', distDocId),
+        sanitizeForFirestore(binding),
+        { merge: true },
+      );
+    }
+
+    const synced: PublicationCloudSyncResult = {
+      publicationId: workingPub.id,
+      state: 'synced',
+      report,
+    };
+    updateCloudSyncState({
+      ...synced,
+      at: new Date().toISOString(),
+    });
+    return synced;
+  } catch (err) {
+    const failed: PublicationCloudSyncResult = {
+      publicationId: publication.id,
+      state: 'failed',
+      message: mapCloudPublishError(err),
+    };
+    updateCloudSyncState({
+      ...failed,
+      at: new Date().toISOString(),
+    });
+    return failed;
   }
+}
+
+export async function retryPublicationCloudSync(pubId: string): Promise<PublicationCloudSyncResult> {
+  const store = getRouteStoreSnapshot();
+  const publication = store.publications[pubId];
+  if (!publication) {
+    const failed: PublicationCloudSyncResult = {
+      publicationId: pubId,
+      state: 'failed',
+      message: 'Publication was not found in local workspace.',
+    };
+    updateCloudSyncState({ ...failed, at: new Date().toISOString() });
+    return failed;
+  }
+  const catalogEntry = Object.values(store.catalog).find((entry) => entry.currentPublicationId === pubId);
+  const binding = Object.values(store.bindings).find((item) => item.currentPublicationId === pubId);
+  return syncPublicationToCloud({ publication, catalogEntry, binding });
+}
+
+export async function resyncRacePublicationsToCloud(raceId?: string): Promise<PublicationCloudSyncResult[]> {
+  const store = getRouteStoreSnapshot();
+  const targetPubIds: string[] = [];
+  const seen = new Set<string>();
+  const collectPubId = (pubId: string | undefined) => {
+    if (!pubId || seen.has(pubId)) return;
+    const pub = store.publications[pubId];
+    if (!pub || pub.status !== 'published') return;
+    if (raceId && pub.raceId !== raceId) return;
+    seen.add(pubId);
+    targetPubIds.push(pubId);
+  };
+  for (const entry of Object.values(store.catalog)) {
+    collectPubId(entry.currentPublicationId);
+  }
+  for (const binding of Object.values(store.bindings)) {
+    collectPubId(binding.currentPublicationId);
+  }
+
+  const results: PublicationCloudSyncResult[] = [];
+  for (const pubId of targetPubIds) {
+    results.push(await retryPublicationCloudSync(pubId));
+  }
+  return results;
 }
 
 export function getPublishedCoursesForRace(raceId: string): PublishedRaceRoute[] {
@@ -1408,19 +1665,25 @@ export function getPublishedCoursesForRace(raceId: string): PublishedRaceRoute[]
 export function subscribeRacePublishedCourses(
   raceId: string,
   onUpdate: (courses: PublishedRaceRoute[]) => void,
+  onMeta?: (meta: { remoteResolved: boolean; missingPublicationIds: string[] }) => void,
 ): () => void {
   let active = true;
+  let offlineCourses: PublishedRaceRoute[] = [];
   let localCourses: PublishedRaceRoute[] = getPublishedCoursesForRace(raceId);
   let remoteCatalogEntries: RaceRouteCatalogEntry[] = [];
   let remoteBindings: RaceRouteBinding[] = [];
+  let catalogResolved = false;
+  let bindingsResolved = false;
   const remotePublications = new Map<string, PublishedRaceRoute>();
   const inFlightPubIds = new Set<string>();
+  const missingPubIds = new Set<string>();
 
   const queueFetchPublication = (pubId: string) => {
     if (!pubId || remotePublications.has(pubId) || inFlightPubIds.has(pubId)) return;
     const localPub = getRouteStoreSnapshot().publications[pubId];
     if (localPub && localPub.status === 'published') {
       remotePublications.set(pubId, localPub);
+      missingPubIds.delete(pubId);
       return;
     }
     inFlightPubIds.add(pubId);
@@ -1428,22 +1691,31 @@ export function subscribeRacePublishedCourses(
       .then((pubSnap) => {
         if (!active) return;
         if (pubSnap.exists()) {
-          const pub = { ...(pubSnap.data() as PublishedRaceRoute), id: pubSnap.id };
+          const pub = hydrateCloudPublication({ ...(pubSnap.data() as Record<string, unknown>), id: pubSnap.id });
           if (pub.status === 'published') {
             remotePublications.set(pubId, pub);
-            emit();
+            missingPubIds.delete(pubId);
           }
+        } else {
+          missingPubIds.add(pubId);
         }
       })
-      .catch(() => {})
+      .catch(() => {
+        if (!active) return;
+        missingPubIds.add(pubId);
+      })
       .finally(() => {
         inFlightPubIds.delete(pubId);
+        if (active) emit();
       });
   };
 
   const emit = () => {
     if (!active) return;
     const byDistance = new Map<string, PublishedRaceRoute>();
+    for (const c of offlineCourses) {
+      if (c.status === 'published') byDistance.set(c.distanceId, c);
+    }
     for (const c of localCourses) {
       if (c.status === 'published') byDistance.set(c.distanceId, c);
     }
@@ -1465,9 +1737,52 @@ export function subscribeRacePublishedCourses(
       (a, b) => a.advertisedKm - b.advertisedKm || a.distanceLabel.localeCompare(b.distanceLabel),
     );
     onUpdate(sorted);
+
+    if (onMeta) {
+      const availableLocalIds = new Set([
+        ...localCourses.map((c) => c.id),
+        ...offlineCourses.map((c) => c.id),
+      ]);
+      const missingSet = new Set<string>();
+      for (const entry of remoteCatalogEntries) {
+        if (
+          entry.raceId === raceId &&
+          entry.status === 'published' &&
+          entry.currentPublicationId &&
+          missingPubIds.has(entry.currentPublicationId) &&
+          !availableLocalIds.has(entry.currentPublicationId)
+        ) {
+          missingSet.add(entry.currentPublicationId);
+        }
+      }
+      for (const binding of remoteBindings) {
+        if (
+          binding.raceId === raceId &&
+          binding.currentPublicationId &&
+          missingPubIds.has(binding.currentPublicationId) &&
+          !availableLocalIds.has(binding.currentPublicationId)
+        ) {
+          missingSet.add(binding.currentPublicationId);
+        }
+      }
+      onMeta({
+        remoteResolved: catalogResolved && bindingsResolved && inFlightPubIds.size === 0,
+        missingPublicationIds: Array.from(missingSet),
+      });
+    }
   };
 
   emit();
+
+  void listOfflineCoursePacksForRace(raceId).then((packs) => {
+    if (!active) return;
+    offlineCourses = packs
+      .map((pack) => hydrateCloudPublication(pack.publication))
+      .filter((pub) => pub.status === 'published');
+    if (offlineCourses.length > 0) {
+      emit();
+    }
+  });
 
   const unsubLocal = subscribeRouteStore((store) => {
     const nextLocal: PublishedRaceRoute[] = [];
@@ -1496,6 +1811,7 @@ export function subscribeRacePublishedCourses(
   const unsubRemoteCatalog = onSnapshot(
     query(collection(db, 'raceRouteCatalog'), where('raceId', '==', raceId)),
     (snap) => {
+      catalogResolved = true;
       remoteCatalogEntries = snap.docs
         .map((d) => ({ ...(d.data() as RaceRouteCatalogEntry), id: d.id }))
         .filter((entry) => entry.status === 'published');
@@ -1505,13 +1821,15 @@ export function subscribeRacePublishedCourses(
       emit();
     },
     () => {
-      // Offline / unauthenticated fallback keeps local courses intact
+      catalogResolved = true;
+      emit();
     },
   );
 
   const unsubRemoteBindings = onSnapshot(
     collection(db, 'races', raceId, 'routeBindings'),
     (snap) => {
+      bindingsResolved = true;
       remoteBindings = snap.docs.map((d) => ({ ...(d.data() as RaceRouteBinding), distanceId: (d.data() as RaceRouteBinding).distanceId || d.id }));
       for (const binding of remoteBindings) {
         if (binding.currentPublicationId) queueFetchPublication(binding.currentPublicationId);
@@ -1519,7 +1837,8 @@ export function subscribeRacePublishedCourses(
       emit();
     },
     () => {
-      // Keep local/catalog fallback when subcollection is unreadable offline
+      bindingsResolved = true;
+      emit();
     },
   );
 
@@ -1634,21 +1953,31 @@ export async function loadPublishedCourse(
   }
 
   const targetPubId = requestedPublicationId || currentPubId;
-  if (!targetPubId) {
-    return { publication: null, isHistorical: false, withdrawn: false };
+  let publication = targetPubId ? store.publications[targetPubId] || null : null;
+  if (targetPubId) {
+    try {
+      const pubSnap = await withFirestoreTimeout(
+        getDoc(doc(db, 'publishedRaceRoutes', toValidFirestoreId(targetPubId, 'pub'))),
+        publication ? 1200 : 4000,
+      );
+      if (pubSnap.exists()) {
+        publication = hydrateCloudPublication({ ...(pubSnap.data() as Record<string, unknown>), id: pubSnap.id });
+      }
+    } catch {
+      // Keep local publication
+    }
   }
 
-  let publication = store.publications[targetPubId] || null;
-  try {
-    const pubSnap = await withFirestoreTimeout(
-      getDoc(doc(db, 'publishedRaceRoutes', toValidFirestoreId(targetPubId, 'pub'))),
-      publication ? 1200 : 4000,
-    );
-    if (pubSnap.exists()) {
-      publication = { ...(pubSnap.data() as PublishedRaceRoute), id: pubSnap.id };
+  if (!publication) {
+    const offlinePack = await getOfflineCoursePack(raceId, distanceId);
+    if (
+      offlinePack?.publication &&
+      offlinePack.publication.status === 'published' &&
+      (!requestedPublicationId || offlinePack.publicationId === requestedPublicationId)
+    ) {
+      publication = hydrateCloudPublication(offlinePack.publication);
+      currentPubId = currentPubId || offlinePack.publicationId;
     }
-  } catch {
-    // Keep local publication
   }
 
   if (!publication) {
@@ -2333,7 +2662,7 @@ export function bindAndPublishRaceRouteCommand(input: {
   });
 
   saveToStorage(store);
-  persistPublicationToCloud({ publication, catalogEntry, binding });
+  void syncPublicationToCloud({ publication, catalogEntry, binding });
   return { binding, publication, catalogEntry };
 }
 
@@ -2372,7 +2701,7 @@ export function withdrawPublicationCommand(input: {
     reason,
   });
   saveToStorage(store);
-  persistPublicationToCloud({ publication: updatedPub, catalogEntry: updatedCat });
+  void syncPublicationToCloud({ publication: updatedPub, catalogEntry: updatedCat });
 }
 
 export function rollbackPublicationCommand(input: {
@@ -2435,7 +2764,7 @@ export function rollbackPublicationCommand(input: {
     reason: input.reason?.trim() || `Rolled back to v${target.versionNumber}`,
   });
   saveToStorage(store);
-  persistPublicationToCloud({
+  void syncPublicationToCloud({
     publication: restored,
     catalogEntry: updatedCat,
     binding: updatedBinding,

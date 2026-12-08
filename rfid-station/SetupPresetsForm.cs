@@ -198,12 +198,20 @@ namespace RacePulseTimingStation
             _includeKeyOnExport.ForeColor = Color.FromArgb(205, 205, 212);
             _includeKeyOnExport.Padding = new Padding(6, 7, 10, 0);
 
-            var clearSpoolBtn = CreateActionButton("Clear Queued Test Scans", Color.FromArgb(164, 58, 48));
-            clearSpoolBtn.Click += (s, e) => ClearQueuedScans();
+            var clearSpoolBtn = CreateActionButton("Reset Queue (Queued & Failed)", Color.FromArgb(164, 58, 48));
+            clearSpoolBtn.Click += async (s, e) => await ClearQueuedScansAsync();
+
+            var exportSpoolBtn = CreateActionButton("Export Spool Copy (.ndjson)", Color.FromArgb(24, 120, 82));
+            exportSpoolBtn.Click += async (s, e) => await ExportSpoolBackupAsync();
+
+            var openSpoolDirBtn = CreateActionButton("Open Spool Folder", Color.FromArgb(72, 72, 82));
+            openSpoolDirBtn.Click += (s, e) => OpenSpoolFolder();
 
             row.Controls.Add(exportBtn);
             row.Controls.Add(importBtn);
             row.Controls.Add(_includeKeyOnExport);
+            row.Controls.Add(exportSpoolBtn);
+            row.Controls.Add(openSpoolDirBtn);
             row.Controls.Add(clearSpoolBtn);
             box.Controls.Add(row);
             return box;
@@ -503,29 +511,77 @@ namespace RacePulseTimingStation
             }
         }
 
-        private void ClearQueuedScans()
+        private async Task ExportSpoolBackupAsync()
         {
-            if (_bridge.IsRunning)
+            if (IsDisposed || Disposing) return;
+            using (var dialog = new SaveFileDialog
             {
-                MessageBox.Show(this, "Click Stop bridge before clearing queued scans.", "Bridge Running", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                return;
+                Title = "Export Read-Only Spool Backup Copy",
+                Filter = "NDJSON spool files (*.ndjson)|*.ndjson|All files (*.*)|*.*",
+                FileName = "racepulse-spool-backup-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".ndjson"
+            })
+            {
+                if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                try
+                {
+                    var exported = await Task.Run(() => _bridge.ExportSpoolBackupCopy(_workingConfig.SpoolDirectory, dialog.FileName, true));
+                    if (IsDisposed || Disposing) return;
+                    AppendDiagLine("[SPOOL] Exported " + exported + " scan(s) to " + dialog.FileName + " (original spool untouched).");
+                }
+                catch (Exception ex)
+                {
+                    if (!IsDisposed && !Disposing)
+                        AppendDiagLine("[ERROR] Failed to export spool copy: " + ex.Message);
+                }
             }
-            var confirm = MessageBox.Show(
-                this,
-                "Clear all unsent queued scans from the local bridge spool? Use this only to discard old test scans before race day.",
-                "Confirm Clear Queued Scans",
-                MessageBoxButtons.YesNo,
-                MessageBoxIcon.Warning);
-            if (confirm != DialogResult.Yes) return;
+        }
 
+        private void OpenSpoolFolder()
+        {
             try
             {
-                var cleared = _bridge.ClearPendingSpool(_workingConfig.SpoolDirectory);
-                AppendDiagLine("[SPOOL] Cleared " + cleared + " queued scan(s) from local spool.");
+                var dir = _bridge.GetSpoolDirectoryPath(_workingConfig.SpoolDirectory);
+                Directory.CreateDirectory(dir);
+                Process.Start(new ProcessStartInfo { FileName = dir, UseShellExecute = true });
+                AppendDiagLine("[SPOOL] Opened spool folder: " + dir);
             }
             catch (Exception ex)
             {
-                AppendDiagLine("[ERROR] Failed to clear spool: " + ex.Message);
+                AppendDiagLine("[ERROR] Could not open spool folder: " + ex.Message);
+            }
+        }
+
+        private async Task ClearQueuedScansAsync()
+        {
+            if (IsDisposed || Disposing) return;
+            try
+            {
+                var counts = await Task.Run(() => _bridge.GetQueueCounts(_workingConfig.SpoolDirectory));
+                if (IsDisposed || Disposing) return;
+                if (counts.TotalCount == 0)
+                {
+                    AppendDiagLine("[SPOOL] Queue is already empty (0 queued, 0 failed).");
+                    return;
+                }
+
+                var confirm = MessageBox.Show(
+                    this,
+                    "Discard " + counts.PendingCount + " queued and " + counts.DeadLetterCount + " failed scan(s) from the local bridge spool? Use this only to discard old scans before race day.",
+                    "Confirm Reset Queue",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Warning,
+                    MessageBoxDefaultButton.Button2);
+                if (confirm != DialogResult.Yes) return;
+
+                var result = await Task.Run(() => _bridge.ResetQueues(_workingConfig.SpoolDirectory, true));
+                if (IsDisposed || Disposing) return;
+                AppendDiagLine("[SPOOL] Queue reset: cleared " + result.ClearedPendingCount + " queued and " + result.ClearedDeadLetterCount + " failed scan(s).");
+                await RunDiagnosticsAsync();
+            }
+            catch (Exception ex)
+            {
+                if (!IsDisposed && !Disposing)
+                    AppendDiagLine("[ERROR] Failed to reset queue: " + ex.Message);
             }
         }
 
@@ -569,8 +625,10 @@ namespace RacePulseTimingStation
                 if (IsDisposed || Disposing) return;
                 sb.AppendLine((readerResult.Success ? "[OK] Reader: " : "[FAIL] Reader: ") + readerResult.Message);
 
-                var spoolPending = _bridge.IsRunning ? _bridge.PendingCount : CountSpoolLinesOnDisk(_workingConfig.SpoolDirectory);
-                sb.AppendLine("[INFO] Spool queue: " + spoolPending + " queued | " + _bridge.DeadLetterCount + " dead-letter");
+                var queueCounts = await Task.Run(() => _bridge.GetQueueCounts(_workingConfig.SpoolDirectory));
+                if (IsDisposed || Disposing) return;
+                sb.AppendLine("[INFO] Spool queue: " + queueCounts.PendingCount + " queued | " + queueCounts.DeadLetterCount + " dead-letter");
+                sb.AppendLine("[INFO] Spool path:  " + _bridge.GetSpoolDirectoryPath(_workingConfig.SpoolDirectory));
 
                 _diagnosticsBox.Text = sb.ToString();
             }
@@ -608,23 +666,6 @@ namespace RacePulseTimingStation
             catch (Exception ex)
             {
                 return "[WARN] Server health unreachable: " + ex.Message;
-            }
-        }
-
-        private static int CountSpoolLinesOnDisk(string spoolDirectory)
-        {
-            try
-            {
-                var baseDir = !string.IsNullOrWhiteSpace(spoolDirectory)
-                    ? spoolDirectory.Trim()
-                    : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "RacePulseRfidBridge", "spool");
-                var spoolPath = Path.Combine(baseDir, "spool.ndjson");
-                if (!File.Exists(spoolPath)) return 0;
-                return File.ReadLines(spoolPath, Encoding.UTF8).Count(l => !string.IsNullOrWhiteSpace(l));
-            }
-            catch
-            {
-                return 0;
             }
         }
 

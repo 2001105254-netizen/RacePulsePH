@@ -8,15 +8,195 @@ using System.Text.RegularExpressions;
 
 namespace RacePulseRfidBridge
 {
+    public enum BridgeOperatingMode
+    {
+        Standby = 0,
+        AlignmentTest = 1,
+        ArmedCapture = 2
+    }
+
+    public enum ResourceAllocationMode
+    {
+        Auto = 0,
+        MaxPerformance = 1,
+        OsDefault = 2
+    }
+
+    public enum ResourceTier
+    {
+        Idle = 0,
+        LiveReady = 1,
+        BurstBoost = 2
+    }
+
+    public enum ChuteZoneKind
+    {
+        Unknown = 0,
+        PreLineLeft = 1,
+        PreLineRight = 2,
+        PostLineLeft = 3,
+        PostLineRight = 4,
+        FinishMat = 5
+    }
+
+    public static class ChuteZoneMapper
+    {
+        public static ChuteZoneKind Classify(int antenna)
+        {
+            switch (antenna)
+            {
+                case 1: return ChuteZoneKind.PreLineLeft;
+                case 2: return ChuteZoneKind.PreLineRight;
+                case 3: return ChuteZoneKind.PostLineLeft;
+                case 4: return ChuteZoneKind.PostLineRight;
+                case 5:
+                case 6:
+                case 7:
+                case 8: return ChuteZoneKind.FinishMat;
+                default: return ChuteZoneKind.Unknown;
+            }
+        }
+
+        public static string FriendlyLabel(int antenna)
+        {
+            switch (antenna)
+            {
+                case 1: return "Before Line Left (ANT1)";
+                case 2: return "Before Line Right (ANT2)";
+                case 3: return "After Line Left (ANT3)";
+                case 4: return "After Line Right (ANT4)";
+                case 5: return "Finish Mat 1 (ANT5)";
+                case 6: return "Finish Mat 2 (ANT6)";
+                case 7: return "Finish Mat 3 (ANT7)";
+                case 8: return "Finish Mat 4 (ANT8)";
+                default: return "Zone " + antenna;
+            }
+        }
+
+        public static bool IsGroundMat(int antenna)
+        {
+            return antenna >= 5 && antenna <= 8;
+        }
+
+        public static bool IsPreLine(int antenna)
+        {
+            return antenna == 1 || antenna == 2;
+        }
+
+        public static bool IsPostLine(int antenna)
+        {
+            return antenna == 3 || antenna == 4;
+        }
+    }
+
+    /// <summary>
+    /// Value-type raw tag sample passed through the lock-free SPSC ring from the
+    /// Vup.dll TCP callback thread to the Crossing Engine with minimal GC pressure.
+    /// </summary>
+    public struct RawTagSample
+    {
+        public string Epc;
+        public byte Antenna;
+        public short Rssi;
+        public short Phase;
+        public int Frequency;
+        public long MonotonicTicks;
+    }
+
+    public sealed class CrossingHitDetail
+    {
+        public int Antenna { get; set; }
+        public int Rssi { get; set; }
+        public int Phase { get; set; }
+        public int OffsetMs { get; set; }
+    }
+
+    public sealed class CrossingResolution
+    {
+        public string Epc { get; set; } = "";
+        public long FirstSeenTicks { get; set; }
+        public long ChosenTicks { get; set; }
+        public int FirstSeenDeltaMs { get; set; }
+        public int WindowDurationMs { get; set; }
+        public int HitCount { get; set; }
+        public int PeakRssi { get; set; }
+        public int EntryAntenna { get; set; }
+        public int PeakAntenna { get; set; }
+        public int ExitAntenna { get; set; }
+        public string CrossingMethod { get; set; } = "first-seen";
+        public CrossingHitDetail[] Hits { get; set; } = new CrossingHitDetail[0];
+    }
+
+    public sealed class CrossingDecisionRecord
+    {
+        public string Epc { get; set; } = "";
+        public string FirstSeenUtc { get; set; } = "";
+        public string ChosenUtc { get; set; } = "";
+        public int FirstSeenDeltaMs { get; set; }
+        public int WindowDurationMs { get; set; }
+        public int HitCount { get; set; }
+        public int PeakRssi { get; set; }
+        public int EntryAntenna { get; set; }
+        public int PeakAntenna { get; set; }
+        public int ExitAntenna { get; set; }
+        public string CrossingMethod { get; set; } = "first-seen";
+        public CrossingHitDetail[] Hits { get; set; } = new CrossingHitDetail[0];
+    }
+
+    public sealed class TestChipReadEventArgs : EventArgs
+    {
+        public string Epc { get; set; } = "";
+        public int Antenna { get; set; }
+        public ChuteZoneKind Zone { get; set; }
+        public int Rssi { get; set; }
+        public int Phase { get; set; }
+        public int Frequency { get; set; }
+        public long MonotonicTicks { get; set; }
+        public bool IsLockedTestChip { get; set; }
+    }
+
+    public sealed class ResourceAllocationDecision
+    {
+        public ResourceTier Tier { get; set; }
+        public bool PinDedicatedCores { get; set; }
+        public long AssignedCoreMask { get; set; }
+        public int TargetRingCapacity { get; set; }
+        public bool UseSustainedLowLatencyGc { get; set; }
+        public bool RaiseProcessPriorityHigh { get; set; }
+        public bool RaiseProcessPriorityAboveNormal { get; set; }
+        public string Reason { get; set; } = "";
+    }
+
+    public sealed class ResourceTelemetrySnapshot
+    {
+        public ResourceAllocationMode Mode { get; set; }
+        public ResourceTier ActiveTier { get; set; }
+        public int LogicalCores { get; set; }
+        public long AssignedCoreMask { get; set; }
+        public int PinnedThreadsCount { get; set; }
+        public int IngestRingCapacity { get; set; }
+        public int IngestRingOccupancy { get; set; }
+        public long IngestRingDrops { get; set; }
+        public int RawReadsPerSecond { get; set; }
+        public long ManagedMemoryMb { get; set; }
+        public long SystemFreeMemoryMb { get; set; }
+        public int MaxMemoryCapMb { get; set; }
+        public string GcLatencyMode { get; set; } = "Interactive";
+        public double ReaderTempCelsius { get; set; }
+        public string StatusSummary { get; set; } = "";
+    }
+
     /// <summary>
     /// On-disk settings shared by the console bridge and Timing Station.
     /// It contains reader and delivery settings only; it never stores chip data.
     /// </summary>
     public sealed class BridgeConfig
     {
+        public string ReaderId { get; set; } = "reader-1";
         public string ReaderIp { get; set; } = "192.168.0.128";
         public int ReaderPort { get; set; } = 1969;
         public int[] Antennas { get; set; } = new[] { 1, 2 };
+        public int[] AntennaPowersDbm { get; set; } = new int[0];
         public string RacePulseEndpoint { get; set; } = "http://127.0.0.1:3000/api/rfid-events";
         public int DedupeMilliseconds { get; set; } = 4000;
         public bool DedupeAcrossAntennas { get; set; } = true;
@@ -24,6 +204,17 @@ namespace RacePulseRfidBridge
         public string BridgeKey { get; set; } = "";
         public string RaceId { get; set; } = "";
         public string SpoolDirectory { get; set; } = "";
+        public string UsbMirrorDirectory { get; set; } = "";
+        public bool CrossingWindowEnabled { get; set; } = false;
+        public int CrossingWindowMs { get; set; } = 300;
+        public int CrossingWindowMaxMs { get; set; } = 600;
+        public string LockedTestChipEpc { get; set; } = "";
+        public string[] SavedTestChipEpcs { get; set; } = new string[0];
+        public bool StartInStandby { get; set; } = true;
+        public ResourceAllocationMode ResourceMode { get; set; } = ResourceAllocationMode.Auto;
+        public bool AutoCoreAllocation { get; set; } = true;
+        public bool AutoMemoryAllocation { get; set; } = true;
+        public int MaxMemoryCapMb { get; set; } = 512;
 
         public static string GenerateSecureBridgeKey()
         {
@@ -56,6 +247,12 @@ namespace RacePulseRfidBridge
                 throw new InvalidOperationException("Select at least one antenna from ANT1 through ANT8.");
             if (config.DedupeMilliseconds < 250)
                 throw new InvalidOperationException("Duplicate guard must be at least 250 milliseconds.");
+            if (config.CrossingWindowMs < 100 || config.CrossingWindowMs > 600)
+                config.CrossingWindowMs = 300;
+            if (config.CrossingWindowMaxMs < config.CrossingWindowMs || config.CrossingWindowMaxMs > 1200)
+                config.CrossingWindowMaxMs = Math.Max(600, config.CrossingWindowMs * 2);
+            if (config.MaxMemoryCapMb < 128 || config.MaxMemoryCapMb > 4096)
+                config.MaxMemoryCapMb = 512;
         }
 
         public static void ValidateForDelivery(BridgeConfig config)
@@ -98,6 +295,14 @@ namespace RacePulseRfidBridge
         public string MonotonicTicks { get; set; }
         public string MonotonicFrequency { get; set; }
         public string ClockSource { get; set; } = "bridge-receipt";
+        public int PeakRssi { get; set; }
+        public int HitCount { get; set; }
+        public int EntryAntenna { get; set; }
+        public int PeakAntenna { get; set; }
+        public int ExitAntenna { get; set; }
+        public string CrossingMethod { get; set; }
+        public int FirstSeenDeltaMs { get; set; }
+        public string ReaderId { get; set; }
     }
 
     public enum BridgeLogCategory
@@ -150,6 +355,7 @@ namespace RacePulseRfidBridge
         public int DetectedAntennaPorts { get; set; }
         public int[] AntennaPowersDbm { get; set; } = new int[0];
         public int[] ConfiguredAntennas { get; set; } = new int[0];
+        public double ReaderTempCelsius { get; set; }
     }
 
     public enum BridgeHealthState
@@ -177,5 +383,39 @@ namespace RacePulseRfidBridge
         public string Detail { get; private set; }
         public int PendingCount { get; private set; }
         public int DeadLetterCount { get; private set; }
+    }
+
+    public sealed class BridgeQueueCounts
+    {
+        public int PendingCount { get; set; }
+        public int DeadLetterCount { get; set; }
+        public int TotalCount { get { return PendingCount + DeadLetterCount; } }
+    }
+
+    public sealed class BridgeQueueResetResult
+    {
+        public int ClearedPendingCount { get; set; }
+        public int ClearedDeadLetterCount { get; set; }
+        public int TotalCleared { get { return ClearedPendingCount + ClearedDeadLetterCount; } }
+    }
+
+    public sealed class BridgeSpoolFlushProgress
+    {
+        public int TotalCandidateCount { get; set; }
+        public int DeliveredCount { get; set; }
+        public int SkippedAlreadySentCount { get; set; }
+        public int FailedCount { get; set; }
+        public string StatusMessage { get; set; } = "";
+    }
+
+    public sealed class BridgeSpoolFlushResult
+    {
+        public int TotalCandidateCount { get; set; }
+        public int DeliveredCount { get; set; }
+        public int SkippedAlreadySentCount { get; set; }
+        public int FailedCount { get; set; }
+        public bool Cancelled { get; set; }
+        public bool SpoolPreserved { get; set; } = true;
+        public string StoppedReason { get; set; } = "";
     }
 }

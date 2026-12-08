@@ -6,6 +6,8 @@ export const CONTROL_CHECKPOINT_IDS = new Set([
   '__restore__',
   '__dq__',
   '__reinstate__',
+  '__penalty_gear__',
+  '__penalty_gear_clear__',
 ]);
 
 export function isControlCheckpointId(checkpointId: string): boolean {

@@ -484,6 +484,10 @@ service cloud.firestore {
 
     // ========== RACES & CHECKPOINTS ==========
 
+    function isValidWaveTimingSettings(settings) {
+      return settings is map && settings.size() <= 32;
+    }
+
     function raceUpdateAllowed(raceId) {
       return request.auth != null && exists(/databases/$(database)/documents/users/$(request.auth.uid))
         && raceUpdateAllowedWithCaller(raceId, callerDoc().data);
@@ -500,10 +504,13 @@ service cloud.firestore {
         && (!fields.hasAny(['livestreamUrl']) || request.resource.data.get('livestreamUrl', '') == '' || isSafeHttpUrl(request.resource.data.livestreamUrl))
         && (!fields.hasAny(['routeMapUrl']) || request.resource.data.get('routeMapUrl', '') == '' || isSafeHttpUrl(request.resource.data.routeMapUrl))
         && (!fields.hasAny(['routeGpxUrl']) || request.resource.data.get('routeGpxUrl', '') == '' || isSafeStorageOrHttpsUrl(request.resource.data.routeGpxUrl))
-        && fields.hasOnly(['name','date','inclusions','checkpoints','ageCategories','youngestRunnerAwardEnabled','oldestRunnerAwardEnabled','distances','entryCategories','registrationOpen','registrationCloseDate','onlinePaymentEnabled','paymentFeeMode','manualPaymentEnabled','manualPaymentInstructions','manualPaymentQrImage','posterImage','inclusionImage','routeGpxUrl','routeGpxFileName','routeGpxUploadedAt','raceBibTemplateImage','raceBibCustomFont','raceBibLayout','raceBibTemplatesByDistance','raceBibTemplatesByEntryCategory','raceBibShowRaffleNumber','raceBibShowQrCode','organizerIds','gunStartTime','waveStartTimes','completedAt','liveBroadcastEnabled','livestreamUrl','routeMapUrl','finishReviewWindowMs','disqualifiedBibs','podiumIneligibleBibs'])
+        && fields.hasOnly(['name','date','inclusions','checkpoints','ageCategories','youngestRunnerAwardEnabled','oldestRunnerAwardEnabled','distances','entryCategories','registrationOpen','registrationCloseDate','onlinePaymentEnabled','paymentFeeMode','manualPaymentEnabled','manualPaymentInstructions','manualPaymentQrImage','posterImage','inclusionImage','routeGpxUrl','routeGpxFileName','routeGpxUploadedAt','raceBibTemplateImage','raceBibCustomFont','raceBibLayout','raceBibTemplatesByDistance','raceBibTemplatesByEntryCategory','raceBibShowRaffleNumber','raceBibShowQrCode','organizerIds','gunStartTime','waveStartTimes','waveTimingSettings','completedAt','liveBroadcastEnabled','livestreamUrl','routeMapUrl','finishReviewWindowMs','disqualifiedBibs','podiumIneligibleBibs','gearPenalties','penaltyAffectsCutoff'])
         && (!fields.hasAny(['finishReviewWindowMs']) || (permBase('timing.correct', role, approved, p, o) && request.resource.data.finishReviewWindowMs is number && request.resource.data.finishReviewWindowMs >= 0 && request.resource.data.finishReviewWindowMs <= 60000))
         && (!fields.hasAny(['disqualifiedBibs']) || ((permBase('timing.correct', role, approved, p, o) || permBase('timing.scan', role, approved, p, o)) && request.resource.data.disqualifiedBibs is map && request.resource.data.disqualifiedBibs.size() <= 500))
         && (!fields.hasAny(['podiumIneligibleBibs']) || ((permBase('timing.correct', role, approved, p, o) || permBase('timing.scan', role, approved, p, o)) && request.resource.data.podiumIneligibleBibs is map && request.resource.data.podiumIneligibleBibs.size() <= 500))
+        && (!fields.hasAny(['gearPenalties']) || ((permBase('timing.correct', role, approved, p, o) || permBase('timing.scan', role, approved, p, o)) && request.resource.data.gearPenalties is map && request.resource.data.gearPenalties.size() <= 500))
+        && (!fields.hasAny(['penaltyAffectsCutoff']) || ((permBase('race.categories', role, approved, p, o) || permBase('timing.correct', role, approved, p, o)) && request.resource.data.penaltyAffectsCutoff is bool))
+        && (!fields.hasAny(['waveTimingSettings']) || ((permBase('timing.start', role, approved, p, o) || permBase('timing.correct', role, approved, p, o) || permBase('race.categories', role, approved, p, o)) && (!('waveTimingSettings' in request.resource.data) || isValidWaveTimingSettings(request.resource.data.waveTimingSettings))))
         && (!fields.hasAny(['name','date','inclusions']) || permBase('race.edit', role, approved, p, o))
         && (!fields.hasAny(['checkpoints','ageCategories','youngestRunnerAwardEnabled','oldestRunnerAwardEnabled','entryCategories']) || permBase('race.categories', role, approved, p, o))
         && (!fields.hasAny(['distances']) || (permBase('race.categories', role, approved, p, o) && permBase('payment.configure', role, approved, p, o)))
@@ -515,7 +522,7 @@ service cloud.firestore {
         && (!fields.hasAny(['liveBroadcastEnabled']) || permBase('hub.publish', role, approved, p, o))
         && (!fields.hasAny(['livestreamUrl','routeMapUrl']) || permBase('hub.manage', role, approved, p, o))
         && (!fields.hasAny(['completedAt']) || (request.resource.data.get('completedAt', null) == null ? permBase('timing.reopen', role, approved, p, o) : permBase('timing.finish', role, approved, p, o) && getAfter(/databases/$(database)/documents/liveResults/$(raceId)).data.updatedAt == request.resource.data.completedAt))
-        && (!fields.hasAny(['gunStartTime','waveStartTimes']) || permBase('timing.reset', role, approved, p, o) || (permBase('timing.start', role, approved, p, o) && !resource.data.get('waveStartTimes', {}).diff(request.resource.data.get('waveStartTimes', {})).affectedKeys().hasAny(resource.data.get('waveStartTimes', {}).keys()) && (!fields.hasAny(['gunStartTime']) || resource.data.get('gunStartTime', null) == null)));
+        && (!fields.hasAny(['gunStartTime','waveStartTimes']) || permBase('timing.reset', role, approved, p, o) || (permBase('timing.start', role, approved, p, o) && !resource.data.get('waveStartTimes', {}).diff(request.resource.data.get('waveStartTimes', {})).affectedKeys().hasAny(resource.data.get('waveStartTimes', {}).keys()) && (!fields.hasAny(['gunStartTime']) || resource.data.get('gunStartTime', null) == null || resource.data.get('gunStartTime', '') == '')));
     }
     match /races/{raceId} {
       allow read: if true;
@@ -525,7 +532,9 @@ service cloud.firestore {
         && (!('routeMapUrl' in request.resource.data) || request.resource.data.routeMapUrl == '' || isSafeHttpUrl(request.resource.data.routeMapUrl))
         && (!('routeGpxUrl' in request.resource.data) || request.resource.data.routeGpxUrl == '' || isSafeStorageOrHttpsUrl(request.resource.data.routeGpxUrl))
         && !('gunStartTime' in request.resource.data) && !('waveStartTimes' in request.resource.data) && !('completedAt' in request.resource.data)
-        && !('disqualifiedBibs' in request.resource.data) && !('podiumIneligibleBibs' in request.resource.data)
+        && !('disqualifiedBibs' in request.resource.data) && !('podiumIneligibleBibs' in request.resource.data) && !('gearPenalties' in request.resource.data)
+        && (!('penaltyAffectsCutoff' in request.resource.data) || request.resource.data.penaltyAffectsCutoff is bool)
+        && (!('waveTimingSettings' in request.resource.data) || isValidWaveTimingSettings(request.resource.data.waveTimingSettings))
         && ((!('posterImage' in request.resource.data) && !('inclusionImage' in request.resource.data)) || permission('race.artwork'))
         && ((!('routeGpxUrl' in request.resource.data) && !('routeGpxFileName' in request.resource.data) && !('routeGpxUploadedAt' in request.resource.data)) || permission('race.artwork'))
         && (!request.resource.data.keys().hasAny(['raceBibTemplateImage','raceBibCustomFont','raceBibLayout','raceBibTemplatesByDistance','raceBibTemplatesByEntryCategory','raceBibShowRaffleNumber','raceBibShowQrCode']) || permission('race.bibs'))
@@ -1242,6 +1251,65 @@ service cloud.firestore {
     match /routeAudit/{eventId} {
       allow read: if canReadRouteActivity(resource.data);
       allow create, update, delete: if false;
+    }
+
+    // ========== FRAME STUDIO TEMPLATES ==========
+
+    function isValidFrameWindow(win) {
+      return win == null || (
+        win is map
+        && win.keys().hasAll(['x', 'y', 'w', 'h'])
+        && win.keys().hasOnly(['x', 'y', 'w', 'h'])
+        && win.x is number && win.x >= 0 && win.x <= 1
+        && win.y is number && win.y >= 0 && win.y <= 1
+        && win.w is number && win.w > 0 && win.w <= 1
+        && win.h is number && win.h > 0 && win.h <= 1
+      );
+    }
+
+    function isValidFrameTemplate(data) {
+      return data.keys().hasAll([
+          'id', 'name', 'imageUrl', 'storagePath', 'width', 'height', 'window',
+          'raceId', 'visibility', 'archived', 'knockout', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'name', 'imageUrl', 'storagePath', 'width', 'height', 'window',
+          'raceId', 'visibility', 'archived', 'knockout', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
+        && data.imageUrl is string && data.imageUrl.size() <= 2048
+        && data.imageUrl.matches('^https://firebasestorage\\.googleapis\\.com/.*')
+        && data.storagePath is string && data.storagePath.size() <= 256
+        && data.storagePath.matches('^frame-assets/[^/]+/[a-zA-Z0-9_-]{1,80}\\.(png|webp)$')
+        && data.width is int && data.width >= 1 && data.width <= 8192
+        && data.height is int && data.height >= 1 && data.height <= 8192
+        && isValidFrameWindow(data.window)
+        && (data.raceId == null || (data.raceId is string && data.raceId.size() >= 1 && data.raceId.size() <= 64))
+        && data.visibility is string && data.visibility in ['staff', 'runners']
+        && data.archived is bool
+        && data.knockout == null
+        && data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 128
+        && data.createdAt is string && data.createdAt.size() >= 1 && data.createdAt.size() <= 64
+        && data.updatedAt is string && data.updatedAt.size() >= 1 && data.updatedAt.size() <= 64;
+    }
+
+    match /frameTemplates/{frameId} {
+      allow read: if (resource.data.visibility == 'runners' && resource.data.archived == false)
+        || permission('race.artwork');
+      allow create: if isValidId(frameId)
+        && permission('race.artwork')
+        && isValidFrameTemplate(request.resource.data)
+        && request.resource.data.createdBy == request.auth.uid
+        && request.resource.data.id == frameId
+        && request.resource.data.archived == false
+        && request.resource.data.storagePath.matches('^frame-assets/' + request.auth.uid + '/[a-zA-Z0-9_-]{1,80}\\.(png|webp)$');
+      allow update: if permission('race.artwork')
+        && isValidFrameTemplate(request.resource.data)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'name', 'visibility', 'raceId', 'archived', 'updatedAt'
+        ]);
+      allow delete: if isSuperAdmin();
     }
 
     // ========== RECORDED RUNS ==========

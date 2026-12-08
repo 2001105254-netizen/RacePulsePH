@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const policy = require('../functions/access-policy');
 const { initializeTestEnvironment, assertSucceeds, assertFails } = require('@firebase/rules-unit-testing');
-const { doc, setDoc, getDoc, updateDoc, deleteDoc, collection, query, where, orderBy, getDocs, runTransaction, writeBatch } = require('firebase/firestore');
+const { doc, setDoc, getDoc, updateDoc, deleteDoc, deleteField, collection, query, where, orderBy, getDocs, runTransaction, writeBatch } = require('firebase/firestore');
 let env;
 before(async () => {
   env = await initializeTestEnvironment({ projectId: 'demo-racepulse-rbac', firestore: { host: '127.0.0.1', port: 8080, rules: fs.readFileSync('firestore.rules','utf8') } });
@@ -128,6 +128,27 @@ test('podiumIneligibleBibs requires timing permission, race scope, a bounded map
  await assertFails(setDoc(doc(db('organizer'),'races','race_forged_podium'),{id:'race_forged_podium',createdBy:'organizer',createdAt:'2026-01-01',name:'Forged Podium',date:'2026-12-01',podiumIneligibleBibs:{'5-001':'Forged'}}));
  await assertFails(setDoc(doc(db('organizer'),'races','race_forged_dq'),{id:'race_forged_dq',createdBy:'organizer',createdAt:'2026-01-01',name:'Forged DQ',date:'2026-12-01',disqualifiedBibs:{'5-001':'Forged'}}));
  await assertSucceeds(setDoc(doc(db('organizer'),'races','race_clean_podium_create'),{id:'race_clean_podium_create',createdBy:'organizer',createdAt:'2026-01-01',name:'Clean Race',date:'2026-12-01'}));
+});
+
+test('gearPenalties requires timing permission, race scope, and a map, and cannot be pre-populated on create', async()=>{
+ await assertSucceeds(updateDoc(doc(db('organizer'),'races','race_a'),{gearPenalties:{'5-001':{penaltySeconds:1800,penaltyLabel:'Without Mandatory Gear',missingGearNote:'Headlamp',checkpointId:'cp_mid',flaggedAt:'2026-12-01T06:00:00Z'}}}));
+ await assertSucceeds(updateDoc(doc(db('admin'),'races','race_a'),{gearPenalties:{}}));
+ await assertFails(updateDoc(doc(db('organizer'),'races','race_b'),{gearPenalties:{'5-001':{penaltySeconds:1800,penaltyLabel:'Without Mandatory Gear'}}}));
+ await assertFails(updateDoc(doc(db('runner'),'races','race_a'),{gearPenalties:{'5-001':{penaltySeconds:1800,penaltyLabel:'Without Mandatory Gear'}}}));
+ await assertFails(updateDoc(doc(db('admin'),'races','race_a'),{gearPenalties:['5-001']}));
+ await assertFails(setDoc(doc(db('organizer'),'races','race_pre_penalized'),{id:'race_pre_penalized',createdBy:'organizer',createdAt:'2026-01-01',name:'Pre-penalized',date:'2026-12-01',gearPenalties:{}}));
+});
+
+test('penaltyAffectsCutoff requires category or correction permission, race scope, and a boolean, and gear control chipReads succeed', async()=>{
+ await assertSucceeds(updateDoc(doc(db('organizer'),'races','race_a'),{penaltyAffectsCutoff:true}));
+ await assertSucceeds(updateDoc(doc(db('admin'),'races','race_a'),{penaltyAffectsCutoff:false}));
+ await assertFails(updateDoc(doc(db('organizer'),'races','race_b'),{penaltyAffectsCutoff:true}));
+ await assertFails(updateDoc(doc(db('runner'),'races','race_a'),{penaltyAffectsCutoff:true}));
+ await assertFails(updateDoc(doc(db('admin'),'races','race_a'),{penaltyAffectsCutoff:'yes'}));
+ await assertSucceeds(setDoc(doc(db('organizer'),'races','race_penalty_create'),{id:'race_penalty_create',createdBy:'organizer',createdAt:'2026-01-01',name:'Penalty Race',date:'2026-12-01',penaltyAffectsCutoff:true}));
+ await assertFails(setDoc(doc(db('organizer'),'races','race_penalty_bad_toggle'),{id:'race_penalty_bad_toggle',createdBy:'organizer',createdAt:'2026-01-01',name:'Bad Toggle Race',date:'2026-12-01',penaltyAffectsCutoff:'yes'}));
+ await assertSucceeds(setDoc(doc(db('organizer'),'chipReads','gear_flag_1'),{raceId:'race_penalty_create',bibNumber:'5-001',checkpointId:'__penalty_gear__',chipId:'Headlamp, Whistle',clockSource:'gear-penalty:1800',timestamp:'2026-12-01T06:00:00Z',source:'manual',recordedBy:'organizer',createdAt:'2026-12-01T06:00:00Z'}));
+ await assertSucceeds(setDoc(doc(db('organizer'),'chipReads','gear_clear_1'),{raceId:'race_penalty_create',bibNumber:'5-001',checkpointId:'__penalty_gear_clear__',timestamp:'2026-12-01T06:05:00Z',source:'manual',recordedBy:'organizer',createdAt:'2026-12-01T06:05:00Z'}));
 });
 
 test('runnerHighlights and system/highlightsConfig enforce Highlights RBAC permissions', async()=>{
@@ -2402,6 +2423,246 @@ test('full 28-field runnerHighlights payload succeeds for admin with full 74-key
   }));
 });
 
+test('frameTemplates enforces runner visibility query, race.artwork create/update validation, and superadmin delete', async () => {
+  const artworkAdminDb = db('admin');
+  const artworkOrganizerDb = db('organizer');
+  const runnerDb = db('runner');
+  const anonDb = env.unauthenticatedContext().firestore();
+
+  const baseFrame = {
+    id: 'frame_runner_live',
+    name: 'Manila Finisher Frame',
+    imageUrl: 'https://firebasestorage.googleapis.com/v0/b/racepulseph.appspot.com/o/frame-assets%2Fadmin%2Fframe_runner_live.png?alt=media',
+    storagePath: 'frame-assets/admin/frame_runner_live.png',
+    width: 1080,
+    height: 1080,
+    window: { x: 0.1, y: 0.15, w: 0.8, h: 0.7 },
+    raceId: 'race_a',
+    visibility: 'runners',
+    archived: false,
+    knockout: null,
+    createdBy: 'admin',
+    createdAt: '2026-12-05T12:00:00.000Z',
+    updatedAt: '2026-12-05T12:00:00.000Z',
+  };
+
+  // Valid creates: with window + raceId, and with null window + null raceId + .webp
+  await assertSucceeds(setDoc(doc(artworkAdminDb, 'frameTemplates', 'frame_runner_live'), baseFrame));
+  await assertSucceeds(setDoc(doc(artworkAdminDb, 'frameTemplates', 'frame_staff_draft'), {
+    ...baseFrame,
+    id: 'frame_staff_draft',
+    storagePath: 'frame-assets/admin/frame_staff_draft.webp',
+    window: null,
+    raceId: null,
+    visibility: 'staff',
+  }));
+
+  // Unauthorized or invalid creates fail
+  await assertFails(setDoc(doc(runnerDb, 'frameTemplates', 'frame_runner_bad'), {
+    ...baseFrame,
+    id: 'frame_runner_bad',
+    createdBy: 'runner',
+    storagePath: 'frame-assets/runner/frame_runner_bad.png',
+  }));
+  await assertFails(setDoc(doc(db('pending'), 'frameTemplates', 'frame_pending_bad'), {
+    ...baseFrame,
+    id: 'frame_pending_bad',
+    createdBy: 'pending',
+    storagePath: 'frame-assets/pending/frame_pending_bad.png',
+  }));
+  await assertFails(setDoc(doc(artworkAdminDb, 'frameTemplates', 'frame_spoof_uid'), {
+    ...baseFrame,
+    id: 'frame_spoof_uid',
+    createdBy: 'organizer',
+  }));
+  await assertFails(setDoc(doc(artworkAdminDb, 'frameTemplates', 'frame_id_mismatch'), baseFrame));
+  await assertFails(setDoc(doc(artworkAdminDb, 'frameTemplates', 'frame_extra_field'), {
+    ...baseFrame,
+    id: 'frame_extra_field',
+    builtIn: false,
+  }));
+  await assertFails(setDoc(doc(artworkAdminDb, 'frameTemplates', 'frame_bad_url'), {
+    ...baseFrame,
+    id: 'frame_bad_url',
+    imageUrl: 'https://evil.example.com/frame.png',
+  }));
+  await assertFails(setDoc(doc(artworkAdminDb, 'frameTemplates', 'frame_bad_path_uid'), {
+    ...baseFrame,
+    id: 'frame_bad_path_uid',
+    storagePath: 'frame-assets/organizer/frame_bad_path_uid.png',
+  }));
+  await assertFails(setDoc(doc(artworkAdminDb, 'frameTemplates', 'frame_bad_path_ext'), {
+    ...baseFrame,
+    id: 'frame_bad_path_ext',
+    storagePath: 'frame-assets/admin/frame_bad_path_ext.jpg',
+  }));
+  await assertFails(setDoc(doc(artworkAdminDb, 'frameTemplates', 'frame_bad_dims'), {
+    ...baseFrame,
+    id: 'frame_bad_dims',
+    width: 9000,
+  }));
+  await assertFails(setDoc(doc(artworkAdminDb, 'frameTemplates', 'frame_bad_window'), {
+    ...baseFrame,
+    id: 'frame_bad_window',
+    window: { x: -0.1, y: 0.1, w: 0.8, h: 0.7 },
+  }));
+  await assertFails(setDoc(doc(artworkAdminDb, 'frameTemplates', 'frame_bad_knockout'), {
+    ...baseFrame,
+    id: 'frame_bad_knockout',
+    knockout: { threshold: 40, feather: 24 },
+  }));
+  await assertFails(setDoc(doc(artworkAdminDb, 'frameTemplates', 'frame_bad_archived'), {
+    ...baseFrame,
+    id: 'frame_bad_archived',
+    archived: true,
+  }));
+  await assertFails(setDoc(doc(artworkAdminDb, 'frameTemplates', 'frame_bad_name'), {
+    ...baseFrame,
+    id: 'frame_bad_name',
+    name: 'x'.repeat(81),
+  }));
+
+  // Runner & anon query matches read rule cleanly; unfiltered/staff reads fail
+  const runnerQuerySnap = await assertSucceeds(getDocs(query(
+    collection(runnerDb, 'frameTemplates'),
+    where('visibility', '==', 'runners'),
+    where('archived', '==', false),
+  )));
+  assert.equal(runnerQuerySnap.docs.length, 1);
+  assert.equal(runnerQuerySnap.docs[0].id, 'frame_runner_live');
+
+  await assertSucceeds(getDocs(query(
+    collection(anonDb, 'frameTemplates'),
+    where('visibility', '==', 'runners'),
+    where('archived', '==', false),
+  )));
+  await assertFails(getDocs(collection(runnerDb, 'frameTemplates')));
+  await assertFails(getDocs(query(collection(runnerDb, 'frameTemplates'), where('visibility', '==', 'runners'))));
+  await assertFails(getDoc(doc(runnerDb, 'frameTemplates', 'frame_staff_draft')));
+
+  // Staff with race.artwork can list all templates
+  const staffSnap = await assertSucceeds(getDocs(collection(artworkAdminDb, 'frameTemplates')));
+  assert.equal(staffSnap.docs.length, 2);
+
+  // Another staff member with race.artwork can update allowed metadata fields only
+  await assertSucceeds(updateDoc(doc(artworkOrganizerDb, 'frameTemplates', 'frame_runner_live'), {
+    name: 'Updated Finisher Frame',
+    visibility: 'runners',
+    raceId: null,
+    archived: true,
+    updatedAt: '2026-12-05T13:00:00.000Z',
+  }));
+  await assertFails(getDoc(doc(runnerDb, 'frameTemplates', 'frame_runner_live')));
+
+  // Immutable field changes and invalid updates fail
+  await assertFails(updateDoc(doc(artworkAdminDb, 'frameTemplates', 'frame_runner_live'), {
+    createdBy: 'organizer',
+    updatedAt: '2026-12-05T13:05:00.000Z',
+  }));
+  await assertFails(updateDoc(doc(artworkAdminDb, 'frameTemplates', 'frame_runner_live'), {
+    storagePath: 'frame-assets/admin/other.png',
+    updatedAt: '2026-12-05T13:05:00.000Z',
+  }));
+  await assertFails(updateDoc(doc(artworkAdminDb, 'frameTemplates', 'frame_runner_live'), {
+    name: '',
+    updatedAt: '2026-12-05T13:05:00.000Z',
+  }));
+  await assertFails(updateDoc(doc(runnerDb, 'frameTemplates', 'frame_runner_live'), {
+    archived: false,
+    updatedAt: '2026-12-05T13:05:00.000Z',
+  }));
+
+  // Only active Super Admin can delete
+  await assertFails(deleteDoc(doc(runnerDb, 'frameTemplates', 'frame_staff_draft')));
+  await assertFails(deleteDoc(doc(artworkOrganizerDb, 'frameTemplates', 'frame_staff_draft')));
+  await assertFails(deleteDoc(doc(artworkAdminDb, 'frameTemplates', 'frame_staff_draft')));
+  await assertSucceeds(deleteDoc(doc(db('superadmin'), 'frameTemplates', 'frame_staff_draft')));
+  await assertSucceeds(deleteDoc(doc(db('superadmin'), 'frameTemplates', 'frame_runner_live')));
+});
+
+test('timing.start without timing.reset can set gunStartTime when absent, null, or empty string after reset, but cannot overwrite active gunStartTime', async () => {
+  await env.withSecurityRulesDisabled(async (ctx) => {
+    const root = ctx.firestore();
+    const user = {
+      uid: 'wave_restarter',
+      role: 'organizer',
+      approved: true,
+      email: 'wave_restarter@example.com',
+      displayName: 'Wave Restarter',
+      createdAt: '2026-01-01',
+    };
+    await setDoc(doc(root, 'users', 'wave_restarter'), user);
+    const state = { status: 'active', scope: 'owned-assigned', raceIds: [], overrides: { 'timing.start': true, 'timing.reset': false } };
+    await setDoc(doc(root, 'userAccess', 'wave_restarter'), {
+      ...state,
+      permissions: Object.fromEntries(policy.keys.map((key) => [key, policy.can(user, state, key)])),
+    });
+    await setDoc(doc(root, 'races', 'race_restart_after_reset'), {
+      id: 'race_restart_after_reset',
+      createdBy: 'wave_restarter',
+      createdAt: '2026-01-01',
+      name: 'Restart After Reset Race',
+      date: '2026-12-01',
+      registrationOpen: true,
+      checkpoints: [],
+      distances: [{ id: '10K', label: '10K', km: 10, price: 0 }, { id: '5K', label: '5K', km: 5, price: 0 }],
+    });
+  });
+
+  const starterDb = db('wave_restarter');
+  const start1 = '2026-12-01T05:00:00Z';
+  const start2 = '2026-12-01T05:10:00Z';
+  const start3 = '2026-12-01T05:20:00Z';
+
+  // Absent gunStartTime: timing.start can set initial gunStartTime and waveStartTimes
+  await assertSucceeds(updateDoc(doc(starterDb, 'races', 'race_restart_after_reset'), {
+    gunStartTime: start1,
+    waveStartTimes: { '10K': start1 },
+  }));
+
+  // Active non-empty gunStartTime: timing.start without timing.reset cannot overwrite or clear it
+  await assertFails(updateDoc(doc(starterDb, 'races', 'race_restart_after_reset'), {
+    gunStartTime: start2,
+  }));
+  await assertFails(updateDoc(doc(starterDb, 'races', 'race_restart_after_reset'), {
+    gunStartTime: '',
+  }));
+
+  // Operator with timing.reset resets the last wave, leaving gunStartTime: '' and waveStartTimes: {}
+  await assertSucceeds(updateDoc(doc(db('superadmin'), 'races', 'race_restart_after_reset'), {
+    gunStartTime: '',
+    waveStartTimes: {},
+  }));
+
+  // Empty-string gunStartTime after wave reset: timing.start can fire Gun Start again
+  await assertSucceeds(updateDoc(doc(starterDb, 'races', 'race_restart_after_reset'), {
+    gunStartTime: start2,
+    waveStartTimes: { '10K': start2 },
+  }));
+
+  // Once restarted with non-empty gunStartTime, timing.start still cannot overwrite or clear it
+  await assertFails(updateDoc(doc(starterDb, 'races', 'race_restart_after_reset'), {
+    gunStartTime: start3,
+  }));
+  await assertFails(updateDoc(doc(starterDb, 'races', 'race_restart_after_reset'), {
+    gunStartTime: '',
+    waveStartTimes: {},
+  }));
+
+  // Explicit null gunStartTime: timing.start can also set gunStartTime again, then cannot overwrite it
+  await assertSucceeds(updateDoc(doc(db('superadmin'), 'races', 'race_restart_after_reset'), {
+    gunStartTime: null,
+    waveStartTimes: {},
+  }));
+  await assertSucceeds(updateDoc(doc(starterDb, 'races', 'race_restart_after_reset'), {
+    gunStartTime: start3,
+    waveStartTimes: { '5K': start3 },
+  }));
+  await assertFails(updateDoc(doc(starterDb, 'races', 'race_restart_after_reset'), {
+    gunStartTime: start1,
+  }));
+});
+
 test('liveResults allows live publishes, atomic finish batch, and explicit completed republish while blocking stale live writes and unauthorized actors', async () => {
   await env.withSecurityRulesDisabled(async (ctx) => {
     const root = ctx.firestore();
@@ -2535,6 +2796,135 @@ test('liveResults allows live publishes, atomic finish batch, and explicit compl
   await assertFails(setDoc(doc(orgDb, 'liveResults', 'race_repub_live'), basePayload('race_repub_live', { status: 'completed', totalFinished: -1 })));
   await assertFails(setDoc(doc(orgDb, 'liveResults', 'race_repub_live'), basePayload('race_repub_live', { status: 'completed', extraPollutedField: 'bad' })));
   await assertSucceeds(getDoc(doc(env.unauthenticatedContext().firestore(), 'liveResults', 'race_repub_live')));
+});
+
+test('waveTimingSettings enforces timing.start/timing.correct/race.categories permissions, race scope, map type, and 32-entry cap on create and update', async () => {
+  const mkEntries = (count) => Object.fromEntries(
+    Array.from({ length: count }, (_, i) => [
+      `${i + 1}K`,
+      {
+        autoArmStartRfid: true,
+        autoArmLeadSeconds: 5,
+        lateStartWindowMinutes: 15,
+        autoArmFinishAfterLateWindow: true,
+      },
+    ]),
+  );
+
+  await env.withSecurityRulesDisabled(async (ctx) => {
+    const root = ctx.firestore();
+    const users = [
+      { uid: 'wave_start_only', role: 'organizer', approved: true, scope: 'selected', raceIds: ['race_wave_a'], overrides: { 'timing.start': true, 'timing.correct': false, 'race.categories': false, 'race.edit': false } },
+      { uid: 'wave_correct_only', role: 'admin', approved: true, scope: 'selected', raceIds: ['race_wave_a'], overrides: { 'timing.start': false, 'timing.correct': true, 'race.categories': false, 'race.edit': false } },
+      { uid: 'wave_categories_only', role: 'organizer', approved: true, scope: 'selected', raceIds: ['race_wave_a'], overrides: { 'timing.start': false, 'timing.correct': false, 'race.categories': true, 'race.edit': false } },
+      { uid: 'wave_scan_edit_only', role: 'organizer', approved: true, scope: 'selected', raceIds: ['race_wave_a'], overrides: { 'timing.start': false, 'timing.correct': false, 'race.categories': false, 'timing.scan': true, 'race.edit': true } },
+    ];
+    for (const u of users) {
+      const userDoc = { uid: u.uid, role: u.role, approved: u.approved, email: `${u.uid}@example.com`, displayName: u.uid, createdAt: '2026-01-01' };
+      await setDoc(doc(root, 'users', u.uid), userDoc);
+      const state = { status: 'active', scope: u.scope, raceIds: u.raceIds, overrides: u.overrides };
+      await setDoc(doc(root, 'userAccess', u.uid), {
+        ...state,
+        permissions: Object.fromEntries(policy.keys.map((key) => [key, policy.can(userDoc, state, key)])),
+      });
+    }
+    await setDoc(doc(root, 'races', 'race_wave_a'), {
+      id: 'race_wave_a',
+      createdBy: 'organizer',
+      createdAt: '2026-01-01',
+      name: 'Wave Timing Race A',
+      date: '2026-12-07',
+      registrationOpen: true,
+      checkpoints: [],
+      distances: [{ id: '5K', label: '5K', km: 5, price: 0 }, { id: '10K', label: '10K', km: 10, price: 0 }],
+    });
+    await setDoc(doc(root, 'races', 'race_wave_other'), {
+      id: 'race_wave_other',
+      createdBy: 'other',
+      createdAt: '2026-01-01',
+      name: 'Wave Timing Race Other',
+      date: '2026-12-07',
+      registrationOpen: true,
+      checkpoints: [],
+      distances: [],
+    });
+  });
+
+  const sampleSettings = {
+    '5K': { autoArmStartRfid: true, autoArmLeadSeconds: 5, lateStartWindowMinutes: 15, autoArmFinishAfterLateWindow: true },
+    '10K': { autoArmStartRfid: true, autoArmLeadSeconds: 10, lateStartWindowMinutes: 20, autoArmFinishAfterLateWindow: false },
+  };
+
+  // Authorized updates via each allowed permission independently + exact 32-entry boundary + deleteField.
+  await assertSucceeds(updateDoc(doc(db('wave_start_only'), 'races', 'race_wave_a'), { waveTimingSettings: sampleSettings }));
+  await assertSucceeds(updateDoc(doc(db('wave_correct_only'), 'races', 'race_wave_a'), { waveTimingSettings: mkEntries(32) }));
+  await assertSucceeds(updateDoc(doc(db('wave_categories_only'), 'races', 'race_wave_a'), { waveTimingSettings: {} }));
+  await assertSucceeds(updateDoc(doc(db('wave_start_only'), 'races', 'race_wave_a'), { waveTimingSettings: deleteField() }));
+  // Compound RaceSetupPanel + TimingConsole saves with 74-key userAccess stay under Firestore expression limit.
+  await assertSucceeds(updateDoc(doc(db('organizer'), 'races', 'race_wave_a'), {
+    name: 'Wave Timing Race A Updated',
+    date: '2026-12-08',
+    checkpoints: [{ id: 'start', type: 'start', label: 'Start', order: 0 }],
+    distances: [{ id: '5K', label: '5K', km: 5, price: 0 }, { id: '10K', label: '10K', km: 10, price: 0 }],
+    registrationOpen: true,
+    penaltyAffectsCutoff: true,
+    waveTimingSettings: sampleSettings,
+  }));
+  await assertSucceeds(updateDoc(doc(db('wave_start_only'), 'races', 'race_wave_a'), {
+    waveStartTimes: { '5K': '2026-12-08T05:00:00Z' },
+    waveTimingSettings: sampleSettings,
+  }));
+
+  const alteredSettings = {
+    ...sampleSettings,
+    '21K': { autoArmStartRfid: false, autoArmLeadSeconds: 15, lateStartWindowMinutes: 30, autoArmFinishAfterLateWindow: false },
+  };
+
+  // Denied updates: missing required permissions, out-of-scope organizer, runner, unauthenticated.
+  await assertFails(updateDoc(doc(db('wave_scan_edit_only'), 'races', 'race_wave_a'), { waveTimingSettings: alteredSettings }));
+  await assertFails(updateDoc(doc(db('wave_start_only'), 'races', 'race_wave_other'), { waveTimingSettings: alteredSettings }));
+  await assertFails(updateDoc(doc(db('organizer'), 'races', 'race_wave_other'), { waveTimingSettings: alteredSettings }));
+  await assertFails(updateDoc(doc(db('runner'), 'races', 'race_wave_a'), { waveTimingSettings: alteredSettings }));
+  await assertFails(updateDoc(doc(env.unauthenticatedContext().firestore(), 'races', 'race_wave_a'), { waveTimingSettings: alteredSettings }));
+
+  // Denied invalid types and oversized map (> 32 entries) on update.
+  await assertFails(updateDoc(doc(db('wave_start_only'), 'races', 'race_wave_a'), { waveTimingSettings: ['5K'] }));
+  await assertFails(updateDoc(doc(db('wave_start_only'), 'races', 'race_wave_a'), { waveTimingSettings: null }));
+  await assertFails(updateDoc(doc(db('wave_start_only'), 'races', 'race_wave_a'), { waveTimingSettings: mkEntries(33) }));
+
+  // Create parity: valid map (<= 32) succeeds; non-map, null, and > 32 entries fail.
+  await assertSucceeds(setDoc(doc(db('organizer'), 'races', 'race_wave_create_ok'), {
+    id: 'race_wave_create_ok',
+    createdBy: 'organizer',
+    createdAt: '2026-01-01',
+    name: 'Wave Create Valid',
+    date: '2026-12-07',
+    waveTimingSettings: mkEntries(32),
+  }));
+  await assertFails(setDoc(doc(db('organizer'), 'races', 'race_wave_create_list'), {
+    id: 'race_wave_create_list',
+    createdBy: 'organizer',
+    createdAt: '2026-01-01',
+    name: 'Wave Create List',
+    date: '2026-12-07',
+    waveTimingSettings: ['5K'],
+  }));
+  await assertFails(setDoc(doc(db('organizer'), 'races', 'race_wave_create_null'), {
+    id: 'race_wave_create_null',
+    createdBy: 'organizer',
+    createdAt: '2026-01-01',
+    name: 'Wave Create Null',
+    date: '2026-12-07',
+    waveTimingSettings: null,
+  }));
+  await assertFails(setDoc(doc(db('organizer'), 'races', 'race_wave_create_over'), {
+    id: 'race_wave_create_over',
+    createdBy: 'organizer',
+    createdAt: '2026-01-01',
+    name: 'Wave Create Oversized',
+    date: '2026-12-07',
+    waveTimingSettings: mkEntries(33),
+  }));
 });
 
 

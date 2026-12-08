@@ -28,7 +28,9 @@ export function groupRunnersForReport(runners: RunnerProfile[], ageCategories: A
 
   for (const runner of runners) {
     const isSolo = runnerEntryCategory(runner) === 'solo';
-    const category = isSolo ? findRunnerAgeCategory(ageCategories, runner) : undefined;
+    const category = isSolo && !runner.ageNotProvided
+      ? findRunnerAgeCategory(ageCategories, runner)
+      : undefined;
     const categoryLabel = isSolo ? (category?.label || 'Unclassified') : 'Team division (no age category)';
     const key = `${runnerDivisionLabel(runner)}|||${categoryLabel}`;
     const list = groups.get(key) ?? [];
@@ -45,7 +47,7 @@ export function groupRunnersForReport(runners: RunnerProfile[], ageCategories: A
         runners: groupRunners.sort((a, b) => a.fullName.localeCompare(b.fullName)),
       };
     })
-    .sort((a, b) => a.distance.localeCompare(b.distance) || a.categoryLabel.localeCompare(b.categoryLabel));
+    .sort((a, b) => a.distance.localeCompare(b.distance, undefined, { numeric: true }) || a.categoryLabel.localeCompare(b.categoryLabel, undefined, { numeric: true }));
 }
 
 export interface DistanceGroup {

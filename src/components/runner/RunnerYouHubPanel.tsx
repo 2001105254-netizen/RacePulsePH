@@ -5,6 +5,7 @@ import {
   ChevronRight,
   ClipboardList,
   Download,
+  Frame,
   HelpCircle,
   Lock,
   Map as MapIcon,
@@ -19,6 +20,7 @@ import {
   Trophy,
   User,
   Users2,
+  X,
 } from 'lucide-react';
 import { buildAwardFallbackBadge, computeLevelXpWindow } from '../../lib/badges/presets';
 import type { AthleteProgression, BadgeDefinition, UserBadgeAward } from '../../lib/badges/types';
@@ -27,6 +29,7 @@ import { formatDuration, formatPace, PRIVACY_OPTIONS } from '../../lib/runs/runL
 import type { RecordedRunPrivacy, RecordedRunSummary } from '../../lib/runs/types';
 import type { FriendActivity, FriendProfile, Race, RunnerProfile, UserProfile } from '../../types';
 import BadgeArtwork from '../badges/BadgeArtwork';
+import DialogSurface from '../ui/DialogSurface';
 import {
   OdometerNumber,
   PulseDivider,
@@ -42,6 +45,7 @@ import { philippineTodayStr } from './runnerUtils';
 const RunnerBadgesPanel = lazy(() => import('./RunnerBadgesPanel'));
 const RunnerFriendsPanel = lazy(() => import('./RunnerFriendsPanel'));
 const RunnerMyRacesPanel = lazy(() => import('./RunnerMyRacesPanel'));
+const FrameStudio = lazy(() => import('../frames/FrameStudio'));
 
 const manilaRunDateFormatter = new Intl.DateTimeFormat('en-PH', {
   timeZone: 'Asia/Manila',
@@ -187,6 +191,7 @@ export default function RunnerYouHubPanel({
   const baseId = useId();
   const [mobileCanvasActive, setMobileCanvasActive] = useState(false);
   const [busyByRunId, setBusyByRunId] = useState<Record<string, RunCardBusyAction | undefined>>({});
+  const [framesOpen, setFramesOpen] = useState(false);
   const tabRefs = useRef<Record<YouSection, HTMLButtonElement | null>>({
     overview: null,
     runs: null,
@@ -599,45 +604,51 @@ export default function RunnerYouHubPanel({
               <PulseDivider surface="section" className="relative z-10" />
             </section>
 
-            {/* Running Rewind & Rankings Spotlight */}
-            {(onOpenRewind || onOpenRankings) && (
-              <section
-                aria-label="Running Rewind and Rankings"
-                className="rounded-2xl border border-red-600/30 bg-[var(--surface-card)] p-3.5 sm:p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3"
-              >
-                <div className="min-w-0 space-y-0.5">
-                  <p className="text-xs font-semibold text-red-700 dark:text-red-400 inline-flex items-center gap-1.5">
+            {/* Running Rewind, Photo Frames & Rankings Spotlight */}
+            <section
+              aria-label="Running Rewind, Photo Frames, and Rankings"
+              className="rounded-2xl border border-red-600/30 bg-[var(--surface-card)] p-3.5 sm:p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3"
+            >
+              <div className="min-w-0 space-y-0.5">
+                <p className="text-xs font-semibold text-red-700 dark:text-red-400 inline-flex items-center gap-1.5">
+                  <Sparkles className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  <span>Highlights &amp; Prestige</span>
+                </p>
+                <p className="text-xs text-[var(--text-secondary)]">
+                  Replay your verified running story, add race photo frames, or check your standing across the Philippines.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {onOpenRewind && (
+                  <button
+                    type="button"
+                    onClick={onOpenRewind}
+                    className="min-h-11 px-4 rounded-xl bg-red-700 hover:bg-red-600 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
                     <Sparkles className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                    <span>Highlights &amp; Prestige</span>
-                  </p>
-                  <p className="text-xs text-[var(--text-secondary)]">
-                    Replay your verified running story or check your standing across the Philippines.
-                  </p>
-                </div>
-                <div className="flex flex-wrap items-center gap-2 shrink-0">
-                  {onOpenRewind && (
-                    <button
-                      type="button"
-                      onClick={onOpenRewind}
-                      className="min-h-11 px-4 rounded-xl bg-red-700 hover:bg-red-600 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
-                    >
-                      <Sparkles className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                      <span>Running Rewind</span>
-                    </button>
-                  )}
-                  {onOpenRankings && (
-                    <button
-                      type="button"
-                      onClick={onOpenRankings}
-                      className="min-h-11 px-3.5 rounded-xl border border-[var(--border-button)] bg-[var(--surface-inset)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-primary)] inline-flex items-center gap-1.5 cursor-pointer"
-                    >
-                      <Trophy className="w-3.5 h-3.5 text-red-700 dark:text-red-400 shrink-0" aria-hidden="true" />
-                      <span>Rankings</span>
-                    </button>
-                  )}
-                </div>
-              </section>
-            )}
+                    <span>Running Rewind</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setFramesOpen(true)}
+                  className="min-h-11 px-3.5 rounded-xl border border-[var(--border-button)] bg-[var(--surface-inset)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-primary)] inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Frame className="w-3.5 h-3.5 text-red-700 dark:text-red-400 shrink-0" aria-hidden="true" />
+                  <span>Photo frames</span>
+                </button>
+                {onOpenRankings && (
+                  <button
+                    type="button"
+                    onClick={onOpenRankings}
+                    className="min-h-11 px-3.5 rounded-xl border border-[var(--border-button)] bg-[var(--surface-inset)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-primary)] inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Trophy className="w-3.5 h-3.5 text-red-700 dark:text-red-400 shrink-0" aria-hidden="true" />
+                    <span>Rankings</span>
+                  </button>
+                )}
+              </div>
+            </section>
 
             {/* Live Pass Highlight (when registered passes exist) */}
             {nextUpcomingPass && (
@@ -1183,6 +1194,40 @@ export default function RunnerYouHubPanel({
           <div className="flex-1 min-h-0 flex flex-col">{engravingNode}</div>
         )}
       </div>
+
+      {framesOpen && (
+        <DialogSurface
+          titleId="runner-frames-dialog-title"
+          descriptionId="runner-frames-dialog-desc"
+          onRequestClose={() => setFramesOpen(false)}
+          maxWidthCss="1120px"
+          className="w-full rounded-2xl border border-[var(--border-default)] bg-[var(--surface-page)] p-4 sm:p-5 text-[var(--text-primary)] max-h-[90dvh] overflow-y-auto"
+        >
+          <div className="space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h2 id="runner-frames-dialog-title" className="text-base sm:text-lg font-semibold font-display text-[var(--text-primary)]">
+                  Photo Frames
+                </h2>
+                <p id="runner-frames-dialog-desc" className="text-xs text-[var(--text-secondary)]">
+                  Overlay official race frames on your run photos and download individually or as a ZIP.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setFramesOpen(false)}
+                aria-label="Close photo frames"
+                className="min-h-11 min-w-11 inline-flex items-center justify-center rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+              >
+                <X className="w-4 h-4" aria-hidden="true" />
+              </button>
+            </div>
+            <Suspense fallback={<RunnerQueueSkeleton rows={4} label="Loading photo frames" />}>
+              <FrameStudio mode="runner" uid={profile.uid} />
+            </Suspense>
+          </div>
+        </DialogSurface>
+      )}
     </div>
   );
 }

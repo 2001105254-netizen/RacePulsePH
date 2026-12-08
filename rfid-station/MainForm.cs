@@ -1,13 +1,12 @@
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Net.Http;
 using System.Net.Sockets;
-using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
@@ -18,13 +17,7 @@ namespace RacePulseTimingStation
 {
     internal sealed class MainForm : Form
     {
-        private const int WM_SETREDRAW = 0x000B;
-        private const int EM_GETLINECOUNT = 0x00BA;
-        private const int MaxPendingLogEntries = 1500;
-        private const int ScanLogBurstThrottleThreshold = 400;
-
-        [DllImport("user32.dll", CharSet = CharSet.Auto)]
-        private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+        private const int MaxCircularLogLines = 250;
 
         [ThreadStatic]
         private static JavaScriptSerializer _threadJson;
@@ -40,74 +33,166 @@ namespace RacePulseTimingStation
             return instance;
         }
 
-        private sealed class LogEntry
+        private sealed class CircularLogItem
         {
-            public string Text { get; set; }
-            public Color Color { get; set; }
-            public bool IsErrorOrWarning { get; set; }
+            public string Text;
+            public bool IsErrorOrWarning;
         }
 
-        private sealed class LocalHealthStatus
+        private sealed class RecentDetectionRow
         {
-            public bool Healthy { get; set; }
-            public bool BridgeKeyLoaded { get; set; }
-            public bool BridgeConfigured { get; set; }
-            public string BridgeRaceId { get; set; } = "";
+            public string TimeText;
+            public string EpcText;
+            public string ZoneText;
+            public string StatusText;
         }
 
         private static readonly HttpClient HealthHttpClient = new HttpClient(new HttpClientHandler { UseProxy = false }) { Timeout = TimeSpan.FromMilliseconds(1500) };
 
         private readonly RfidBridgeService _bridge = new RfidBridgeService();
-        private readonly Dictionary<int, Label> _antennaStatus = new Dictionary<int, Label>();
-        private readonly Dictionary<int, int> _antennaReadCounts = new Dictionary<int, int>();
-        private readonly ConcurrentDictionary<int, int> _pendingAntennaIncrements = new ConcurrentDictionary<int, int>();
-        private readonly ConcurrentQueue<LogEntry> _pendingLogEntries = new ConcurrentQueue<LogEntry>();
-        private readonly Queue<string> _allLogLines = new Queue<string>();
-        private readonly Queue<string> _errorLogLines = new Queue<string>();
+        private readonly StationAudioEngine _audio = new StationAudioEngine();
         private readonly System.Windows.Forms.Timer _uiRefreshTimer = new System.Windows.Forms.Timer();
+        private readonly ToolTip _toolTip = new ToolTip();
 
+        // Lock-free telemetry counters & circular buffers (100ms snapshot paint, zero UI marshaling lag)
+        private readonly int[] _antennaScanCounts = new int[9];
+        private readonly int[] _antennaLastRssi = new int[9];
+        private readonly long[] _antennaLastHitTicks = new long[9];
+        private readonly object _logRingLock = new object();
+        private readonly CircularLogItem[] _logRing = new CircularLogItem[MaxCircularLogLines];
+        private int _logRingHead;
+        private int _logRingCount;
+        private long _logRingVersion;
+        private long _renderedLogVersion = -1;
+
+        private readonly object _recentLock = new object();
+        private readonly RecentDetectionRow[] _recentRows = new RecentDetectionRow[5];
+        private int _recentHead;
+        private int _recentCount;
+        private long _recentVersion;
+        private long _renderedRecentVersion = -1;
+
+        // Test Chip calibration live tracking
+        private readonly object _testCalLock = new object();
+        private readonly Dictionary<string, int> _scanStrongestRssi = new Dictionary<string, int>(StringComparer.Ordinal);
+        private bool _capturingStrongestChip;
+        private long _captureStrongestEndTick;
+        private int _lastLeftRssi;
+        private int _lastRightRssi;
+        private long _lastPreSeqTick;
+        private long _lastMatSeqTick;
+        private long _lastPostSeqTick;
+
+        // Top Bar Controls
+        private readonly Panel _modeAccentBar = new BufferedPanel();
+        private readonly Label _roleSubtitle = new Label();
+        private readonly Button _readerHealthPill = new Button();
+        private readonly Button _hubHealthPill = new Button();
+        private readonly Button _backupHealthPill = new Button();
+        private readonly Button _crossingWindowBtn = new Button();
+        private readonly Button _modeStandbyBtn = new Button();
+        private readonly Button _modeTestBtn = new Button();
+        private readonly Button _modeLiveBtn = new Button();
+
+        // Navigation Rail & Content Stack
+        private readonly Button _navHomeBtn = new Button();
+        private readonly Button _navTestBtn = new Button();
+        private readonly Button _navBackupsBtn = new Button();
+        private readonly Button _navSettingsBtn = new Button();
+        private readonly Panel _pageHost = new BufferedPanel();
+        private Panel _homePage;
+        private Panel _testChipPage;
+        private Panel _backupsPage;
+        private Panel _settingsPage;
+        private int _activeNavIndex;
+
+        // Home View Controls
+        private readonly Label _raceNameLabel = new Label();
+        private readonly Label _raceStatusPill = new Label();
+        private readonly Button _raceDetailsToggleBtn = new Button();
+        private readonly Panel _raceDetailsDrawer = new BufferedPanel();
+        private readonly Label _raceCheckpointLabel = new Label();
+        private readonly Label _raceWavesLabel = new Label();
+        private readonly Label _raceCountsLabel = new Label();
+        private readonly LinkLabel _raceIdCopyLink = new LinkLabel();
+        private readonly Button _openConsoleHomeBtn = new Button();
+        private readonly ChuteMapControl _chuteMap = new ChuteMapControl();
+        private readonly Label _safetyHeadline = new Label();
+        private readonly Label _safetySubtext = new Label();
+        private readonly ListView _recentDetectionsList = new ListView();
+        private bool _raceDetailsExpanded;
+
+        // Test Chip View Controls
+        private readonly Label _lockedChipLabel = new Label();
+        private readonly Button _lockStrongestBtn = new Button();
+        private readonly Button _clearLockedChipBtn = new Button();
+        private readonly CheckBox _audioEnabledCheck = new CheckBox();
+        private readonly Label _audioVolumeValueLabel = new Label();
+        private int _audioVolumePct = 65;
+        private readonly Label _balanceVerdictLabel = new Label();
+        private readonly Label _sequenceCheckLabel = new Label();
+        private readonly Label[] _testZoneRssiLabels = new Label[9];
+        private readonly Button[] _testZoneSoloBtns = new Button[9];
+        private readonly Button[] _testZoneMuteBtns = new Button[9];
+
+        // Backups View Controls
+        private readonly Label _spoolCardMetric = new Label();
+        private readonly Label _archiveCardMetric = new Label();
+        private readonly Label _serverWalCardMetric = new Label();
+        private readonly Label _usbCardMetric = new Label();
+        private readonly TextBox _usbFolderInput = new TextBox();
+        private readonly Button _flushSpoolKeepBtn = new Button();
+        private readonly Button _replayDeadLetterBtn = new Button();
+        private readonly Button _resetQueueBtn = new Button();
+        private readonly Button _clearDedupeBtn = new Button();
+
+        // Settings View Controls (Direct Access, No PIN)
+        private readonly ComboBox _resourceModeCombo = new ComboBox();
+        private readonly CheckBox _autoCoreCheck = new CheckBox();
+        private readonly CheckBox _autoMemoryCheck = new CheckBox();
+        private readonly ComboBox _maxMemoryCapCombo = new ComboBox();
+        private readonly Label _resourceTelemetryLabel = new Label();
         private readonly TextBox _readerIp = new TextBox();
         private readonly NumericUpDown _readerPort = new NumericUpDown();
-        private readonly TextBox _endpoint = new TextBox();
         private readonly ComboBox _stationProfile = new ComboBox();
+        private readonly CheckedListBox _antennas = new CheckedListBox();
+        private readonly NumericUpDown _txPowerInput = new NumericUpDown();
         private readonly NumericUpDown _dedupe = new NumericUpDown();
         private readonly CheckBox _dedupeAcrossAntennas = new CheckBox();
+        private readonly TextBox _endpoint = new TextBox();
         private readonly TextBox _raceId = new TextBox();
         private readonly TextBox _bridgeKeyBox = new TextBox();
-        private readonly Button _toggleKeyButton = new Button();
-        private readonly Button _generateKeyButton = new Button();
-        private readonly CheckedListBox _antennas = new CheckedListBox();
-        private readonly Label _bridgeStatus = new Label();
-        private readonly Label _countersLabel = new Label();
-        private readonly RichTextBox _logs = new RichTextBox();
-        private readonly Button _testButton = new Button();
-        private readonly Button _startBridgeButton = new Button();
-        private readonly Button _stopBridgeButton = new Button();
-        private readonly Button _clearDedupeButton = new Button();
-        private readonly Button _replayDeadLetterButton = new Button();
-        private readonly Button _startConsoleButton = new Button();
-        private readonly Button _openConsoleButton = new Button();
-        private readonly Button _setupPresetsButton = new Button();
+        private readonly Button _toggleKeyBtn = new Button();
+        private readonly Button _testReaderBtn = new Button();
+        private readonly Button _startHubBtn = new Button();
+        private readonly Label _serverProcessStatsLabel = new Label();
+        private readonly CheckBox _errorsOnlyLogCheck = new CheckBox();
+        private readonly TextBox _settingsLogBox = new TextBox();
+
+        // Runtime State
+        private CrossingWindowDialog _crossingDialog;
         private Process _localConsoleProcess;
         private string _spoolDirectory = "";
         private string _runningConsoleBridgeKey = "";
         private string _runningConsoleRaceId = "";
-        private string _boundRaceLabel = "Unbound";
-        private string _lastCountersText = "";
+        private RaceSummaryState _raceSummary = new RaceSummaryState();
+        private string _lastKnownBoundRaceId = "";
         private volatile bool _intentionalServerStop;
         private bool _serverRestartPending;
         private int _unexpectedServerExitCount;
         private long _lastServerStartTick;
-        private bool _applyingPreset;
+        private bool _applyingConfig;
+        private bool _resettingQueue;
+        private bool _flushingSpoolKeep;
+        private CancellationTokenSource _flushSpoolKeepCts;
         private bool _healthPollInFlight;
-        private int _healthPollTickCounter;
-        private int _pendingLogCount;
-        private int _suppressedScanLogsCount;
-        private int _totalScansCount;
-        private int _totalDeliveredCount;
-        private int _totalErrorsCount;
-        private int _detectedAntennaPorts;
-        private int[] _antennaPowersDbm = new int[0];
+        private int _healthPollTicks;
+        private long _totalDeliveredCount;
+        private long _totalErrorsCount;
+        private BridgeHealthState _lastBridgeHealth = BridgeHealthState.Stopped;
+        private string _lastBridgeHealthDetail = "Not connected";
+        private bool _crossingWindowEnabled;
+        private int _crossingWindowMs = 300;
 
         private string SettingsPath
         {
@@ -126,538 +211,1027 @@ namespace RacePulseTimingStation
         public MainForm()
         {
             Text = "RacePulse Timing Station";
-            MinimumSize = new Size(920, 680);
-            Size = new Size(1080, 780);
+            MinimumSize = new Size(1020, 700);
+            Size = new Size(1200, 800);
             StartPosition = FormStartPosition.CenterScreen;
-            BackColor = Color.FromArgb(20, 20, 23);
-            ForeColor = Color.White;
-            Font = new Font("Segoe UI", 10F);
+            BackColor = StationTheme.CanvasBg;
+            ForeColor = StationTheme.TextPrimary;
+            Font = StationTheme.FontBody;
+            DoubleBuffered = true;
 
-            BuildInterface();
+            BuildShell();
             LoadSettings();
-            _uiRefreshTimer.Interval = 100;
-            _uiRefreshTimer.Tick += (sender, args) => FlushPendingUiUpdates();
-            _uiRefreshTimer.Start();
+
             _bridge.LogReceived += BridgeOnLogReceived;
             _bridge.TagRead += BridgeOnTagRead;
             _bridge.HealthChanged += BridgeOnHealthChanged;
-            UpdateBridgeState(false);
-            AddLog("Ready. Test the reader first, then start the local console and bridge.", false);
+            _bridge.TestChipRead += BridgeOnTestChipRead;
+            _bridge.OperatingModeChanged += (s, m) => SafeUi(() => RefreshModeControls(m));
+
+            _uiRefreshTimer.Interval = 100;
+            _uiRefreshTimer.Tick += (s, e) => OnUiRefreshTick();
+            _uiRefreshTimer.Start();
+
+            SelectNavPage(0);
+            RefreshModeControls(BridgeOperatingMode.Standby);
+            Shown += async (s, e) =>
+            {
+                await RefreshQueueCountsOnStartupAsync();
+                await PollRaceSummaryAsync();
+            };
+            AddLog("Timing Station ready. Select Test Chip to check antennas or Live Race to begin.", false);
         }
 
-        private void BuildInterface()
+        private void BuildShell()
         {
-            var header = new Panel { Dock = DockStyle.Top, Height = 92, Padding = new Padding(24, 12, 24, 12), BackColor = Color.FromArgb(25, 22, 24) };
-            var title = new Label { Text = "Timing Station", Font = new Font("Segoe UI", 18F, FontStyle.Bold), Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft, Padding = new Padding(16, 0, 0, 0), ForeColor = Color.White };
-            var mark = new PictureBox { Dock = DockStyle.Left, Width = 64, SizeMode = PictureBoxSizeMode.Zoom };
+            // 1. Top persistent header
+            var header = new BufferedPanel
+            {
+                Dock = DockStyle.Top,
+                Height = 66,
+                BackColor = StationTheme.HeaderBg,
+                Padding = new Padding(16, 10, 16, 10)
+            };
+
+            var brandWrap = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Left,
+                AutoSize = true,
+                WrapContents = false,
+                FlowDirection = FlowDirection.LeftToRight
+            };
+            var mark = new PictureBox { Width = 38, Height = 38, SizeMode = PictureBoxSizeMode.Zoom, Margin = new Padding(0, 4, 10, 0) };
             using (var stream = typeof(MainForm).Assembly.GetManifestResourceStream("RacePulseTimingStation.RacePulseMark.png"))
             {
                 if (stream != null)
                 {
-                    using (var image = Image.FromStream(stream))
-                    {
-                        mark.Image = new Bitmap(image);
-                    }
+                    using (var img = Image.FromStream(stream)) mark.Image = new Bitmap(img);
                 }
             }
-            mark.Disposed += (sender, args) => mark.Image?.Dispose();
-            header.Controls.Add(title);
-            ConfigureButton(_setupPresetsButton, "Laptop Setup & Presets", Color.FromArgb(60, 60, 68));
-            _setupPresetsButton.Dock = DockStyle.Right;
-            _setupPresetsButton.Margin = new Padding(0, 12, 0, 12);
-            _setupPresetsButton.Click += (sender, args) => OpenSetupPresetsDialog();
-            header.Controls.Add(_setupPresetsButton);
-            header.Controls.Add(mark);
+            mark.Disposed += (s, e) => mark.Image?.Dispose();
 
-            var content = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(24), ColumnCount = 2, RowCount = 1 };
-            content.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 48));
-            content.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 52));
-            content.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            Controls.Add(content);
+            var brandTextPanel = new FlowLayoutPanel { FlowDirection = FlowDirection.TopDown, AutoSize = true, WrapContents = false, Margin = new Padding(0, 2, 16, 0) };
+            var appTitle = new Label { Text = "RacePulse Station", AutoSize = true, Font = StationTheme.FontHeading, ForeColor = StationTheme.TextPrimary };
+            _roleSubtitle.Text = "Finish Line Station";
+            _roleSubtitle.AutoSize = true;
+            _roleSubtitle.Font = StationTheme.FontCaption;
+            _roleSubtitle.ForeColor = StationTheme.TextSecondary;
+            brandTextPanel.Controls.Add(appTitle);
+            brandTextPanel.Controls.Add(_roleSubtitle);
+            brandWrap.Controls.Add(mark);
+            brandWrap.Controls.Add(brandTextPanel);
+
+            // Center traffic-light health pills
+            var healthStrip = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                FlowDirection = FlowDirection.LeftToRight,
+                WrapContents = false,
+                Padding = new Padding(8, 6, 8, 0)
+            };
+            ConfigureHealthPill(_readerHealthPill, "Reader: Standby", StationTheme.StandbySlateBg, StationTheme.StandbySlateText);
+            _readerHealthPill.Click += (s, e) => ShowHealthHelp("Timing Reader", DescribeReaderFix());
+            ConfigureHealthPill(_hubHealthPill, "Local Hub: Checking", StationTheme.StandbySlateBg, StationTheme.StandbySlateText);
+            _hubHealthPill.Click += async (s, e) =>
+            {
+                if (!_raceSummary.Online) await StartLocalConsoleAsync(false);
+                else ShowHealthHelp("Local RacePulse Hub", "Local Hub is online and ready to receive scans on this computer.");
+            };
+            ConfigureHealthPill(_backupHealthPill, "Backups: Safe", StationTheme.ReadyGreenBg, StationTheme.ReadyGreenText);
+            _backupHealthPill.Click += (s, e) => SelectNavPage(2);
+            healthStrip.Controls.Add(_readerHealthPill);
+            healthStrip.Controls.Add(_hubHealthPill);
+            healthStrip.Controls.Add(_backupHealthPill);
+
+            // Right: Crossing Window Button + 3-Way Mode Switcher
+            var rightWrap = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Right,
+                AutoSize = true,
+                WrapContents = false,
+                FlowDirection = FlowDirection.LeftToRight,
+                Padding = new Padding(0, 5, 0, 0)
+            };
+            ConfigureModeButton(_crossingWindowBtn, "Crossing Window: OFF", StationTheme.NeutralBtn);
+            _crossingWindowBtn.Margin = new Padding(0, 0, 12, 0);
+            _crossingWindowBtn.Click += (s, e) => OpenCrossingWindowInspector();
+
+            ConfigureModeButton(_modeStandbyBtn, "Standby", StationTheme.StandbySlateBg);
+            _modeStandbyBtn.Click += async (s, e) => await SwitchOperatingModeAsync(BridgeOperatingMode.Standby);
+            ConfigureModeButton(_modeTestBtn, "Test Chip", StationTheme.NeutralBtn);
+            _modeTestBtn.Click += async (s, e) => await SwitchOperatingModeAsync(BridgeOperatingMode.AlignmentTest);
+            ConfigureModeButton(_modeLiveBtn, "Live Race", StationTheme.NeutralBtn);
+            _modeLiveBtn.Click += async (s, e) => await SwitchOperatingModeAsync(BridgeOperatingMode.ArmedCapture);
+
+            rightWrap.Controls.Add(_crossingWindowBtn);
+            rightWrap.Controls.Add(_modeStandbyBtn);
+            rightWrap.Controls.Add(_modeTestBtn);
+            rightWrap.Controls.Add(_modeLiveBtn);
+
+            header.Controls.Add(healthStrip);
+            header.Controls.Add(rightWrap);
+            header.Controls.Add(brandWrap);
+
+            // 2. 4px Mode Color Band (visible from 3m away)
+            _modeAccentBar.Dock = DockStyle.Top;
+            _modeAccentBar.Height = 4;
+            _modeAccentBar.BackColor = StationTheme.StandbySlate;
+
+            // 3. Body: Left Nav Rail + Page Host
+            var body = new BufferedPanel { Dock = DockStyle.Fill, BackColor = StationTheme.CanvasBg };
+
+            var navRail = new BufferedPanel
+            {
+                Dock = DockStyle.Left,
+                Width = 190,
+                BackColor = StationTheme.NavRailBg,
+                Padding = new Padding(12, 18, 12, 16)
+            };
+            var navStack = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                FlowDirection = FlowDirection.TopDown,
+                WrapContents = false
+            };
+            ConfigureNavButton(_navHomeBtn, "Home", 0);
+            ConfigureNavButton(_navTestBtn, "Test Chip", 1);
+            ConfigureNavButton(_navBackupsBtn, "Backups", 2);
+            ConfigureNavButton(_navSettingsBtn, "Settings", 3);
+
+            var navHelp = new Label
+            {
+                Text = "Switch modes from the top bar anytime. Engineering controls stay neatly inside Settings.",
+                Width = 162,
+                AutoSize = true,
+                MaximumSize = new Size(162, 0),
+                Font = StationTheme.FontCaption,
+                ForeColor = StationTheme.TextMuted,
+                Margin = new Padding(4, 24, 0, 0)
+            };
+
+            navStack.Controls.Add(_navHomeBtn);
+            navStack.Controls.Add(_navTestBtn);
+            navStack.Controls.Add(_navBackupsBtn);
+            navStack.Controls.Add(_navSettingsBtn);
+            navStack.Controls.Add(navHelp);
+            navRail.Controls.Add(navStack);
+
+            _pageHost.Dock = DockStyle.Fill;
+            _pageHost.Padding = new Padding(20, 16, 20, 16);
+            _pageHost.BackColor = StationTheme.CanvasBg;
+
+            _homePage = BuildHomePage();
+            _testChipPage = BuildTestChipPage();
+            _backupsPage = BuildBackupsPage();
+            _settingsPage = BuildSettingsPage();
+
+            _pageHost.Controls.Add(_homePage);
+            _pageHost.Controls.Add(_testChipPage);
+            _pageHost.Controls.Add(_backupsPage);
+            _pageHost.Controls.Add(_settingsPage);
+
+            body.Controls.Add(_pageHost);
+            body.Controls.Add(navRail);
+
+            Controls.Add(body);
+            Controls.Add(_modeAccentBar);
             Controls.Add(header);
-
-            var settingsPanel = BuildSettingsPanel();
-            var monitorPanel = BuildMonitorPanel();
-            content.Controls.Add(settingsPanel, 0, 0);
-            content.Controls.Add(monitorPanel, 1, 0);
         }
 
-        private Control BuildSettingsPanel()
+        private Panel BuildHomePage()
         {
-            var panel = NewPanel();
-            panel.AutoScroll = true;
-            var layout = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Padding = new Padding(18), ColumnCount = 2, RowCount = 12 };
-            layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 112));
-            layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            panel.Controls.Add(layout);
+            var page = new BufferedPanel { Dock = DockStyle.Fill, AutoScroll = true, BackColor = StationTheme.CanvasBg };
+            var stack = new TableLayoutPanel
+            {
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                ColumnCount = 1,
+                RowCount = 4
+            };
+            stack.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
 
-            AddHeading(layout, "READER CONNECTION", 0);
-            AddField(layout, "Reader IP", _readerIp, 1);
+            // Card 1: Active Event Card (Rich Race Name + Expandable Details)
+            var raceCard = new RoundedCardPanel { Dock = DockStyle.Top, AutoSize = true, Margin = new Padding(0, 0, 0, 14) };
+            var raceLayout = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 2, RowCount = 3 };
+            raceLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            raceLayout.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+
+            var topLabel = StationTheme.CreateCaption("ACTIVE RACE", StationTheme.TextMuted);
+            raceLayout.Controls.Add(topLabel, 0, 0);
+
+            _openConsoleHomeBtn.Text = "Open Timing Console";
+            ConfigureButtonInline(_openConsoleHomeBtn, StationTheme.BrandRed, StationTheme.TextPrimary, 36);
+            _openConsoleHomeBtn.Click += async (s, e) => await OpenTimingConsoleAsync();
+            raceLayout.Controls.Add(_openConsoleHomeBtn, 1, 0);
+            raceLayout.SetRowSpan(_openConsoleHomeBtn, 2);
+
+            var titleRow = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, WrapContents = true, Margin = new Padding(0, 2, 0, 6) };
+            _raceNameLabel.Text = "Waiting for race in Timing Console";
+            _raceNameLabel.AutoSize = true;
+            _raceNameLabel.Font = StationTheme.FontDisplay;
+            _raceNameLabel.ForeColor = StationTheme.TextPrimary;
+            _raceNameLabel.Margin = new Padding(0, 0, 12, 0);
+
+            _raceStatusPill.Text = "NO RACE SELECTED";
+            _raceStatusPill.AutoSize = true;
+            _raceStatusPill.Padding = new Padding(10, 4, 10, 4);
+            _raceStatusPill.Font = StationTheme.FontCaptionBold;
+            _raceStatusPill.BackColor = StationTheme.StandbySlateBg;
+            _raceStatusPill.ForeColor = StationTheme.StandbySlateText;
+            _raceStatusPill.Margin = new Padding(0, 6, 10, 0);
+
+            _raceDetailsToggleBtn.Text = "More details";
+            ConfigureButtonInline(_raceDetailsToggleBtn, StationTheme.NeutralBtn, StationTheme.TextPrimary, 28);
+            _raceDetailsToggleBtn.Margin = new Padding(0, 4, 0, 0);
+            _raceDetailsToggleBtn.Click += (s, e) =>
+            {
+                _raceDetailsExpanded = !_raceDetailsExpanded;
+                _raceDetailsDrawer.Visible = _raceDetailsExpanded;
+                _raceDetailsToggleBtn.Text = _raceDetailsExpanded ? "Hide details" : "More details";
+            };
+
+            titleRow.Controls.Add(_raceNameLabel);
+            titleRow.Controls.Add(_raceStatusPill);
+            titleRow.Controls.Add(_raceDetailsToggleBtn);
+            raceLayout.Controls.Add(titleRow, 0, 1);
+
+            _raceDetailsDrawer.Dock = DockStyle.Top;
+            _raceDetailsDrawer.AutoSize = true;
+            _raceDetailsDrawer.Visible = false;
+            _raceDetailsDrawer.BackColor = StationTheme.CardInsetBg;
+            _raceDetailsDrawer.Padding = new Padding(12, 10, 12, 10);
+            _raceDetailsDrawer.Margin = new Padding(0, 8, 0, 0);
+            var drawerStack = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, FlowDirection = FlowDirection.TopDown, WrapContents = false };
+            _raceCheckpointLabel.AutoSize = true;
+            _raceCheckpointLabel.ForeColor = StationTheme.TextPrimary;
+            _raceCheckpointLabel.Text = "Checkpoint: Open Timing Console to bind this station";
+            _raceWavesLabel.AutoSize = true;
+            _raceWavesLabel.ForeColor = StationTheme.TextSecondary;
+            _raceWavesLabel.Text = "Wave Clocks: No live waves yet";
+            _raceCountsLabel.AutoSize = true;
+            _raceCountsLabel.ForeColor = StationTheme.TextSecondary;
+            _raceCountsLabel.Text = "Runners: Waiting for sync";
+            _raceIdCopyLink.AutoSize = true;
+            _raceIdCopyLink.LinkColor = StationTheme.TestBlueText;
+            _raceIdCopyLink.ActiveLinkColor = StationTheme.TextPrimary;
+            _raceIdCopyLink.Text = "Internal ID: none";
+            _raceIdCopyLink.Click += (s, e) =>
+            {
+                if (!string.IsNullOrWhiteSpace(_raceSummary.RaceId))
+                {
+                    SafeSetClipboardText(_raceSummary.RaceId);
+                    AddLog("Copied internal Race ID: " + _raceSummary.RaceId, false);
+                }
+            };
+            drawerStack.Controls.Add(_raceCheckpointLabel);
+            drawerStack.Controls.Add(_raceWavesLabel);
+            drawerStack.Controls.Add(_raceCountsLabel);
+            drawerStack.Controls.Add(_raceIdCopyLink);
+            _raceDetailsDrawer.Controls.Add(drawerStack);
+            raceLayout.Controls.Add(_raceDetailsDrawer, 0, 2);
+            raceLayout.SetColumnSpan(_raceDetailsDrawer, 2);
+            raceCard.Controls.Add(raceLayout);
+
+            // Card 2: Physical Chute Zone Health Map
+            var chuteCard = new RoundedCardPanel { Dock = DockStyle.Top, AutoSize = true, Margin = new Padding(0, 0, 0, 14) };
+            var chuteStack = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 1, RowCount = 2 };
+            chuteStack.Controls.Add(StationTheme.CreateHeading("Chute Zone Health (Hover any zone for signal details)"), 0, 0);
+            _chuteMap.Dock = DockStyle.Top;
+            chuteStack.Controls.Add(_chuteMap, 0, 1);
+            chuteCard.Controls.Add(chuteStack);
+
+            // Card 3: Plain-Language Saving & Backup Assurance
+            var safetyCard = new RoundedCardPanel { Dock = DockStyle.Top, AutoSize = true, Margin = new Padding(0, 0, 0, 14) };
+            var safetyLayout = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 2, RowCount = 2 };
+            safetyLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            safetyLayout.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            _safetyHeadline.Text = "All scans saved safely. Nothing waiting.";
+            _safetyHeadline.AutoSize = true;
+            _safetyHeadline.Font = StationTheme.FontHeading;
+            _safetyHeadline.ForeColor = StationTheme.ReadyGreenText;
+            _safetySubtext.Text = "Daily backup file active · USB auto-mirror optional in Backups";
+            _safetySubtext.AutoSize = true;
+            _safetySubtext.ForeColor = StationTheme.TextSecondary;
+            var seeBackupsBtn = StationTheme.CreateButton("View Backups", StationTheme.NeutralBtn, null, 32);
+            seeBackupsBtn.Click += (s, e) => SelectNavPage(2);
+            safetyLayout.Controls.Add(_safetyHeadline, 0, 0);
+            safetyLayout.Controls.Add(_safetySubtext, 0, 1);
+            safetyLayout.Controls.Add(seeBackupsBtn, 1, 0);
+            safetyLayout.SetRowSpan(seeBackupsBtn, 2);
+            safetyCard.Controls.Add(safetyLayout);
+
+            // Card 4: Recent Verified Detections (Clean 5-row ticker)
+            var recentCard = new RoundedCardPanel { Dock = DockStyle.Top, Height = 200, Margin = new Padding(0, 0, 0, 8) };
+            var recentLayout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2 };
+            recentLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            recentLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            recentLayout.Controls.Add(StationTheme.CreateHeading("Recent Verified Detections"), 0, 0);
+            _recentDetectionsList.Dock = DockStyle.Fill;
+            _recentDetectionsList.View = View.Details;
+            _recentDetectionsList.HeaderStyle = ColumnHeaderStyle.Nonclickable;
+            StationTheme.ConfigureDarkListView(_recentDetectionsList);
+            _recentDetectionsList.Columns.Add("Time", 130);
+            _recentDetectionsList.Columns.Add("Tag / EPC", 240);
+            _recentDetectionsList.Columns.Add("Chute Zone", 240);
+            _recentDetectionsList.Columns.Add("Status", 140);
+            recentLayout.Controls.Add(_recentDetectionsList, 0, 1);
+            recentCard.Controls.Add(recentLayout);
+
+            stack.Controls.Add(raceCard, 0, 0);
+            stack.Controls.Add(chuteCard, 0, 1);
+            stack.Controls.Add(safetyCard, 0, 2);
+            stack.Controls.Add(recentCard, 0, 3);
+            page.Controls.Add(stack);
+            return page;
+        }
+
+        private Panel BuildTestChipPage()
+        {
+            var page = new BufferedPanel { Dock = DockStyle.Fill, AutoScroll = true, BackColor = StationTheme.CanvasBg };
+            var stack = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 1, RowCount = 3 };
+            stack.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+
+            // Step 1: Lock Test Chip
+            var step1 = new RoundedCardPanel { Dock = DockStyle.Top, AutoSize = true, Margin = new Padding(0, 0, 0, 14) };
+            var s1Flow = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, FlowDirection = FlowDirection.TopDown, WrapContents = false };
+            s1Flow.Controls.Add(StationTheme.CreateHeading("Step 1: Lock One Test Chip (Never Enters Race Results)"));
+            s1Flow.Controls.Add(StationTheme.CreateCaption("Hold your designated test chip near any mat or beam, then press Lock. It stays isolated from official timing and unknown-chip lists."));
+            var lockRow = new FlowLayoutPanel { AutoSize = true, WrapContents = true, Margin = new Padding(0, 6, 0, 0) };
+            _lockStrongestBtn.Text = "Scan & Lock Strongest Chip";
+            ConfigureButtonInline(_lockStrongestBtn, StationTheme.TestBlue, StationTheme.TextPrimary, 34);
+            _lockStrongestBtn.Click += async (s, e) => await CaptureAndLockStrongestChipAsync();
+            _clearLockedChipBtn.Text = "Clear Lock";
+            ConfigureButtonInline(_clearLockedChipBtn, StationTheme.NeutralBtn, StationTheme.TextPrimary, 34);
+            _clearLockedChipBtn.Click += (s, e) =>
+            {
+                _bridge.SetLockedTestChip("");
+                SaveSettings(ReadConfig());
+                RefreshLockedChipUi();
+            };
+            _lockedChipLabel.Text = "No test chip locked yet";
+            _lockedChipLabel.AutoSize = true;
+            _lockedChipLabel.Padding = new Padding(10, 6, 10, 6);
+            _lockedChipLabel.BackColor = StationTheme.CardInsetBg;
+            _lockedChipLabel.ForeColor = StationTheme.TestBlueText;
+            _lockedChipLabel.Font = StationTheme.FontBodyBold;
+            _lockedChipLabel.Margin = new Padding(6, 2, 0, 0);
+            lockRow.Controls.Add(_lockStrongestBtn);
+            lockRow.Controls.Add(_clearLockedChipBtn);
+            lockRow.Controls.Add(_lockedChipLabel);
+            s1Flow.Controls.Add(lockRow);
+            step1.Controls.Add(s1Flow);
+
+            // Step 2: Walk the Chute (NAudio Stereo Synthesizer)
+            var step2 = new RoundedCardPanel { Dock = DockStyle.Top, AutoSize = true, Margin = new Padding(0, 0, 0, 14) };
+            var s2Layout = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 1, RowCount = 3 };
+            s2Layout.Controls.Add(StationTheme.CreateHeading("Step 2: Walk the Chute with Per-Zone Stereo Beeps (NAudio)"), 0, 0);
+
+            var audioCtrlRow = new FlowLayoutPanel { AutoSize = true, WrapContents = true, Margin = new Padding(0, 2, 0, 8) };
+            _audioEnabledCheck.Text = "Stereo Beeps Active (Geiger speed scales with signal strength)";
+            _audioEnabledCheck.UseMnemonic = false;
+            _audioEnabledCheck.Checked = true;
+            _audioEnabledCheck.AutoSize = true;
+            _audioEnabledCheck.ForeColor = StationTheme.TextPrimary;
+            _audioEnabledCheck.Margin = new Padding(0, 7, 16, 0);
+            _audioEnabledCheck.CheckedChanged += (s, e) => _audio.AudioEnabled = _audioEnabledCheck.Checked;
+            var volLabel = new Label { Text = "Volume:", AutoSize = true, ForeColor = StationTheme.TextSecondary, Margin = new Padding(0, 7, 6, 0) };
+            var volDownBtn = StationTheme.CreateButton("-", StationTheme.NeutralBtn, null, 28);
+            volDownBtn.MinimumSize = new Size(34, 28);
+            volDownBtn.Margin = new Padding(0, 2, 4, 0);
+            _audioVolumeValueLabel.Text = "65%";
+            _audioVolumeValueLabel.AutoSize = true;
+            _audioVolumeValueLabel.Font = StationTheme.FontBodyBold;
+            _audioVolumeValueLabel.ForeColor = StationTheme.TextPrimary;
+            _audioVolumeValueLabel.Margin = new Padding(2, 7, 6, 0);
+            var volUpBtn = StationTheme.CreateButton("+", StationTheme.NeutralBtn, null, 28);
+            volUpBtn.MinimumSize = new Size(34, 28);
+            volUpBtn.Margin = new Padding(0, 2, 0, 0);
+            volDownBtn.Click += (s, e) =>
+            {
+                _audioVolumePct = Math.Max(10, _audioVolumePct - 10);
+                _audio.MasterGain = _audioVolumePct / 100F;
+                _audioVolumeValueLabel.Text = _audioVolumePct + "%";
+            };
+            volUpBtn.Click += (s, e) =>
+            {
+                _audioVolumePct = Math.Min(100, _audioVolumePct + 10);
+                _audio.MasterGain = _audioVolumePct / 100F;
+                _audioVolumeValueLabel.Text = _audioVolumePct + "%";
+            };
+            audioCtrlRow.Controls.Add(_audioEnabledCheck);
+            audioCtrlRow.Controls.Add(volLabel);
+            audioCtrlRow.Controls.Add(volDownBtn);
+            audioCtrlRow.Controls.Add(_audioVolumeValueLabel);
+            audioCtrlRow.Controls.Add(volUpBtn);
+            s2Layout.Controls.Add(audioCtrlRow, 0, 1);
+
+            var zoneTable = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 6, RowCount = 8 };
+            zoneTable.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 185));
+            zoneTable.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 185));
+            zoneTable.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            zoneTable.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            zoneTable.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            zoneTable.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+
+            var orderedAnts = new[] { 1, 2, 5, 6, 7, 8, 3, 4 };
+            for (var r = 0; r < orderedAnts.Length; r++)
+            {
+                var ant = orderedAnts[r];
+                zoneTable.RowStyles.Add(new RowStyle(SizeType.Absolute, 36));
+                var nameLbl = new Label { Text = ChuteZoneMapper.FriendlyLabel(ant), AutoSize = true, ForeColor = StationTheme.TextPrimary, Font = StationTheme.FontBodyBold, Anchor = AnchorStyles.Left };
+                var toneLbl = new Label { Text = StationAudioEngine.DescribeTone(ant), AutoSize = true, ForeColor = StationTheme.TextSecondary, Font = StationTheme.FontCaption, Anchor = AnchorStyles.Left };
+                var rssiLbl = new Label { Text = "Waiting for signal", AutoSize = true, ForeColor = StationTheme.TextMuted, Font = StationTheme.FontCaption, Anchor = AnchorStyles.Left };
+                _testZoneRssiLabels[ant] = rssiLbl;
+
+                var playBtn = StationTheme.CreateButton("Play", StationTheme.NeutralBtn, null, 28);
+                playBtn.MinimumSize = new Size(58, 28);
+                playBtn.Click += (s, e) => _audio.PlayZoneTone(ant, -50, true);
+
+                var soloBtn = StationTheme.CreateButton("Solo", StationTheme.NeutralBtn, null, 28);
+                soloBtn.MinimumSize = new Size(58, 28);
+                _testZoneSoloBtns[ant] = soloBtn;
+                soloBtn.Click += (s, e) =>
+                {
+                    _audio.SoloAntenna = _audio.SoloAntenna == ant ? 0 : ant;
+                    RefreshAudioZoneButtons();
+                };
+
+                var muteBtn = StationTheme.CreateButton("Mute", StationTheme.NeutralBtn, null, 28);
+                muteBtn.MinimumSize = new Size(60, 28);
+                _testZoneMuteBtns[ant] = muteBtn;
+                muteBtn.Click += (s, e) =>
+                {
+                    _audio.SetMuted(ant, !_audio.IsMuted(ant));
+                    RefreshAudioZoneButtons();
+                };
+
+                zoneTable.Controls.Add(nameLbl, 0, r);
+                zoneTable.Controls.Add(toneLbl, 1, r);
+                zoneTable.Controls.Add(rssiLbl, 2, r);
+                zoneTable.Controls.Add(playBtn, 3, r);
+                zoneTable.Controls.Add(soloBtn, 4, r);
+                zoneTable.Controls.Add(muteBtn, 5, r);
+            }
+            s2Layout.Controls.Add(zoneTable, 0, 2);
+            step2.Controls.Add(s2Layout);
+
+            // Step 3: Live Symmetry & Sequence Check
+            var step3 = new RoundedCardPanel { Dock = DockStyle.Top, AutoSize = true, Margin = new Padding(0, 0, 0, 8) };
+            var s3Flow = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, FlowDirection = FlowDirection.TopDown, WrapContents = false };
+            s3Flow.Controls.Add(StationTheme.CreateHeading("Step 3: Left vs. Right Balance & Walk Sequence"));
+            _balanceVerdictLabel.Text = "Walk through the chute to measure Left vs. Right beam symmetry.";
+            _balanceVerdictLabel.AutoSize = true;
+            _balanceVerdictLabel.ForeColor = StationTheme.TextSecondary;
+            _balanceVerdictLabel.Margin = new Padding(0, 4, 0, 6);
+            _sequenceCheckLabel.Text = "Sequence Check: [ ] Before Line  ->  [ ] Finish Mat  ->  [ ] After Line";
+            _sequenceCheckLabel.AutoSize = true;
+            _sequenceCheckLabel.Font = StationTheme.FontBodyBold;
+            _sequenceCheckLabel.ForeColor = StationTheme.TextPrimary;
+            s3Flow.Controls.Add(_balanceVerdictLabel);
+            s3Flow.Controls.Add(_sequenceCheckLabel);
+            step3.Controls.Add(s3Flow);
+
+            stack.Controls.Add(step1, 0, 0);
+            stack.Controls.Add(step2, 0, 1);
+            stack.Controls.Add(step3, 0, 2);
+            page.Controls.Add(stack);
+            return page;
+        }
+
+        private Panel BuildBackupsPage()
+        {
+            var page = new BufferedPanel { Dock = DockStyle.Fill, AutoScroll = true, BackColor = StationTheme.CanvasBg };
+            var stack = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 1, RowCount = 3 };
+            stack.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+
+            // 4-Tier Backup Status Grid
+            var grid = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 2, RowCount = 2, Margin = new Padding(0, 0, 0, 14) };
+            grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+            grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+
+            grid.Controls.Add(BuildBackupStatusCard("1. Station Waiting Queue", "Pending scans awaiting local hub sync (spool.ndjson).", _spoolCardMetric, "Send Now", (s, e) => _bridge.WakeSendLoopImmediate()), 0, 0);
+            grid.Controls.Add(BuildBackupStatusCard("2. Daily Blackbox (Never Deleted)", "Append-only daily archive (archive/scans-YYYYMMDD.ndjson).", _archiveCardMetric, "Open Folder", (s, e) => OpenSpoolFolder()), 1, 0);
+            grid.Controls.Add(BuildBackupStatusCard("3. Local Hub Copy", "Saved locally by RacePulse server on this laptop.", _serverWalCardMetric, "Start / Check Hub", async (s, e) => await StartLocalConsoleAsync(false)), 0, 1);
+
+            // Card 4: USB Auto-Mirror with folder selector
+            var usbCard = new RoundedCardPanel { Dock = DockStyle.Fill, AutoSize = true, MinimumSize = new Size(0, 182), Margin = new Padding(6) };
+            var usbStack = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, FlowDirection = FlowDirection.TopDown, WrapContents = false };
+            usbStack.Controls.Add(StationTheme.CreateHeading("4. USB Flash Drive Auto-Mirror"));
+            usbStack.Controls.Add(StationTheme.CreateCaption("Mirrors today's blackbox file every 5 seconds whenever your USB drive is plugged in."));
+            _usbCardMetric.Text = "Not configured";
+            _usbCardMetric.AutoSize = true;
+            _usbCardMetric.Font = StationTheme.FontBodyBold;
+            _usbCardMetric.ForeColor = StationTheme.TextPrimary;
+            _usbCardMetric.Margin = new Padding(0, 4, 0, 8);
+            _usbFolderInput.Width = 340;
+            _usbFolderInput.BackColor = StationTheme.CardInsetBg;
+            _usbFolderInput.ForeColor = StationTheme.TextPrimary;
+            _usbFolderInput.BorderStyle = BorderStyle.FixedSingle;
+            _usbFolderInput.Margin = new Padding(0, 0, 0, 8);
+            var usbBtnRow = new FlowLayoutPanel { AutoSize = true, WrapContents = true };
+            var browseUsbBtn = StationTheme.CreateButton("Choose USB Folder", StationTheme.NeutralBtn, null, 30);
+            browseUsbBtn.Click += (s, e) => ChooseUsbMirrorFolder();
+            var syncUsbBtn = StationTheme.CreateButton("Mirror Now", StationTheme.TestBlue, null, 30);
+            syncUsbBtn.Click += (s, e) =>
+            {
+                SaveSettings(ReadConfig());
+                _bridge.ForceUsbMirrorNow();
+                AddLog("USB mirror check: " + _bridge.LastUsbMirrorStatus, false);
+            };
+            usbBtnRow.Controls.Add(browseUsbBtn);
+            usbBtnRow.Controls.Add(syncUsbBtn);
+            usbStack.Controls.Add(_usbCardMetric);
+            usbStack.Controls.Add(_usbFolderInput);
+            usbStack.Controls.Add(usbBtnRow);
+            usbCard.Controls.Add(usbStack);
+            grid.Controls.Add(usbCard, 1, 1);
+
+            // Controlled Recovery Actions
+            var actionsCard = new RoundedCardPanel { Dock = DockStyle.Top, AutoSize = true, Margin = new Padding(0, 0, 0, 14) };
+            var actionsFlow = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, FlowDirection = FlowDirection.TopDown, WrapContents = false };
+            actionsFlow.Controls.Add(StationTheme.CreateHeading("Recovery & Pre-Gun Tools"));
+            var btnBar = new FlowLayoutPanel { AutoSize = true, WrapContents = true, Margin = new Padding(0, 6, 0, 0) };
+            ConfigureButtonInline(_flushSpoolKeepBtn, StationTheme.TestBlue, StationTheme.TextPrimary, 34);
+            _flushSpoolKeepBtn.Text = "Send Queue (Keep Spool)";
+            _flushSpoolKeepBtn.Click += async (s, e) => await FlushSpoolKeepAsync();
+
+            ConfigureButtonInline(_replayDeadLetterBtn, StationTheme.NeutralBtn, StationTheme.TextPrimary, 34);
+            _replayDeadLetterBtn.Text = "Replay Failed Scans";
+            _replayDeadLetterBtn.Click += (s, e) => ReplayDeadLetter();
+
+            ConfigureButtonInline(_clearDedupeBtn, StationTheme.NeutralBtn, StationTheme.TextPrimary, 34);
+            _clearDedupeBtn.Text = "Clear Pre-Gun Duplicate Cache";
+            _clearDedupeBtn.Click += (s, e) => _bridge.ResetDedupeCache();
+
+            var exportBackupBtn = StationTheme.CreateButton("Export Backup Copy", StationTheme.NeutralBtn, null, 34);
+            exportBackupBtn.Click += (s, e) => ExportBackupCopy();
+
+            btnBar.Controls.Add(_flushSpoolKeepBtn);
+            btnBar.Controls.Add(_replayDeadLetterBtn);
+            btnBar.Controls.Add(_clearDedupeBtn);
+            btnBar.Controls.Add(exportBackupBtn);
+            actionsFlow.Controls.Add(btnBar);
+            actionsCard.Controls.Add(actionsFlow);
+
+            // Guarded Danger Zone
+            var dangerCard = new RoundedCardPanel { Dock = DockStyle.Top, AutoSize = true, BorderColor = StationTheme.BrandRedDark };
+            var dangerFlow = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, FlowDirection = FlowDirection.TopDown, WrapContents = false };
+            var dangerTitle = StationTheme.CreateHeading("Clear Active Waiting Queue");
+            dangerTitle.ForeColor = StationTheme.ErrorRedText;
+            dangerFlow.Controls.Add(dangerTitle);
+            dangerFlow.Controls.Add(StationTheme.CreateCaption("Only clears unsent/failed waiting files. Requires typing RESET and NEVER deletes your Daily Blackbox archive."));
+            ConfigureButtonInline(_resetQueueBtn, StationTheme.BrandRedDark, StationTheme.TextPrimary, 34);
+            _resetQueueBtn.Text = "Clear Waiting Queue...";
+            _resetQueueBtn.Margin = new Padding(0, 6, 0, 0);
+            _resetQueueBtn.Click += async (s, e) => await ResetQueueAsync();
+            dangerFlow.Controls.Add(_resetQueueBtn);
+            dangerCard.Controls.Add(dangerFlow);
+
+            stack.Controls.Add(grid, 0, 0);
+            stack.Controls.Add(actionsCard, 0, 1);
+            stack.Controls.Add(dangerCard, 0, 2);
+            page.Controls.Add(stack);
+            return page;
+        }
+
+        private Panel BuildSettingsPage()
+        {
+            var page = new BufferedPanel { Dock = DockStyle.Fill, AutoScroll = true, BackColor = StationTheme.CanvasBg };
+            var stack = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 1, RowCount = 3 };
+            stack.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+
+            // Section 1: Automatic CPU Core & Memory Allocation (User Requested!)
+            var perfCard = new RoundedCardPanel { Dock = DockStyle.Top, AutoSize = true, Margin = new Padding(0, 0, 0, 14) };
+            var perfLayout = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 2, RowCount = 5 };
+            perfLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 210));
+            perfLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+
+            var perfTitle = StationTheme.CreateHeading("Automatic CPU Core & Memory Allocation");
+            perfLayout.Controls.Add(perfTitle, 0, 0);
+            perfLayout.SetColumnSpan(perfTitle, 2);
+
+            _resourceModeCombo.DropDownStyle = ComboBoxStyle.DropDownList;
+            _resourceModeCombo.Width = 300;
+            _resourceModeCombo.Items.AddRange(new object[]
+            {
+                "Auto (Recommended, scales when needed)",
+                "Always Max Performance",
+                "OS Default (Low Power)"
+            });
+            _resourceModeCombo.SelectedIndex = 0;
+            _resourceModeCombo.SelectedIndexChanged += (s, e) => OnResourceSettingsChanged();
+            AddSettingsRow(perfLayout, "Resource Profile", _resourceModeCombo, 1);
+
+            var togglesFlow = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.TopDown, WrapContents = false };
+            _autoCoreCheck.Text = "Auto-allocate dedicated CPU cores during Live Race and bursts";
+            _autoCoreCheck.UseMnemonic = false;
+            _autoCoreCheck.Checked = true;
+            _autoCoreCheck.AutoSize = true;
+            _autoCoreCheck.ForeColor = StationTheme.TextPrimary;
+            _autoCoreCheck.CheckedChanged += (s, e) => OnResourceSettingsChanged();
+            _autoMemoryCheck.Text = "Auto-scale ring buffers and pause-free GC when needed (RAM-guarded)";
+            _autoMemoryCheck.UseMnemonic = false;
+            _autoMemoryCheck.Checked = true;
+            _autoMemoryCheck.AutoSize = true;
+            _autoMemoryCheck.ForeColor = StationTheme.TextPrimary;
+            _autoMemoryCheck.CheckedChanged += (s, e) => OnResourceSettingsChanged();
+            togglesFlow.Controls.Add(_autoCoreCheck);
+            togglesFlow.Controls.Add(_autoMemoryCheck);
+            AddSettingsRow(perfLayout, "Automatic Scaling", togglesFlow, 2);
+
+            _maxMemoryCapCombo.DropDownStyle = ComboBoxStyle.DropDownList;
+            _maxMemoryCapCombo.Width = 160;
+            _maxMemoryCapCombo.Items.AddRange(new object[] { "256 MB", "512 MB (Default)", "1024 MB", "2048 MB" });
+            _maxMemoryCapCombo.SelectedIndex = 1;
+            _maxMemoryCapCombo.SelectedIndexChanged += (s, e) => OnResourceSettingsChanged();
+            AddSettingsRow(perfLayout, "Max Memory Safety Cap", _maxMemoryCapCombo, 3);
+
+            _resourceTelemetryLabel.Text = "Telemetry: Idle · waiting for sample";
+            _resourceTelemetryLabel.AutoSize = true;
+            _resourceTelemetryLabel.ForeColor = StationTheme.TestBlueText;
+            _resourceTelemetryLabel.Font = StationTheme.FontCaptionBold;
+            _resourceTelemetryLabel.Margin = new Padding(0, 8, 0, 0);
+            perfLayout.Controls.Add(_resourceTelemetryLabel, 0, 4);
+            perfLayout.SetColumnSpan(_resourceTelemetryLabel, 2);
+            perfCard.Controls.Add(perfLayout);
+
+            // Section 2: Reader, Antennas & Crossing Presets
+            var readerCard = new RoundedCardPanel { Dock = DockStyle.Top, AutoSize = true, Margin = new Padding(0, 0, 0, 14) };
+            var rl = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 2, RowCount = 8 };
+            rl.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 210));
+            rl.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+
+            var rTitle = StationTheme.CreateHeading("Reader, Antennas & Timing Accuracy");
+            rl.Controls.Add(rTitle, 0, 0);
+            rl.SetColumnSpan(rTitle, 2);
+
+            var ipPortRow = new FlowLayoutPanel { AutoSize = true, WrapContents = false };
+            _readerIp.Width = 170;
+            _readerIp.BackColor = StationTheme.CardInsetBg;
+            _readerIp.ForeColor = StationTheme.TextPrimary;
             _readerPort.Minimum = 1;
             _readerPort.Maximum = 65535;
             _readerPort.Value = 1969;
-            AddField(layout, "TCP port", _readerPort, 2);
-            AddField(layout, "RacePulse API", _endpoint, 3);
+            _readerPort.Width = 80;
+            _readerPort.BackColor = StationTheme.CardInsetBg;
+            _readerPort.ForeColor = StationTheme.TextPrimary;
+            ipPortRow.Controls.Add(_readerIp);
+            ipPortRow.Controls.Add(new Label { Text = "Port:", AutoSize = true, ForeColor = StationTheme.TextSecondary, Margin = new Padding(8, 4, 4, 0) });
+            ipPortRow.Controls.Add(_readerPort);
+            AddSettingsRow(rl, "Reader IP & TCP Port", ipPortRow, 1);
 
             _stationProfile.DropDownStyle = ComboBoxStyle.DropDownList;
-            _stationProfile.BackColor = Color.FromArgb(18, 18, 21);
-            _stationProfile.ForeColor = Color.White;
+            _stationProfile.Width = 300;
             _stationProfile.Items.AddRange(new object[]
             {
-                "Finish Line (4000 ms, ANT1-ANT2)",
-                "Mass Start + Mat (750 ms, ANT1-ANT4)",
-                "Check-in / Kit Desk (2000 ms, ANT1)",
-                "Full 8-Port / Dual Mat (1500 ms, ANT1-ANT8)",
-                "Secondary Laptop (LAN Host)",
-                "Custom"
+                "Finish Line (ANT1-2, 4000ms)",
+                "Finish Cross-Fire + Mats (ANT1-8, 4000ms)",
+                "Mass Start + Mat (ANT1-4, 750ms)",
+                "Check-In Desk (ANT1, 2000ms)"
             });
             _stationProfile.SelectedIndex = 0;
-            _stationProfile.SelectedIndexChanged += (sender, args) => ApplyStationProfileSelection();
-            AddField(layout, "Station preset", _stationProfile, 4);
+            _stationProfile.SelectedIndexChanged += (s, e) => ApplyStationProfileSelection();
+            AddSettingsRow(rl, "Station Preset", _stationProfile, 2);
 
+            _antennas.Height = 56;
+            _antennas.Width = 420;
+            _antennas.MultiColumn = true;
+            _antennas.ColumnWidth = 96;
+            _antennas.CheckOnClick = true;
+            _antennas.BackColor = StationTheme.CardInsetBg;
+            _antennas.ForeColor = StationTheme.TextPrimary;
+            for (var i = 1; i <= 8; i++) _antennas.Items.Add("ANT" + i, i <= 2);
+            AddSettingsRow(rl, "Active Ports (ANT1-8)", _antennas, 3);
+
+            var powerRow = new FlowLayoutPanel { AutoSize = true, WrapContents = false };
+            _txPowerInput.Minimum = 15;
+            _txPowerInput.Maximum = 33;
+            _txPowerInput.Value = 30;
+            _txPowerInput.Width = 68;
+            _txPowerInput.BackColor = StationTheme.CardInsetBg;
+            _txPowerInput.ForeColor = StationTheme.TextPrimary;
+            var applyPowerBtn = StationTheme.CreateButton("Apply TX Power (dBm)", StationTheme.NeutralBtn, null, 28);
+            applyPowerBtn.Click += (s, e) =>
+            {
+                var p = (int)_txPowerInput.Value;
+                var powers = Enumerable.Repeat(p, 8).ToArray();
+                if (_bridge.ApplyAntennaPowers(powers))
+                    AddLog("Applied " + p + " dBm TX power to reader ports.", false);
+                else
+                    AddLog("Connect reader first to apply live TX power (" + p + " dBm saved for next connect).", false, BridgeLogCategory.Warning);
+                SaveSettings(ReadConfig());
+            };
+            powerRow.Controls.Add(_txPowerInput);
+            powerRow.Controls.Add(applyPowerBtn);
+            AddSettingsRow(rl, "RF TX Power (15-33 dBm)", powerRow, 4);
+
+            var dedupeRow = new FlowLayoutPanel { AutoSize = true, WrapContents = true };
             _dedupe.Minimum = 250;
             _dedupe.Maximum = 60000;
             _dedupe.Increment = 250;
             _dedupe.Value = 4000;
-            AddField(layout, "Duplicate guard", _dedupe, 5, "milliseconds");
-
-            _dedupeAcrossAntennas.Text = "Dedupe across all active antennas";
-            _dedupeAcrossAntennas.AutoSize = true;
+            _dedupe.Width = 86;
+            _dedupe.BackColor = StationTheme.CardInsetBg;
+            _dedupe.ForeColor = StationTheme.TextPrimary;
+            _dedupeAcrossAntennas.Text = "Dedupe across all antennas";
             _dedupeAcrossAntennas.Checked = true;
-            _dedupeAcrossAntennas.ForeColor = Color.FromArgb(205, 205, 212);
-            _dedupeAcrossAntennas.Margin = new Padding(0, 0, 0, 8);
-            layout.Controls.Add(_dedupeAcrossAntennas, 1, 6);
+            _dedupeAcrossAntennas.AutoSize = true;
+            _dedupeAcrossAntennas.ForeColor = StationTheme.TextPrimary;
+            _dedupeAcrossAntennas.Margin = new Padding(10, 4, 0, 0);
+            dedupeRow.Controls.Add(_dedupe);
+            dedupeRow.Controls.Add(_dedupeAcrossAntennas);
+            AddSettingsRow(rl, "Duplicate Guard (ms)", dedupeRow, 5);
 
-            AddField(layout, "Active Race ID", _raceId, 7, "required unless bound in console");
+            var readerActions = new FlowLayoutPanel { AutoSize = true, WrapContents = true };
+            ConfigureButtonInline(_testReaderBtn, StationTheme.TestBlue, StationTheme.TextPrimary, 32);
+            _testReaderBtn.Text = "Test Reader Connection";
+            _testReaderBtn.Click += async (s, e) => await TestReaderAsync();
+            var presetsBtn = StationTheme.CreateButton("Laptop Network & Presets", StationTheme.NeutralBtn, null, 32);
+            presetsBtn.Click += (s, e) => OpenSetupPresetsDialog();
+            var cwShortcutBtn = StationTheme.CreateButton("Open Crossing Window", StationTheme.NeutralBtn, null, 32);
+            cwShortcutBtn.Click += (s, e) => OpenCrossingWindowInspector();
+            var saveSettingsBtn = StationTheme.CreateButton("Save Settings", StationTheme.ReadyGreenBg, StationTheme.ReadyGreenText, 32);
+            saveSettingsBtn.Click += (s, e) =>
+            {
+                var cfg = ReadConfig();
+                SaveSettings(cfg);
+                AddLog("Settings saved.", false);
+            };
+            readerActions.Controls.Add(_testReaderBtn);
+            readerActions.Controls.Add(presetsBtn);
+            readerActions.Controls.Add(cwShortcutBtn);
+            readerActions.Controls.Add(saveSettingsBtn);
+            AddSettingsRow(rl, "Hardware Tools", readerActions, 6);
+            readerCard.Controls.Add(rl);
 
+            // Section 3: Local Server, Bridge Key & 250-Line Circular Diagnostic Log
+            var srvCard = new RoundedCardPanel { Dock = DockStyle.Top, AutoSize = true, Margin = new Padding(0, 0, 0, 8) };
+            var sl = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 2, RowCount = 6 };
+            sl.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 210));
+            sl.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+
+            var sTitle = StationTheme.CreateHeading("Local Server, Bridge Key & Diagnostic Log (250-Line Ring)");
+            sl.Controls.Add(sTitle, 0, 0);
+            sl.SetColumnSpan(sTitle, 2);
+
+            _endpoint.Width = 380;
+            _endpoint.BackColor = StationTheme.CardInsetBg;
+            _endpoint.ForeColor = StationTheme.TextPrimary;
+            AddSettingsRow(sl, "LAN API Endpoint", _endpoint, 1);
+
+            var keyRow = new FlowLayoutPanel { AutoSize = true, WrapContents = false };
+            _bridgeKeyBox.Width = 260;
             _bridgeKeyBox.UseSystemPasswordChar = true;
-            _bridgeKeyBox.Width = 210;
-            _bridgeKeyBox.BackColor = Color.FromArgb(18, 18, 21);
-            _bridgeKeyBox.ForeColor = Color.White;
-            var keyWrap = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, Margin = new Padding(0, 0, 0, 8) };
-            ConfigureButton(_toggleKeyButton, "Show", Color.FromArgb(60, 60, 68));
-            _toggleKeyButton.Height = 28;
-            ConfigureButton(_generateKeyButton, "New Key", Color.FromArgb(62, 88, 154));
-            _generateKeyButton.Height = 28;
-            _toggleKeyButton.Click += (sender, args) =>
+            _bridgeKeyBox.BackColor = StationTheme.CardInsetBg;
+            _bridgeKeyBox.ForeColor = StationTheme.TextPrimary;
+            ConfigureButtonInline(_toggleKeyBtn, StationTheme.NeutralBtn, StationTheme.TextPrimary, 28);
+            _toggleKeyBtn.Text = "Show";
+            _toggleKeyBtn.Click += (s, e) =>
             {
                 _bridgeKeyBox.UseSystemPasswordChar = !_bridgeKeyBox.UseSystemPasswordChar;
-                _toggleKeyButton.Text = _bridgeKeyBox.UseSystemPasswordChar ? "Show" : "Hide";
+                _toggleKeyBtn.Text = _bridgeKeyBox.UseSystemPasswordChar ? "Show" : "Hide";
             };
-            _generateKeyButton.Click += (sender, args) =>
+            var genKeyBtn = StationTheme.CreateButton("Rotate Key", StationTheme.NeutralBtn, null, 28);
+            genKeyBtn.Click += (s, e) =>
             {
                 _bridgeKeyBox.Text = BridgeConfig.GenerateSecureBridgeKey();
-                AddLog("Generated a new 64-character bridge pairing key.", false);
+                SaveSettings(ReadConfig());
+                AddLog("Generated new 64-character Bridge Key. Restart Local Hub to sync.", false);
             };
-            keyWrap.Controls.Add(_bridgeKeyBox);
-            keyWrap.Controls.Add(_toggleKeyButton);
-            keyWrap.Controls.Add(_generateKeyButton);
-            layout.Controls.Add(new Label { Text = "Bridge Key", AutoSize = true, Anchor = AnchorStyles.Left, ForeColor = Color.FromArgb(205, 205, 212) }, 0, 8);
-            layout.Controls.Add(keyWrap, 1, 8);
+            keyRow.Controls.Add(_bridgeKeyBox);
+            keyRow.Controls.Add(_toggleKeyBtn);
+            keyRow.Controls.Add(genKeyBtn);
+            AddSettingsRow(sl, "Bridge Key", keyRow, 2);
 
-            var antennaBox = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, FlowDirection = FlowDirection.LeftToRight };
-            for (var antenna = 1; antenna <= 8; antenna++) _antennas.Items.Add(antenna, antenna <= 2);
-            _antennas.MultiColumn = true;
-            _antennas.ColumnWidth = 44;
-            _antennas.Size = new Size(190, 48);
-            _antennas.CheckOnClick = true;
-            _antennas.BackColor = Color.FromArgb(27, 27, 31);
-            _antennas.ForeColor = Color.White;
-            _antennas.BorderStyle = BorderStyle.FixedSingle;
-            antennaBox.Controls.Add(_antennas);
-            AddField(layout, "Active antennas", antennaBox, 9);
+            var raceRow = new FlowLayoutPanel { AutoSize = true, WrapContents = true };
+            _raceId.Width = 200;
+            _raceId.BackColor = StationTheme.CardInsetBg;
+            _raceId.ForeColor = StationTheme.TextPrimary;
+            ConfigureButtonInline(_startHubBtn, StationTheme.TestBlue, StationTheme.TextPrimary, 28);
+            _startHubBtn.Text = "Start / Sync Local Hub";
+            _startHubBtn.Click += async (s, e) => await StartLocalConsoleAsync(true);
+            _serverProcessStatsLabel.AutoSize = true;
+            _serverProcessStatsLabel.ForeColor = StationTheme.TextSecondary;
+            _serverProcessStatsLabel.Font = StationTheme.FontCaption;
+            _serverProcessStatsLabel.Margin = new Padding(8, 6, 0, 0);
+            _serverProcessStatsLabel.Text = "Local Hub: Not started";
+            raceRow.Controls.Add(_raceId);
+            raceRow.Controls.Add(_startHubBtn);
+            raceRow.Controls.Add(_serverProcessStatsLabel);
+            AddSettingsRow(sl, "Optional Fixed Race ID", raceRow, 3);
 
-            var helper = new Label
+            var logTools = new FlowLayoutPanel { AutoSize = true, WrapContents = true };
+            _errorsOnlyLogCheck.Text = "Errors and warnings only";
+            _errorsOnlyLogCheck.UseMnemonic = false;
+            _errorsOnlyLogCheck.AutoSize = true;
+            _errorsOnlyLogCheck.ForeColor = StationTheme.TextSecondary;
+            _errorsOnlyLogCheck.Margin = new Padding(0, 6, 12, 0);
+            _errorsOnlyLogCheck.CheckedChanged += (s, e) => { _renderedLogVersion = -1; };
+            var copyAllBtn = StationTheme.CreateButton("Copy Log", StationTheme.NeutralBtn, null, 26);
+            copyAllBtn.Click += (s, e) => SafeSetClipboardText(_settingsLogBox.Text);
+            var clearLogBtn = StationTheme.CreateButton("Clear", StationTheme.NeutralBtn, null, 26);
+            clearLogBtn.Click += (s, e) =>
             {
-                Text = "Mass Start + Mat preset: ANT1-ANT2 side stands + ANT3-ANT4 ground scanner mat at 750 ms dedupe. Finish preset: ANT1-ANT2 at 4000 ms.",
-                AutoSize = true,
-                MaximumSize = new Size(380, 0),
-                ForeColor = Color.FromArgb(182, 182, 191),
-                Padding = new Padding(0, 5, 0, 8)
+                lock (_logRingLock) { _logRingHead = 0; _logRingCount = 0; _logRingVersion++; }
             };
-            layout.Controls.Add(helper, 0, 10);
-            layout.SetColumnSpan(helper, 2);
+            logTools.Controls.Add(_errorsOnlyLogCheck);
+            logTools.Controls.Add(copyAllBtn);
+            logTools.Controls.Add(clearLogBtn);
+            sl.Controls.Add(logTools, 0, 4);
+            sl.SetColumnSpan(logTools, 2);
 
-            var actionFlow = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, FlowDirection = FlowDirection.LeftToRight, Padding = new Padding(0, 8, 0, 0) };
-            ConfigureButton(_testButton, "Test reader", Color.FromArgb(62, 88, 154));
-            ConfigureButton(_startBridgeButton, "Start bridge", Color.FromArgb(212, 62, 50));
-            ConfigureButton(_stopBridgeButton, "Stop bridge", Color.FromArgb(80, 80, 88));
-            ConfigureButton(_clearDedupeButton, "Clear dedupe (pre-gun)", Color.FromArgb(40, 114, 152));
-            ConfigureButton(_replayDeadLetterButton, "Replay failed", Color.FromArgb(130, 88, 28));
-            _clearDedupeButton.Enabled = false;
-            _replayDeadLetterButton.Enabled = false;
-            _testButton.Click += async (sender, args) => { try { await TestReaderAsync(); } catch (Exception ex) { if (!IsDisposed && !Disposing) AddLog(ex.Message, true); } };
-            _startBridgeButton.Click += async (sender, args) => { try { await StartBridgeAsync(); } catch (Exception ex) { if (!IsDisposed && !Disposing) AddLog(ex.Message, true); } };
-            _stopBridgeButton.Click += (sender, args) => StopBridge();
-            _clearDedupeButton.Click += (sender, args) => _bridge.ResetDedupeCache();
-            _replayDeadLetterButton.Click += (sender, args) => ReplayDeadLetter();
-            actionFlow.Controls.Add(_testButton);
-            actionFlow.Controls.Add(_startBridgeButton);
-            actionFlow.Controls.Add(_stopBridgeButton);
-            actionFlow.Controls.Add(_clearDedupeButton);
-            actionFlow.Controls.Add(_replayDeadLetterButton);
-            layout.Controls.Add(actionFlow, 0, 11);
-            layout.SetColumnSpan(actionFlow, 2);
-            return panel;
+            _settingsLogBox.Multiline = true;
+            _settingsLogBox.ReadOnly = true;
+            _settingsLogBox.ScrollBars = ScrollBars.Vertical;
+            _settingsLogBox.WordWrap = false;
+            _settingsLogBox.Height = 170;
+            _settingsLogBox.Dock = DockStyle.Top;
+            _settingsLogBox.BackColor = StationTheme.CardInsetBg;
+            _settingsLogBox.ForeColor = StationTheme.TextSecondary;
+            _settingsLogBox.Font = StationTheme.FontMono;
+            _settingsLogBox.BorderStyle = BorderStyle.FixedSingle;
+            sl.Controls.Add(_settingsLogBox, 0, 5);
+            sl.SetColumnSpan(_settingsLogBox, 2);
+            srvCard.Controls.Add(sl);
+
+            stack.Controls.Add(perfCard, 0, 0);
+            stack.Controls.Add(readerCard, 0, 1);
+            stack.Controls.Add(srvCard, 0, 2);
+            page.Controls.Add(stack);
+            return page;
         }
 
-        private Control BuildMonitorPanel()
+        private Panel BuildBackupStatusCard(string title, string subtitle, Label metricLabel, string buttonText, EventHandler onClick)
         {
-            var panel = NewPanel();
-            var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(18), ColumnCount = 1, RowCount = 7 };
-            layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            panel.Controls.Add(layout);
-
-            AddHeading(layout, "RACE DAY CONTROLS", 0);
-            _bridgeStatus.AutoSize = true;
-            _bridgeStatus.MaximumSize = new Size(560, 0);
-            _bridgeStatus.Padding = new Padding(12, 8, 12, 8);
-            _bridgeStatus.Margin = new Padding(0, 0, 0, 10);
-            var statusMenu = new ContextMenuStrip();
-            statusMenu.Items.Add("Copy Status", null, (s, e) => { if (!string.IsNullOrWhiteSpace(_bridgeStatus.Text)) SafeSetClipboardText(_bridgeStatus.Text); });
-            _bridgeStatus.ContextMenuStrip = statusMenu;
-            layout.Controls.Add(_bridgeStatus, 0, 1);
-
-            var consoleActions = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, Padding = new Padding(0, 0, 0, 10) };
-            ConfigureButton(_startConsoleButton, "Start local RacePulse", Color.FromArgb(62, 88, 154));
-            ConfigureButton(_openConsoleButton, "Open Timing Console", Color.FromArgb(212, 62, 50));
-            _startConsoleButton.Click += async (sender, args) => { try { await StartLocalConsoleAsync(); } catch (Exception ex) { if (!IsDisposed && !Disposing) AddLog(ex.Message, true); } };
-            _openConsoleButton.Click += async (sender, args) => { try { await OpenTimingConsoleAsync(); } catch (Exception ex) { if (!IsDisposed && !Disposing) AddLog(ex.Message, true); } };
-            consoleActions.Controls.Add(_startConsoleButton);
-            consoleActions.Controls.Add(_openConsoleButton);
-            layout.Controls.Add(consoleActions, 0, 2);
-
-            var antennaHeader = new Label
-            {
-                Text = "ANTENNA STATUS & SCAN COUNTS (ANT1-ANT8)",
-                AutoSize = true,
-                Font = new Font("Segoe UI", 8.5F, FontStyle.Bold),
-                ForeColor = Color.FromArgb(182, 182, 191),
-                Margin = new Padding(0, 0, 0, 6)
-            };
-            layout.Controls.Add(antennaHeader, 0, 3);
-
-            var antennaGrid = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, Padding = new Padding(0, 0, 0, 8) };
-            for (var antenna = 1; antenna <= 8; antenna++)
-            {
-                var card = new Label
-                {
-                    AutoSize = false,
-                    Width = 92,
-                    Height = 58,
-                    Margin = new Padding(0, 0, 8, 8),
-                    Padding = new Padding(8, 6, 8, 6),
-                    BorderStyle = BorderStyle.FixedSingle,
-                    BackColor = Color.FromArgb(28, 28, 33),
-                    ForeColor = Color.FromArgb(160, 160, 168),
-                    Text = "ANT" + antenna + "\r\nWaiting"
-                };
-                _antennaStatus[antenna] = card;
-                antennaGrid.Controls.Add(card);
-            }
-            layout.Controls.Add(antennaGrid, 0, 4);
-
-            var logHeaderPanel = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 1, RowCount = 2, Margin = new Padding(0, 0, 0, 6) };
-            var logHeaderRow = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, WrapContents = true };
-            logHeaderRow.Controls.Add(new Label
-            {
-                Text = "LIVE LOG (SCANS, DELIVERY & ERRORS)",
-                AutoSize = true,
-                Font = new Font("Segoe UI", 8.5F, FontStyle.Bold),
-                ForeColor = Color.FromArgb(182, 182, 191),
-                Padding = new Padding(0, 4, 12, 0)
-            });
-            _countersLabel.AutoSize = true;
-            _countersLabel.Font = new Font("Segoe UI", 8.5F, FontStyle.Regular);
-            _countersLabel.ForeColor = Color.FromArgb(160, 210, 255);
-            _countersLabel.Padding = new Padding(0, 4, 0, 0);
-            _countersLabel.Text = "Scans: 0 | Delivered: 0 | Queued: 0 | Errors: 0 | Race: Unbound";
-            logHeaderRow.Controls.Add(_countersLabel);
-
-            var logToolbar = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, Margin = new Padding(0, 4, 0, 0) };
-            logToolbar.Controls.Add(CreateLogToolButton("Copy Selected", Color.FromArgb(60, 60, 68), (s, e) => CopySelectedLogs()));
-            logToolbar.Controls.Add(CreateLogToolButton("Copy All", Color.FromArgb(62, 88, 154), (s, e) => CopyAllLogs()));
-            logToolbar.Controls.Add(CreateLogToolButton("Copy Errors", Color.FromArgb(164, 58, 48), (s, e) => CopyErrorLogs()));
-            logToolbar.Controls.Add(CreateLogToolButton("Clear View", Color.FromArgb(52, 52, 60), (s, e) => ClearLogView()));
-
-            logHeaderPanel.Controls.Add(logHeaderRow, 0, 0);
-            logHeaderPanel.Controls.Add(logToolbar, 0, 1);
-            layout.Controls.Add(logHeaderPanel, 0, 5);
-
-            _logs.Dock = DockStyle.Fill;
-            _logs.ReadOnly = true;
-            _logs.WordWrap = false;
-            _logs.DetectUrls = false;
-            _logs.ScrollBars = RichTextBoxScrollBars.Both;
-            _logs.Font = new Font("Consolas", 9.25F);
-            _logs.BackColor = Color.FromArgb(12, 12, 14);
-            _logs.ForeColor = Color.FromArgb(224, 224, 228);
-            _logs.BorderStyle = BorderStyle.FixedSingle;
-            var logMenu = new ContextMenuStrip();
-            logMenu.Items.Add("Copy Selected", null, (s, e) => CopySelectedLogs());
-            logMenu.Items.Add("Copy All Logs", null, (s, e) => CopyAllLogs());
-            logMenu.Items.Add("Copy Errors Only", null, (s, e) => CopyErrorLogs());
-            logMenu.Items.Add(new ToolStripSeparator());
-            logMenu.Items.Add("Clear View", null, (s, e) => ClearLogView());
-            _logs.ContextMenuStrip = logMenu;
-            layout.Controls.Add(_logs, 0, 6);
-            return panel;
-        }
-
-        private static Button CreateLogToolButton(string text, Color color, EventHandler onClick)
-        {
-            var btn = new Button();
-            ConfigureButton(btn, text, color);
-            btn.Height = 26;
-            btn.Font = new Font("Segoe UI", 8.25F, FontStyle.Bold);
-            btn.Padding = new Padding(8, 0, 8, 0);
-            btn.Margin = new Padding(0, 0, 6, 0);
+            var card = new RoundedCardPanel { Dock = DockStyle.Fill, AutoSize = true, Margin = new Padding(6) };
+            var flow = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, FlowDirection = FlowDirection.TopDown, WrapContents = false };
+            flow.Controls.Add(StationTheme.CreateHeading(title));
+            flow.Controls.Add(StationTheme.CreateCaption(subtitle));
+            metricLabel.Text = "Checking...";
+            metricLabel.AutoSize = true;
+            metricLabel.Font = StationTheme.FontBodyBold;
+            metricLabel.ForeColor = StationTheme.TextPrimary;
+            metricLabel.Margin = new Padding(0, 4, 0, 8);
+            flow.Controls.Add(metricLabel);
+            var btn = StationTheme.CreateButton(buttonText, StationTheme.NeutralBtn, null, 30);
             btn.Click += onClick;
-            return btn;
+            flow.Controls.Add(btn);
+            card.Controls.Add(flow);
+            return card;
         }
 
-        private static Panel NewPanel()
+        private static void AddSettingsRow(TableLayoutPanel layout, string label, Control field, int row)
         {
-            return new Panel { Dock = DockStyle.Fill, Margin = new Padding(0, 0, 16, 0), BackColor = Color.FromArgb(29, 29, 33), BorderStyle = BorderStyle.FixedSingle };
-        }
-
-        private static void AddHeading(TableLayoutPanel layout, string title, int row)
-        {
-            var heading = new Label { Text = title, AutoSize = true, Font = new Font("Segoe UI", 11F, FontStyle.Bold), ForeColor = Color.FromArgb(255, 91, 75), Margin = new Padding(0, 0, 0, 15) };
-            layout.Controls.Add(heading, 0, row);
-            layout.SetColumnSpan(heading, layout.ColumnCount);
-        }
-
-        private static void AddField(TableLayoutPanel layout, string label, Control field, int row, string suffix = null)
-        {
-            var caption = new Label { Text = label, AutoSize = true, Anchor = AnchorStyles.Left, ForeColor = Color.FromArgb(205, 205, 212) };
-            field.Dock = DockStyle.Fill;
-            field.Margin = new Padding(0, 0, 0, 8);
-            if (field is TextBox) { field.BackColor = Color.FromArgb(18, 18, 21); field.ForeColor = Color.White; }
-            if (suffix != null)
+            var lbl = new Label
             {
-                var wrap = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true };
-                field.Width = 145;
-                field.Dock = DockStyle.None;
-                wrap.Controls.Add(field);
-                wrap.Controls.Add(new Label { Text = suffix, AutoSize = true, Padding = new Padding(8, 6, 0, 0), ForeColor = Color.FromArgb(170, 170, 180) });
-                layout.Controls.Add(wrap, 1, row);
-            }
-            else layout.Controls.Add(field, 1, row);
-            layout.Controls.Add(caption, 0, row);
-        }
-
-        private static void ConfigureButton(Button button, string text, Color color)
-        {
-            button.Text = text;
-            button.AutoSize = true;
-            button.Height = 38;
-            button.Padding = new Padding(12, 2, 12, 2);
-            button.FlatStyle = FlatStyle.Flat;
-            button.FlatAppearance.BorderSize = 0;
-            button.BackColor = color;
-            button.ForeColor = Color.White;
-            button.Font = new Font("Segoe UI", 9.5F, FontStyle.Bold);
-        }
-
-        private void LoadSettings()
-        {
-            var config = new BridgeConfig();
-            try
-            {
-                var sourcePath = File.Exists(SettingsPath)
-                    ? SettingsPath
-                    : (File.Exists(LegacySettingsPath) ? LegacySettingsPath : null);
-                if (sourcePath != null) config = GetThreadJson().Deserialize<BridgeConfig>(File.ReadAllText(sourcePath));
-            }
-            catch (Exception ex)
-            {
-                AddLog("Could not read saved settings: " + ex.Message, true);
-            }
-            config = config ?? new BridgeConfig();
-            if (string.IsNullOrWhiteSpace(config.BridgeKey) || config.BridgeKey.Trim().Length < 32)
-            {
-                config.BridgeKey = BridgeConfig.GenerateSecureBridgeKey();
-                try { SaveSettings(config); } catch { }
-            }
-            ApplyConfig(config);
-        }
-
-        private static readonly string[] ProfileKeys = new[]
-        {
-            "finish-standard",
-            "start-burst",
-            "checkin-desk",
-            "full-8port",
-            "lan-client",
-            "custom"
-        };
-
-        private void ApplyStationProfileSelection()
-        {
-            if (_applyingPreset) return;
-            _applyingPreset = true;
-            try
-            {
-                switch (_stationProfile.SelectedIndex)
-                {
-                    case 0:
-                        ApplyAntennaAndDedupePreset(4000, new[] { 1, 2 }, "Finish Line (4000 ms dedupe, ANT1-ANT2)");
-                        break;
-                    case 1:
-                        ApplyAntennaAndDedupePreset(750, new[] { 1, 2, 3, 4 }, "Mass Start + Mat (750 ms dedupe, ANT1-ANT4)");
-                        break;
-                    case 2:
-                        ApplyAntennaAndDedupePreset(2000, new[] { 1 }, "Check-in / Kit Desk (2000 ms dedupe, ANT1)");
-                        break;
-                    case 3:
-                        ApplyAntennaAndDedupePreset(1500, new[] { 1, 2, 3, 4, 5, 6, 7, 8 }, "Full 8-Port / Dual Mat (1500 ms dedupe, ANT1-ANT8)");
-                        break;
-                    case 4:
-                        AddLog("Secondary Laptop (LAN Host): set RacePulse API to http://<PRIMARY_LAPTOP_IP>:3000/api/rfid-events or click Laptop Setup & Presets.", false, BridgeLogCategory.System);
-                        break;
-                }
-            }
-            finally
-            {
-                _applyingPreset = false;
-            }
-        }
-
-        private void ApplyAntennaAndDedupePreset(int dedupeMs, int[] antennas, string label)
-        {
-            _dedupe.Value = dedupeMs;
-            _dedupeAcrossAntennas.Checked = true;
-            var activeSet = new HashSet<int>(antennas);
-            for (var index = 0; index < _antennas.Items.Count; index++)
-                _antennas.SetItemChecked(index, activeSet.Contains((int)_antennas.Items[index]));
-            AddLog("Applied " + label + " preset.", false, BridgeLogCategory.System);
-        }
-
-        private string SelectedStationProfileKey()
-        {
-            var idx = _stationProfile.SelectedIndex;
-            return idx >= 0 && idx < ProfileKeys.Length ? ProfileKeys[idx] : "custom";
-        }
-
-        private void ApplyConfig(BridgeConfig config)
-        {
-            _applyingPreset = true;
-            try
-            {
-                _spoolDirectory = config.SpoolDirectory ?? "";
-                _bridgeKeyBox.Text = config.BridgeKey ?? "";
-                _readerIp.Text = config.ReaderIp ?? "192.168.0.128";
-                _readerPort.Value = Math.Max(_readerPort.Minimum, Math.Min(_readerPort.Maximum, config.ReaderPort));
-                _endpoint.Text = config.RacePulseEndpoint ?? "http://127.0.0.1:3000/api/rfid-events";
-                _dedupe.Value = Math.Max(_dedupe.Minimum, Math.Min(_dedupe.Maximum, config.DedupeMilliseconds));
-                _dedupeAcrossAntennas.Checked = config.DedupeAcrossAntennas;
-                _raceId.Text = config.RaceId ?? "";
-                var profile = (config.StationProfile ?? "finish-standard").Trim().ToLowerInvariant();
-                var idx = Array.IndexOf(ProfileKeys, profile);
-                _stationProfile.SelectedIndex = idx >= 0 ? idx : 0;
-                for (var index = 0; index < _antennas.Items.Count; index++)
-                    _antennas.SetItemChecked(index, (config.Antennas ?? new int[0]).Contains((int)_antennas.Items[index]));
-            }
-            finally
-            {
-                _applyingPreset = false;
-            }
-        }
-
-        private void OpenSetupPresetsDialog()
-        {
-            using (var dialog = new SetupPresetsForm(ReadConfig(), _bridge, applied =>
-            {
-                ApplyConfig(applied);
-                try
-                {
-                    SaveSettings(applied);
-                }
-                catch (Exception ex)
-                {
-                    AddLog("Could not save updated station settings: " + ex.Message, true);
-                }
-            }))
-            {
-                dialog.ShowDialog(this);
-            }
-        }
-
-        private BridgeConfig ReadConfig()
-        {
-            return new BridgeConfig
-            {
-                ReaderIp = _readerIp.Text.Trim(),
-                ReaderPort = Decimal.ToInt32(_readerPort.Value),
-                RacePulseEndpoint = _endpoint.Text.Trim(),
-                DedupeMilliseconds = Decimal.ToInt32(_dedupe.Value),
-                DedupeAcrossAntennas = _dedupeAcrossAntennas.Checked,
-                StationProfile = SelectedStationProfileKey(),
-                RaceId = _raceId.Text.Trim(),
-                Antennas = _antennas.CheckedItems.Cast<int>().OrderBy(antenna => antenna).ToArray(),
-                BridgeKey = _bridgeKeyBox.Text.Trim(),
-                SpoolDirectory = _spoolDirectory
+                Text = label,
+                AutoSize = true,
+                UseMnemonic = false,
+                ForeColor = StationTheme.TextSecondary,
+                Font = StationTheme.FontBody,
+                Margin = new Padding(0, 7, 10, 6)
             };
+            field.Margin = new Padding(0, 4, 0, 6);
+            layout.Controls.Add(lbl, 0, row);
+            layout.Controls.Add(field, 1, row);
         }
 
-        private void SaveSettings(BridgeConfig config)
+        private static void ConfigureHealthPill(Button btn, string text, Color bg, Color fg)
         {
-            BridgeConfig.Validate(config);
-            var settingsDirectory = Path.GetDirectoryName(SettingsPath);
-            if (!string.IsNullOrEmpty(settingsDirectory))
-                Directory.CreateDirectory(settingsDirectory);
-            var tmpPath = SettingsPath + ".tmp";
-            File.WriteAllText(tmpPath, GetThreadJson().Serialize(config));
-            File.Copy(tmpPath, SettingsPath, true);
-            File.Delete(tmpPath);
-            AddLog("Settings saved to user application data.", false);
+            btn.Text = text;
+            btn.AutoSize = true;
+            btn.Height = 30;
+            btn.Padding = new Padding(10, 0, 10, 0);
+            btn.FlatStyle = FlatStyle.Flat;
+            btn.BackColor = bg;
+            btn.ForeColor = fg;
+            btn.Font = StationTheme.FontCaptionBold;
+            btn.Cursor = Cursors.Hand;
+            btn.Margin = new Padding(0, 0, 8, 0);
+            btn.FlatAppearance.BorderSize = 0;
         }
 
-        private async Task TestReaderAsync()
+        private static void ConfigureModeButton(Button btn, string text, Color bg)
         {
-            if (IsDisposed || Disposing) return;
-            try
+            btn.Text = text;
+            btn.AutoSize = true;
+            btn.Height = 32;
+            btn.Padding = new Padding(10, 0, 10, 0);
+            btn.FlatStyle = FlatStyle.Flat;
+            btn.BackColor = bg;
+            btn.ForeColor = StationTheme.TextPrimary;
+            btn.Font = StationTheme.FontCaptionBold;
+            btn.Cursor = Cursors.Hand;
+            btn.Margin = new Padding(0, 0, 4, 0);
+            btn.FlatAppearance.BorderSize = 1;
+            btn.FlatAppearance.BorderColor = StationTheme.CardBorder;
+        }
+
+        private static void ConfigureButtonInline(Button btn, Color bg, Color fg, int height)
+        {
+            btn.AutoSize = true;
+            btn.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+            btn.Height = height;
+            btn.Padding = new Padding(12, 0, 12, 0);
+            btn.FlatStyle = FlatStyle.Flat;
+            btn.BackColor = bg;
+            btn.ForeColor = fg;
+            btn.Font = StationTheme.FontBodyBold;
+            btn.UseMnemonic = false;
+            btn.Cursor = Cursors.Hand;
+            btn.Margin = new Padding(0, 0, 8, 6);
+            btn.FlatAppearance.BorderSize = 0;
+        }
+
+        private void ConfigureNavButton(Button btn, string text, int index)
+        {
+            btn.Text = "  " + text;
+            btn.Width = 166;
+            btn.Height = 44;
+            btn.TextAlign = ContentAlignment.MiddleLeft;
+            btn.FlatStyle = FlatStyle.Flat;
+            btn.Font = StationTheme.FontBodyBold;
+            btn.UseMnemonic = false;
+            btn.Cursor = Cursors.Hand;
+            btn.Margin = new Padding(0, 0, 0, 6);
+            btn.FlatAppearance.BorderSize = 0;
+            btn.Click += (s, e) => SelectNavPage(index);
+        }
+
+        private void SelectNavPage(int index)
+        {
+            _activeNavIndex = index;
+            _homePage.Visible = index == 0;
+            _testChipPage.Visible = index == 1;
+            _backupsPage.Visible = index == 2;
+            _settingsPage.Visible = index == 3;
+
+            var navs = new[] { _navHomeBtn, _navTestBtn, _navBackupsBtn, _navSettingsBtn };
+            for (var i = 0; i < navs.Length; i++)
             {
-                var config = ReadConfig();
-                SaveSettings(config);
-                _testButton.Enabled = false;
-                AddLog("Testing reader connection…", false, BridgeLogCategory.Reader);
-                var result = await Task.Run(() => _bridge.TestConnection(config));
-                if (IsDisposed || Disposing) return;
-                AddLog(result.Message, !result.Success, result.Success ? BridgeLogCategory.Reader : BridgeLogCategory.Error);
-                if (result.Success)
+                var active = i == index;
+                navs[i].BackColor = active ? StationTheme.CardBg : Color.Transparent;
+                navs[i].ForeColor = active ? StationTheme.TextPrimary : StationTheme.TextSecondary;
+            }
+            if (index == 3) _renderedLogVersion = -1;
+        }
+
+        private async Task SwitchOperatingModeAsync(BridgeOperatingMode targetMode)
+        {
+            if (targetMode == BridgeOperatingMode.ArmedCapture && _bridge.OperatingMode != BridgeOperatingMode.ArmedCapture)
+            {
+                var ok = MessageBox.Show(
+                    this,
+                    "Start Live Race capture now?\r\n\r\nAll official runner tags crossing the chute will be recorded and saved to RacePulse. Any locked Test Chip stays filtered out.",
+                    "Start Live Race Capture",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Question);
+                if (ok != DialogResult.Yes) return;
+            }
+            else if (_bridge.IsRunning && _bridge.OperatingMode == BridgeOperatingMode.ArmedCapture && targetMode != BridgeOperatingMode.ArmedCapture)
+            {
+                var ok = MessageBox.Show(
+                    this,
+                    "Leave Live Race capture and switch to " + (targetMode == BridgeOperatingMode.Standby ? "Standby" : "Test Chip") + "?\r\n\r\nOfficial runner crossings will pause while you are out of Live Race mode.",
+                    "Pause Live Race Capture",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Warning,
+                    MessageBoxDefaultButton.Button2);
+                if (ok != DialogResult.Yes) return;
+            }
+
+            if (targetMode == BridgeOperatingMode.Standby)
+            {
+                if (_bridge.IsRunning)
                 {
-                    _detectedAntennaPorts = result.DetectedAntennaPorts;
-                    _antennaPowersDbm = result.AntennaPowersDbm ?? new int[0];
-                    UpdateAntennaDetectionCards(
-                        result.ConfiguredAntennas != null && result.ConfiguredAntennas.Length > 0 ? result.ConfiguredAntennas : config.Antennas,
-                        _detectedAntennaPorts,
-                        _antennaPowersDbm,
-                        _bridge.IsRunning);
+                    _bridge.SetOperatingMode(BridgeOperatingMode.Standby);
+                }
+                RefreshModeControls(BridgeOperatingMode.Standby);
+                return;
+            }
+
+            if (!_bridge.IsRunning)
+            {
+                var started = await StartBridgeForModeAsync(targetMode);
+                if (!started)
+                {
+                    RefreshModeControls(BridgeOperatingMode.Standby);
+                    return;
                 }
             }
-            catch (Exception ex)
+            else
             {
-                if (!IsDisposed && !Disposing)
-                    AddLog(ex.Message, true);
+                _bridge.SetOperatingMode(targetMode);
             }
-            finally
-            {
-                if (!IsDisposed && !Disposing)
-                    _testButton.Enabled = true;
-            }
+
+            RefreshModeControls(targetMode);
+            if (targetMode == BridgeOperatingMode.AlignmentTest)
+                SelectNavPage(1);
         }
 
-        private async Task StartBridgeAsync()
+        private async Task<bool> StartBridgeForModeAsync(BridgeOperatingMode initialMode)
         {
-            if (IsDisposed || Disposing) return;
             try
             {
                 var config = ReadConfig();
@@ -667,148 +1241,949 @@ namespace RacePulseTimingStation
                     _bridgeKeyBox.Text = config.BridgeKey;
                 }
                 SaveSettings(config);
-                _startBridgeButton.Enabled = false;
-                _testButton.Enabled = false;
 
                 Uri endpointUri;
                 if (Uri.TryCreate(config.RacePulseEndpoint, UriKind.Absolute, out endpointUri) && endpointUri.IsLoopback)
                 {
-                    var localReady = await StartLocalConsoleAsync(true);
-                    if (IsDisposed || Disposing) return;
-                    if (!localReady)
-                    {
-                        UpdateBridgeState(false);
-                        return;
-                    }
+                    await StartLocalConsoleAsync(true);
                 }
 
-                _antennaReadCounts.Clear();
-                _totalScansCount = 0;
-                _totalDeliveredCount = 0;
-                int ignored;
-                foreach (var key in _pendingAntennaIncrements.Keys.ToArray())
-                    _pendingAntennaIncrements.TryRemove(key, out ignored);
-                AddLog("Starting RFID bridge…", false, BridgeLogCategory.Reader);
-                await Task.Run(() => _bridge.Start(config));
-                if (IsDisposed || Disposing) return;
-                _detectedAntennaPorts = _bridge.DetectedAntennaPorts;
-                _antennaPowersDbm = _bridge.AntennaPowersDbm ?? new int[0];
-                UpdateBridgeState(true);
-                UpdateAntennaDetectionCards(config.Antennas, _detectedAntennaPorts, _antennaPowersDbm, true);
+                await Task.Run(() => _bridge.Start(config, initialMode));
+                return true;
             }
             catch (Exception ex)
             {
-                if (!IsDisposed && !Disposing)
+                AddLog("Could not start reader: " + ex.Message, true, BridgeLogCategory.Error);
+                MessageBox.Show(this, ex.Message, "Reader Connection", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return false;
+            }
+        }
+
+        private void RefreshModeControls(BridgeOperatingMode mode)
+        {
+            _modeStandbyBtn.BackColor = mode == BridgeOperatingMode.Standby ? StationTheme.StandbySlate : StationTheme.NeutralBtn;
+            _modeTestBtn.BackColor = mode == BridgeOperatingMode.AlignmentTest ? StationTheme.TestBlue : StationTheme.NeutralBtn;
+            _modeLiveBtn.BackColor = mode == BridgeOperatingMode.ArmedCapture ? StationTheme.BrandRed : StationTheme.NeutralBtn;
+
+            _modeAccentBar.BackColor = mode == BridgeOperatingMode.ArmedCapture
+                ? StationTheme.BrandRed
+                : mode == BridgeOperatingMode.AlignmentTest
+                    ? StationTheme.TestBlue
+                    : StationTheme.StandbySlate;
+
+            _crossingWindowBtn.Text = _crossingWindowEnabled
+                ? "Crossing Window: ON (" + _crossingWindowMs + "ms)"
+                : "Crossing Window: OFF";
+            _crossingWindowBtn.BackColor = _crossingWindowEnabled ? StationTheme.ReadyGreenBg : StationTheme.NeutralBtn;
+            _crossingWindowBtn.ForeColor = _crossingWindowEnabled ? StationTheme.ReadyGreenText : StationTheme.TextPrimary;
+        }
+
+        private void OpenCrossingWindowInspector()
+        {
+            if (_crossingDialog != null && !_crossingDialog.IsDisposed)
+            {
+                _crossingDialog.BringToFront();
+                _crossingDialog.Focus();
+                return;
+            }
+            _crossingDialog = new CrossingWindowDialog(_bridge, _crossingWindowEnabled, _crossingWindowMs, (on, ms) =>
+            {
+                _crossingWindowEnabled = on;
+                _crossingWindowMs = ms;
+                SaveSettings(ReadConfig());
+                RefreshModeControls(_bridge.IsRunning ? _bridge.OperatingMode : BridgeOperatingMode.Standby);
+            });
+            _crossingDialog.Owner = this;
+            _crossingDialog.Show();
+        }
+
+        private async Task CaptureAndLockStrongestChipAsync()
+        {
+            if (!_bridge.IsRunning)
+            {
+                var ok = await StartBridgeForModeAsync(BridgeOperatingMode.AlignmentTest);
+                if (!ok) return;
+                RefreshModeControls(BridgeOperatingMode.AlignmentTest);
+            }
+            else if (_bridge.OperatingMode != BridgeOperatingMode.AlignmentTest)
+            {
+                _bridge.SetOperatingMode(BridgeOperatingMode.AlignmentTest);
+                RefreshModeControls(BridgeOperatingMode.AlignmentTest);
+            }
+
+            lock (_testCalLock)
+            {
+                _scanStrongestRssi.Clear();
+                _capturingStrongestChip = true;
+                _captureStrongestEndTick = Stopwatch.GetTimestamp() + (long)(2.5 * Stopwatch.Frequency);
+            }
+            _lockStrongestBtn.Enabled = false;
+            _lockStrongestBtn.Text = "Scanning (2.5s)... Hold chip near mat";
+            await Task.Delay(2600);
+            if (IsDisposed || Disposing) return;
+
+            string bestEpc = "";
+            int bestRssi = -999;
+            lock (_testCalLock)
+            {
+                _capturingStrongestChip = false;
+                foreach (var kv in _scanStrongestRssi)
                 {
-                    AddLog(ex.Message, true);
-                    UpdateBridgeState(false);
+                    if (kv.Value > bestRssi)
+                    {
+                        bestRssi = kv.Value;
+                        bestEpc = kv.Key;
+                    }
+                }
+            }
+            _lockStrongestBtn.Enabled = true;
+            _lockStrongestBtn.Text = "Scan & Lock Strongest Chip";
+
+            if (!string.IsNullOrEmpty(bestEpc))
+            {
+                _bridge.SetLockedTestChip(bestEpc);
+                SaveSettings(ReadConfig());
+                RefreshLockedChipUi();
+                AddLog("Locked sandboxed test chip: " + bestEpc + " (" + bestRssi + " dBm).", false);
+            }
+            else
+            {
+                AddLog("No tag detected during 2.5s scan. Hold your test chip closer to an antenna and try again.", false, BridgeLogCategory.Warning);
+            }
+        }
+
+        private void RefreshLockedChipUi()
+        {
+            var epc = _bridge.LockedTestChipEpc;
+            _lockedChipLabel.Text = string.IsNullOrWhiteSpace(epc)
+                ? "No test chip locked yet"
+                : "Locked: TEST-CHIP (" + (epc.Length > 12 ? ("..." + epc.Substring(epc.Length - 10)) : epc) + ")";
+            _lockedChipLabel.ForeColor = string.IsNullOrWhiteSpace(epc) ? StationTheme.TextSecondary : StationTheme.ReadyGreenText;
+        }
+
+        private void RefreshAudioZoneButtons()
+        {
+            var solo = _audio.SoloAntenna;
+            for (var ant = 1; ant <= 8; ant++)
+            {
+                if (_testZoneSoloBtns[ant] != null)
+                {
+                    _testZoneSoloBtns[ant].BackColor = solo == ant ? StationTheme.TestBlue : StationTheme.NeutralBtn;
+                }
+                if (_testZoneMuteBtns[ant] != null)
+                {
+                    var muted = _audio.IsMuted(ant);
+                    _testZoneMuteBtns[ant].BackColor = muted ? StationTheme.BrandRedDark : StationTheme.NeutralBtn;
+                    _testZoneMuteBtns[ant].Text = muted ? "Muted" : "Mute";
                 }
             }
         }
 
-        private void UpdateAntennaDetectionCards(int[] activeAntennas, int detectedPortCount, int[] antennaPowersDbm, bool isLive)
+        // ========== 100ms (10 FPS) LOCK-FREE UI REFRESH TICK ==========
+        private void OnUiRefreshTick()
         {
-            var activeSet = new HashSet<int>(activeAntennas ?? new int[0]);
-            for (var antenna = 1; antenna <= 8; antenna++)
-            {
-                Label card;
-                if (!_antennaStatus.TryGetValue(antenna, out card))
-                    continue;
+            if (IsDisposed || Disposing) return;
 
-                int count;
-                if (isLive && _antennaReadCounts.TryGetValue(antenna, out count) && count > 0)
+            var activeAnts = GetSelectedAntennas();
+            _chuteMap.UpdateSnapshot(activeAnts, _bridge.AntennaPowersDbm, _antennaScanCounts, _antennaLastRssi, _antennaLastHitTicks);
+
+            var pending = _bridge.PendingCount;
+            var failed = _bridge.DeadLetterCount;
+            var delivered = Interlocked.Read(ref _totalDeliveredCount);
+
+            // Top health pills
+            UpdateHealthPills(pending, failed, activeAnts.Length);
+
+            // Home safety card
+            if (pending == 0 && failed == 0)
+            {
+                _safetyHeadline.Text = "All " + delivered.ToString("N0") + " scans saved safely. Nothing waiting.";
+                _safetyHeadline.ForeColor = StationTheme.ReadyGreenText;
+            }
+            else
+            {
+                _safetyHeadline.Text = pending.ToString("N0") + " waiting to send" + (failed > 0 ? (" · " + failed + " failed") : "") + " (" + delivered.ToString("N0") + " saved)";
+                _safetyHeadline.ForeColor = StationTheme.WarnAmberText;
+            }
+            _safetySubtext.Text = "Daily archive: scans-" + DateTime.UtcNow.ToString("yyyyMMdd", CultureInfo.InvariantCulture) + ".ndjson (Protected) · USB: " + _bridge.LastUsbMirrorStatus;
+
+            // Recent detections ticker (repaint only when version changed)
+            var recentVer = Interlocked.Read(ref _recentVersion);
+            if (recentVer != _renderedRecentVersion)
+            {
+                _renderedRecentVersion = recentVer;
+                PaintRecentDetections();
+            }
+
+            // Backups page metrics (update only when visible)
+            if (_activeNavIndex == 2)
+            {
+                _spoolCardMetric.Text = pending.ToString("N0") + " waiting · " + failed.ToString("N0") + " failed";
+                _archiveCardMetric.Text = "scans-" + DateTime.UtcNow.ToString("yyyyMMdd", CultureInfo.InvariantCulture) + ".ndjson (OK)";
+                _serverWalCardMetric.Text = _raceSummary.Online
+                    ? ("Online · " + _raceSummary.LocalRfidEventsCount.ToString("N0") + " raw / " + _raceSummary.LocalChipReadsCount.ToString("N0") + " splits")
+                    : "Local Hub not running";
+                _usbCardMetric.Text = _bridge.LastUsbMirrorStatus;
+                UpdateQueueButtons(pending, failed);
+            }
+
+            // Test Chip live readouts (update only when visible)
+            if (_activeNavIndex == 1)
+            {
+                PaintTestChipLiveMetrics();
+            }
+
+            // Settings telemetry & 250-line circular log (update only when visible)
+            if (_activeNavIndex == 3)
+            {
+                PaintSettingsTelemetryAndLogs();
+            }
+
+            // Poll /api/bridge/race-summary every 2s (20 ticks)
+            _healthPollTicks++;
+            if (_healthPollTicks >= 20 && !_healthPollInFlight)
+            {
+                _healthPollTicks = 0;
+                _ = PollRaceSummaryAsync();
+            }
+        }
+
+        private void UpdateHealthPills(int pending, int failed, int activePorts)
+        {
+            if (!_bridge.IsRunning)
+            {
+                _readerHealthPill.Text = "Reader: Standby";
+                _readerHealthPill.BackColor = StationTheme.StandbySlateBg;
+                _readerHealthPill.ForeColor = StationTheme.StandbySlateText;
+            }
+            else if (_lastBridgeHealth == BridgeHealthState.Reconnecting || _lastBridgeHealth == BridgeHealthState.AuthError || _lastBridgeHealth == BridgeHealthState.EndpointError)
+            {
+                _readerHealthPill.Text = "Reader: Check This";
+                _readerHealthPill.BackColor = StationTheme.WarnAmberBg;
+                _readerHealthPill.ForeColor = StationTheme.WarnAmberText;
+            }
+            else
+            {
+                var tempSuffix = _bridge.ReaderTempCelsius >= 65.0 ? (" · " + Math.Round(_bridge.ReaderTempCelsius) + "C!") : "";
+                _readerHealthPill.Text = "Reader: Ready (" + activePorts + " zones)" + tempSuffix;
+                _readerHealthPill.BackColor = _bridge.ReaderTempCelsius >= 65.0 ? StationTheme.WarnAmberBg : StationTheme.ReadyGreenBg;
+                _readerHealthPill.ForeColor = _bridge.ReaderTempCelsius >= 65.0 ? StationTheme.WarnAmberText : StationTheme.ReadyGreenText;
+            }
+
+            if (_raceSummary.Online)
+            {
+                _hubHealthPill.Text = "Local Hub: Ready";
+                _hubHealthPill.BackColor = StationTheme.ReadyGreenBg;
+                _hubHealthPill.ForeColor = StationTheme.ReadyGreenText;
+            }
+            else
+            {
+                _hubHealthPill.Text = "Local Hub: Off (Click to start)";
+                _hubHealthPill.BackColor = StationTheme.ErrorRedBg;
+                _hubHealthPill.ForeColor = StationTheme.ErrorRedText;
+            }
+
+            if (pending == 0 && failed == 0)
+            {
+                _backupHealthPill.Text = "Backups: Safe";
+                _backupHealthPill.BackColor = StationTheme.ReadyGreenBg;
+                _backupHealthPill.ForeColor = StationTheme.ReadyGreenText;
+            }
+            else
+            {
+                _backupHealthPill.Text = "Backups: " + pending.ToString("N0") + " waiting";
+                _backupHealthPill.BackColor = StationTheme.WarnAmberBg;
+                _backupHealthPill.ForeColor = StationTheme.WarnAmberText;
+            }
+        }
+
+        private void PaintRecentDetections()
+        {
+            RecentDetectionRow[] snapshot;
+            lock (_recentLock)
+            {
+                snapshot = new RecentDetectionRow[_recentCount];
+                for (var i = 0; i < _recentCount; i++)
                 {
-                    card.Text = "ANT" + antenna + "\r\n" + count + " read(s)";
-                    card.BackColor = Color.FromArgb(17, 78, 56);
-                    card.ForeColor = Color.FromArgb(92, 240, 178);
+                    var idx = (_recentHead - 1 - i + _recentRows.Length) % _recentRows.Length;
+                    snapshot[i] = _recentRows[idx];
                 }
-                else if (detectedPortCount > 0 && antenna > detectedPortCount)
+            }
+            _recentDetectionsList.BeginUpdate();
+            _recentDetectionsList.Items.Clear();
+            foreach (var r in snapshot)
+            {
+                var item = new ListViewItem(r.TimeText);
+                item.SubItems.Add(r.EpcText);
+                item.SubItems.Add(r.ZoneText);
+                item.SubItems.Add(r.StatusText);
+                _recentDetectionsList.Items.Add(item);
+            }
+            _recentDetectionsList.EndUpdate();
+        }
+
+        private void PaintTestChipLiveMetrics()
+        {
+            var nowTicks = Stopwatch.GetTimestamp();
+            for (var ant = 1; ant <= 8; ant++)
+            {
+                var lbl = _testZoneRssiLabels[ant];
+                if (lbl == null) continue;
+                var hitTick = Volatile.Read(ref _antennaLastHitTicks[ant]);
+                var rssi = Volatile.Read(ref _antennaLastRssi[ant]);
+                var ago = hitTick > 0 ? (nowTicks - hitTick) / (double)Stopwatch.Frequency : 999.0;
+                if (ago < 3.0 && rssi < 0)
                 {
-                    card.Text = "ANT" + antenna + "\r\nN/A";
-                    card.BackColor = Color.FromArgb(24, 24, 28);
-                    card.ForeColor = Color.FromArgb(105, 105, 115);
-                }
-                else if (activeSet.Contains(antenna))
-                {
-                    var powerSuffix = (antennaPowersDbm != null && antenna >= 1 && antenna <= antennaPowersDbm.Length)
-                        ? (" " + antennaPowersDbm[antenna - 1] + "dBm")
-                        : "";
-                    card.Text = "ANT" + antenna + "\r\n" + (isLive ? "Live" : "Ready") + powerSuffix;
-                    card.BackColor = Color.FromArgb(24, 54, 86);
-                    card.ForeColor = Color.FromArgb(147, 197, 253);
+                    lbl.Text = "DETECTED · " + rssi + " dBm (Geiger " + StationAudioEngine.ComputeGeigerIntervalMs(rssi) + "ms)";
+                    lbl.ForeColor = StationTheme.ReadyGreenText;
                 }
                 else
                 {
-                    card.Text = "ANT" + antenna + "\r\nOff";
-                    card.BackColor = Color.FromArgb(28, 28, 33);
-                    card.ForeColor = Color.FromArgb(130, 130, 140);
+                    lbl.Text = hitTick > 0 ? ("Last read " + (int)Math.Min(999, ago) + "s ago") : "Waiting for signal";
+                    lbl.ForeColor = StationTheme.TextMuted;
+                }
+            }
+
+            var left = Volatile.Read(ref _lastLeftRssi);
+            var right = Volatile.Read(ref _lastRightRssi);
+            if (left < 0 && right < 0)
+            {
+                var diff = Math.Abs(left - right);
+                if (diff <= 4)
+                {
+                    _balanceVerdictLabel.Text = "Left (" + left + " dBm) and Right (" + right + " dBm) beams are evenly balanced.";
+                    _balanceVerdictLabel.ForeColor = StationTheme.ReadyGreenText;
+                }
+                else
+                {
+                    var weaker = left < right ? "Left" : "Right";
+                    _balanceVerdictLabel.Text = weaker + " beam is " + diff + " dB weaker (" + left + " vs " + right + " dBm). Angle it slightly inward or check its cable.";
+                    _balanceVerdictLabel.ForeColor = StationTheme.WarnAmberText;
+                }
+            }
+
+            var preOk = _lastPreSeqTick > 0 && (nowTicks - _lastPreSeqTick) / (double)Stopwatch.Frequency < 10.0;
+            var matOk = _lastMatSeqTick > 0 && (nowTicks - _lastMatSeqTick) / (double)Stopwatch.Frequency < 10.0;
+            var postOk = _lastPostSeqTick > 0 && (nowTicks - _lastPostSeqTick) / (double)Stopwatch.Frequency < 10.0;
+            _sequenceCheckLabel.Text =
+                "Sequence Check: [" + (preOk ? "OK" : "  ") + "] Before Line  ->  [" + (matOk ? "OK" : "  ") + "] Finish Mat  ->  [" + (postOk ? "OK" : "  ") + "] After Line";
+            _sequenceCheckLabel.ForeColor = (preOk && matOk && postOk) ? StationTheme.ReadyGreenText : StationTheme.TextPrimary;
+        }
+
+        private void PaintSettingsTelemetryAndLogs()
+        {
+            var t = _bridge.GetResourceTelemetry();
+            var coreText = t.AssignedCoreMask > 0
+                ? ("Pinned mask 0x" + t.AssignedCoreMask.ToString("X") + " (" + t.PinnedThreadsCount + " threads / " + t.LogicalCores + " cores)")
+                : ("OS shared (" + t.LogicalCores + " logical cores)");
+            var tempText = t.ReaderTempCelsius > 0 ? (" · Reader " + Math.Round(t.ReaderTempCelsius) + "C") : "";
+            _resourceTelemetryLabel.Text =
+                "Tier: " + t.ActiveTier +
+                " · CPU: " + coreText +
+                " · Ring: " + t.IngestRingOccupancy + "/" + t.IngestRingCapacity + " (" + t.IngestRingDrops + " drops)" +
+                " · RAM: " + t.ManagedMemoryMb + "/" + t.MaxMemoryCapMb + " MB (Free " + t.SystemFreeMemoryMb + " MB)" +
+                " · GC: " + t.GcLatencyMode +
+                " · Rate: " + t.RawReadsPerSecond + " reads/s" + tempText;
+
+            if (_localConsoleProcess != null && !_localConsoleProcess.HasExited)
+            {
+                try
+                {
+                    var uptime = TimeSpan.FromSeconds((Stopwatch.GetTimestamp() - _lastServerStartTick) / (double)Stopwatch.Frequency);
+                    var ramMb = _localConsoleProcess.WorkingSet64 / (1024 * 1024);
+                    _serverProcessStatsLabel.Text = "Hub PID " + _localConsoleProcess.Id + " · " + ramMb + " MB · Up " + uptime.ToString(@"hh\:mm\:ss");
+                }
+                catch { }
+            }
+            else
+            {
+                _serverProcessStatsLabel.Text = _raceSummary.Online ? "External Hub online on :3000" : "Local Hub stopped";
+            }
+
+            var ver = Interlocked.Read(ref _logRingVersion);
+            if (ver != _renderedLogVersion)
+            {
+                _renderedLogVersion = ver;
+                var errorsOnly = _errorsOnlyLogCheck.Checked;
+                var lines = new List<string>(MaxCircularLogLines);
+                lock (_logRingLock)
+                {
+                    var start = (_logRingHead - _logRingCount + MaxCircularLogLines) % MaxCircularLogLines;
+                    for (var i = 0; i < _logRingCount; i++)
+                    {
+                        var entry = _logRing[(start + i) % MaxCircularLogLines];
+                        if (entry != null && (!errorsOnly || entry.IsErrorOrWarning))
+                            lines.Add(entry.Text);
+                    }
+                }
+                _settingsLogBox.Text = string.Join(Environment.NewLine, lines);
+                _settingsLogBox.SelectionStart = _settingsLogBox.TextLength;
+                _settingsLogBox.ScrollToCaret();
+            }
+        }
+
+        // ========== BRIDGE EVENT HANDLERS (OFF UI THREAD, ZERO BLOCKING) ==========
+        private void BridgeOnTagRead(object sender, TagReadEventArgs args)
+        {
+            var r = args.Read;
+            if (r.Antenna >= 1 && r.Antenna <= 8)
+            {
+                Interlocked.Increment(ref _antennaScanCounts[r.Antenna]);
+                if (r.PeakRssi < 0) Volatile.Write(ref _antennaLastRssi[r.Antenna], r.PeakRssi);
+                Volatile.Write(ref _antennaLastHitTicks[r.Antenna], Stopwatch.GetTimestamp());
+            }
+            var shortTime = r.Timestamp != null && r.Timestamp.Length >= 23 ? r.Timestamp.Substring(11, 12) : DateTime.Now.ToString("HH:mm:ss.fff");
+            var shortEpc = r.Epc != null && r.Epc.Length > 14 ? ("..." + r.Epc.Substring(r.Epc.Length - 12)) : (r.Epc ?? "");
+            lock (_recentLock)
+            {
+                _recentRows[_recentHead] = new RecentDetectionRow
+                {
+                    TimeText = shortTime,
+                    EpcText = shortEpc,
+                    ZoneText = ChuteZoneMapper.FriendlyLabel(r.Antenna),
+                    StatusText = r.CrossingMethod == "mat-peak" ? "Mat Peak" : "Captured"
+                };
+                _recentHead = (_recentHead + 1) % _recentRows.Length;
+                if (_recentCount < _recentRows.Length) _recentCount++;
+                Interlocked.Increment(ref _recentVersion);
+            }
+        }
+
+        private void BridgeOnTestChipRead(object sender, TestChipReadEventArgs args)
+        {
+            var ant = args.Antenna;
+            var now = Stopwatch.GetTimestamp();
+            if (ant >= 1 && ant <= 8)
+            {
+                Volatile.Write(ref _antennaLastRssi[ant], args.Rssi);
+                Volatile.Write(ref _antennaLastHitTicks[ant], now);
+            }
+            if (ant == 1 || ant == 3) Volatile.Write(ref _lastLeftRssi, args.Rssi);
+            if (ant == 2 || ant == 4) Volatile.Write(ref _lastRightRssi, args.Rssi);
+            if (ChuteZoneMapper.IsPreLine(ant)) Volatile.Write(ref _lastPreSeqTick, now);
+            else if (ChuteZoneMapper.IsGroundMat(ant)) Volatile.Write(ref _lastMatSeqTick, now);
+            else if (ChuteZoneMapper.IsPostLine(ant)) Volatile.Write(ref _lastPostSeqTick, now);
+
+            lock (_testCalLock)
+            {
+                if (_capturingStrongestChip && now <= _captureStrongestEndTick)
+                {
+                    int existing;
+                    if (!_scanStrongestRssi.TryGetValue(args.Epc, out existing) || args.Rssi > existing)
+                        _scanStrongestRssi[args.Epc] = args.Rssi;
+                }
+            }
+
+            // Play stereo tone only when in AlignmentTest mode (and respect locked chip if one is locked)
+            if (_bridge.OperatingMode == BridgeOperatingMode.AlignmentTest)
+            {
+                var locked = _bridge.LockedTestChipEpc;
+                if (string.IsNullOrEmpty(locked) || string.Equals(locked, args.Epc, StringComparison.Ordinal))
+                {
+                    _audio.PlayZoneTone(ant, args.Rssi, false);
                 }
             }
         }
 
-        private void StopBridge()
+        private void BridgeOnLogReceived(object sender, BridgeLogEventArgs args)
         {
-            _bridge.Stop();
-            UpdateBridgeState(false);
-        }
-
-        private void ReplayDeadLetter()
-        {
-            var count = _bridge.ReplayDeadLetter();
-            if (count == 0)
+            if (args.Category == BridgeLogCategory.Delivery)
             {
-                AddLog("No failed scans found in dead-letter spool.", false);
+                var n = ExtractFirstInt(args.Message, 1);
+                Interlocked.Add(ref _totalDeliveredCount, n);
             }
-            _replayDeadLetterButton.Enabled = _bridge.DeadLetterCount > 0;
-        }
-
-        private void UpdateBridgeState(bool isRunning)
-        {
-            _bridgeStatus.Text = isRunning ? "BRIDGE LIVE: reads will be sent to RacePulse" : "BRIDGE STOPPED: no RFID reads are being sent";
-            _bridgeStatus.BackColor = isRunning ? Color.FromArgb(18, 76, 55) : Color.FromArgb(70, 35, 37);
-            _bridgeStatus.ForeColor = isRunning ? Color.FromArgb(74, 238, 171) : Color.FromArgb(255, 160, 153);
-            _startBridgeButton.Enabled = !isRunning;
-            _stopBridgeButton.Enabled = isRunning;
-            _clearDedupeButton.Enabled = isRunning;
-            _stationProfile.Enabled = !isRunning;
-            _testButton.Enabled = !isRunning;
-            _replayDeadLetterButton.Enabled = _bridge.DeadLetterCount > 0;
+            if (args.IsError) Interlocked.Increment(ref _totalErrorsCount);
+            AddLog(args.Message, args.IsError, args.Category, args.Antenna);
         }
 
         private void BridgeOnHealthChanged(object sender, BridgeHealthEventArgs args)
         {
-            SafeUi(() =>
+            _lastBridgeHealth = args.State;
+            _lastBridgeHealthDetail = args.Detail;
+        }
+
+        private void AddLog(string message, bool isError, BridgeLogCategory? category = null, int antenna = 0)
+        {
+            var cat = category ?? (isError ? BridgeLogCategory.Error : BridgeLogCategory.System);
+            var line = "[" + DateTime.Now.ToString("HH:mm:ss") + "] [" + cat + "] " + message;
+            var isErrOrWarn = isError || cat == BridgeLogCategory.Error || cat == BridgeLogCategory.Warning;
+            lock (_logRingLock)
             {
-                _replayDeadLetterButton.Enabled = args.DeadLetterCount > 0;
-                _replayDeadLetterButton.Text = args.DeadLetterCount > 0 ? "Replay failed (" + args.DeadLetterCount + ")" : "Replay failed";
-                if (!_bridge.IsRunning && args.State == BridgeHealthState.Stopped)
+                _logRing[_logRingHead] = new CircularLogItem { Text = line, IsErrorOrWarning = isErrOrWarn };
+                _logRingHead = (_logRingHead + 1) % MaxCircularLogLines;
+                if (_logRingCount < MaxCircularLogLines) _logRingCount++;
+                Interlocked.Increment(ref _logRingVersion);
+            }
+        }
+
+        // ========== RICH RACE SUMMARY POLLING ==========
+        private async Task PollRaceSummaryAsync()
+        {
+            if (_healthPollInFlight || IsDisposed || Disposing) return;
+            _healthPollInFlight = true;
+            try
+            {
+                var next = await FetchRaceSummaryAsync();
+                if (IsDisposed || Disposing) return;
+                var prevRaceId = _lastKnownBoundRaceId;
+                _raceSummary = next;
+                if (!string.IsNullOrWhiteSpace(next.RaceId))
                 {
-                    UpdateBridgeState(false);
-                    return;
+                    _lastKnownBoundRaceId = next.RaceId;
+                    if (!string.Equals(prevRaceId, next.RaceId, StringComparison.Ordinal))
+                    {
+                        // Wake SendLoop in <20ms whenever a race gets bound!
+                        _bridge.WakeSendLoopImmediate();
+                    }
                 }
-                if (args.State == BridgeHealthState.WaitingForRace)
+                ApplyRaceSummaryToHomeUi(next);
+            }
+            finally
+            {
+                _healthPollInFlight = false;
+            }
+        }
+
+        private async Task<RaceSummaryState> FetchRaceSummaryAsync()
+        {
+            var state = new RaceSummaryState();
+            try
+            {
+                using (var hRes = await HealthHttpClient.GetAsync("http://127.0.0.1:3000/api/health"))
                 {
-                    _bridgeStatus.Text = "WAITING FOR RACE: " + args.Detail;
-                    _bridgeStatus.BackColor = Color.FromArgb(108, 66, 16);
-                    _bridgeStatus.ForeColor = Color.FromArgb(255, 224, 130);
+                    if (!hRes.IsSuccessStatusCode) return state;
+                    var body = await hRes.Content.ReadAsStringAsync();
+                    if (body.IndexOf("racepulse-lan-hub", StringComparison.OrdinalIgnoreCase) < 0) return state;
+                    var map = GetThreadJson().Deserialize<Dictionary<string, object>>(body);
+                    state.Online = true;
+                    state.BridgeKeyLoaded = map != null && map.ContainsKey("bridgeKeyLoaded") && Convert.ToBoolean(map["bridgeKeyLoaded"]);
+                    state.BridgeConfigured = map != null && map.ContainsKey("bridgeConfigured") && Convert.ToBoolean(map["bridgeConfigured"]);
+                    state.RaceId = map != null && map.ContainsKey("bridgeRaceId") && map["bridgeRaceId"] != null ? map["bridgeRaceId"].ToString() : "";
                 }
-                else if (args.State == BridgeHealthState.AuthError || args.State == BridgeHealthState.EndpointError || args.State == BridgeHealthState.Reconnecting)
+
+                var key = _bridgeKeyBox.Text.Trim();
+                if (key.Length >= 32)
                 {
-                    _bridgeStatus.Text = args.State == BridgeHealthState.Reconnecting
-                        ? "RECONNECTING READER (" + args.PendingCount + " spooled)"
-                        : "BRIDGE ALERT: " + args.Detail + " (" + args.PendingCount + " spooled)";
-                    _bridgeStatus.BackColor = Color.FromArgb(108, 66, 16);
-                    _bridgeStatus.ForeColor = Color.FromArgb(255, 224, 130);
+                    using (var req = new HttpRequestMessage(HttpMethod.Get, "http://127.0.0.1:3000/api/bridge/race-summary"))
+                    {
+                        req.Headers.Add("X-RacePulse-Bridge-Key", key);
+                        using (var sRes = await HealthHttpClient.SendAsync(req))
+                        {
+                            if (sRes.IsSuccessStatusCode)
+                            {
+                                var sBody = await sRes.Content.ReadAsStringAsync();
+                                var sm = GetThreadJson().Deserialize<Dictionary<string, object>>(sBody);
+                                if (sm != null)
+                                {
+                                    if (sm.ContainsKey("raceId") && sm["raceId"] != null) state.RaceId = Convert.ToString(sm["raceId"]);
+                                    if (sm.ContainsKey("raceName") && sm["raceName"] != null) state.RaceName = Convert.ToString(sm["raceName"]);
+                                    if (sm.ContainsKey("status") && sm["status"] != null) state.Status = Convert.ToString(sm["status"]);
+                                    if (sm.ContainsKey("activeCheckpoint") && sm["activeCheckpoint"] != null) state.ActiveCheckpoint = Convert.ToString(sm["activeCheckpoint"]);
+                                    if (sm.ContainsKey("operatorLabel") && sm["operatorLabel"] != null) state.OperatorLabel = Convert.ToString(sm["operatorLabel"]);
+                                    if (sm.ContainsKey("localRfidEventsCount")) state.LocalRfidEventsCount = Convert.ToInt32(sm["localRfidEventsCount"]);
+                                    if (sm.ContainsKey("localChipReadsCount")) state.LocalChipReadsCount = Convert.ToInt32(sm["localChipReadsCount"]);
+
+                                    if (sm.ContainsKey("counts") && sm["counts"] is Dictionary<string, object> counts)
+                                    {
+                                        if (counts.ContainsKey("registered")) state.Registered = Convert.ToInt32(counts["registered"]);
+                                        if (counts.ContainsKey("checkedIn")) state.CheckedIn = Convert.ToInt32(counts["checkedIn"]);
+                                        if (counts.ContainsKey("started")) state.Started = Convert.ToInt32(counts["started"]);
+                                        if (counts.ContainsKey("onCourse")) state.OnCourse = Convert.ToInt32(counts["onCourse"]);
+                                        if (counts.ContainsKey("finished")) state.Finished = Convert.ToInt32(counts["finished"]);
+                                        if (counts.ContainsKey("flagged")) state.Flagged = Convert.ToInt32(counts["flagged"]);
+                                    }
+                                    if (sm.ContainsKey("waveClocks") && sm["waveClocks"] is object[] clocks)
+                                    {
+                                        foreach (var item in clocks)
+                                        {
+                                            var cm = item as Dictionary<string, object>;
+                                            if (cm == null) continue;
+                                            state.WaveClocks.Add(new RaceWaveClockSummary
+                                            {
+                                                Label = cm.ContainsKey("label") ? Convert.ToString(cm["label"]) : "",
+                                                State = cm.ContainsKey("state") ? Convert.ToString(cm["state"]) : "standby",
+                                                ElapsedLabel = cm.ContainsKey("elapsedLabel") ? Convert.ToString(cm["elapsedLabel"]) : "00:00:00"
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
-                else if (args.State == BridgeHealthState.Connected)
+            }
+            catch
+            {
+                // Ignore transient local polling errors.
+            }
+            return state;
+        }
+
+        private void ApplyRaceSummaryToHomeUi(RaceSummaryState s)
+        {
+            if (string.IsNullOrWhiteSpace(s.RaceId))
+            {
+                _raceNameLabel.Text = s.Online ? "Open a race in Timing Console" : "Start Local Hub or Open Timing Console";
+                _raceStatusPill.Text = s.Online ? "READY TO PAIR" : "HUB OFFLINE";
+                _raceStatusPill.BackColor = StationTheme.StandbySlateBg;
+                _raceStatusPill.ForeColor = StationTheme.StandbySlateText;
+                _raceCheckpointLabel.Text = "Checkpoint: Waiting for Timing Console";
+                _raceWavesLabel.Text = "Wave Clocks: None active";
+                _raceCountsLabel.Text = "Runners: Open a race in your browser to sync counts";
+                _raceIdCopyLink.Text = "Internal ID: unbound";
+                return;
+            }
+
+            _raceNameLabel.Text = !string.IsNullOrWhiteSpace(s.RaceName) ? s.RaceName : "Active Race Connected";
+            var st = (s.Status ?? "setup").ToLowerInvariant();
+            if (st == "live")
+            {
+                _raceStatusPill.Text = "LIVE · WAVES RUNNING";
+                _raceStatusPill.BackColor = StationTheme.ReadyGreenBg;
+                _raceStatusPill.ForeColor = StationTheme.ReadyGreenText;
+            }
+            else if (st == "completed")
+            {
+                _raceStatusPill.Text = "COMPLETED";
+                _raceStatusPill.BackColor = StationTheme.TestBlueBg;
+                _raceStatusPill.ForeColor = StationTheme.TestBlueText;
+            }
+            else
+            {
+                _raceStatusPill.Text = "SETUP · READY";
+                _raceStatusPill.BackColor = StationTheme.WarnAmberBg;
+                _raceStatusPill.ForeColor = StationTheme.WarnAmberText;
+            }
+
+            var cp = !string.IsNullOrWhiteSpace(s.ActiveCheckpoint) ? s.ActiveCheckpoint : "Auto-bound by Timing Console";
+            var op = !string.IsNullOrWhiteSpace(s.OperatorLabel) ? (" · Operator: " + s.OperatorLabel) : "";
+            _raceCheckpointLabel.Text = "Checkpoint: " + cp + op;
+            _raceWavesLabel.Text = s.WaveClocks.Count > 0
+                ? "Wave Clocks: " + string.Join(" | ", s.WaveClocks.Select(w => w.Label + " " + w.State.ToUpperInvariant() + " " + w.ElapsedLabel))
+                : "Wave Clocks: No waves started yet";
+            _raceCountsLabel.Text = "Runners: " + s.Registered + " Registered · " + s.Started + " Started · " + s.OnCourse + " On Course · " + s.Finished + " Finished · " + s.Flagged + " Flagged";
+            _raceIdCopyLink.Text = "Internal ID: " + s.RaceId + " (click to copy)";
+        }
+
+        // ========== CONFIG & RESOURCE MANAGEMENT ==========
+        private void LoadSettings()
+        {
+            _applyingConfig = true;
+            try
+            {
+                BridgeConfig config = null;
+                var source = File.Exists(SettingsPath) ? SettingsPath : (File.Exists(LegacySettingsPath) ? LegacySettingsPath : null);
+                if (source != null)
                 {
-                    _bridgeStatus.Text = args.PendingCount > 0
-                        ? "BRIDGE LIVE (" + args.PendingCount + " queued)"
-                        : "BRIDGE LIVE: reads will be sent to RacePulse";
-                    _bridgeStatus.BackColor = Color.FromArgb(18, 76, 55);
-                    _bridgeStatus.ForeColor = Color.FromArgb(74, 238, 171);
+                    try { config = GetThreadJson().Deserialize<BridgeConfig>(File.ReadAllText(source)); }
+                    catch { config = null; }
                 }
-            });
+                if (config == null) config = new BridgeConfig();
+                if (string.IsNullOrWhiteSpace(config.BridgeKey) || config.BridgeKey.Length < 32)
+                    config.BridgeKey = BridgeConfig.GenerateSecureBridgeKey();
+
+                ApplyConfig(config);
+                SaveSettings(config);
+            }
+            finally
+            {
+                _applyingConfig = false;
+            }
+        }
+
+        private void ApplyConfig(BridgeConfig config)
+        {
+            _applyingConfig = true;
+            try
+            {
+                _readerIp.Text = config.ReaderIp ?? "192.168.0.128";
+                _readerPort.Value = Math.Max(1, Math.Min(65535, config.ReaderPort > 0 ? config.ReaderPort : 1969));
+                _endpoint.Text = config.RacePulseEndpoint ?? "http://127.0.0.1:3000/api/rfid-events";
+                _dedupe.Value = Math.Max(250, Math.Min(60000, config.DedupeMilliseconds >= 250 ? config.DedupeMilliseconds : 4000));
+                _dedupeAcrossAntennas.Checked = config.DedupeAcrossAntennas;
+                _raceId.Text = config.RaceId ?? "";
+                _bridgeKeyBox.Text = config.BridgeKey ?? "";
+                _spoolDirectory = config.SpoolDirectory ?? "";
+                _usbFolderInput.Text = config.UsbMirrorDirectory ?? "";
+                _crossingWindowEnabled = config.CrossingWindowEnabled;
+                _crossingWindowMs = config.CrossingWindowMs >= 150 && config.CrossingWindowMs <= 500 ? config.CrossingWindowMs : 300;
+
+                var selectedAnts = new HashSet<int>(config.Antennas ?? new[] { 1, 2 });
+                for (var i = 0; i < 8; i++) _antennas.SetItemChecked(i, selectedAnts.Contains(i + 1));
+
+                _resourceModeCombo.SelectedIndex = config.ResourceMode == ResourceAllocationMode.MaxPerformance ? 1
+                    : config.ResourceMode == ResourceAllocationMode.OsDefault ? 2 : 0;
+                _autoCoreCheck.Checked = config.AutoCoreAllocation;
+                _autoMemoryCheck.Checked = config.AutoMemoryAllocation;
+                _maxMemoryCapCombo.SelectedIndex = config.MaxMemoryCapMb <= 256 ? 0
+                    : config.MaxMemoryCapMb <= 512 ? 1
+                    : config.MaxMemoryCapMb <= 1024 ? 2 : 3;
+
+                _roleSubtitle.Text = config.StationProfile == "start-burst" ? "Start Line + Mat Station"
+                    : config.StationProfile == "checkin-desk" ? "Check-In Desk Station"
+                    : "Finish Line Station";
+
+                _bridge.SetLockedTestChip(config.LockedTestChipEpc);
+                _bridge.SetCrossingWindowEnabled(_crossingWindowEnabled, _crossingWindowMs, Math.Max(600, _crossingWindowMs * 2));
+                _bridge.ApplyResourceConfig(config.ResourceMode, config.AutoCoreAllocation, config.AutoMemoryAllocation, config.MaxMemoryCapMb);
+                RefreshLockedChipUi();
+                RefreshModeControls(_bridge.IsRunning ? _bridge.OperatingMode : BridgeOperatingMode.Standby);
+            }
+            finally
+            {
+                _applyingConfig = false;
+            }
+        }
+
+        private BridgeConfig ReadConfig()
+        {
+            var capMb = _maxMemoryCapCombo.SelectedIndex == 0 ? 256
+                : _maxMemoryCapCombo.SelectedIndex == 2 ? 1024
+                : _maxMemoryCapCombo.SelectedIndex == 3 ? 2048 : 512;
+            var resMode = _resourceModeCombo.SelectedIndex == 1 ? ResourceAllocationMode.MaxPerformance
+                : _resourceModeCombo.SelectedIndex == 2 ? ResourceAllocationMode.OsDefault : ResourceAllocationMode.Auto;
+            var profile = _stationProfile.SelectedIndex == 2 ? "start-burst"
+                : _stationProfile.SelectedIndex == 3 ? "checkin-desk"
+                : _stationProfile.SelectedIndex == 1 ? "finish-crossfire-mat" : "finish-standard";
+            return new BridgeConfig
+            {
+                ReaderIp = _readerIp.Text.Trim(),
+                ReaderPort = (int)_readerPort.Value,
+                Antennas = GetSelectedAntennas(),
+                RacePulseEndpoint = _endpoint.Text.Trim(),
+                DedupeMilliseconds = (int)_dedupe.Value,
+                DedupeAcrossAntennas = _dedupeAcrossAntennas.Checked,
+                StationProfile = profile,
+                BridgeKey = _bridgeKeyBox.Text.Trim(),
+                RaceId = _raceId.Text.Trim(),
+                SpoolDirectory = _spoolDirectory,
+                UsbMirrorDirectory = _usbFolderInput.Text.Trim(),
+                CrossingWindowEnabled = _crossingWindowEnabled,
+                CrossingWindowMs = _crossingWindowMs,
+                CrossingWindowMaxMs = Math.Max(600, _crossingWindowMs * 2),
+                LockedTestChipEpc = _bridge.LockedTestChipEpc,
+                ResourceMode = resMode,
+                AutoCoreAllocation = _autoCoreCheck.Checked,
+                AutoMemoryAllocation = _autoMemoryCheck.Checked,
+                MaxMemoryCapMb = capMb
+            };
+        }
+
+        private int[] GetSelectedAntennas()
+        {
+            var list = new List<int>(8);
+            for (var i = 0; i < _antennas.Items.Count; i++)
+            {
+                if (_antennas.GetItemChecked(i)) list.Add(i + 1);
+            }
+            if (list.Count == 0) list.Add(1);
+            return list.ToArray();
+        }
+
+        private void SaveSettings(BridgeConfig config)
+        {
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(SettingsPath));
+                File.WriteAllText(SettingsPath, GetThreadJson().Serialize(config));
+            }
+            catch (Exception ex)
+            {
+                AddLog("Could not save settings: " + ex.Message, true);
+            }
+        }
+
+        private void OnResourceSettingsChanged()
+        {
+            if (_applyingConfig) return;
+            var cfg = ReadConfig();
+            SaveSettings(cfg);
+            _bridge.ApplyResourceConfig(cfg.ResourceMode, cfg.AutoCoreAllocation, cfg.AutoMemoryAllocation, cfg.MaxMemoryCapMb);
+        }
+
+        private void ApplyStationProfileSelection()
+        {
+            if (_applyingConfig) return;
+            if (_stationProfile.SelectedIndex == 0)
+            {
+                SetAntennasChecked(new[] { 1, 2 });
+                _dedupe.Value = 4000;
+                _roleSubtitle.Text = "Finish Line Station";
+            }
+            else if (_stationProfile.SelectedIndex == 1)
+            {
+                SetAntennasChecked(new[] { 1, 2, 3, 4, 5, 6, 7, 8 });
+                _dedupe.Value = 4000;
+                _roleSubtitle.Text = "Finish Line Cross-Fire + Mat";
+            }
+            else if (_stationProfile.SelectedIndex == 2)
+            {
+                SetAntennasChecked(new[] { 1, 2, 3, 4 });
+                _dedupe.Value = 750;
+                _roleSubtitle.Text = "Start Line + Mat Station";
+            }
+            else if (_stationProfile.SelectedIndex == 3)
+            {
+                SetAntennasChecked(new[] { 1 });
+                _dedupe.Value = 2000;
+                _roleSubtitle.Text = "Check-In Desk Station";
+            }
+            SaveSettings(ReadConfig());
+        }
+
+        private void SetAntennasChecked(int[] ants)
+        {
+            var set = new HashSet<int>(ants);
+            for (var i = 0; i < 8; i++) _antennas.SetItemChecked(i, set.Contains(i + 1));
+        }
+
+        // ========== HARDWARE, RECOVERY & LOCAL SERVER ACTIONS ==========
+        private async Task TestReaderAsync()
+        {
+            _testReaderBtn.Enabled = false;
+            try
+            {
+                var config = ReadConfig();
+                SaveSettings(config);
+                var result = await Task.Run(() => _bridge.TestConnection(config));
+                AddLog(result.Message, !result.Success, result.Success ? BridgeLogCategory.Reader : BridgeLogCategory.Error);
+                MessageBox.Show(this, result.Message, result.Success ? "Reader Ready" : "Reader Check Failed", MessageBoxButtons.OK, result.Success ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
+            }
+            finally
+            {
+                if (!IsDisposed && !Disposing) _testReaderBtn.Enabled = true;
+            }
+        }
+
+        private void OpenSetupPresetsDialog()
+        {
+            var config = ReadConfig();
+            SaveSettings(config);
+            using (var dlg = new SetupPresetsForm(config, _bridge, updated =>
+            {
+                ApplyConfig(updated);
+                SaveSettings(updated);
+            }))
+            {
+                dlg.ShowDialog(this);
+            }
+        }
+
+        private void ChooseUsbMirrorFolder()
+        {
+            using (var dlg = new FolderBrowserDialog { Description = "Choose USB flash drive folder for automatic 5-second blackbox backups" })
+            {
+                if (dlg.ShowDialog(this) == DialogResult.OK && !string.IsNullOrWhiteSpace(dlg.SelectedPath))
+                {
+                    _usbFolderInput.Text = dlg.SelectedPath;
+                    SaveSettings(ReadConfig());
+                    _bridge.ForceUsbMirrorNow();
+                    AddLog("USB auto-mirror set to " + dlg.SelectedPath, false);
+                }
+            }
+        }
+
+        private void OpenSpoolFolder()
+        {
+            try
+            {
+                var dir = _bridge.GetSpoolDirectoryPath(_spoolDirectory);
+                Directory.CreateDirectory(dir);
+                Process.Start(new ProcessStartInfo { FileName = dir, UseShellExecute = true });
+            }
+            catch (Exception ex) { AddLog("Could not open backup folder: " + ex.Message, true); }
+        }
+
+        private void ExportBackupCopy()
+        {
+            using (var dlg = new SaveFileDialog
+            {
+                Title = "Export Station Backup Copy",
+                Filter = "NDJSON Backup (*.ndjson)|*.ndjson",
+                FileName = "racepulse-station-backup-" + DateTime.Now.ToString("yyyyMMdd-HHmm") + ".ndjson"
+            })
+            {
+                if (dlg.ShowDialog(this) == DialogResult.OK)
+                {
+                    var count = _bridge.ExportSpoolBackupCopy(_spoolDirectory, dlg.FileName, true);
+                    AddLog("Exported " + count + " scan(s) to " + dlg.FileName, false);
+                }
+            }
+        }
+
+        private void ReplayDeadLetter()
+        {
+            var replayed = _bridge.ReplayDeadLetter(_spoolDirectory);
+            AddLog(replayed > 0 ? ("Queued " + replayed + " failed scan(s) for retry.") : "No failed scans found.", false);
+            _bridge.WakeSendLoopImmediate();
+        }
+
+        private async Task RefreshQueueCountsOnStartupAsync()
+        {
+            try
+            {
+                var counts = await Task.Run(() => _bridge.GetQueueCounts(_spoolDirectory));
+                if (!IsDisposed && !Disposing) UpdateQueueButtons(counts.PendingCount, counts.DeadLetterCount);
+            }
+            catch { }
+        }
+
+        private void UpdateQueueButtons(int pending, int failed)
+        {
+            _replayDeadLetterBtn.Enabled = !_resettingQueue && !_flushingSpoolKeep && failed > 0;
+            _flushSpoolKeepBtn.Enabled = _flushingSpoolKeep || (!_resettingQueue && !_bridge.IsRunning && (pending + failed) > 0);
+            _flushSpoolKeepBtn.Text = _flushingSpoolKeep ? "Stop Sending" : "Send Queue (Keep Spool)";
+            _resetQueueBtn.Enabled = !_resettingQueue && !_flushingSpoolKeep && (pending + failed) > 0;
+        }
+
+        private async Task FlushSpoolKeepAsync()
+        {
+            if (_flushingSpoolKeep)
+            {
+                _flushSpoolKeepCts?.Cancel();
+                return;
+            }
+            var config = ReadConfig();
+            SaveSettings(config);
+            Uri uri;
+            if (Uri.TryCreate(config.RacePulseEndpoint, UriKind.Absolute, out uri) && uri.IsLoopback)
+                await StartLocalConsoleAsync(true);
+
+            _flushingSpoolKeep = true;
+            _flushSpoolKeepCts = new CancellationTokenSource();
+            try
+            {
+                var result = await Task.Run(() => _bridge.FlushSpoolPreservingQueue(config, true, false, _flushSpoolKeepCts.Token));
+                AddLog("Sent " + result.DeliveredCount + " of " + result.TotalCandidateCount + " spooled scan(s) (spool preserved).", false, BridgeLogCategory.Delivery);
+            }
+            finally
+            {
+                _flushingSpoolKeep = false;
+                _flushSpoolKeepCts?.Dispose();
+                _flushSpoolKeepCts = null;
+            }
+        }
+
+        private async Task ResetQueueAsync()
+        {
+            if (_resettingQueue) return;
+            var counts = await Task.Run(() => _bridge.GetQueueCounts(_spoolDirectory));
+            if (counts.TotalCount == 0) return;
+
+            using (var dlg = new ConfirmResetQueueDialog(counts.PendingCount, counts.DeadLetterCount))
+            {
+                if (dlg.ShowDialog(this) != DialogResult.OK) return;
+            }
+            _resettingQueue = true;
+            try
+            {
+                await Task.Run(() => _bridge.ResetQueues(_spoolDirectory, true));
+                AddLog("Cleared waiting queue. Daily Blackbox archive preserved.", false, BridgeLogCategory.Warning);
+            }
+            finally
+            {
+                _resettingQueue = false;
+            }
         }
 
         private async Task<bool> StartLocalConsoleAsync(bool forceRestartIfMismatched = false)
@@ -819,62 +2194,27 @@ namespace RacePulseTimingStation
 
             if (_localConsoleProcess != null && !_localConsoleProcess.HasExited)
             {
-                var keyMatched = string.Equals(_runningConsoleBridgeKey, bridgeKey, StringComparison.Ordinal);
-                var raceMatched = string.Equals(_runningConsoleRaceId, raceId, StringComparison.Ordinal);
-                if (!forceRestartIfMismatched || (keyMatched && raceMatched))
-                {
-                    if (!forceRestartIfMismatched)
-                        AddLog("Local RacePulse is already running.", false, BridgeLogCategory.Server);
+                if (!forceRestartIfMismatched || (string.Equals(_runningConsoleBridgeKey, bridgeKey, StringComparison.Ordinal) && string.Equals(_runningConsoleRaceId, raceId, StringComparison.Ordinal)))
                     return true;
-                }
-                AddLog("Restarting local RacePulse to apply updated Bridge Key / Race ID…", false, BridgeLogCategory.Server);
                 StopLocalConsoleProcess();
             }
 
-            var baseDirectory = AppDomain.CurrentDomain.BaseDirectory;
             LocalConsolePackage package;
-            if (!LocalConsoleLocator.TryResolve(baseDirectory, out package))
+            if (!LocalConsoleLocator.TryResolve(AppDomain.CurrentDomain.BaseDirectory, out package))
             {
-                AddLog("Local RacePulse package is missing (checked " + baseDirectory + " and parent release/dist folders). Run rfid-station\\package-station.ps1.", true);
+                AddLog("Local RacePulse server bundle not found. Run npm run build first.", true);
                 return false;
             }
 
             if (IsLocalPortInUse(3000))
             {
-                var health = await GetLocalHealthStatusAsync();
-                if (IsDisposed || Disposing) return false;
-                if (health.Healthy && health.BridgeKeyLoaded && !forceRestartIfMismatched)
-                {
-                    AddLog("Local RacePulse is already online at http://127.0.0.1:3000.", false, BridgeLogCategory.Server);
-                    return true;
-                }
-                if (health.Healthy && package.IsBundledRuntime)
-                {
-                    StopOrphanedLocalConsole(package.NodePath);
-                }
-                else if (!health.Healthy)
-                {
-                    AddLog("Port 3000 is already in use by another application. Close the other server on port 3000, then click Start local RacePulse again.", true);
-                    return false;
-                }
-                else if (forceRestartIfMismatched && !health.BridgeKeyLoaded)
-                {
-                    AddLog("Port 3000 is running a RacePulse server without a Bridge Key. Stop it and click Start local RacePulse.", true);
-                    return false;
-                }
-            }
-            else if (package.IsBundledRuntime)
-            {
-                StopOrphanedLocalConsole(package.NodePath);
+                var summary = await FetchRaceSummaryAsync();
+                if (summary.Online && summary.BridgeKeyLoaded && !forceRestartIfMismatched) return true;
+                if (summary.Online && package.IsBundledRuntime) StopOrphanedLocalConsole(package.NodePath);
             }
 
-            _startConsoleButton.Enabled = false;
-            _openConsoleButton.Enabled = false;
             try
             {
-                if (!string.Equals(package.SourceDescription, "application folder", StringComparison.Ordinal))
-                    AddLog("Resolved local RacePulse from " + package.SourceDescription + ".", false, BridgeLogCategory.Server);
-
                 var info = new ProcessStartInfo
                 {
                     FileName = package.NodePath,
@@ -887,107 +2227,69 @@ namespace RacePulseTimingStation
                     RedirectStandardError = true
                 };
                 info.EnvironmentVariables["NODE_ENV"] = "production";
+                info.EnvironmentVariables["UV_THREADPOOL_SIZE"] = Math.Max(8, Environment.ProcessorCount).ToString(CultureInfo.InvariantCulture);
+                info.EnvironmentVariables["NODE_OPTIONS"] = "--max-old-space-size=4096";
                 var dataDirectory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "RacePulseTimingStation", "data");
                 Directory.CreateDirectory(dataDirectory);
                 info.EnvironmentVariables["RACEPULSE_DATA_DIR"] = dataDirectory;
-                if (!string.IsNullOrWhiteSpace(bridgeKey))
-                    info.EnvironmentVariables["RACEPULSE_BRIDGE_KEY"] = bridgeKey;
-                if (!string.IsNullOrWhiteSpace(raceId))
-                    info.EnvironmentVariables["RACEPULSE_BRIDGE_RACE_ID"] = raceId;
+                info.EnvironmentVariables["RACEPULSE_BRIDGE_SPOOL_DIR"] = _bridge.GetSpoolDirectoryPath(_spoolDirectory);
+                if (!string.IsNullOrWhiteSpace(bridgeKey)) info.EnvironmentVariables["RACEPULSE_BRIDGE_KEY"] = bridgeKey;
+                if (!string.IsNullOrWhiteSpace(raceId)) info.EnvironmentVariables["RACEPULSE_BRIDGE_RACE_ID"] = raceId;
 
                 _intentionalServerStop = false;
                 _lastServerStartTick = Stopwatch.GetTimestamp();
                 _runningConsoleBridgeKey = bridgeKey;
                 _runningConsoleRaceId = raceId;
                 var proc = new Process { StartInfo = info, EnableRaisingEvents = true };
-                proc.OutputDataReceived += (sender, args) => { if (!string.IsNullOrWhiteSpace(args.Data)) HandleLocalServerOutput(args.Data, false); };
-                proc.ErrorDataReceived += (sender, args) => { if (!string.IsNullOrWhiteSpace(args.Data)) HandleLocalServerOutput(args.Data, true); };
-                proc.Exited += (sender, args) =>
+                proc.OutputDataReceived += (s, a) => { if (!string.IsNullOrWhiteSpace(a.Data)) AddLog(a.Data.Trim(), false, BridgeLogCategory.Server); };
+                proc.ErrorDataReceived += (s, a) => { if (!string.IsNullOrWhiteSpace(a.Data)) AddLog(a.Data.Trim(), true, BridgeLogCategory.Error); };
+                proc.Exited += (s, a) =>
                 {
-                    AddLog("Local RacePulse stopped.", false, BridgeLogCategory.Warning);
                     if (!_intentionalServerStop && !IsDisposed && !Disposing)
-                    {
                         SafeUi(() => { _ = HandleUnexpectedServerExitAsync(proc); });
-                    }
                 };
                 _localConsoleProcess = proc;
                 proc.Start();
+                try { proc.PriorityClass = ProcessPriorityClass.AboveNormal; } catch { }
                 proc.BeginOutputReadLine();
                 proc.BeginErrorReadLine();
-                AddLog("Starting local RacePulse at http://127.0.0.1:3000…", false, BridgeLogCategory.Server);
 
-                for (var attempt = 0; attempt < 30; attempt++)
+                for (var attempt = 0; attempt < 25; attempt++)
                 {
-                    if (IsDisposed || Disposing) return false;
-                    if (_localConsoleProcess == null || _localConsoleProcess.HasExited)
+                    if (IsDisposed || Disposing || _localConsoleProcess == null || _localConsoleProcess.HasExited) return false;
+                    var s = await FetchRaceSummaryAsync();
+                    if (s.Online)
                     {
-                        AddLog("Local RacePulse exited before becoming healthy.", true);
-                        return false;
-                    }
-                    var status = await GetLocalHealthStatusAsync();
-                    if (IsDisposed || Disposing) return false;
-                    if (status.Healthy)
-                    {
-                        _boundRaceLabel = string.IsNullOrWhiteSpace(status.BridgeRaceId) ? "Unbound" : status.BridgeRaceId;
-                        AddLog("Local RacePulse is online at http://127.0.0.1:3000 (BridgeKeyLoaded=" + status.BridgeKeyLoaded + ", Race=" + _boundRaceLabel + ").", false, BridgeLogCategory.Server);
+                        _raceSummary = s;
+                        ApplyRaceSummaryToHomeUi(s);
                         return true;
                     }
                     await Task.Delay(200);
                 }
-
-                AddLog("Local RacePulse process started; waiting for http://127.0.0.1:3000 to finish booting.", false, BridgeLogCategory.Warning);
                 return true;
             }
             catch (Exception ex)
             {
-                if (!IsDisposed && !Disposing)
-                    AddLog("Could not start local RacePulse: " + ex.Message, true);
+                AddLog("Could not start Local Hub: " + ex.Message, true);
                 return false;
-            }
-            finally
-            {
-                if (!IsDisposed && !Disposing)
-                {
-                    _startConsoleButton.Enabled = true;
-                    _openConsoleButton.Enabled = true;
-                }
             }
         }
 
         private async Task HandleUnexpectedServerExitAsync(Process exitedProc)
         {
             if (_intentionalServerStop || IsDisposed || Disposing || _serverRestartPending) return;
-            if (_localConsoleProcess != null && !ReferenceEquals(_localConsoleProcess, exitedProc) && !_localConsoleProcess.HasExited)
-                return;
-
-            var uptimeSec = (Stopwatch.GetTimestamp() - _lastServerStartTick) / (double)Stopwatch.Frequency;
-            if (uptimeSec >= 60.0)
-                _unexpectedServerExitCount = 0;
-
-            _unexpectedServerExitCount += 1;
-            if (_unexpectedServerExitCount > 5)
-            {
-                AddLog("Local RacePulse stopped repeatedly; automatic restart paused. Click Start local RacePulse to restart manually.", true, BridgeLogCategory.Error);
-                return;
-            }
+            if (_localConsoleProcess != null && !ReferenceEquals(_localConsoleProcess, exitedProc) && !_localConsoleProcess.HasExited) return;
+            if ((Stopwatch.GetTimestamp() - _lastServerStartTick) / (double)Stopwatch.Frequency >= 60.0) _unexpectedServerExitCount = 0;
+            _unexpectedServerExitCount++;
+            if (_unexpectedServerExitCount > 5) return;
 
             _serverRestartPending = true;
             try
             {
-                AddLog("Local RacePulse stopped unexpectedly; restarting automatically (attempt " + _unexpectedServerExitCount + "/5)…", false, BridgeLogCategory.Warning);
                 await Task.Delay(1500);
-                if (_intentionalServerStop || IsDisposed || Disposing) return;
-                await StartLocalConsoleAsync(false);
+                if (!_intentionalServerStop && !IsDisposed && !Disposing) await StartLocalConsoleAsync(false);
             }
-            catch (Exception ex)
-            {
-                if (!IsDisposed && !Disposing)
-                    AddLog("Automatic RacePulse restart failed: " + ex.Message, true, BridgeLogCategory.Error);
-            }
-            finally
-            {
-                _serverRestartPending = false;
-            }
+            finally { _serverRestartPending = false; }
         }
 
         private void StopLocalConsoleProcess()
@@ -999,134 +2301,15 @@ namespace RacePulseTimingStation
                 if (!_localConsoleProcess.HasExited)
                 {
                     try { _localConsoleProcess.StandardInput?.Close(); } catch { }
-                    if (!_localConsoleProcess.WaitForExit(1500))
-                        _localConsoleProcess.Kill();
+                    if (!_localConsoleProcess.WaitForExit(1500)) _localConsoleProcess.Kill();
                 }
             }
-            catch (Exception ex)
-            {
-                if (!IsDisposed && !Disposing)
-                    AddLog("Local console shutdown warning: " + ex.Message, false, BridgeLogCategory.Warning);
-            }
+            catch { }
             finally
             {
                 try { _localConsoleProcess.Dispose(); } catch { }
                 _localConsoleProcess = null;
             }
-        }
-
-        private async Task<LocalHealthStatus> GetLocalHealthStatusAsync()
-        {
-            try
-            {
-                using (var response = await HealthHttpClient.GetAsync("http://127.0.0.1:3000/api/health"))
-                {
-                    if (!response.IsSuccessStatusCode) return new LocalHealthStatus();
-                    var body = await response.Content.ReadAsStringAsync();
-                    if (body.IndexOf("racepulse-lan-hub", StringComparison.OrdinalIgnoreCase) < 0)
-                        return new LocalHealthStatus();
-
-                    var map = GetThreadJson().Deserialize<Dictionary<string, object>>(body);
-                    var keyLoaded = map != null && map.ContainsKey("bridgeKeyLoaded") && Convert.ToBoolean(map["bridgeKeyLoaded"]);
-                    var configured = map != null && map.ContainsKey("bridgeConfigured") && Convert.ToBoolean(map["bridgeConfigured"]);
-                    var raceId = map != null && map.ContainsKey("bridgeRaceId") && map["bridgeRaceId"] != null ? map["bridgeRaceId"].ToString() : "";
-                    return new LocalHealthStatus
-                    {
-                        Healthy = true,
-                        BridgeKeyLoaded = keyLoaded,
-                        BridgeConfigured = configured,
-                        BridgeRaceId = raceId
-                    };
-                }
-            }
-            catch
-            {
-                return new LocalHealthStatus();
-            }
-        }
-
-        private void HandleLocalServerOutput(string rawLine, bool isStderr)
-        {
-            var trimmed = (rawLine ?? string.Empty).Trim();
-            if (string.IsNullOrEmpty(trimmed)) return;
-
-            if (trimmed.StartsWith("{", StringComparison.Ordinal) && trimmed.EndsWith("}", StringComparison.Ordinal))
-            {
-                try
-                {
-                    var obj = GetThreadJson().Deserialize<Dictionary<string, object>>(trimmed);
-                    if (obj != null)
-                    {
-                        object kindVal;
-                        if (obj.TryGetValue("kind", out kindVal) && string.Equals(Convert.ToString(kindVal), "security_event", StringComparison.OrdinalIgnoreCase))
-                        {
-                            var ev = obj.ContainsKey("event") ? Convert.ToString(obj["event"]) : "security_event";
-                            var code = obj.ContainsKey("code") ? Convert.ToString(obj["code"]) : "none";
-                            var status = obj.ContainsKey("status") ? Convert.ToString(obj["status"]) : "";
-                            var reqId = obj.ContainsKey("requestId") ? Convert.ToString(obj["requestId"]) : "";
-                            AddLog("Server security alert: " + ev + " (HTTP " + status + ", code=" + code + ", req=" + reqId + ")", true, BridgeLogCategory.Error);
-                            return;
-                        }
-
-                        if (obj.ContainsKey("path") && obj.ContainsKey("status"))
-                        {
-                            var path = Convert.ToString(obj["path"]);
-                            var statusNum = Convert.ToInt32(obj["status"]);
-                            if (string.Equals(path, "/api/health", StringComparison.OrdinalIgnoreCase) && statusNum == 200)
-                                return;
-                            if (statusNum >= 400)
-                            {
-                                var method = obj.ContainsKey("method") ? Convert.ToString(obj["method"]) : "HTTP";
-                                var reqId = obj.ContainsKey("requestId") ? Convert.ToString(obj["requestId"]) : "";
-                                var isWarn = statusNum == 409;
-                                AddLog("Server " + method + " " + path + " -> HTTP " + statusNum + " (req=" + reqId + ")", !isWarn, isWarn ? BridgeLogCategory.Warning : BridgeLogCategory.Error);
-                            }
-                            return;
-                        }
-                    }
-                }
-                catch
-                {
-                    // Fall through to plain line logging if JSON parsing fails.
-                }
-            }
-
-            AddLog(trimmed, isStderr, isStderr ? BridgeLogCategory.Error : BridgeLogCategory.Server);
-        }
-
-        private async Task OpenTimingConsoleAsync()
-        {
-            var started = await StartLocalConsoleAsync();
-            if (!started) return;
-            try
-            {
-                Process.Start(new ProcessStartInfo { FileName = "http://127.0.0.1:3000", UseShellExecute = true });
-            }
-            catch (Exception ex) { AddLog("Could not open browser: " + ex.Message, true); }
-        }
-
-        private void BridgeOnLogReceived(object sender, BridgeLogEventArgs args)
-        {
-            if (args.Category == BridgeLogCategory.Delivery)
-            {
-                var deliveredInMsg = ExtractFirstInt(args.Message, 1);
-                System.Threading.Interlocked.Add(ref _totalDeliveredCount, deliveredInMsg);
-            }
-            AddLog(args.Message, args.IsError, args.Category, args.Antenna);
-        }
-
-        private static int ExtractFirstInt(string text, int fallback)
-        {
-            if (string.IsNullOrWhiteSpace(text)) return fallback;
-            var digits = new string(text.SkipWhile(c => !char.IsDigit(c)).TakeWhile(char.IsDigit).ToArray());
-            int value;
-            return int.TryParse(digits, out value) && value > 0 ? value : fallback;
-        }
-
-        private void BridgeOnTagRead(object sender, TagReadEventArgs args)
-        {
-            System.Threading.Interlocked.Increment(ref _totalScansCount);
-            _pendingAntennaIncrements.AddOrUpdate(args.Read.Antenna, 1, (key, existing) => existing + 1);
         }
 
         private void StopOrphanedLocalConsole(string nodePath)
@@ -1142,18 +2325,31 @@ namespace RacePulseTimingStation
                     {
                         proc.Kill();
                         proc.WaitForExit(1500);
-                        AddLog("Stopped previous local RacePulse instance on port 3000.", false);
                     }
                 }
-                catch
-                {
-                    // Ignore processes we cannot inspect or that already exited.
-                }
-                finally
-                {
-                    proc.Dispose();
-                }
+                catch { }
             }
+        }
+
+        private async Task OpenTimingConsoleAsync()
+        {
+            await StartLocalConsoleAsync(false);
+            try { Process.Start(new ProcessStartInfo { FileName = "http://127.0.0.1:3000", UseShellExecute = true }); }
+            catch (Exception ex) { AddLog("Could not open browser: " + ex.Message, true); }
+        }
+
+        private string DescribeReaderFix()
+        {
+            if (!_bridge.IsRunning)
+                return "Reader is in Standby. Click Test Chip to align antennas or Live Race to begin capturing official crossings.";
+            return string.IsNullOrWhiteSpace(_lastBridgeHealthDetail)
+                ? "Timing reader is connected and listening."
+                : _lastBridgeHealthDetail;
+        }
+
+        private void ShowHealthHelp(string title, string message)
+        {
+            MessageBox.Show(this, message, title, MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
 
         private static bool IsLocalPortInUse(int port)
@@ -1162,293 +2358,54 @@ namespace RacePulseTimingStation
             {
                 using (var client = new TcpClient())
                 {
-                    var result = client.BeginConnect("127.0.0.1", port, null, null);
-                    var connected = result.AsyncWaitHandle.WaitOne(250);
-                    if (!connected) return false;
-                    client.EndConnect(result);
-                    return true;
+                    var ar = client.BeginConnect("127.0.0.1", port, null, null);
+                    var ok = ar.AsyncWaitHandle.WaitOne(250);
+                    if (ok && client.Connected) { client.EndConnect(ar); return true; }
                 }
             }
-            catch
-            {
-                return false;
-            }
+            catch { }
+            return false;
         }
 
-        private void AddLog(string message, bool isError, BridgeLogCategory? category = null, int antenna = 0)
+        private static int ExtractFirstInt(string text, int fallback)
         {
-            var resolvedCategory = category ?? (isError ? BridgeLogCategory.Error : BridgeLogCategory.System);
-            if (resolvedCategory == BridgeLogCategory.Error)
-                System.Threading.Interlocked.Increment(ref _totalErrorsCount);
-
-            string tag;
-            Color color;
-            switch (resolvedCategory)
-            {
-                case BridgeLogCategory.Scan:
-                    tag = antenna > 0 ? "[ANT" + antenna + " SCAN] " : "[SCAN]      ";
-                    color = Color.FromArgb(92, 240, 178);
-                    break;
-                case BridgeLogCategory.Delivery:
-                    tag = "[DELIVERED] ";
-                    color = Color.FromArgb(134, 239, 172);
-                    break;
-                case BridgeLogCategory.Reader:
-                    tag = "[READER]    ";
-                    color = Color.FromArgb(147, 197, 253);
-                    break;
-                case BridgeLogCategory.Server:
-                    tag = "[SERVER]    ";
-                    color = Color.FromArgb(196, 204, 218);
-                    break;
-                case BridgeLogCategory.Warning:
-                    tag = "[WARNING]   ";
-                    color = Color.FromArgb(255, 224, 130);
-                    break;
-                case BridgeLogCategory.Error:
-                    tag = "[ERROR]     ";
-                    color = Color.FromArgb(255, 140, 134);
-                    break;
-                default:
-                    tag = "[SYSTEM]    ";
-                    color = Color.FromArgb(218, 218, 226);
-                    break;
-            }
-
-            var queuedCount = Volatile.Read(ref _pendingLogCount);
-            if (resolvedCategory == BridgeLogCategory.Scan && queuedCount >= ScanLogBurstThrottleThreshold)
-            {
-                Interlocked.Increment(ref _suppressedScanLogsCount);
-                return;
-            }
-            if (queuedCount >= MaxPendingLogEntries)
-            {
-                return;
-            }
-
-            Interlocked.Increment(ref _pendingLogCount);
-            _pendingLogEntries.Enqueue(new LogEntry
-            {
-                Text = "[" + DateTime.Now.ToString("HH:mm:ss.fff") + "] " + tag + message,
-                Color = color,
-                IsErrorOrWarning = resolvedCategory == BridgeLogCategory.Error || resolvedCategory == BridgeLogCategory.Warning
-            });
+            if (string.IsNullOrWhiteSpace(text)) return fallback;
+            var digits = new string(text.SkipWhile(c => !char.IsDigit(c)).TakeWhile(char.IsDigit).ToArray());
+            int val;
+            return int.TryParse(digits, out val) && val > 0 ? val : fallback;
         }
 
         private void SafeSetClipboardText(string text)
         {
-            if (string.IsNullOrEmpty(text)) return;
-            try
-            {
-                Clipboard.SetText(text);
-            }
-            catch (ExternalException ex)
-            {
-                AddLog("Could not copy to clipboard (clipboard busy): " + ex.Message, false, BridgeLogCategory.Warning);
-            }
-        }
-
-        private void CopySelectedLogs()
-        {
-            var selected = _logs.SelectedText;
-            if (!string.IsNullOrEmpty(selected))
-                SafeSetClipboardText(selected);
-            else
-                CopyAllLogs();
-        }
-
-        private void CopyAllLogs()
-        {
-            if (_allLogLines.Count > 0)
-                SafeSetClipboardText(string.Join(Environment.NewLine, _allLogLines));
-        }
-
-        private void CopyErrorLogs()
-        {
-            if (_errorLogLines.Count > 0)
-                SafeSetClipboardText(string.Join(Environment.NewLine, _errorLogLines));
-            else
-                MessageBox.Show(this, "No errors or warnings have been recorded in this session.", "Copy Errors", MessageBoxButtons.OK, MessageBoxIcon.Information);
-        }
-
-        private void ClearLogView()
-        {
-            _logs.Clear();
-            _allLogLines.Clear();
-            _errorLogLines.Clear();
-            Interlocked.Exchange(ref _totalErrorsCount, 0);
-            UpdateCountersLabel();
-        }
-
-        private void UpdateCountersLabel()
-        {
-            var scans = Volatile.Read(ref _totalScansCount);
-            var delivered = Volatile.Read(ref _totalDeliveredCount);
-            var errors = Volatile.Read(ref _totalErrorsCount);
-            var queued = _bridge.PendingCount;
-            var nextText = "Scans: " + scans + " | Delivered: " + delivered + " | Queued: " + queued + " | Errors: " + errors + " | Race: " + _boundRaceLabel;
-            if (!string.Equals(_lastCountersText, nextText, StringComparison.Ordinal))
-            {
-                _lastCountersText = nextText;
-                _countersLabel.Text = nextText;
-            }
-        }
-
-        private async Task PollLocalHealthBadgeAsync()
-        {
-            if (_healthPollInFlight || IsDisposed || Disposing) return;
-            _healthPollInFlight = true;
-            try
-            {
-                var status = await GetLocalHealthStatusAsync();
-                if (!IsDisposed && !Disposing)
-                {
-                    if (status.Healthy)
-                        _boundRaceLabel = string.IsNullOrWhiteSpace(status.BridgeRaceId) ? "Unbound" : status.BridgeRaceId;
-                    else
-                        _boundRaceLabel = string.IsNullOrWhiteSpace(_raceId.Text) ? "Server Off" : _raceId.Text.Trim();
-                }
-            }
-            catch
-            {
-                // Ignore transient poll errors.
-            }
-            finally
-            {
-                _healthPollInFlight = false;
-            }
-        }
-
-        private void FlushPendingUiUpdates()
-        {
-            if (IsDisposed || Disposing) return;
-
-            foreach (var antenna in _pendingAntennaIncrements.Keys.ToArray())
-            {
-                int delta;
-                if (!_pendingAntennaIncrements.TryRemove(antenna, out delta) || delta <= 0) continue;
-                _antennaReadCounts[antenna] = (_antennaReadCounts.ContainsKey(antenna) ? _antennaReadCounts[antenna] : 0) + delta;
-                Label card;
-                if (_antennaStatus.TryGetValue(antenna, out card))
-                {
-                    card.Text = "ANT" + antenna + "\r\n" + _antennaReadCounts[antenna] + " read(s)";
-                    card.BackColor = Color.FromArgb(17, 78, 56);
-                    card.ForeColor = Color.FromArgb(92, 240, 178);
-                }
-            }
-
-            var suppressed = Interlocked.Exchange(ref _suppressedScanLogsCount, 0);
-            if (!_pendingLogEntries.IsEmpty || suppressed > 0)
-            {
-                var shouldAutoScroll = _logs.SelectionLength == 0;
-                var repaintSuspended = false;
-                try
-                {
-                    if (_logs.IsHandleCreated)
-                    {
-                        SendMessage(_logs.Handle, WM_SETREDRAW, IntPtr.Zero, IntPtr.Zero);
-                        repaintSuspended = true;
-                    }
-
-                    var added = 0;
-                    LogEntry entry;
-                    while (added < 150 && _pendingLogEntries.TryDequeue(out entry))
-                    {
-                        Interlocked.Decrement(ref _pendingLogCount);
-                        AppendLogEntryToBox(entry);
-                        added += 1;
-                    }
-
-                    if (suppressed > 0)
-                    {
-                        AppendLogEntryToBox(new LogEntry
-                        {
-                            Text = "[" + DateTime.Now.ToString("HH:mm:ss.fff") + "] [WARNING]   Suppressed " + suppressed + " verbose scan log line(s) during burst (all scans still counted & delivered).",
-                            Color = Color.FromArgb(255, 224, 130),
-                            IsErrorOrWarning = true
-                        });
-                    }
-
-                    var lineCount = _logs.IsHandleCreated
-                        ? (int)SendMessage(_logs.Handle, EM_GETLINECOUNT, IntPtr.Zero, IntPtr.Zero)
-                        : _logs.Lines.Length;
-                    if (lineCount > 520)
-                    {
-                        var removeLines = lineCount - 450;
-                        var cutIndex = _logs.GetFirstCharIndexFromLine(removeLines);
-                        if (cutIndex > 0)
-                        {
-                            _logs.ReadOnly = false;
-                            _logs.Select(0, cutIndex);
-                            _logs.SelectedText = string.Empty;
-                            _logs.ReadOnly = true;
-                        }
-                    }
-
-                    if (shouldAutoScroll)
-                    {
-                        _logs.SelectionStart = _logs.TextLength;
-                        _logs.ScrollToCaret();
-                    }
-                }
-                finally
-                {
-                    if (repaintSuspended && _logs.IsHandleCreated)
-                    {
-                        SendMessage(_logs.Handle, WM_SETREDRAW, new IntPtr(1), IntPtr.Zero);
-                        _logs.Invalidate();
-                    }
-                }
-            }
-
-            _healthPollTickCounter += 1;
-            if (_healthPollTickCounter >= 30)
-            {
-                _healthPollTickCounter = 0;
-                var _ = PollLocalHealthBadgeAsync();
-            }
-
-            UpdateCountersLabel();
-        }
-
-        private void AppendLogEntryToBox(LogEntry entry)
-        {
-            _allLogLines.Enqueue(entry.Text);
-            while (_allLogLines.Count > 500) _allLogLines.Dequeue();
-            if (entry.IsErrorOrWarning)
-            {
-                _errorLogLines.Enqueue(entry.Text);
-                while (_errorLogLines.Count > 200) _errorLogLines.Dequeue();
-            }
-
-            _logs.SelectionStart = _logs.TextLength;
-            _logs.SelectionLength = 0;
-            _logs.SelectionColor = entry.Color;
-            _logs.AppendText((_logs.TextLength > 0 ? Environment.NewLine : "") + entry.Text);
+            try { if (!string.IsNullOrEmpty(text)) Clipboard.SetText(text); } catch { }
         }
 
         private void SafeUi(Action action)
         {
-            if (IsDisposed || Disposing) return;
-            try
-            {
-                if (InvokeRequired) BeginInvoke(action);
-                else action();
-            }
-            catch (InvalidOperationException) { }
+            if (IsDisposed || Disposing || !IsHandleCreated) return;
+            if (InvokeRequired) BeginInvoke(action);
+            else action();
         }
 
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
-            _intentionalServerStop = true;
             _uiRefreshTimer.Stop();
-            _uiRefreshTimer.Dispose();
-            _bridge.LogReceived -= BridgeOnLogReceived;
-            _bridge.TagRead -= BridgeOnTagRead;
-            _bridge.HealthChanged -= BridgeOnHealthChanged;
-            try { _bridge.Dispose(); } catch { }
+            _crossingDialog?.Close();
+            _bridge.Stop();
             StopLocalConsoleProcess();
             base.OnFormClosing(e);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _uiRefreshTimer.Dispose();
+                _audio.Dispose();
+                _bridge.Dispose();
+                _toolTip.Dispose();
+            }
+            base.Dispose(disposing);
         }
     }
 }

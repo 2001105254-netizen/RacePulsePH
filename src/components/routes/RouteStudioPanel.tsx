@@ -70,15 +70,19 @@ import {
   getRouteStoreSnapshot,
   isDemoSeedEnabled,
   migrateLegacyRaceGpxCommand,
+  resyncRacePublicationsToCloud,
+  retryPublicationCloudSync,
   rollbackPublicationCommand,
   runQuarterlyNationalMosaicRefreshCommand,
   runWeeklyClearImageryCheckCommand,
   savePresetDraftCommand,
   sortRoutePresetsForDistance,
+  subscribePublicationCloudSync,
   subscribeRouteStore,
   validatePublicationReadiness,
   withdrawPublicationCommand,
   type LegacyMigrationResult,
+  type PublicationCloudSyncEntry,
   type RouteWorkspaceStore,
 } from '../../lib/routes/routeStore';
 import {
@@ -284,6 +288,9 @@ export default function RouteStudioPanel({
   // Status / Error banners
   const [statusNotice, setStatusNotice] = useState('');
   const [errorNotice, setErrorNotice] = useState('');
+  const [cloudSyncByPubId, setCloudSyncByPubId] = useState<Record<string, PublicationCloudSyncEntry>>({});
+  const [resyncBusy, setResyncBusy] = useState(false);
+  const [resyncSummary, setResyncSummary] = useState('');
 
   const gpxInputRef = useRef<HTMLInputElement>(null);
   const photoInputRef = useRef<HTMLInputElement>(null);
@@ -300,6 +307,8 @@ export default function RouteStudioPanel({
     }
     return subscribeRouteStore(setStore);
   }, [demoMode]);
+
+  useEffect(() => subscribePublicationCloudSync(setCloudSyncByPubId), []);
 
   useEffect(() => {
     return () => {
@@ -1642,7 +1651,7 @@ export default function RouteStudioPanel({
       setOverrideFreeze(false);
       routeBufferDraft.clearCurrentDraft();
       setStatusNotice(
-        `Published ${res.publication.raceName} ${res.publication.distanceLabel} (v${res.publication.versionNumber}). Runners can now view this map and course stats on the event.`,
+        `Published ${res.publication.raceName} ${res.publication.distanceLabel} (v${res.publication.versionNumber}) locally. Syncing to runners...`,
       );
     } catch (err) {
       setErrorNotice(err instanceof Error ? err.message : 'Could not publish course binding.');
@@ -1775,10 +1784,32 @@ export default function RouteStudioPanel({
       setOverrideFreeze(false);
       routeBufferDraft.clearCurrentDraft();
       setStatusNotice(
-        `Attached and published to ${res.publication.raceName} (${res.publication.distanceLabel} v${res.publication.versionNumber}). Runners can now inspect the map and stats on the event.`,
+        `Attached and published to ${res.publication.raceName} (${res.publication.distanceLabel} v${res.publication.versionNumber}) locally. Syncing to runners...`,
       );
     } catch (err) {
       setErrorNotice(err instanceof Error ? err.message : 'Could not attach and publish route.');
+    }
+  };
+
+  const handleResyncPublishedCourses = async () => {
+    if (!canPublishRoute || resyncBusy) return;
+    setResyncBusy(true);
+    setResyncSummary('');
+    setErrorNotice('');
+    try {
+      const results = await resyncRacePublicationsToCloud(targetRace?.id);
+      if (results.length === 0) {
+        setResyncSummary('No published courses found locally to re-sync.');
+        return;
+      }
+      const syncedCount = results.filter((r) => r.state === 'synced').length;
+      const failedCount = results.filter((r) => r.state === 'failed').length;
+      const skippedCount = results.filter((r) => r.state === 'skipped').length;
+      const parts = [`${syncedCount} synced`, `${failedCount} failed`];
+      if (skippedCount > 0) parts.push(`${skippedCount} skipped`);
+      setResyncSummary(parts.join(', '));
+    } finally {
+      setResyncBusy(false);
     }
   };
 
@@ -4364,7 +4395,69 @@ export default function RouteStudioPanel({
                   Open public course view
                 </a>
               )}
+              {canPublishRoute && (
+                <button
+                  type="button"
+                  disabled={resyncBusy}
+                  onClick={() => void handleResyncPublishedCourses()}
+                  className="min-h-11 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] px-4 text-xs font-semibold text-[var(--text-primary)] hover:border-red-600/50 disabled:opacity-50"
+                >
+                  {resyncBusy ? 'Re-syncing courses...' : 'Re-sync published courses'}
+                </button>
+              )}
             </div>
+
+            {(currentPublication && cloudSyncByPubId[currentPublication.id]) || resyncSummary ? (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] px-3 py-2 text-xs">
+                {currentPublication && cloudSyncByPubId[currentPublication.id] ? (
+                  (() => {
+                    const syncEntry = cloudSyncByPubId[currentPublication.id];
+                    if (syncEntry.state === 'pending') {
+                      return (
+                        <span role="status" className="font-semibold text-[var(--text-secondary)]">
+                          Syncing course to runners...
+                        </span>
+                      );
+                    }
+                    if (syncEntry.state === 'synced') {
+                      return (
+                        <span role="status" className="font-semibold text-emerald-700 dark:text-emerald-400">
+                          Live for runners
+                        </span>
+                      );
+                    }
+                    return (
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span
+                          role={syncEntry.state === 'failed' ? 'alert' : 'status'}
+                          className={
+                            syncEntry.state === 'failed'
+                              ? 'font-semibold text-red-700 dark:text-red-400'
+                              : 'font-semibold text-[var(--text-secondary)]'
+                          }
+                        >
+                          {syncEntry.message || 'Cloud sync needs attention.'}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => void retryPublicationCloudSync(currentPublication.id)}
+                          className="min-h-9 rounded-lg border border-[var(--border-default)] bg-[var(--surface-card)] px-2.5 font-semibold text-[var(--text-primary)] hover:border-red-600/50"
+                        >
+                          Retry
+                        </button>
+                      </div>
+                    );
+                  })()
+                ) : (
+                  <span />
+                )}
+                {resyncSummary && (
+                  <span role="status" className="font-mono text-[var(--text-secondary)]">
+                    {resyncSummary}
+                  </span>
+                )}
+              </div>
+            ) : null}
 
             {/* Withdraw & Rollback Controls */}
             {currentPublication && (

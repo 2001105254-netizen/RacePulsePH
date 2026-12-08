@@ -6,7 +6,9 @@
 - ANT1-ANT8 selection, with coalesced live tag activity per selected antenna;
 - station presets: **Finish Line (4000 ms, ANT1-ANT2)** and **Mass Start + Mat (750 ms, ANT1-ANT4)** for side stands plus ground RFID scanner mat;
 - **Clear dedupe (pre-gun)** button to flush the duplicate-guard cache 5 seconds before firing a wave gun;
-- non-blocking 40 ms batched WAL spooling and 100-event HTTP batch delivery;
+- non-blocking 40 ms batched WAL spooling, 500-event HTTP batch delivery, and immutable daily raw scan archive (`archive\scans-YYYYMMDD.ndjson`);
+- **Send queue (keep spool)** to flush queued scans without connecting the physical VF-787P reader and without deleting `spool.ndjson`;
+- **Export Spool Copy (.ndjson)** and **Open Spool Folder** under **Laptop Setup & Presets** for direct read-only recovery in Timing Console (**Recover Spooled Scans**);
 - starts the local RacePulse server, opens the Timing Console, and starts/stops the RFID bridge;
 - stores the local server's temporary hand-off files under the signed-in Windows user's `AppData\\Local\\RacePulseTimingStation\\data` directory, not inside `Program Files`.
 

@@ -1,6 +1,30 @@
-import { elapsedSeconds, elapsedTicks, formatElapsed, formatElapsedTicks, timestampTicks } from './preciseTime';
-import { AgeCategory, Checkpoint, CheckpointType, ChipRead, Race, RaceEntryCategory, RunnerProfile, RunnerResult, RunnerSplit } from '../types';
-import { entryCategoryLabels, runnerDivisionLabel, runnerEntryCategory } from './raceEntry';
+import { elapsedTicks, formatElapsedTicks, timestampTicks } from './preciseTime';
+import {
+  MANDATORY_GEAR_CHECKPOINT_ID,
+  MANDATORY_GEAR_CLEAR_CHECKPOINT_ID,
+  MANDATORY_GEAR_PENALTY_LABEL,
+  parsePenaltySecondsFromClockSource,
+  sanitizeMissingGearNote,
+} from './penalties';
+import { AgeCategory, Checkpoint, CheckpointType, ChipRead, MandatoryGearPenalty, Race, RaceEntryCategory, RunnerProfile, RunnerResult, RunnerSplit, SequenceFlag } from '../types';
+import { entryCategoryLabels, runnerDivisionLabel, runnerEntryCategory, runnerWaveLabel } from './raceEntry';
+import { isLateScanWithoutStart, resolveWaveTimingSettings } from './rfidAutoArm';
+
+export type RaceTimingOptions = Partial<Pick<
+  Race,
+  | 'gunStartTime'
+  | 'waveStartTimes'
+  | 'waveTimingSettings'
+  | 'finishReviewWindowMs'
+  | 'femaleOverallRankOverrides'
+  | 'youngestRunnerAwardEnabled'
+  | 'oldestRunnerAwardEnabled'
+  | 'disqualifiedBibs'
+  | 'podiumIneligibleBibs'
+  | 'distances'
+  | 'gearPenalties'
+  | 'penaltyAffectsCutoff'
+>>;
 
 // A staggered race stores one gun time for each distance. When no wave has
 // been started yet, retain the old single gun time behavior for legacy races.
@@ -48,6 +72,7 @@ export function findRunnerAgeCategory(
   ageCategories: AgeCategory[],
   runner: Pick<RunnerProfile, 'gender' | 'age' | 'ageCategoryOverrideId' | 'ageNotProvided'>,
 ): AgeCategory | undefined {
+  if (runner.ageNotProvided) return undefined;
   const override = runner.ageCategoryOverrideId
     ? ageCategories.find((category) => category.id === runner.ageCategoryOverrideId && category.gender === runner.gender)
     : undefined;
@@ -157,6 +182,7 @@ export function orderFemaleOverallResults(
     .filter((result) => result.finishSeconds !== undefined
       && !result.disqualified
       && !result.podiumIneligible
+      && !result.cutoffExceeded
       && Boolean(result.runnerProfile)
       && runnerEntryCategory(result.runnerProfile!) === 'solo'
       && result.runnerProfile!.gender === 'female')
@@ -213,7 +239,7 @@ export function computeResults(
   chipReads: ChipRead[],
   runnerProfiles: RunnerProfile[],
   ageCategories: AgeCategory[] = [],
-  raceTiming?: Pick<Race, 'gunStartTime' | 'waveStartTimes' | 'finishReviewWindowMs' | 'femaleOverallRankOverrides' | 'youngestRunnerAwardEnabled' | 'oldestRunnerAwardEnabled' | 'disqualifiedBibs' | 'podiumIneligibleBibs'>
+  raceTiming?: RaceTimingOptions
 ): RunnerResult[] {
   const orderedCheckpoints = [...checkpoints].sort((a, b) => a.order - b.order);
   // Check-in is operational only. It must never become the timing start just
@@ -228,8 +254,15 @@ export function computeResults(
   const startCheckpointIds = new Set(startCheckpoints.map((cp) => cp.id));
 
   // Control markers allow operators to dequeue a false finish scan, restore it,
-  // or mark/reinstate a disqualified finisher across Firestore and LAN sync.
-  const controlMarkers = new Set(['__dequeue__', '__restore__', '__dq__', '__reinstate__']);
+  // mark/reinstate a disqualified finisher, or attach/clear mandatory gear penalties across Firestore and LAN sync.
+  const controlMarkers = new Set([
+    '__dequeue__',
+    '__restore__',
+    '__dq__',
+    '__reinstate__',
+    MANDATORY_GEAR_CHECKPOINT_ID,
+    MANDATORY_GEAR_CLEAR_CHECKPOINT_ID,
+  ]);
   const controlByBib = new Map<string, Map<string, ChipRead>>();
   for (const read of chipReads) {
     if (!controlMarkers.has(read.checkpointId) || timestampTicks(read.timestamp) === undefined) continue;
@@ -327,6 +360,9 @@ export function computeResults(
     let finishTime: string | undefined;
     let finishSeconds: number | undefined;
     let finishTicks: bigint | undefined;
+    let rawFinishTime: string | undefined;
+    let rawFinishSeconds: number | undefined;
+    let rawFinishTicks: bigint | undefined;
     let chipTime: string | undefined;
     let chipSeconds: number | undefined;
     let gunTime: string | undefined;
@@ -335,10 +371,76 @@ export function computeResults(
     let ignoredPreStartFinishReads = 0;
     let ignoredPreGunStartReads = 0;
     let implausibleFinishFlag = false;
+    let cutoffMinutes: number | undefined;
+    let cutoffExceeded = false;
+    let cutoffExceededByPenalty = false;
+
+    const controls = controlByBib.get(bibKey);
+    const gearPenaltyRead = controls?.get(MANDATORY_GEAR_CHECKPOINT_ID);
+    const gearClearRead = controls?.get(MANDATORY_GEAR_CLEAR_CHECKPOINT_ID);
+    const gearReadActive = Boolean(
+      gearPenaltyRead && (!gearClearRead || compareReadOrder(gearPenaltyRead, gearClearRead) > 0),
+    );
+    const rawRacePenalty: MandatoryGearPenalty | undefined =
+      raceTiming?.gearPenalties?.[bibNumber] ?? raceTiming?.gearPenalties?.[bibKey];
+    const racePenaltyClearedOffline = Boolean(
+      rawRacePenalty
+      && gearClearRead
+      && rawRacePenalty.flaggedAt
+      && compareOptionalTimestamps(gearClearRead.timestamp, rawRacePenalty.flaggedAt) > 0,
+    );
+    const racePenaltyActive = Boolean(
+      rawRacePenalty
+      && Number.isFinite(rawRacePenalty.penaltySeconds)
+      && rawRacePenalty.penaltySeconds > 0
+      && !racePenaltyClearedOffline,
+    );
+
+    let activePenalty: MandatoryGearPenalty | undefined;
+    if (gearReadActive && racePenaltyActive && gearPenaltyRead && rawRacePenalty) {
+      const readIsNewer = Boolean(
+        rawRacePenalty.flaggedAt && compareOptionalTimestamps(gearPenaltyRead.timestamp, rawRacePenalty.flaggedAt) > 0,
+      );
+      activePenalty = readIsNewer
+        ? {
+            penaltySeconds: parsePenaltySecondsFromClockSource(gearPenaltyRead.clockSource),
+            penaltyLabel: MANDATORY_GEAR_PENALTY_LABEL,
+            missingGearNote: sanitizeMissingGearNote(gearPenaltyRead.chipId),
+            flaggedAt: gearPenaltyRead.timestamp,
+          }
+        : {
+            penaltySeconds: Math.round(rawRacePenalty.penaltySeconds),
+            penaltyLabel: (rawRacePenalty.penaltyLabel || MANDATORY_GEAR_PENALTY_LABEL).trim() || MANDATORY_GEAR_PENALTY_LABEL,
+            missingGearNote: sanitizeMissingGearNote(rawRacePenalty.missingGearNote),
+            checkpointId: rawRacePenalty.checkpointId,
+            flaggedAt: rawRacePenalty.flaggedAt,
+          };
+    } else if (racePenaltyActive && rawRacePenalty) {
+      activePenalty = {
+        penaltySeconds: Math.round(rawRacePenalty.penaltySeconds),
+        penaltyLabel: (rawRacePenalty.penaltyLabel || MANDATORY_GEAR_PENALTY_LABEL).trim() || MANDATORY_GEAR_PENALTY_LABEL,
+        missingGearNote: sanitizeMissingGearNote(rawRacePenalty.missingGearNote),
+        checkpointId: rawRacePenalty.checkpointId,
+        flaggedAt: rawRacePenalty.flaggedAt,
+      };
+    } else if (gearReadActive && gearPenaltyRead) {
+      activePenalty = {
+        penaltySeconds: parsePenaltySecondsFromClockSource(gearPenaltyRead.clockSource),
+        penaltyLabel: MANDATORY_GEAR_PENALTY_LABEL,
+        missingGearNote: sanitizeMissingGearNote(gearPenaltyRead.chipId),
+        flaggedAt: gearPenaltyRead.timestamp,
+      };
+    }
+
+    const penaltySeconds = activePenalty && activePenalty.penaltySeconds > 0 ? activePenalty.penaltySeconds : undefined;
+    const penaltyLabel = penaltySeconds ? activePenalty!.penaltyLabel : undefined;
+    const missingGearNote = penaltySeconds ? activePenalty!.missingGearNote : undefined;
+    const penaltyCheckpointId = penaltySeconds ? activePenalty!.checkpointId : undefined;
+
     if (runnerProfile.startsAfterBib) {
       const previous = profilesByBib.get(normalizeBibKey(runnerProfile.startsAfterBib));
       const previousResult = previous ? computeEntry(previous) : undefined;
-      if (previousResult?.finishTime && !previousResult.disqualified && finishCheckpoint) {
+      if (previousResult?.finishTime && !previousResult.disqualified && !previousResult.cutoffExceeded && finishCheckpoint) {
         sequenceStartTime = previousResult.splits.find((split) => split.checkpointId === finishCheckpoint.id)?.timestamp;
       }
     }
@@ -394,15 +496,43 @@ export function computeResults(
         gunTime = gunTicks === undefined ? undefined : formatElapsedTicks(gunTicks);
         // A linked entry waits for its predecessor's official finish. Never
         // substitute the division gun or a later chip scan for that handoff.
-        finishTicks = runnerProfile.startsAfterBib
+        rawFinishTicks = runnerProfile.startsAfterBib
           ? elapsedTicks(sequenceStartTime, validFinishRead.timestamp)
           : (gunTicks ?? chipTicks);
-        if (finishTicks !== undefined) {
+        if (rawFinishTicks !== undefined) {
+          rawFinishSeconds = rawFinishTicks <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(rawFinishTicks) / 10000000 : undefined;
+          rawFinishTime = formatElapsedTicks(rawFinishTicks);
+          const penaltyTicks = penaltySeconds ? BigInt(penaltySeconds) * 10000000n : 0n;
+          finishTicks = rawFinishTicks + penaltyTicks;
           finishSeconds = finishTicks <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(finishTicks) / 10000000 : undefined;
           finishTime = formatElapsedTicks(finishTicks);
           const distanceKm = parseDistanceKm(runnerProfile.distance);
-          if (distanceKm !== undefined && distanceKm >= 3 && finishSeconds !== undefined && finishSeconds > 0 && (finishSeconds / distanceKm) < 120) {
+          if (distanceKm !== undefined && distanceKm >= 3 && rawFinishSeconds !== undefined && rawFinishSeconds > 0 && (rawFinishSeconds / distanceKm) < 120) {
             implausibleFinishFlag = true;
+          }
+
+          const matchedDistance = raceTiming?.distances?.find(
+            (dist) =>
+              typeof dist === 'object'
+              && dist !== null
+              && typeof dist.label === 'string'
+              && dist.label.trim().toLowerCase() === (runnerProfile.distance || '').trim().toLowerCase(),
+          );
+          const candidateCutoff =
+            matchedDistance?.cutoffMinutes && Number.isFinite(matchedDistance.cutoffMinutes) && matchedDistance.cutoffMinutes > 0
+              ? matchedDistance.cutoffMinutes
+              : finishCheckpoint.cutoffMinutes && Number.isFinite(finishCheckpoint.cutoffMinutes) && finishCheckpoint.cutoffMinutes > 0
+                ? finishCheckpoint.cutoffMinutes
+                : undefined;
+          if (candidateCutoff !== undefined) {
+            cutoffMinutes = candidateCutoff;
+            const cutoffTicks = BigInt(Math.round(candidateCutoff * 60)) * 10000000n;
+            const rawOverCutoff = rawFinishTicks > cutoffTicks;
+            const officialOverCutoff = finishTicks > cutoffTicks;
+            cutoffExceeded = raceTiming?.penaltyAffectsCutoff === true ? officialOverCutoff : rawOverCutoff;
+            cutoffExceededByPenalty = Boolean(
+              raceTiming?.penaltyAffectsCutoff === true && !rawOverCutoff && officialOverCutoff && penaltySeconds,
+            );
           }
         }
       }
@@ -412,7 +542,6 @@ export function computeResults(
       .filter((cp) => checkpointMap.has(cp.id))
       .map((cp) => ({ checkpointId: cp.id, timestamp: checkpointMap.get(cp.id)!.timestamp }));
 
-    const controls = controlByBib.get(bibKey);
     const dqRead = controls?.get('__dq__');
     const reinstateRead = controls?.get('__reinstate__');
     const activeDequeueRead = activeDequeueByBib.get(bibKey);
@@ -432,9 +561,16 @@ export function computeResults(
       ? (String(racePodiumIneligibleReason || '').trim() || 'Not eligible for podium')
       : undefined;
     const hasValidStart = Boolean(validStartRead);
-    const corralVerified = checkInCheckpoints.some((cp) => checkpointMap.has(cp.id));
-    const hasPostStartActivity = Boolean(validFinishRead)
-      || orderedCheckpoints.some((cp, index) => checkpointType(cp, index, orderedCheckpoints.length) === 'intermediate' && checkpointMap.has(cp.id));
+    const firstCheckInRead = checkInCheckpoints
+      .map((cp) => checkpointMap.get(cp.id))
+      .filter((r): r is ChipRead => Boolean(r))
+      .sort(compareReadOrder)[0];
+    const corralVerified = Boolean(firstCheckInRead);
+    const intermediateReads = orderedCheckpoints
+      .filter((cp, index) => checkpointType(cp, index, orderedCheckpoints.length) === 'intermediate' && checkpointMap.has(cp.id))
+      .map((cp) => checkpointMap.get(cp.id)!)
+      .sort(compareReadOrder);
+    const hasPostStartActivity = Boolean(validFinishRead) || intermediateReads.length > 0;
     const startStatus: RunnerResult['startStatus'] = hasValidStart
       ? 'scanned'
       : hasPostStartActivity
@@ -442,7 +578,53 @@ export function computeResults(
         : corralVerified
           ? 'corral-fallback'
           : 'pending';
-    const missingStartScan = Boolean(finishTime && startCheckpoint && !hasValidStart && !runnerProfile.startsAfterBib);
+    const missingStartScan = Boolean((finishTime || validFinishRead) && startCheckpoint && !hasValidStart && !runnerProfile.startsAfterBib);
+
+    // Sequential scan integrity: Check-in -> Start -> Finish
+    const sequenceFlags: SequenceFlag[] = [];
+    const hasProgressScan = hasValidStart || hasPostStartActivity;
+    if (checkInCheckpoints.length > 0 && hasProgressScan && !corralVerified) {
+      sequenceFlags.push('missing_checkin');
+    }
+    if ((missingStartScan || (hasPostStartActivity && startCheckpoint && !hasValidStart)) && !runnerProfile.startsAfterBib) {
+      sequenceFlags.push('missing_start');
+    }
+    const checkInTicks = firstCheckInRead ? preciseTimestampTicks(firstCheckInRead.timestamp) : undefined;
+    const startReadTicks = validStartRead ? preciseTimestampTicks(validStartRead.timestamp) : undefined;
+    const finishReadTicks = validFinishRead ? preciseTimestampTicks(validFinishRead.timestamp) : undefined;
+    const outOfOrder =
+      (checkInTicks !== undefined && startReadTicks !== undefined && checkInTicks > startReadTicks)
+      || (checkInTicks !== undefined && finishReadTicks !== undefined && checkInTicks > finishReadTicks)
+      || (startReadTicks !== undefined && finishReadTicks !== undefined && startReadTicks > finishReadTicks)
+      || ignoredPreStartFinishReads > 0;
+    if (outOfOrder) {
+      sequenceFlags.push('out_of_order');
+    }
+
+    const waveSettings = resolveWaveTimingSettings(raceTiming, runnerWaveLabel(runnerProfile));
+    const firstPostStartTimestamp = intermediateReads[0]?.timestamp ?? validFinishRead?.timestamp;
+    const lateWithoutStartScan = !runnerProfile.startsAfterBib && isLateScanWithoutStart({
+      scanTimestampIso: firstPostStartTimestamp,
+      waveGunStartIso: gunStart,
+      lateStartWindowMinutes: waveSettings.lateStartWindowMinutes,
+      hasStartScan: hasValidStart,
+    });
+    if (lateWithoutStartScan) {
+      sequenceFlags.push('late_without_start');
+    }
+    const sequenceStatus: RunnerResult['sequenceStatus'] =
+      sequenceFlags.length > 0
+        ? 'flagged'
+        : (corralVerified || hasProgressScan ? 'valid' : undefined);
+    const courseStatus: NonNullable<RunnerResult['courseStatus']> = disqualified
+      ? 'disqualified'
+      : (finishTime !== undefined || finishSeconds !== undefined || Boolean(validFinishRead))
+        ? 'finished'
+        : (startStatus === 'scanned' || startStatus === 'course-fallback')
+          ? 'on-course'
+          : startStatus === 'corral-fallback'
+            ? 'in-corral'
+            : 'pending';
     const missingIntermediateLabels = finishTime
       ? orderedCheckpoints
           .filter((cp, index) => checkpointType(cp, index, orderedCheckpoints.length) === 'intermediate' && !checkpointMap.has(cp.id))
@@ -456,14 +638,27 @@ export function computeResults(
       finishTime,
       finishSeconds,
       ...(finishTicks !== undefined ? { finishTicks } : {}),
+      ...(rawFinishTime !== undefined ? { rawFinishTime } : {}),
+      ...(rawFinishSeconds !== undefined ? { rawFinishSeconds } : {}),
+      ...(rawFinishTicks !== undefined ? { rawFinishTicks } : {}),
+      ...(penaltySeconds ? { penaltySeconds, penaltyLabel } : {}),
+      ...(missingGearNote ? { missingGearNote } : {}),
+      ...(penaltyCheckpointId ? { penaltyCheckpointId } : {}),
+      ...(cutoffMinutes !== undefined ? { cutoffMinutes } : {}),
+      ...(cutoffExceeded ? { cutoffExceeded: true } : {}),
+      ...(cutoffExceededByPenalty ? { cutoffExceededByPenalty: true } : {}),
       ...(implausibleFinishFlag ? { implausibleFinishFlag: true, finishReviewRequired: true } : {}),
       ...(ignoredPreStartFinishReads > 0 ? { ignoredPreStartFinishReads } : {}),
       ...(ignoredPreGunStartReads > 0 ? { ignoredPreGunStartReads } : {}),
       ...(corralVerified ? { corralVerified: true } : {}),
       startStatus,
+      courseStatus,
       ...(disqualified ? { disqualified: true, dqReason } : {}),
       ...(podiumIneligible ? { podiumIneligible: true, podiumIneligibleReason } : {}),
       ...(missingStartScan ? { missingStartScan: true } : {}),
+      ...(sequenceStatus ? { sequenceStatus } : {}),
+      ...(sequenceFlags.length > 0 ? { sequenceFlags } : {}),
+      ...(lateWithoutStartScan ? { lateWithoutStartScan: true } : {}),
       ...(missingIntermediateLabels.length > 0 ? { missingIntermediateLabels } : {}),
       ...(chipTime ? { chipTime, chipSeconds } : {}),
       ...(gunTime ? { gunTime, gunSeconds } : {}),
@@ -491,7 +686,7 @@ export function computeResults(
   }
   const thresholdTicks = BigInt(Math.max(0, Math.round((raceTiming?.finishReviewWindowMs ?? 0) * 10000)));
   for (const list of byDivision.values()) {
-    const ranked = list.filter(r => r.finishSeconds !== undefined && !r.disqualified && !r.podiumIneligible)
+    const ranked = list.filter(r => r.finishSeconds !== undefined && !r.disqualified && !r.podiumIneligible && !r.cutoffExceeded)
       .sort((a, b) => compareFinishMeasurements(a, b) || compareResultFinishOrder(a, b));
     ranked.forEach((r, idx) => {
       const previous = ranked[idx - 1];
@@ -511,10 +706,11 @@ export function computeResults(
 
   // Overall top-three and Female Overall top-three do not also receive an age
   // category award. Tied top-3 overall finishers are all excluded so none double-dip.
+  // Also assign Gender Overall rank (Male / Female Solo) strictly by penalty-adjusted Official Time.
   const ageCategoryAwardExclusions = new Set<string>();
   for (const [division, list] of byDivision.entries()) {
     const eligibleSolo = list
-      .filter((result) => result.finishSeconds !== undefined && !result.disqualified && !result.podiumIneligible && runnerEntryCategory(result.runnerProfile) === 'solo')
+      .filter((result) => result.finishSeconds !== undefined && !result.disqualified && !result.podiumIneligible && !result.cutoffExceeded && runnerEntryCategory(result.runnerProfile) === 'solo')
       .sort((a, b) => compareFinishMeasurements(a, b) || compareResultFinishOrder(a, b));
     let soloRank = 0;
     eligibleSolo.forEach((result, idx) => {
@@ -524,12 +720,22 @@ export function computeResults(
         ageCategoryAwardExclusions.add(normalizeBibKey(result.bibNumber));
       }
     });
+
+    const maleOrdered = eligibleSolo.filter((result) => result.runnerProfile?.gender === 'male');
+    let maleRank = 0;
+    maleOrdered.forEach((result, idx) => {
+      const prev = maleOrdered[idx - 1];
+      maleRank = sameFinishMeasurement(prev, result) ? maleRank : idx + 1;
+      result.genderRank = maleRank;
+    });
+
     const femaleOrdered = orderFemaleOverallResults(list, division, raceTiming);
     const hasFemaleOverrides = Boolean(raceTiming?.femaleOverallRankOverrides?.[division]?.length);
     let femaleRank = 0;
     femaleOrdered.forEach((result, idx) => {
       const prev = femaleOrdered[idx - 1];
       femaleRank = (!hasFemaleOverrides && sameFinishMeasurement(prev, result)) ? femaleRank : idx + 1;
+      result.genderRank = femaleRank;
       if (femaleRank <= 3) {
         ageCategoryAwardExclusions.add(normalizeBibKey(result.bibNumber));
       }
@@ -541,11 +747,12 @@ export function computeResults(
   // distance/entry division, so a 5K runner can never rank against a 10K one.
   const byAgeCategory = new Map<string, RunnerResult[]>();
   for (const result of results) {
-    if (result.finishSeconds === undefined || result.disqualified || result.podiumIneligible || !result.runnerProfile) continue;
+    if (result.finishSeconds === undefined || result.disqualified || result.podiumIneligible || result.cutoffExceeded || !result.runnerProfile) continue;
     // Duo and Trio are team divisions: the representative/captain's age must
     // not decide the team's ranking. They receive their own overall division
     // rank only (e.g. 10K Duo #1), while age categories stay Solo-only.
     if (runnerEntryCategory(result.runnerProfile) !== 'solo') continue;
+    if (result.runnerProfile.ageNotProvided) continue;
     if (ageCategoryAwardExclusions.has(normalizeBibKey(result.bibNumber))) continue;
     const category = findRunnerAgeCategory(ageCategories, result.runnerProfile);
     if (!category) continue;
@@ -576,7 +783,7 @@ export function computeResults(
     const candidatesByDivisionAndGender = new Map<string, RunnerResult[]>();
     for (const result of results) {
       const runner = result.runnerProfile;
-      if (!runner || result.finishSeconds === undefined || result.disqualified || result.podiumIneligible || runner.ageNotProvided || runnerEntryCategory(runner) !== 'solo') continue;
+      if (!runner || result.finishSeconds === undefined || result.disqualified || result.podiumIneligible || result.cutoffExceeded || runner.ageNotProvided || runnerEntryCategory(runner) !== 'solo') continue;
       const key = `${runnerDivisionLabel(runner)}|${runner.gender}`;
       const list = candidatesByDivisionAndGender.get(key) || [];
       list.push(result);
@@ -594,8 +801,8 @@ export function computeResults(
   }
 
   return results.sort((a, b) => {
-    const aValid = a.finishSeconds !== undefined && !a.disqualified;
-    const bValid = b.finishSeconds !== undefined && !b.disqualified;
+    const aValid = a.finishSeconds !== undefined && !a.disqualified && !a.cutoffExceeded;
+    const bValid = b.finishSeconds !== undefined && !b.disqualified && !b.cutoffExceeded;
     if (aValid && bValid) return compareFinishMeasurements(a, b) || compareResultFinishOrder(a, b);
     if (aValid) return -1;
     if (bValid) return 1;
@@ -612,7 +819,7 @@ export function getResultForBib(
   runnerProfiles: RunnerProfile[],
   bibNumber: string,
   ageCategories: AgeCategory[] = [],
-  raceTiming?: Pick<Race, 'gunStartTime' | 'waveStartTimes' | 'finishReviewWindowMs' | 'femaleOverallRankOverrides' | 'youngestRunnerAwardEnabled' | 'oldestRunnerAwardEnabled' | 'disqualifiedBibs' | 'podiumIneligibleBibs'>
+  raceTiming?: RaceTimingOptions
 ): RunnerResult | undefined {
   const targetKey = normalizeBibKey(bibNumber);
   return computeResults(checkpoints, chipReads, runnerProfiles, ageCategories, raceTiming).find((r) => normalizeBibKey(r.bibNumber) === targetKey);

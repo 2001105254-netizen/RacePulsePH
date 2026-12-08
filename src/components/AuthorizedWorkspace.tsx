@@ -44,6 +44,7 @@ function prefetchWorkspaceMode(mode: WorkspaceMode) {
 const OPERATION_ACTIONS = [
   'race.view',
   'race.create',
+  'race.artwork',
   'routes.view',
   'bibs.studio',
   'timing.view',
