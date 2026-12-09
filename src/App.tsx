@@ -1,10 +1,15 @@
 import React, { useState, useEffect, useCallback, Suspense, lazy } from 'react';
 import { onIdTokenChanged, User } from 'firebase/auth';
-import { doc, onSnapshot } from 'firebase/firestore';
+import { doc, getDoc, onSnapshot } from 'firebase/firestore';
 import { AnimatePresence, LazyMotion, LayoutGroup, MotionConfig, domMax, m } from 'motion/react';
 import { auth, db, signOutUser } from './firebase';
 import { warmSharedLiveResults } from './lib/liveResultsStore';
-import { warmSharedRaces } from './lib/racesStore';
+import { getSharedRacesSnapshot, warmSharedRaces } from './lib/racesStore';
+import {
+  isValidRaceDocId,
+  resolveDeepLinkRegistrationRedirect,
+  shouldHoldForPendingRedirect,
+} from './lib/raceRegistration';
 import { clearUserAccessCache, warmUserAccess } from './lib/userAccessStore';
 import { clearSharedRaceDataCache } from './lib/raceDataStore';
 import { runSessionCleanup } from './lib/sessionCleanup';
@@ -29,7 +34,7 @@ import {
 import { exitAndroidApp, subscribeAndroidBackButton, syncAndroidSystemBars } from './lib/capacitorAndroid';
 import { matchRouteLocation } from './lib/routes/routing';
 import { WorkspaceHeaderProvider, useWorkspaceHeader } from './lib/workspaceHeader';
-import { UserProfile } from './types';
+import { type Race, UserProfile } from './types';
 import { Sun, Moon, LogIn, UserPlus, ArrowLeft, ChevronUp, Compass, Menu, Check } from 'lucide-react';
 import { EMIL_EASE, KINETIC_SPRING, ViewLoadingSkeleton, type NavDirection } from './components/ui/MotionPrimitives';
 import TopPulseLoadingBar from './components/ui/TopPulseLoadingBar';
@@ -295,7 +300,56 @@ function AppContent() {
   );
   const [activeRaceTitle, setActiveRaceTitle] = useState<string | null>(null);
   const [pendingRaceId, setPendingRaceId] = useState<string | null>(() => registrationRaceIdFromUrl());
+  const [resolvedRedirectRaceId, setResolvedRedirectRaceId] = useState<string | null>(() => {
+    const initialId = registrationRaceIdFromUrl();
+    if (!initialId) return null;
+    const cached = getSharedRacesSnapshot().races.find((race) => race.id === initialId);
+    if (cached && !resolveDeepLinkRegistrationRedirect(cached)) return initialId;
+    return null;
+  });
   const [runnerSignupIntent, setRunnerSignupIntent] = useState(() => !!registrationRaceIdFromUrl());
+  const activeUtilityForRedirect = Boolean(signedInUtilityView) || isPublicUtilityScreen(guestScreen);
+
+  useEffect(() => {
+    if (!pendingRaceId || activeUtilityForRedirect) return;
+    if (!isValidRaceDocId(pendingRaceId)) {
+      setResolvedRedirectRaceId(pendingRaceId);
+      return;
+    }
+    const cached = getSharedRacesSnapshot().races.find((race) => race.id === pendingRaceId);
+    if (cached) {
+      const redirectUrl = resolveDeepLinkRegistrationRedirect(cached);
+      if (redirectUrl) {
+        window.location.replace(redirectUrl);
+        return;
+      }
+      setResolvedRedirectRaceId(pendingRaceId);
+      return;
+    }
+    let cancelled = false;
+    void (async () => {
+      try {
+        const snap = await getDoc(doc(db, 'races', pendingRaceId));
+        if (cancelled) return;
+        if (snap.exists()) {
+          const race = { ...(snap.data() as Race), id: snap.id };
+          const redirectUrl = resolveDeepLinkRegistrationRedirect(race);
+          if (redirectUrl) {
+            window.location.replace(redirectUrl);
+            return;
+          }
+        }
+      } catch {
+        // Keep standard RacePulsePH flow when offline or race lookup fails.
+      }
+      if (!cancelled) {
+        setResolvedRedirectRaceId(pendingRaceId);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [activeUtilityForRedirect, pendingRaceId]);
   const guestScreenRef = React.useRef<GuestScreen>(guestScreen);
   guestScreenRef.current = guestScreen;
   const pendingRaceIdRef = React.useRef<string | null>(pendingRaceId);
@@ -990,11 +1044,13 @@ function AppContent() {
   }, [authUser, profile, guestScreen, activeRaceTitle, signedInUtilityView]);
 
   const isImmediateGuest = isImmediateGuestRoute(guestScreen);
+  const holdingPendingRedirect = !activeUtilityForRedirect && shouldHoldForPendingRedirect(pendingRaceId, resolvedRedirectRaceId);
   const authPending = !isImmediateGuest && authUser === undefined;
   const profilePending = Boolean(authUser && emailVerified && profile === undefined);
+  useTrackLoadingTask(holdingPendingRedirect, 'app:redirect', 'Checking event registration');
   useTrackLoadingTask(authPending, 'app:auth', 'Checking session');
   useTrackLoadingTask(profilePending, 'app:profile', 'Loading account profile');
-  const stillLoading = authPending || profilePending;
+  const stillLoading = authPending || profilePending || holdingPendingRedirect;
 
   const suspenseFallback = <ViewLoadingSkeleton label="Loading RacePulsePH view" />;
   const signedInPriority = resolveSignedInViewPriority({
@@ -1037,6 +1093,12 @@ function AppContent() {
             />
           )}
         </Suspense>
+      </main>
+    );
+  } else if (holdingPendingRedirect) {
+    content = (
+      <main id="main-content" tabIndex={-1} className="flex-grow focus:outline-none">
+        {suspenseFallback}
       </main>
     );
   } else if (authUser && !emailVerified) {

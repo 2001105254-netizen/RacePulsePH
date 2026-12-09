@@ -16,6 +16,12 @@ import {
   type DistanceCouponDraft,
 } from '../lib/coupons';
 import { entryCategoryLabels, parseFreeSlotNames, raceEntryCategories } from '../lib/raceEntry';
+import {
+  MAX_REGISTRATION_REDIRECT_URL_LENGTH,
+  buildRaceSetupUpdatePatch,
+  getRaceRegistrationRedirectUrl,
+  validateRegistrationRedirectConfig,
+} from '../lib/raceRegistration';
 import { FreeSlotName } from './ui/FreeSlotName';
 import { generateRunnerRosterPdf } from '../lib/runnerReport';
 import { generateRaceBibsPdf } from '../lib/raceBibPdf';
@@ -37,20 +43,21 @@ import DraftStatusBanner from './ui/DraftStatusBanner';
 import { useFeedback } from './ui/FeedbackProvider';
 import { Select } from './ui/Select';
 import { QRCodeSVG } from 'qrcode.react';
-import { Flag, Trash2, Plus, Save, Pencil, RefreshCw, Users2, FileDown, ImagePlus, X, QrCode, Copy, Download, MapPinned, Search, Upload, Eye, UserCheck, Tag } from 'lucide-react';
+import { Flag, Trash2, Plus, Save, Pencil, RefreshCw, Users2, FileDown, ImagePlus, X, QrCode, Copy, Download, MapPinned, Search, Upload, Eye, UserCheck, Tag, ExternalLink } from 'lucide-react';
 
 interface CheckpointDraft {
   id: string;
   label: string;
   type: CheckpointType;
+  mandatory: boolean;
   cutoffMinutes: string;
 }
 
 function emptyCheckpointDrafts(): CheckpointDraft[] {
   return [
-    { id: 'checkin', label: 'Check-In', type: 'checkin', cutoffMinutes: '' },
-    { id: 'start', label: 'Start', type: 'start', cutoffMinutes: '' },
-    { id: 'finish', label: 'Finish', type: 'finish', cutoffMinutes: '' },
+    { id: 'checkin', label: 'Check-In', type: 'checkin', mandatory: false, cutoffMinutes: '' },
+    { id: 'start', label: 'Start', type: 'start', mandatory: true, cutoffMinutes: '' },
+    { id: 'finish', label: 'Finish', type: 'finish', mandatory: true, cutoffMinutes: '' },
   ];
 }
 
@@ -163,6 +170,8 @@ interface RaceSetupDraftData {
   date: string;
   registrationOpen: boolean;
   registrationCloseDate: string;
+  registrationRedirectEnabled: boolean;
+  registrationRedirectUrl: string;
   isMysteryRace: boolean;
   isTestRace: boolean;
   onlinePaymentEnabled: boolean;
@@ -244,6 +253,9 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
   const [date, setDate] = useState(() => new Date().toISOString().slice(0, 10));
   const [registrationOpen, setRegistrationOpen] = useState(true);
   const [registrationCloseDate, setRegistrationCloseDate] = useState('');
+  const [registrationRedirectEnabled, setRegistrationRedirectEnabled] = useState(false);
+  const [registrationRedirectUrl, setRegistrationRedirectUrl] = useState('');
+  const [redirectUrlTouched, setRedirectUrlTouched] = useState(false);
   const [isMysteryRace, setIsMysteryRace] = useState(false);
   const [isTestRace, setIsTestRace] = useState(false);
   const [onlinePaymentEnabled, setOnlinePaymentEnabled] = useState(false);
@@ -321,6 +333,8 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
       date,
       registrationOpen,
       registrationCloseDate,
+      registrationRedirectEnabled,
+      registrationRedirectUrl,
       isMysteryRace,
       isTestRace,
       onlinePaymentEnabled,
@@ -377,6 +391,8 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
       date,
       registrationOpen,
       registrationCloseDate,
+      registrationRedirectEnabled,
+      registrationRedirectUrl,
       isMysteryRace,
       isTestRace,
       onlinePaymentEnabled,
@@ -452,6 +468,9 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
       setDate(restored.date || new Date().toISOString().slice(0, 10));
       setRegistrationOpen(restored.registrationOpen !== false);
       setRegistrationCloseDate(restored.registrationCloseDate ?? '');
+      setRegistrationRedirectEnabled(restored.registrationRedirectEnabled === true);
+      setRegistrationRedirectUrl(restored.registrationRedirectUrl ?? '');
+      setRedirectUrlTouched(false);
       setIsMysteryRace(restored.isMysteryRace === true);
       setIsTestRace(restored.isTestRace === true);
       setOnlinePaymentEnabled(restored.onlinePaymentEnabled === true);
@@ -462,7 +481,10 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
       setOrganizerIds(Array.isArray(restored.organizerIds) ? restored.organizerIds : []);
       setCheckpoints(
         Array.isArray(restored.checkpoints) && restored.checkpoints.length >= 2
-          ? restored.checkpoints
+          ? restored.checkpoints.map((cp) => ({
+              ...cp,
+              mandatory: cp.mandatory !== false,
+            }))
           : emptyCheckpointDrafts(),
       );
       setAgeCategories(Array.isArray(restored.ageCategories) ? restored.ageCategories : []);
@@ -642,6 +664,9 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
     setDate(freshDate);
     setRegistrationOpen(true);
     setRegistrationCloseDate('');
+    setRegistrationRedirectEnabled(false);
+    setRegistrationRedirectUrl('');
+    setRedirectUrlTouched(false);
     setIsMysteryRace(false);
     setIsTestRace(false);
     setOnlinePaymentEnabled(false);
@@ -702,6 +727,8 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
         date: freshDate,
         registrationOpen: true,
         registrationCloseDate: '',
+        registrationRedirectEnabled: false,
+        registrationRedirectUrl: '',
         isMysteryRace: false,
         isTestRace: false,
         onlinePaymentEnabled: false,
@@ -781,6 +808,7 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
       id: c.id,
       label: c.label,
       type: c.type || (index === 0 ? 'start' : index === ordered.length - 1 ? 'finish' : 'intermediate'),
+      mandatory: c.mandatory !== false,
       cutoffMinutes: c.cutoffMinutes ? String(c.cutoffMinutes) : '',
     }));
     const nextAgeCategories = (race.ageCategories || []).map((c) => ({
@@ -814,6 +842,8 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
       date: race.date,
       registrationOpen: race.registrationOpen !== false,
       registrationCloseDate: race.registrationCloseDate || '',
+      registrationRedirectEnabled: race.registrationRedirectEnabled === true,
+      registrationRedirectUrl: race.registrationRedirectUrl || '',
       isMysteryRace: race.isMysteryRace === true,
       isTestRace: race.isTestRace === true,
       onlinePaymentEnabled: race.onlinePaymentEnabled === true,
@@ -871,6 +901,9 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
     setDate(editSnapshot.date);
     setRegistrationOpen(editSnapshot.registrationOpen);
     setRegistrationCloseDate(editSnapshot.registrationCloseDate);
+    setRegistrationRedirectEnabled(editSnapshot.registrationRedirectEnabled);
+    setRegistrationRedirectUrl(editSnapshot.registrationRedirectUrl);
+    setRedirectUrlTouched(false);
     setIsMysteryRace(editSnapshot.isMysteryRace);
     setIsTestRace(editSnapshot.isTestRace);
     setOnlinePaymentEnabled(editSnapshot.onlinePaymentEnabled);
@@ -1095,7 +1128,7 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
     }
   };
 
-  const addCheckpoint = () => setCheckpoints((prev) => [...prev.slice(0, -1), { id: `cp_${Date.now()}`, label: '', type: 'intermediate', cutoffMinutes: '' }, prev[prev.length - 1]]);
+  const addCheckpoint = () => setCheckpoints((prev) => [...prev.slice(0, -1), { id: `cp_${Date.now()}`, label: '', type: 'intermediate', mandatory: true, cutoffMinutes: '' }, prev[prev.length - 1]]);
   const removeCheckpoint = (idx: number) => setCheckpoints((prev) => prev.filter((_, i) => i !== idx));
   const updateCheckpoint = (idx: number, patch: Partial<CheckpointDraft>) =>
     setCheckpoints((prev) => prev.map((c, i) => (i === idx ? { ...c, ...patch } : c)));
@@ -1297,8 +1330,16 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
     if (!couponValidation.ok) return setError(couponValidation.error);
     if (entryCategories.length === 0) return setError('Choose at least one entry category.');
     if (registrationCloseDate && registrationCloseDate > date) return setError('Registration closing date cannot be after the race date.');
-    if ((onlinePaymentEnabled || manualPaymentEnabled) && !distances.some((distance) => distance.price > 0)) return setError('Set a price on at least one distance before enabling payment.');
-    if (manualPaymentEnabled && !manualPaymentInstructions.trim()) return setError('Add payment instructions for runners (for example, Cash, GCash, or bank-transfer details).');
+    const redirectValidation = validateRegistrationRedirectConfig(
+      registrationRedirectEnabled,
+      registrationRedirectUrl,
+    );
+    if (!redirectValidation.ok) {
+      setRedirectUrlTouched(true);
+      return setError(redirectValidation.error);
+    }
+    if (!registrationRedirectEnabled && (onlinePaymentEnabled || manualPaymentEnabled) && !distances.some((distance) => distance.price > 0)) return setError('Set a price on at least one distance before enabling payment.');
+    if (!registrationRedirectEnabled && manualPaymentEnabled && !manualPaymentInstructions.trim()) return setError('Add payment instructions for runners (for example, Cash, GCash, or bank-transfer details).');
 
     setSaving(true);
     try {
@@ -1346,6 +1387,8 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
         name: name.trim(),
         date,
         registrationOpen,
+        ...(registrationRedirectEnabled ? { registrationRedirectEnabled: true } : {}),
+        ...(redirectValidation.normalizedUrl ? { registrationRedirectUrl: redirectValidation.normalizedUrl } : {}),
         ...(isMysteryRace ? { isMysteryRace: true } : {}),
         ...(isTestRace ? { isTestRace: true } : {}),
         onlinePaymentEnabled,
@@ -1361,6 +1404,7 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
           label: c.label.trim(),
           order: idx,
           type: c.type,
+          ...(c.type === 'intermediate' ? { mandatory: c.mandatory !== false } : {}),
           ...((c.type === 'intermediate' || c.type === 'finish') && c.cutoffMinutes ? { cutoffMinutes: Number(c.cutoffMinutes) } : {}),
         })),
         ageCategories: ageCategories.map(draftToAgeCategory),
@@ -1396,16 +1440,14 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
         ...(Object.keys(savedEntryCategoryBibTemplates).length ? { raceBibTemplatesByEntryCategory: savedEntryCategoryBibTemplates } : {}),
       };
       if (existing) {
-        // Patch only changed settings; never overwrite a concurrent start, finish or publication.
+        // Patch only changed settings; never overwrite a concurrent start, finish or publication,
+        // and never patch payment.configure-owned keys when the caller lacks payment.configure.
         const operational = ['gunStartTime','waveStartTimes','completedAt','liveBroadcastEnabled','livestreamUrl','routeMapUrl','finishReviewWindowMs','disqualifiedBibs','gearPenalties','femaleOverallRankOverrides','id','createdBy','createdAt'];
-        const existingMap = existing as unknown as Record<string, unknown>;
-        const recordMap = record as unknown as Record<string, unknown>;
-        const patch: Record<string, unknown> = {};
-        for (const key of new Set([...Object.keys(existingMap), ...Object.keys(recordMap)])) {
-          if (!operational.includes(key) && JSON.stringify(existingMap[key]) !== JSON.stringify(recordMap[key])) {
-            patch[key] = recordMap[key] === undefined ? deleteField() : recordMap[key];
-          }
-        }
+        const patch = buildRaceSetupUpdatePatch(existing, record, {
+          operationalKeys: operational,
+          canConfigurePayments: can('payment.configure'),
+          deleteSentinel: deleteField(),
+        });
         if (Object.keys(patch).length) await updateDoc(doc(db, 'races', raceId), patch as UpdateData<Race>);
       } else await setDoc(doc(db, 'races', raceId), record);
 
@@ -1603,6 +1645,16 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
   };
 
   const editingRace = editingId ? races.find((race) => race.id === editingId) : undefined;
+  const redirectValidationState = useMemo(
+    () => validateRegistrationRedirectConfig(registrationRedirectEnabled, registrationRedirectUrl),
+    [registrationRedirectEnabled, registrationRedirectUrl],
+  );
+  const showRedirectUrlError = redirectUrlTouched && !redirectValidationState.ok;
+  const previewRedirectUrl =
+    redirectValidationState.ok && redirectValidationState.normalizedUrl
+      ? redirectValidationState.normalizedUrl
+      : undefined;
+  const qrRedirectUrl = qrRace ? getRaceRegistrationRedirectUrl(qrRace) : undefined;
   const canManageOrganizerTeam = can('race.team') && (!editingRace || authority || editingRace.createdBy === actorUid);
   const filteredRaces = useMemo(() => {
     const term = raceSearch.trim().toLowerCase();
@@ -1723,6 +1775,98 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
                 className="w-full min-h-11 glass-inset px-3 py-2 text-xs font-semibold text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-red-500/50 disabled:opacity-50"
               />
             </div>
+            <div className="border-t border-[var(--border-default)] pt-3 space-y-2.5">
+              <label htmlFor="race-setup-redirect-enabled" className="flex items-center justify-between gap-3 cursor-pointer">
+                <span>
+                  <span className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">Use external registration link</span>
+                  <span className="block text-xs text-[var(--text-secondary)] mt-1">When checked, clicking Register and scanning the event QR redirect runners to the link below instead of RacePulsePH&apos;s built-in registration form.</span>
+                </span>
+                <input
+                  id="race-setup-redirect-enabled"
+                  name="registrationRedirectEnabled"
+                  disabled={!!editingId && !can('race.registration')}
+                  type="checkbox"
+                  checked={registrationRedirectEnabled}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    setRegistrationRedirectEnabled(checked);
+                    if (!checked) setRedirectUrlTouched(false);
+                  }}
+                  className="rp-checkbox shrink-0"
+                />
+              </label>
+              {(registrationRedirectEnabled || registrationRedirectUrl.trim().length > 0) && (
+                <div className="space-y-1.5">
+                  <label htmlFor="race-setup-redirect-url" className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
+                    Redirection link{' '}
+                    {registrationRedirectEnabled ? (
+                      <span className="normal-case font-normal text-red-700 dark:text-red-400">(required while checked)</span>
+                    ) : (
+                      <span className="normal-case font-normal text-[var(--text-secondary)]">(saved for when redirection is checked)</span>
+                    )}
+                  </label>
+                  <p id="race-setup-redirect-hint" className="text-xs text-[var(--text-secondary)]">
+                    Enter a full http:// or https:// registration URL (for example, https://partner.example.ph/register).
+                  </p>
+                  <input
+                    id="race-setup-redirect-url"
+                    name="registrationRedirectUrl"
+                    type="url"
+                    inputMode="url"
+                    autoCorrect="off"
+                    autoCapitalize="none"
+                    spellCheck={false}
+                    maxLength={MAX_REGISTRATION_REDIRECT_URL_LENGTH}
+                    required={registrationRedirectEnabled}
+                    disabled={!!editingId && !can('race.registration')}
+                    value={registrationRedirectUrl}
+                    onChange={(e) => {
+                      setRegistrationRedirectUrl(e.target.value);
+                      if (redirectUrlTouched && validateRegistrationRedirectConfig(registrationRedirectEnabled, e.target.value).ok) {
+                        setRedirectUrlTouched(false);
+                      }
+                    }}
+                    onBlur={() => {
+                      if (registrationRedirectEnabled || registrationRedirectUrl.trim().length > 0) {
+                        setRedirectUrlTouched(true);
+                      }
+                    }}
+                    aria-invalid={showRedirectUrlError ? 'true' : 'false'}
+                    aria-describedby={
+                      showRedirectUrlError
+                        ? 'race-setup-redirect-hint race-setup-redirect-error'
+                        : 'race-setup-redirect-hint'
+                    }
+                    placeholder="https://example.com/register"
+                    className={`w-full min-h-11 glass-inset px-3 py-2 text-xs font-mono text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-red-500/50 disabled:opacity-50 ${
+                      showRedirectUrlError ? 'border-red-600 dark:border-red-500' : ''
+                    }`}
+                  />
+                  {showRedirectUrlError && !redirectValidationState.ok && (
+                    <p id="race-setup-redirect-error" role="alert" className="text-xs font-semibold text-red-700 dark:text-red-400">
+                      {redirectValidationState.error}
+                    </p>
+                  )}
+                  {previewRedirectUrl && (
+                    <div className="flex items-center justify-between gap-2 pt-0.5">
+                      <span className="text-xs text-[var(--text-secondary)] truncate">
+                        {registrationRedirectEnabled ? 'Active destination ready' : 'Saved destination (inactive)'}
+                      </span>
+                      <a
+                        href={previewRedirectUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--surface-card)] px-2.5 text-xs font-semibold text-red-700 hover:border-red-600/50 dark:text-red-400 shrink-0"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>Test link</span>
+                        <span className="sr-only"> (opens in a new tab)</span>
+                      </a>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
           </div>
 
           <div className="glass-inset p-3 space-y-3">
@@ -1815,12 +1959,18 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
           </div>
 
           <div className="glass-inset p-3 space-y-3">
+            {registrationRedirectEnabled && (
+              <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2.5 text-xs text-[var(--text-secondary)]">
+                <p className="font-semibold text-[var(--text-primary)]">In-app payments bypassed</p>
+                <p className="mt-0.5">Online and manual payments on RacePulsePH are bypassed while external registration redirection is checked. Your saved payment settings stay intact if you turn redirection off later.</p>
+              </div>
+            )}
             <label className="flex items-center justify-between gap-3 cursor-pointer">
               <span>
                 <span className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">Online payment</span>
                 <span className="block text-xs text-[var(--text-secondary)] mt-1">Collect paid registrations securely through PayMongo. A bib is issued only after payment is confirmed.</span>
               </span>
-              <input disabled={(!!editingId && !can('payment.configure'))}
+              <input disabled={registrationRedirectEnabled || (!!editingId && !can('payment.configure'))}
                 type="checkbox"
                 checked={onlinePaymentEnabled}
                 onChange={(e) => {
@@ -1854,7 +2004,7 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
                   <span className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">Manual payment</span>
                   <span className="block text-xs text-[var(--text-secondary)] mt-1">For Cash, GCash, or bank transfer while PayMongo is pending. Runners register as pending until you mark payment received.</span>
                 </span>
-                <input disabled={(!!editingId && !can('payment.configure'))}
+                <input disabled={registrationRedirectEnabled || (!!editingId && !can('payment.configure'))}
                   type="checkbox"
                   checked={manualPaymentEnabled}
                   onChange={(e) => {
@@ -2303,6 +2453,18 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
                         className="w-16 min-h-11 glass-inset px-2 py-2 text-xs font-mono font-semibold text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-red-500/50"
                       />
                       min
+                    </label>
+                  )}
+                  {cp.type === 'intermediate' && (
+                    <label className="inline-flex min-h-11 items-center gap-2 rounded-lg border border-[var(--border-default)] bg-[var(--surface-card)] px-2.5 text-xs font-semibold text-[var(--text-primary)] shrink-0 cursor-pointer">
+                      <input
+                        disabled={(!!editingId && !can('race.categories'))}
+                        type="checkbox"
+                        checked={cp.mandatory !== false}
+                        onChange={(e) => updateCheckpoint(idx, { mandatory: e.target.checked })}
+                        className="rp-checkbox shrink-0"
+                      />
+                      <span>{cp.mandatory !== false ? 'Mandatory' : 'Optional'}</span>
                     </label>
                   )}
                   {(cp.type === 'checkin' || cp.type === 'intermediate') && (
@@ -2891,6 +3053,12 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
                       Test Race
                     </span>
                   )}
+                  {race.registrationRedirectEnabled && race.registrationRedirectUrl && (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-sky-500/35 bg-sky-500/10 text-[11px] font-semibold text-sky-800 dark:text-sky-300">
+                      <ExternalLink className="w-3 h-3" aria-hidden="true" />
+                      External Link
+                    </span>
+                  )}
                 </div>
                 <p className="text-xs text-[var(--text-secondary)]">
                   {race.date} &bull; {(race.distances || []).length} distances &bull; {race.checkpoints.length} checkpoints &bull; {(race.ageCategories || []).length} age categories
@@ -2973,6 +3141,15 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
             <QRCodeSVG ref={registrationQrRef} value={registrationUrl(qrRace.id)} size={224} level="M" includeMargin />
           </div>
           <p className="mt-3 break-all rounded-xl bg-[var(--surface-inset)] px-3 py-2 font-mono text-xs text-[var(--text-secondary)]">{registrationUrl(qrRace.id)}</p>
+          {qrRedirectUrl && (
+            <div className="mt-2 rounded-xl border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-left text-xs">
+              <p className="font-semibold text-sky-900 dark:text-sky-300 inline-flex items-center gap-1.5">
+                <ExternalLink className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                <span>Redirects to external link</span>
+              </p>
+              <p className="mt-1 break-all font-mono text-[11px] text-[var(--text-secondary)]">{qrRedirectUrl}</p>
+            </div>
+          )}
           <div className="mt-4 grid grid-cols-2 gap-2">
             <button type="button" onClick={() => void copyRegistrationUrl()} className="min-h-11 flex items-center justify-center gap-2 rounded-[14px] glass-inset px-3 py-2 text-xs font-semibold uppercase tracking-wide text-[var(--text-secondary)] transition hover:text-violet-700 dark:hover:text-violet-400"><Copy className="h-3.5 w-3.5" aria-hidden="true" /> Copy link</button>
             <button type="button" onClick={downloadRegistrationQr} className="min-h-11 flex items-center justify-center gap-2 rounded-[14px] bg-violet-700 px-3 py-2 text-xs font-semibold uppercase tracking-wide text-white transition hover:bg-violet-600"><Download className="h-3.5 w-3.5" aria-hidden="true" /> Download QR</button>

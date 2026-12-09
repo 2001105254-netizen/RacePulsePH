@@ -4,7 +4,12 @@ import { subscribeSharedRaces } from '../lib/racesStore';
 import { subscribeSharedLiveResults } from '../lib/liveResultsStore';
 import { parseDistanceAndEntryCategory } from '../lib/publicLandingStats';
 import { entryCategoryLabels, isUnnamedFreeSlot } from '../lib/raceEntry';
-import { isRaceRegistrationOpen, philippineDate } from '../lib/raceRegistration';
+import {
+  getRaceRegistrationRedirectUrl,
+  isRaceRegistrationOpen,
+  openExternalRegistrationUrl,
+  philippineDate,
+} from '../lib/raceRegistration';
 import { filterPublicRaces, isMysteryRace } from '../lib/raceModes';
 import { MysteryRaceArtwork } from './ui/MysteryRaceArtwork';
 import type { PublicLeaderboardEntry, PublicLiveResults, Race, RunnerResult } from '../types';
@@ -15,6 +20,7 @@ import {
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
+  ExternalLink,
   FileDown,
   Flag,
   Link2,
@@ -1078,12 +1084,32 @@ export default function PublicRaceLanding({
                         <span>View details</span>
                         <ArrowRight className="w-4 h-4" aria-hidden="true" />
                       </Button>
-                      {regOpen && !featuredMystery && (
-                        <Button type="button" size="default" onClick={() => onRegister(activeFeaturedRace.id)}>
-                          <UserPlus className="w-4 h-4" aria-hidden="true" />
-                          <span>Register</span>
-                        </Button>
-                      )}
+                      {regOpen && !featuredMystery && (() => {
+                        const featuredRedirectUrl = getRaceRegistrationRedirectUrl(activeFeaturedRace, today);
+                        return (
+                          <Button
+                            type="button"
+                            size="default"
+                            onClick={() => {
+                              if (featuredRedirectUrl) {
+                                openExternalRegistrationUrl(featuredRedirectUrl);
+                                return;
+                              }
+                              onRegister(activeFeaturedRace.id);
+                            }}
+                          >
+                            {featuredRedirectUrl ? (
+                              <ExternalLink className="w-4 h-4" aria-hidden="true" />
+                            ) : (
+                              <UserPlus className="w-4 h-4" aria-hidden="true" />
+                            )}
+                            <span>Register</span>
+                            {featuredRedirectUrl && (
+                              <span className="sr-only"> (opens external registration in a new tab)</span>
+                            )}
+                          </Button>
+                        );
+                      })()}
                     </m.div>
                   </div>
                 </div>
@@ -1493,16 +1519,29 @@ export default function PublicRaceLanding({
                             <span>{mystery ? 'View teaser' : isCompleted ? 'Official results' : 'View details'}</span>
                             <ArrowRight className="w-4 h-4" aria-hidden="true" />
                           </Button>
-                          {!isCompleted && regOpen && !mystery && (
-                            <Button
-                              type="button"
-                              size="default"
-                              onClick={() => onRegister(race.id)}
-                              className="min-h-11 px-4 shrink-0"
-                            >
-                              Register
-                            </Button>
-                          )}
+                          {!isCompleted && regOpen && !mystery && (() => {
+                            const cardRedirectUrl = getRaceRegistrationRedirectUrl(race, today);
+                            return (
+                              <Button
+                                type="button"
+                                size="default"
+                                onClick={() => {
+                                  if (cardRedirectUrl) {
+                                    openExternalRegistrationUrl(cardRedirectUrl);
+                                    return;
+                                  }
+                                  onRegister(race.id);
+                                }}
+                                className="min-h-11 px-4 shrink-0"
+                              >
+                                {cardRedirectUrl && <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />}
+                                <span>Register</span>
+                                {cardRedirectUrl && (
+                                  <span className="sr-only"> (opens external registration in a new tab)</span>
+                                )}
+                              </Button>
+                            );
+                          })()}
                           <Button
                             type="button"
                             variant="outline"
@@ -2046,20 +2085,34 @@ export default function PublicRaceLanding({
               >
                 <span>View details</span>
               </Button>
-              {isRaceRegistrationOpen(lightboxRace, today) && (
-                <Button
-                  type="button"
-                  size="default"
-                  onClick={() => {
-                    const raceId = lightboxRace.id;
-                    setLightboxRace(null);
-                    onRegister(raceId);
-                  }}
-                >
-                  <UserPlus className="w-4 h-4" aria-hidden="true" />
-                  <span>Register</span>
-                </Button>
-              )}
+              {isRaceRegistrationOpen(lightboxRace, today) && (() => {
+                const lightboxRedirectUrl = getRaceRegistrationRedirectUrl(lightboxRace, today);
+                return (
+                  <Button
+                    type="button"
+                    size="default"
+                    onClick={() => {
+                      const raceId = lightboxRace.id;
+                      setLightboxRace(null);
+                      if (lightboxRedirectUrl) {
+                        openExternalRegistrationUrl(lightboxRedirectUrl);
+                        return;
+                      }
+                      onRegister(raceId);
+                    }}
+                  >
+                    {lightboxRedirectUrl ? (
+                      <ExternalLink className="w-4 h-4" aria-hidden="true" />
+                    ) : (
+                      <UserPlus className="w-4 h-4" aria-hidden="true" />
+                    )}
+                    <span>Register</span>
+                    {lightboxRedirectUrl && (
+                      <span className="sr-only"> (opens external registration in a new tab)</span>
+                    )}
+                  </Button>
+                );
+              })()}
             </div>
           </div>
         </DialogSurface>

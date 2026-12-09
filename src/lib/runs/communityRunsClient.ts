@@ -844,6 +844,62 @@ export async function loadRecordedRunTrackPoints(
   }
 }
 
+export interface GpsCheckpointPassInput {
+  requestId: string;
+  raceId: string;
+  publicationId?: string;
+  checkpointId: string;
+  lat: number;
+  lon: number;
+  rawLat?: number;
+  rawLon?: number;
+  accuracyM: number;
+  chainageM?: number;
+  headingDeg?: number | null;
+  crossedAt: string;
+}
+
+export interface GpsCheckpointPassResponse {
+  recorded: boolean;
+  replayed: boolean;
+  checkpointLabel?: string;
+  mandatory?: boolean;
+  chipRead?: {
+    id: string;
+    raceId: string;
+    bibNumber: string;
+    checkpointId: string;
+    timestamp: string;
+    source: 'gps-checkpoint';
+  };
+}
+
+export async function submitGpsCheckpointPass(
+  input: GpsCheckpointPassInput,
+): Promise<GpsCheckpointPassResponse> {
+  const result = await postCommunityApiJson(
+    '/runs/checkpoint-pass',
+    {
+      requestId: input.requestId,
+      raceId: input.raceId,
+      ...(input.publicationId ? { publicationId: input.publicationId } : {}),
+      checkpointId: input.checkpointId,
+      lat: input.lat,
+      lon: input.lon,
+      ...(input.rawLat !== undefined ? { rawLat: input.rawLat } : {}),
+      ...(input.rawLon !== undefined ? { rawLon: input.rawLon } : {}),
+      accuracyM: input.accuracyM,
+      ...(input.chainageM !== undefined ? { chainageM: input.chainageM } : {}),
+      ...(input.headingDeg !== undefined && input.headingDeg !== null
+        ? { headingDeg: input.headingDeg }
+        : {}),
+      crossedAt: input.crossedAt,
+    },
+    'Checkpoint trigger',
+  );
+  return result as unknown as GpsCheckpointPassResponse;
+}
+
 export function subscribeMyRecordedRuns(
   uid: string,
   onUpdate: (runs: RecordedRunSummary[], loaded: boolean, error: string | null) => void,

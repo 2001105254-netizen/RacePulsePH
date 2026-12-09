@@ -99,6 +99,9 @@ export interface Checkpoint {
   order: number;
   // Legacy checkpoints without a type use their first/last position as Start/Finish.
   type?: CheckpointType;
+  // When false, missing this intermediate checkpoint does not flag the runner.
+  // Omitted values default to true for backward compatibility.
+  mandatory?: boolean;
   // Optional hard cutoff, measured from the runner's distance wave start. Only
   // applies to intermediate checkpoints; late scans remain recorded for auditability.
   cutoffMinutes?: number;
@@ -266,6 +269,11 @@ export interface Race {
   // Legacy races without this field remain open until their race date.
   registrationOpen?: boolean;
   registrationCloseDate?: string; // YYYY-MM-DD; defaults to the race date
+  // Optional external registration redirection. When enabled, clicking Register
+  // and opening ?register=<raceId> redirect to registrationRedirectUrl instead
+  // of RacePulsePH's built-in registration and payment flow.
+  registrationRedirectEnabled?: boolean;
+  registrationRedirectUrl?: string;
   // Paid registrations use a hosted PayMongo Checkout session. Keeping this
   // opt-in per race means existing/free events retain the current fast flow.
   onlinePaymentEnabled?: boolean;
@@ -613,7 +621,7 @@ export interface RunnerProfile {
   createdAt: string;
 }
 
-export type ChipReadSource = 'manual' | 'rfid-bridge';
+export type ChipReadSource = 'manual' | 'rfid-bridge' | 'gps-checkpoint';
 
 export interface ChipRead {
   bridgeEventId?: string;
@@ -622,6 +630,9 @@ export interface ChipRead {
   monotonicTicks?: string;
   monotonicFrequency?: string;
   clockSource?: string;
+  gpsAccuracyM?: number;
+  gpsDistanceM?: number;
+  snappedChainageM?: number;
 
   id: string;
   raceId: string;
@@ -637,6 +648,27 @@ export interface ChipRead {
 export interface RunnerSplit {
   checkpointId: string;
   timestamp: string;
+  source?: ChipReadSource;
+}
+
+/**
+ * Live runner position and latest checkpoint envelope designed for the future
+ * Public Live Race Hub live-runner-names map without requiring schema migrations.
+ */
+export interface LiveRunnerPresence {
+  id: string;
+  raceId: string;
+  bibNumber: string;
+  displayName: string;
+  distance: string;
+  lat: number;
+  lon: number;
+  chainageM?: number;
+  headingDeg?: number | null;
+  lastCheckpointId?: string;
+  lastCheckpointLabel?: string;
+  source: ChipReadSource;
+  updatedAt: string;
 }
 
 export type RunnerCourseStatus = 'finished' | 'disqualified' | 'on-course' | 'in-corral' | 'pending';

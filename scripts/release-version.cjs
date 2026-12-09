@@ -2,8 +2,9 @@
 'use strict';
 
 /**
- * Synchronizes RacePulsePH SemVer and Android versionCode across package.json,
- * package-lock.json, android/app/build.gradle, and the Windows installer script.
+ * Synchronizes RacePulsePH SemVer and Android phone + Wear OS versionCode across
+ * package.json, package-lock.json, android/app/build.gradle,
+ * android/wear/build.gradle, and the Windows installer script.
  */
 
 const fs = require('fs');
@@ -13,10 +14,13 @@ const { spawnSync } = require('child_process');
 const ROOT = process.cwd();
 const SEMVER_RE = /^(\d+)\.(\d+)\.(\d+)$/;
 
+const WEAR_VERSION_CODE_OFFSET = 200000;
+
 const PATHS = {
   pkg: 'package.json',
   lock: 'package-lock.json',
   gradle: 'android/app/build.gradle',
+  wearGradle: 'android/wear/build.gradle',
   iss: 'rfid-station/RacePulseTimingStation.iss',
 };
 
@@ -85,6 +89,8 @@ function readState() {
   const pkg = JSON.parse(readUtf8(PATHS.pkg));
   const gradleText = readUtf8(PATHS.gradle);
   const gradleVer = parseGradleVersion(gradleText);
+  const wearGradleText = fs.existsSync(path.join(ROOT, PATHS.wearGradle)) ? readUtf8(PATHS.wearGradle) : null;
+  const wearGradleVer = wearGradleText ? parseGradleVersion(wearGradleText) : null;
   const issText = fs.existsSync(path.join(ROOT, PATHS.iss)) ? readUtf8(PATHS.iss) : '';
   const lockText = fs.existsSync(path.join(ROOT, PATHS.lock)) ? readUtf8(PATHS.lock) : null;
   const lock = lockText ? JSON.parse(lockText) : null;
@@ -96,6 +102,8 @@ function readState() {
     lockRootPackageVersion: lock?.packages?.['']?.version || null,
     gradleVersionCode: gradleVer.versionCode,
     gradleVersionName: gradleVer.versionName,
+    wearGradleVersionCode: wearGradleVer ? wearGradleVer.versionCode : null,
+    wearGradleVersionName: wearGradleVer ? wearGradleVer.versionName : null,
     issVersion: issText ? parseIssVersion(issText) : null,
   };
 }
@@ -132,6 +140,18 @@ function writeState(nextVersion, nextCode) {
     .replace(/^(\s*versionName\s+)"[^"]+"/m, `$1"${nextVersion}"`);
   writeWithEol(PATHS.gradle, gradleText);
 
+  if (fs.existsSync(path.join(ROOT, PATHS.wearGradle))) {
+    let wearGradleText = readUtf8(PATHS.wearGradle);
+    if (!/^\s*versionCode\s+\d+\b/m.test(wearGradleText) || !/^\s*versionName\s+"[^"]+"/m.test(wearGradleText)) {
+      throw new Error(`Could not locate versionCode/versionName in ${PATHS.wearGradle}`);
+    }
+    const nextWearCode = nextCode + WEAR_VERSION_CODE_OFFSET;
+    wearGradleText = wearGradleText
+      .replace(/^(\s*versionCode\s+)\d+/m, `$1${nextWearCode}`)
+      .replace(/^(\s*versionName\s+)"[^"]+"/m, `$1"${nextVersion}"`);
+    writeWithEol(PATHS.wearGradle, wearGradleText);
+  }
+
   if (fs.existsSync(path.join(ROOT, PATHS.iss))) {
     let issText = readUtf8(PATHS.iss);
     if (/^#define\s+AppVersion\s+"[^"]+"/m.test(issText)) {
@@ -157,6 +177,19 @@ function checkParity(state) {
   }
   if (state.gradleVersionName !== state.pkgVersion) {
     issues.push(`android/app/build.gradle versionName "${state.gradleVersionName}" != "${state.pkgVersion}"`);
+  }
+  if (state.wearGradleVersionCode !== undefined && state.wearGradleVersionCode !== null) {
+    const expectedWearCode = Number.isInteger(state.gradleVersionCode)
+      ? state.gradleVersionCode + WEAR_VERSION_CODE_OFFSET
+      : null;
+    if (!Number.isInteger(state.wearGradleVersionCode) || state.wearGradleVersionCode !== expectedWearCode) {
+      issues.push(
+        `android/wear/build.gradle versionCode "${state.wearGradleVersionCode}" != expected "${expectedWearCode}" (phone versionCode + ${WEAR_VERSION_CODE_OFFSET})`
+      );
+    }
+  }
+  if (state.wearGradleVersionName !== undefined && state.wearGradleVersionName !== null && state.wearGradleVersionName !== state.pkgVersion) {
+    issues.push(`android/wear/build.gradle versionName "${state.wearGradleVersionName}" != "${state.pkgVersion}"`);
   }
   if (state.issVersion !== null && state.issVersion !== state.pkgVersion) {
     issues.push(`rfid-station/RacePulseTimingStation.iss AppVersion "${state.issVersion}" != "${state.pkgVersion}"`);
@@ -280,6 +313,7 @@ if (require.main === module) {
 }
 
 module.exports = {
+  WEAR_VERSION_CODE_OFFSET,
   parseSemver,
   compareSemver,
   bumpSemver,

@@ -10,6 +10,7 @@ import {
   Circle,
   ClipboardList,
   Compass,
+  ExternalLink,
   Flag,
   HelpCircle,
   Map as MapIcon,
@@ -22,7 +23,11 @@ import {
 } from 'lucide-react';
 import { db } from '../../firebase';
 import type { AthleteProgression } from '../../lib/badges/types';
-import { isRaceRegistrationOpen } from '../../lib/raceRegistration';
+import {
+  getRaceRegistrationRedirectUrl,
+  isRaceRegistrationOpen,
+  openExternalRegistrationUrl,
+} from '../../lib/raceRegistration';
 import { isMysteryRace, isTestRace } from '../../lib/raceModes';
 import {
   computeRegistrationCountdown,
@@ -290,6 +295,12 @@ const RunnerHomePanel = memo(function RunnerHomePanel({
   ];
 
   const openRaceRegistration = (raceId: string) => {
+    const targetRace = races.find((candidate) => candidate.id === raceId);
+    const redirectUrl = getRaceRegistrationRedirectUrl(targetRace, todayStr);
+    if (redirectUrl) {
+      openExternalRegistrationUrl(redirectUrl);
+      return;
+    }
     if (onRegisterRace) {
       onRegisterRace(raceId);
       return;
@@ -718,16 +729,26 @@ const RunnerHomePanel = memo(function RunnerHomePanel({
                       </div>
 
                       <div className="flex flex-wrap items-center gap-2 pt-1">
-                        {canRegister && (
-                          <button
-                            type="button"
-                            onClick={() => openRaceRegistration(featuredEvent.id)}
-                            className="min-h-11 flex-1 sm:flex-none px-4 rounded-xl bg-red-700 hover:bg-red-600 text-white text-xs font-semibold inline-flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
-                          >
-                            <span>{isJoined ? 'Update Registration' : 'Register Now'}</span>
-                            <ArrowRight className="w-4 h-4 shrink-0" aria-hidden="true" />
-                          </button>
-                        )}
+                        {canRegister && (() => {
+                          const featuredRedirectUrl = getRaceRegistrationRedirectUrl(featuredEvent, todayStr);
+                          return (
+                            <button
+                              type="button"
+                              onClick={() => openRaceRegistration(featuredEvent.id)}
+                              className="min-h-11 flex-1 sm:flex-none px-4 rounded-xl bg-red-700 hover:bg-red-600 text-white text-xs font-semibold inline-flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
+                            >
+                              <span>{featuredRedirectUrl ? 'Register Now' : isJoined ? 'Update Registration' : 'Register Now'}</span>
+                              {featuredRedirectUrl ? (
+                                <ExternalLink className="w-4 h-4 shrink-0" aria-hidden="true" />
+                              ) : (
+                                <ArrowRight className="w-4 h-4 shrink-0" aria-hidden="true" />
+                              )}
+                              {featuredRedirectUrl && (
+                                <span className="sr-only"> (opens external registration in a new tab)</span>
+                              )}
+                            </button>
+                          );
+                        })()}
                         <button
                           type="button"
                           onClick={() => openRaceDetails(featuredEvent.id)}
@@ -824,16 +845,26 @@ const RunnerHomePanel = memo(function RunnerHomePanel({
                             >
                               Details
                             </button>
-                            {canRegister && (
-                              <button
-                                type="button"
-                                onClick={() => openRaceRegistration(race.id)}
-                                className="min-h-11 flex-1 px-3 rounded-xl border border-red-600/35 bg-red-600/10 hover:bg-red-700 hover:text-white text-red-700 dark:text-red-300 text-xs font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
-                              >
-                                <span>{isJoined ? 'Edit Entry' : 'Register'}</span>
-                                <ArrowRight className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                              </button>
-                            )}
+                            {canRegister && (() => {
+                              const cardRedirectUrl = getRaceRegistrationRedirectUrl(race, todayStr);
+                              return (
+                                <button
+                                  type="button"
+                                  onClick={() => openRaceRegistration(race.id)}
+                                  className="min-h-11 flex-1 px-3 rounded-xl border border-red-600/35 bg-red-600/10 hover:bg-red-700 hover:text-white text-red-700 dark:text-red-300 text-xs font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
+                                >
+                                  <span>{cardRedirectUrl ? 'Register' : isJoined ? 'Edit Entry' : 'Register'}</span>
+                                  {cardRedirectUrl ? (
+                                    <ExternalLink className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                                  ) : (
+                                    <ArrowRight className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                                  )}
+                                  {cardRedirectUrl && (
+                                    <span className="sr-only"> (opens external registration in a new tab)</span>
+                                  )}
+                                </button>
+                              );
+                            })()}
                           </div>
                           <button
                             type="button"
@@ -1192,16 +1223,26 @@ const RunnerHomePanel = memo(function RunnerHomePanel({
                           </div>
 
                           <div className="flex items-center gap-2 shrink-0">
-                            {isOpen && canRegister && !mystery ? (
-                              <button
-                                type="button"
-                                onClick={() => openRaceRegistration(race.id)}
-                                className="min-h-11 lg:min-h-9 px-3 rounded-xl border border-red-600/35 bg-red-600/10 hover:bg-red-700 hover:text-white text-red-700 dark:text-red-300 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors"
-                              >
-                                <span>{isJoined ? 'Edit' : 'Register'}</span>
-                                <ArrowRight className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                              </button>
-                            ) : onOpenExplore ? (
+                            {isOpen && canRegister && !mystery ? (() => {
+                              const scheduleRedirectUrl = getRaceRegistrationRedirectUrl(race, todayStr);
+                              return (
+                                <button
+                                  type="button"
+                                  onClick={() => openRaceRegistration(race.id)}
+                                  className="min-h-11 lg:min-h-9 px-3 rounded-xl border border-red-600/35 bg-red-600/10 hover:bg-red-700 hover:text-white text-red-700 dark:text-red-300 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+                                >
+                                  <span>{scheduleRedirectUrl ? 'Register' : isJoined ? 'Edit' : 'Register'}</span>
+                                  {scheduleRedirectUrl ? (
+                                    <ExternalLink className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                                  ) : (
+                                    <ArrowRight className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                                  )}
+                                  {scheduleRedirectUrl && (
+                                    <span className="sr-only"> (opens external registration in a new tab)</span>
+                                  )}
+                                </button>
+                              );
+                            })() : onOpenExplore ? (
                               <button
                                 type="button"
                                 onClick={() => onOpenExplore('races', 'all', race.id)}

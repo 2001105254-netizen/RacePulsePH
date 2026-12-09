@@ -489,6 +489,12 @@ service cloud.firestore {
       return settings is map && settings.size() <= 32;
     }
 
+    function isValidRaceRedirect(data) {
+      return (!('registrationRedirectEnabled' in data) || data.registrationRedirectEnabled is bool)
+        && (!('registrationRedirectUrl' in data) || data.registrationRedirectUrl == '' || isSafeHttpUrl(data.registrationRedirectUrl))
+        && (!(data.get('registrationRedirectEnabled', false) == true) || isSafeHttpUrl(data.get('registrationRedirectUrl', '')));
+    }
+
     function raceUpdateAllowed(raceId) {
       let callerSnap = request.auth != null ? get(/databases/$(database)/documents/users/$(request.auth.uid)) : null;
       return callerSnap != null && raceUpdateAllowedWithCaller(raceId, callerSnap.data);
@@ -504,8 +510,9 @@ service cloud.firestore {
       return acc.status == 'active' && caller.get('accessRemoved', false) != true && raceScopeForCaller(raceId, caller, acc) && request.resource.data.createdBy == resource.data.createdBy && request.resource.data.createdAt == resource.data.createdAt
         && (!fields.hasAny(['livestreamUrl']) || request.resource.data.get('livestreamUrl', '') == '' || isSafeHttpUrl(request.resource.data.livestreamUrl))
         && (!fields.hasAny(['routeMapUrl']) || request.resource.data.get('routeMapUrl', '') == '' || isSafeHttpUrl(request.resource.data.routeMapUrl))
+        && (!fields.hasAny(['registrationRedirectEnabled','registrationRedirectUrl']) || (permBase('race.registration', role, approved, p, o) && isValidRaceRedirect(request.resource.data)))
         && (!fields.hasAny(['routeGpxUrl']) || request.resource.data.get('routeGpxUrl', '') == '' || isSafeStorageOrHttpsUrl(request.resource.data.routeGpxUrl))
-        && fields.hasOnly(['name','date','inclusions','checkpoints','ageCategories','youngestRunnerAwardEnabled','oldestRunnerAwardEnabled','distances','entryCategories','registrationOpen','registrationCloseDate','onlinePaymentEnabled','paymentFeeMode','manualPaymentEnabled','manualPaymentInstructions','manualPaymentQrImage','posterImage','inclusionImage','routeGpxUrl','routeGpxFileName','routeGpxUploadedAt','raceBibTemplateImage','raceBibCustomFont','raceBibLayout','raceBibTemplatesByDistance','raceBibTemplatesByEntryCategory','raceBibShowRaffleNumber','raceBibShowQrCode','organizerIds','gunStartTime','waveStartTimes','waveTimingSettings','completedAt','liveBroadcastEnabled','livestreamUrl','routeMapUrl','finishReviewWindowMs','disqualifiedBibs','podiumIneligibleBibs','gearPenalties','penaltyAffectsCutoff','isMysteryRace','isTestRace'])
+        && fields.hasOnly(['name','date','inclusions','checkpoints','ageCategories','youngestRunnerAwardEnabled','oldestRunnerAwardEnabled','distances','entryCategories','registrationOpen','registrationCloseDate','registrationRedirectEnabled','registrationRedirectUrl','onlinePaymentEnabled','paymentFeeMode','manualPaymentEnabled','manualPaymentInstructions','manualPaymentQrImage','posterImage','inclusionImage','routeGpxUrl','routeGpxFileName','routeGpxUploadedAt','raceBibTemplateImage','raceBibCustomFont','raceBibLayout','raceBibTemplatesByDistance','raceBibTemplatesByEntryCategory','raceBibShowRaffleNumber','raceBibShowQrCode','organizerIds','gunStartTime','waveStartTimes','waveTimingSettings','completedAt','liveBroadcastEnabled','livestreamUrl','routeMapUrl','finishReviewWindowMs','disqualifiedBibs','podiumIneligibleBibs','gearPenalties','penaltyAffectsCutoff','isMysteryRace','isTestRace'])
         && (!fields.hasAny(['isMysteryRace']) || (permBase('race.edit', role, approved, p, o) && (!('isMysteryRace' in request.resource.data) || request.resource.data.isMysteryRace is bool)))
         && (!fields.hasAny(['isTestRace']) || (permBase('race.edit', role, approved, p, o) && (!('isTestRace' in request.resource.data) || request.resource.data.isTestRace is bool)))
         && (!fields.hasAny(['finishReviewWindowMs']) || (permBase('timing.correct', role, approved, p, o) && request.resource.data.finishReviewWindowMs is number && request.resource.data.finishReviewWindowMs >= 0 && request.resource.data.finishReviewWindowMs <= 60000))
@@ -533,6 +540,8 @@ service cloud.firestore {
         && request.resource.data.get('createdAt', '') is string
         && (!('livestreamUrl' in request.resource.data) || request.resource.data.livestreamUrl == '' || isSafeHttpUrl(request.resource.data.livestreamUrl))
         && (!('routeMapUrl' in request.resource.data) || request.resource.data.routeMapUrl == '' || isSafeHttpUrl(request.resource.data.routeMapUrl))
+        && isValidRaceRedirect(request.resource.data)
+        && (!(request.resource.data.get('registrationRedirectEnabled', false) == true) || permission('race.registration'))
         && (!('routeGpxUrl' in request.resource.data) || request.resource.data.routeGpxUrl == '' || isSafeStorageOrHttpsUrl(request.resource.data.routeGpxUrl))
         && !('gunStartTime' in request.resource.data) && !('waveStartTimes' in request.resource.data) && !('completedAt' in request.resource.data)
         && !('disqualifiedBibs' in request.resource.data) && !('podiumIneligibleBibs' in request.resource.data) && !('gearPenalties' in request.resource.data)
@@ -888,6 +897,7 @@ service cloud.firestore {
       let raceDistances = race.get('distances', []);
       return race.get('registrationOpen', true)
         && race.get('isMysteryRace', false) != true
+        && race.get('registrationRedirectEnabled', false) != true
         && (race.get('isTestRace', false) != true
           || race.get('createdBy', '') == request.auth.uid
           || request.auth.uid in race.get('organizerIds', [])
@@ -1093,14 +1103,15 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'id', 'raceId', 'bibNumber', 'chipId', 'checkpointId', 'timestamp', 'source',
           'recordedBy', 'createdAt', 'bridgeEventId', 'antenna', 'readerSequence',
-          'monotonicTicks', 'monotonicFrequency', 'clockSource'
+          'monotonicTicks', 'monotonicFrequency', 'clockSource',
+          'gpsAccuracyM', 'gpsDistanceM', 'snappedChainageM'
         ])
         && (!('id' in data) || (data.id is string && data.id.size() >= 1 && data.id.size() <= 128))
         && data.raceId is string && data.raceId.size() >= 1 && data.raceId.size() <= 128
         && data.bibNumber is string && data.bibNumber.size() >= 1 && data.bibNumber.size() <= 20
         && data.checkpointId is string && data.checkpointId.size() >= 1 && data.checkpointId.size() <= 128
         && data.timestamp is string && data.timestamp.size() >= 1 && data.timestamp.size() <= 128
-        && data.source is string && (data.source == 'manual' || data.source == 'rfid-bridge')
+        && data.source is string && (data.source == 'manual' || data.source == 'rfid-bridge' || data.source == 'gps-checkpoint')
         && data.recordedBy is string && data.recordedBy.size() >= 1 && data.recordedBy.size() <= 128
         && data.createdAt is string && data.createdAt.size() >= 1 && data.createdAt.size() <= 128
         && (!('chipId' in data) || (data.chipId is string && data.chipId.size() <= 128))
@@ -1109,7 +1120,10 @@ service cloud.firestore {
         && (!('readerSequence' in data) || (data.readerSequence is int && data.readerSequence >= 0))
         && (!('monotonicTicks' in data) || (data.monotonicTicks is string && data.monotonicTicks.size() <= 32))
         && (!('monotonicFrequency' in data) || (data.monotonicFrequency is string && data.monotonicFrequency.size() <= 32))
-        && (!('clockSource' in data) || (data.clockSource is string && data.clockSource.size() <= 64));
+        && (!('clockSource' in data) || (data.clockSource is string && data.clockSource.size() <= 64))
+        && (!('gpsAccuracyM' in data) || (data.gpsAccuracyM is number && data.gpsAccuracyM > 0 && data.gpsAccuracyM <= 500))
+        && (!('gpsDistanceM' in data) || (data.gpsDistanceM is number && data.gpsDistanceM >= 0 && data.gpsDistanceM <= 1000))
+        && (!('snappedChainageM' in data) || (data.snappedChainageM is number && data.snappedChainageM >= 0 && data.snappedChainageM <= 500000));
     }
 
     match /chipReads/{readId} {
@@ -1117,6 +1131,16 @@ service cloud.firestore {
       allow create: if isValidChipRead(request.resource.data) && request.resource.data.recordedBy == request.auth.uid && racePermission('timing.scan', request.resource.data.raceId) && !('completedAt' in get(/databases/$(database)/documents/races/$(request.resource.data.raceId)).data);
       allow update: if request.resource.data == resource.data && racePermission('timing.scan', resource.data.raceId);
       allow delete: if (isSuperAdmin() && raceScope(resource.data.raceId)) || racePermission('timing.correct', resource.data.raceId);
+    }
+
+    // Server-maintained live runner checkpoint/position presence for Timing Console
+    // and future Public Live Race Hub live runner names. Clients never write directly.
+    match /liveRunnerPresence/{presenceId} {
+      allow read: if isStaff()
+        || managesRace(resource.data.raceId)
+        || (exists(/databases/$(database)/documents/races/$(resource.data.raceId))
+            && get(/databases/$(database)/documents/races/$(resource.data.raceId)).data.get('liveBroadcastEnabled', false) == true);
+      allow write: if false;
     }
 
     // ========== ISOLATED TIMING TEST RUNS (SANDBOX) ==========

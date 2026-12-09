@@ -62,6 +62,10 @@ export interface RunnerLocationProjection {
   passNumber: number;
   offRouteMeters: number;
   onCourse: boolean;
+  snappedLat: number;
+  snappedLon: number;
+  routeTangentDeg: number | null;
+  bearingToCourseDeg: number | null;
   nearestElevationM?: number;
   nearestGradePct?: number;
   nearestMarker: RouteMarker | null;
@@ -73,6 +77,7 @@ export interface RunnerLocationProjection {
 }
 
 const DEFAULT_ON_COURSE_TOLERANCE_M = 50;
+const ON_COURSE_HYSTERESIS_BONUS_M = 15;
 const STALE_FIX_THRESHOLD_MS = 15_000;
 
 /**
@@ -89,6 +94,7 @@ export function computeRunnerLocationRelativeToRoute(
     accuracyM?: number;
     previousChainageM?: number;
     headingDeg?: number | null;
+    wasOnCourse?: boolean;
   },
 ): RunnerLocationProjection | null {
   if (!route || !Array.isArray(route.points) || route.points.length === 0) return null;
@@ -174,16 +180,46 @@ export function computeRunnerLocationRelativeToRoute(
       ? Number(Math.min(100, Math.max(0, (best.chainageM / route.distanceM) * 100)).toFixed(1))
       : 0;
 
-  const onCourseToleranceM =
+  const baseToleranceM =
     options?.accuracyM !== undefined && Number.isFinite(options.accuracyM)
-      ? Math.max(35, Math.min(65, 25 + options.accuracyM * 0.5))
+      ? Math.max(45, Math.min(55, 35 + options.accuracyM * 0.5))
       : DEFAULT_ON_COURSE_TOLERANCE_M;
+  const onCourseToleranceM =
+    options?.wasOnCourse === true
+      ? Math.min(68, baseToleranceM + ON_COURSE_HYSTERESIS_BONUS_M + 3)
+      : baseToleranceM;
+  const onCourse = best.offsetMeters <= onCourseToleranceM;
+
+  const aheadTangent = locateAtChainage(route, Math.min(route.distanceM, best.chainageM + 20), best.passNumber);
+  const behindTangent = locateAtChainage(route, Math.max(0, best.chainageM - 20), best.passNumber);
+  const routeTangentDeg =
+    aheadTangent.chainageM > behindTangent.chainageM
+      ? Math.round(
+          computeBearingDeg(
+            { lat: behindTangent.latitude, lon: behindTangent.longitude },
+            { lat: aheadTangent.latitude, lon: aheadTangent.longitude },
+          ),
+        )
+      : null;
+
+  const bearingToCourseDeg = !onCourse
+    ? Math.round(
+        computeBearingDeg(
+          { lat: latitude, lon: longitude },
+          { lat: best.latitude, lon: best.longitude },
+        ),
+      )
+    : null;
 
   return {
     chainageM: best.chainageM,
     passNumber: best.passNumber,
     offRouteMeters: best.offsetMeters,
-    onCourse: best.offsetMeters <= onCourseToleranceM,
+    onCourse,
+    snappedLat: Number(best.latitude.toFixed(6)),
+    snappedLon: Number(best.longitude.toFixed(6)),
+    routeTangentDeg,
+    bearingToCourseDeg,
     nearestElevationM: best.elevation ?? cursor.elevation,
     nearestGradePct: cursor.gradePct,
     nearestMarker,

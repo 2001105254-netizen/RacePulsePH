@@ -51,6 +51,7 @@ const COMMUNITY_MUTATION_PATHS = new Set([
 ]);
 
 const COMMUNITY_SOCIAL_MUTATION_PATHS = new Set([
+  '/runs/checkpoint-pass',
   '/clubs/join',
   '/clubs/leave',
   '/clubs/primary',

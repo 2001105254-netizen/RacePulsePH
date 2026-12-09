@@ -13,6 +13,7 @@ import {
   ChevronRight,
   ClipboardList,
   Coins,
+  ExternalLink,
   Flag,
   Hash,
   HeartPulse,
@@ -52,7 +53,11 @@ import { buildHumanFormSignals } from '../../lib/botProtection';
 import { computeBackoffMs } from '../../lib/resilientFetch';
 import TurnstileChallenge from '../TurnstileChallenge';
 import { entryCategoryLabels, entryMemberCount, raceEntryCategories, runnerEntryCategory } from '../../lib/raceEntry';
-import { isRaceRegistrationOpen } from '../../lib/raceRegistration';
+import {
+  getRaceRegistrationRedirectUrl,
+  isRaceRegistrationOpen,
+  openExternalRegistrationUrl,
+} from '../../lib/raceRegistration';
 import { isMysteryRace, isTestRace } from '../../lib/raceModes';
 import {
   formatFullName,
@@ -851,15 +856,27 @@ function OpenEventCanvasView({
         }
         primaryAction={
           <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={onStartForm}
-              disabled={!canRegister}
-              className="min-h-11 flex-1 px-4 rounded-xl bg-red-700 hover:bg-red-600 text-white text-xs font-semibold inline-flex items-center justify-center gap-2 transition-colors disabled:opacity-50"
-            >
-              <span>{existingForRace ? 'Update Entry' : 'Register Now'}</span>
-              <ArrowRight className="w-4 h-4" aria-hidden="true" />
-            </button>
+            {(() => {
+              const canvasRedirectUrl = getRaceRegistrationRedirectUrl(race);
+              return (
+                <button
+                  type="button"
+                  onClick={onStartForm}
+                  disabled={!canRegister}
+                  className="min-h-11 flex-1 px-4 rounded-xl bg-red-700 hover:bg-red-600 text-white text-xs font-semibold inline-flex items-center justify-center gap-2 transition-colors disabled:opacity-50"
+                >
+                  <span>{canvasRedirectUrl ? 'Register' : existingForRace ? 'Update Entry' : 'Register Now'}</span>
+                  {canvasRedirectUrl ? (
+                    <ExternalLink className="w-4 h-4" aria-hidden="true" />
+                  ) : (
+                    <ArrowRight className="w-4 h-4" aria-hidden="true" />
+                  )}
+                  {canvasRedirectUrl && (
+                    <span className="sr-only"> (opens external registration in a new tab)</span>
+                  )}
+                </button>
+              );
+            })()}
             <button
               type="button"
               onClick={onBrowseAllRaces}
@@ -1223,10 +1240,15 @@ export default function RunnerEventsPanel({
   // Keep a valid active selection on desktop and sync deep links
   useEffect(() => {
     if (!requestedRaceId || !racesLoaded) return;
-    const isOpenMatch = openRaces.some((r) => r.id === requestedRaceId);
-    if (isOpenMatch) {
+    const openMatch = openRaces.find((r) => r.id === requestedRaceId);
+    if (openMatch) {
       setSelectedRaceId(requestedRaceId);
-      if (requestedRaceAction === 'register') {
+      const redirectUrl = requestedRaceAction === 'register' ? getRaceRegistrationRedirectUrl(openMatch) : undefined;
+      if (redirectUrl) {
+        setShowForm(false);
+        setMobileInspecting(true);
+        openExternalRegistrationUrl(redirectUrl);
+      } else if (requestedRaceAction === 'register') {
         setShowForm(true);
         setMobileInspecting(false);
       } else {
@@ -1862,7 +1884,63 @@ export default function RunnerEventsPanel({
     );
   }
 
+  const handleStartRegistration = (race: Race) => {
+    const redirectUrl = getRaceRegistrationRedirectUrl(race);
+    if (redirectUrl) {
+      openExternalRegistrationUrl(redirectUrl);
+      return;
+    }
+    setSelectedRaceId(race.id);
+    setShowForm(true);
+  };
+
   if (showForm && selectedRace) {
+    const activeRedirectUrl = getRaceRegistrationRedirectUrl(selectedRace);
+    if (activeRedirectUrl) {
+      return (
+        <div className="max-w-2xl mx-auto px-3 sm:px-4 py-6 space-y-4">
+          <button
+            type="button"
+            onClick={() => setShowForm(false)}
+            className="min-h-11 py-1 text-xs font-semibold text-[var(--text-secondary)] hover:text-red-700 dark:hover:text-red-400 inline-flex items-center gap-2 transition cursor-pointer"
+          >
+            <ArrowLeft className="w-4 h-4" aria-hidden="true" /> Back to Event Details
+          </button>
+          <div className="glass-panel p-5 sm:p-6 space-y-4">
+            <div className="space-y-1.5">
+              <h2 className="text-base sm:text-lg font-semibold font-display text-[var(--text-primary)]">
+                External registration for {selectedRace.name}
+              </h2>
+              <p className="text-xs text-[var(--text-secondary)]">
+                This event uses an external registration page configured by the organizer. Continue below to register outside RacePulsePH.
+              </p>
+            </div>
+            <p className="break-all rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] px-3 py-2 font-mono text-xs text-[var(--text-secondary)]">
+              {activeRedirectUrl}
+            </p>
+            <div className="flex flex-wrap items-center gap-2">
+              <a
+                href={activeRedirectUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="min-h-11 px-4 rounded-xl bg-red-700 hover:bg-red-600 text-white text-xs font-semibold inline-flex items-center justify-center gap-2 transition-colors"
+              >
+                <ExternalLink className="w-4 h-4" aria-hidden="true" />
+                <span>Open External Registration</span>
+                <span className="sr-only"> (opens in a new tab)</span>
+              </a>
+              <button
+                type="button"
+                onClick={() => setShowForm(false)}
+                className="min-h-11 px-4 rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-primary)] cursor-pointer"
+              >
+                Back to Event Details
+              </button>
+            </div>
+          </div>
+        </div>
+      );
+    }
     const selectedDistanceObj = raceDistances.find((item) => item.label === distance);
     const entryFee = selectedDistanceObj?.price || 0;
     const finalEntryFee = activeCouponForDistance ? activeCouponForDistance.finalAmount : entryFee;
@@ -3219,7 +3297,7 @@ export default function RunnerEventsPanel({
           canInvite={can('personal.invites')}
           friendIdentity={friendIdentity}
           sharedFriends={sharedFriends}
-          onStartForm={() => setShowForm(true)}
+          onStartForm={() => handleStartRegistration(selectedRace)}
           onBrowseAllRaces={onBrowseAllRaces}
           onOpenLightbox={setLightboxMedia}
           onBack={() => setMobileInspecting(false)}
@@ -3479,18 +3557,27 @@ export default function RunnerEventsPanel({
                                 >
                                   Event details
                                 </button>
-                                <button
-                                  type="button"
-                                  data-tour-target={raceIndex === 0 ? 'race-register-btn' : undefined}
-                                  onClick={() => {
-                                    setSelectedRaceId(race.id);
-                                    setShowForm(true);
-                                  }}
-                                  className="min-h-11 flex-1 px-3 rounded-xl bg-red-700 hover:bg-red-600 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
-                                >
-                                  <span>{isJoined ? 'Edit entry' : 'Register'}</span>
-                                  <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
-                                </button>
+                                {(() => {
+                                  const cardRedirectUrl = getRaceRegistrationRedirectUrl(race);
+                                  return (
+                                    <button
+                                      type="button"
+                                      data-tour-target={raceIndex === 0 ? 'race-register-btn' : undefined}
+                                      onClick={() => handleStartRegistration(race)}
+                                      className="min-h-11 flex-1 px-3 rounded-xl bg-red-700 hover:bg-red-600 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                                    >
+                                      <span>{cardRedirectUrl ? 'Register' : isJoined ? 'Edit entry' : 'Register'}</span>
+                                      {cardRedirectUrl ? (
+                                        <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
+                                      ) : (
+                                        <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
+                                      )}
+                                      {cardRedirectUrl && (
+                                        <span className="sr-only"> (opens external registration in a new tab)</span>
+                                      )}
+                                    </button>
+                                  );
+                                })()}
                               </div>
                               <button
                                 type="button"
@@ -3665,22 +3752,31 @@ export default function RunnerEventsPanel({
                                 >
                                   {isSelected ? 'Viewing' : 'View details'}
                                 </button>
-                                <button
-                                  type="button"
-                                  data-tour-target={raceIndex === 0 ? 'race-register-btn' : undefined}
-                                  onClick={() => {
-                                    setSelectedRaceId(race.id);
-                                    setShowForm(true);
-                                  }}
-                                  className={`min-h-10 px-3.5 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
-                                    isJoined
-                                      ? 'border border-[var(--border-button)] bg-[var(--surface-card)] hover:border-red-600 text-[var(--text-primary)]'
-                                      : 'bg-red-700 hover:bg-red-600 text-white'
-                                  }`}
-                                >
-                                  <span>{isJoined ? 'Update' : 'Register'}</span>
-                                  <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
-                                </button>
+                                {(() => {
+                                  const desktopCardRedirectUrl = getRaceRegistrationRedirectUrl(race);
+                                  return (
+                                    <button
+                                      type="button"
+                                      data-tour-target={raceIndex === 0 ? 'race-register-btn' : undefined}
+                                      onClick={() => handleStartRegistration(race)}
+                                      className={`min-h-10 px-3.5 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
+                                        isJoined && !desktopCardRedirectUrl
+                                          ? 'border border-[var(--border-button)] bg-[var(--surface-card)] hover:border-red-600 text-[var(--text-primary)]'
+                                          : 'bg-red-700 hover:bg-red-600 text-white'
+                                      }`}
+                                    >
+                                      <span>{desktopCardRedirectUrl ? 'Register' : isJoined ? 'Update' : 'Register'}</span>
+                                      {desktopCardRedirectUrl ? (
+                                        <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
+                                      ) : (
+                                        <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
+                                      )}
+                                      {desktopCardRedirectUrl && (
+                                        <span className="sr-only"> (opens external registration in a new tab)</span>
+                                      )}
+                                    </button>
+                                  );
+                                })()}
                               </div>
                               <button
                                 type="button"
@@ -3824,15 +3920,33 @@ export default function RunnerEventsPanel({
 
                 {/* Pinned Dock Footer */}
                 <div className="shrink-0 p-3 border-t border-[var(--border-default)] bg-[var(--surface-inset)]/70 grid grid-cols-1 [@media(max-height:480px)]:grid-cols-2 gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setShowForm(true)}
-                    disabled={!can('personal.register')}
-                    className="min-h-11 w-full px-4 rounded-xl bg-red-700 hover:bg-red-600 text-white text-xs font-semibold uppercase tracking-wider inline-flex items-center justify-center gap-2 transition-colors disabled:opacity-50"
-                  >
-                    <span>{existingForRace ? 'Continue to Update Details' : 'Continue to Runner Details'}</span>
-                    <ArrowRight className="w-4 h-4" aria-hidden="true" />
-                  </button>
+                  {(() => {
+                    const dockRedirectUrl = getRaceRegistrationRedirectUrl(selectedRace);
+                    return (
+                      <button
+                        type="button"
+                        onClick={() => handleStartRegistration(selectedRace)}
+                        disabled={!can('personal.register')}
+                        className="min-h-11 w-full px-4 rounded-xl bg-red-700 hover:bg-red-600 text-white text-xs font-semibold uppercase tracking-wider inline-flex items-center justify-center gap-2 transition-colors disabled:opacity-50"
+                      >
+                        <span>
+                          {dockRedirectUrl
+                            ? 'Open External Registration'
+                            : existingForRace
+                              ? 'Continue to Update Details'
+                              : 'Continue to Runner Details'}
+                        </span>
+                        {dockRedirectUrl ? (
+                          <ExternalLink className="w-4 h-4" aria-hidden="true" />
+                        ) : (
+                          <ArrowRight className="w-4 h-4" aria-hidden="true" />
+                        )}
+                        {dockRedirectUrl && (
+                          <span className="sr-only"> (opens in a new tab)</span>
+                        )}
+                      </button>
+                    );
+                  })()}
                   <button
                     type="button"
                     onClick={onBrowseAllRaces}

@@ -42,6 +42,18 @@ import type {
   RouteSelectionState,
 } from '../../lib/routes/types';
 import {
+  createHeadingFusionState,
+  updateFusedHeading,
+  type HeadingFusionState,
+} from '../../lib/routes/compassFusion';
+import {
+  createCalibrationState,
+  ingestCalibrationSample,
+  resetCalibrationState,
+  type RouteCalibrationState,
+} from '../../lib/routes/routeCalibration';
+import { useDeviceCompass } from '../../lib/routes/useDeviceCompass';
+import {
   computeRunnerLocationRelativeToRoute,
   useRunnerGeolocation,
 } from '../../lib/routes/useRunnerGeolocation';
@@ -54,11 +66,26 @@ import { resolveCalorieWeightKg } from '../../lib/runs/calorieEngine';
 import {
   CommunityRunApiError,
   completeRecordedRunWithOutcome,
+  createCommunityRequestId,
   createRecordedRunId,
   prepareCompleteRecordedRunInput,
+  submitGpsCheckpointPass,
   type CompleteRecordedRunInput,
   type CompleteRecordedRunResponse,
 } from '../../lib/runs/communityRunsClient';
+import {
+  createCheckpointTriggerState,
+  enqueuePendingCheckpointPass,
+  evaluateCheckpointCrossings,
+  flushPendingCheckpointQueue,
+  loadPendingCheckpointQueue,
+  type CheckpointTriggerState,
+  type PendingCheckpointPassPayload,
+} from '../../lib/runs/checkpointTrigger';
+import {
+  decimateCourseForWear,
+  WearSync,
+} from '../../lib/runs/wearSync';
 import {
   isLocationDisabledMessage,
   RunTracking,
@@ -117,6 +144,7 @@ import {
   RecordCalorieInfoDialog,
   RecordLiveView,
   RecordSummaryView,
+  type LiveCheckpointStatusItem,
 } from './RunnerRecordViews';
 
 const RouteMapCanvas = React.lazy(() => import('../routes/RouteMapCanvas'));
@@ -194,6 +222,28 @@ export default function RunnerRecordPanel({
   const [splitsOpen, setSplitsOpen] = useState(false);
   const [is3DEnabled, setIs3DEnabled] = useState(true);
   const [autoFollowLive, setAutoFollowLive] = useState(true);
+  const [headingUpMode, setHeadingUpMode] = useState(false);
+  const [routeSnapEnabled, setRouteSnapEnabled] = useState(true);
+  const [calibration, setCalibration] = useState<RouteCalibrationState>(() =>
+    createCalibrationState({ route: null }),
+  );
+  const [fusedHeading, setFusedHeading] = useState<HeadingFusionState>(() =>
+    createHeadingFusionState(),
+  );
+  const [checkpointStatuses, setCheckpointStatuses] = useState<
+    Record<string, { status: 'synced' | 'queued'; passedAtMs: number }>
+  >({});
+  const [pendingCheckpointCount, setPendingCheckpointCount] = useState<number>(() =>
+    loadPendingCheckpointQueue(profile.uid).length,
+  );
+  const [wearConnected, setWearConnected] = useState(false);
+  const deviceCompass = useDeviceCompass(phase === 'setup' || phase === 'live');
+  const headingFusionRef = useRef<HeadingFusionState>(fusedHeading);
+  headingFusionRef.current = fusedHeading;
+  const routeSnapEnabledRef = useRef(routeSnapEnabled);
+  routeSnapEnabledRef.current = routeSnapEnabled;
+  const checkpointTriggerRef = useRef<CheckpointTriggerState>(createCheckpointTriggerState());
+  const lastWearSyncAtRef = useRef(0);
   const [flyToTrigger, setFlyToTrigger] = useState<{
     lat: number;
     lon: number;
@@ -614,6 +664,238 @@ export default function RunnerRecordPanel({
   );
 
   const courseMarkers = useMemo(() => loadedCourse?.markers ?? [], [loadedCourse]);
+  const courseRouteRef = useRef(courseRoute);
+  courseRouteRef.current = courseRoute;
+  const courseMarkersRef = useRef(courseMarkers);
+  courseMarkersRef.current = courseMarkers;
+  const loadedCourseRef = useRef(loadedCourse);
+  loadedCourseRef.current = loadedCourse;
+
+  // Reset pre-start calibration whenever the selected GPX route changes.
+  useEffect(() => {
+    setCalibration((prev) => resetCalibrationState(prev, courseRoute));
+  }, [courseRoute]);
+
+  // Feed live setup GNSS fixes into the pre-start recalibration cluster.
+  useEffect(() => {
+    if (phase !== 'setup' || !geo.position) return;
+    setCalibration((prev) =>
+      ingestCalibrationSample(prev, {
+        lat: geo.position!.lat,
+        lon: geo.position!.lon,
+        accuracyM: geo.position!.accuracyM,
+        compassAccuracy: deviceCompass.accuracy,
+        timestampMs: geo.position!.updatedAtMs,
+      }),
+    );
+  }, [phase, geo.position, deviceCompass.accuracy]);
+
+  // Continuously fuse hardware/web compass heading with GNSS Course-Over-Ground.
+  useEffect(() => {
+    if (phase !== 'setup' && phase !== 'live') return;
+    const activePos = phase === 'live' ? sessionRef.current?.gpsFilter.current : geo.position;
+    const next = updateFusedHeading(headingFusionRef.current, {
+      compassHeadingDeg: deviceCompass.headingDeg,
+      compassAccuracy: deviceCompass.accuracy,
+      gpsHeadingDeg: activePos?.headingDeg ?? null,
+      gpsAccuracyM: activePos?.accuracyM ?? null,
+      speedMps: activePos?.speedMps ?? 0,
+      timestampMs: Math.max(deviceCompass.updatedAtMs, activePos?.updatedAtMs ?? 0) || Date.now(),
+    });
+    headingFusionRef.current = next;
+    setFusedHeading(next);
+  }, [
+    phase,
+    deviceCompass.headingDeg,
+    deviceCompass.accuracy,
+    deviceCompass.updatedAtMs,
+    geo.position?.headingDeg,
+    geo.position?.speedMps,
+    geo.position?.accuracyM,
+    geo.position?.updatedAtMs,
+    session?.gpsFilter.current?.headingDeg,
+    session?.gpsFilter.current?.speedMps,
+    session?.gpsFilter.current?.accuracyM,
+    session?.gpsFilter.current?.updatedAtMs,
+  ]);
+
+  const dispatchCheckpointPassPayload = useCallback(
+    async (payload: PendingCheckpointPassPayload) => {
+      try {
+        const res = await submitGpsCheckpointPass(payload);
+        setCheckpointStatuses((prev) => ({
+          ...prev,
+          [payload.checkpointId]: {
+            status: 'synced',
+            passedAtMs: Date.parse(payload.crossedAt) || Date.now(),
+          },
+        }));
+        if (!res.replayed) {
+          notify({
+            tone: 'success',
+            title: `Checkpoint passed: ${res.checkpointLabel || payload.markerName}`,
+            message: 'Recorded on the Timing Console via GPS.',
+          });
+        }
+      } catch (err) {
+        const apiErr = err instanceof CommunityRunApiError ? err : null;
+        if (!apiErr || apiErr.retryable) {
+          const queued = enqueuePendingCheckpointPass(profile.uid, payload);
+          setPendingCheckpointCount(queued.length);
+          setCheckpointStatuses((prev) => ({
+            ...prev,
+            [payload.checkpointId]: {
+              status: 'queued',
+              passedAtMs: Date.parse(payload.crossedAt) || Date.now(),
+            },
+          }));
+          notify({
+            tone: 'info',
+            title: `Checkpoint queued offline: ${payload.markerName}`,
+            message: 'Will sync to Timing Console as soon as connection returns.',
+          });
+        }
+      }
+    },
+    [notify, profile.uid],
+  );
+
+  // Flush offline-queued checkpoint passes whenever connectivity returns.
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const flushNow = () => {
+      void flushPendingCheckpointQueue(profile.uid, (item) => submitGpsCheckpointPass(item)).then(
+        (outcome) => {
+          setPendingCheckpointCount(outcome.remaining);
+          if (outcome.synced > 0) {
+            notify({
+              tone: 'success',
+              title:
+                outcome.synced === 1
+                  ? 'Synced 1 queued checkpoint'
+                  : `Synced ${outcome.synced} queued checkpoints`,
+            });
+          }
+        },
+      );
+    };
+    flushNow();
+    window.addEventListener('online', flushNow);
+    return () => window.removeEventListener('online', flushNow);
+  }, [notify, profile.uid]);
+
+  // Wear OS Data Layer bridge: monitor paired watches, push course context, and accept watch commands/checkpoints.
+  useEffect(() => {
+    let cancelled = false;
+    const handles: PluginListenerHandle[] = [];
+
+    void (async () => {
+      try {
+        const status = await WearSync.getConnectedWatches();
+        if (!cancelled) setWearConnected(Boolean(status.connected));
+        handles.push(
+          await WearSync.addListener('watchConnectionChanged', (next) => {
+            if (!cancelled) setWearConnected(Boolean(next.connected));
+          }),
+        );
+        handles.push(
+          await WearSync.addListener('watchCheckpointPass', (ev) => {
+            if (cancelled) return;
+            void dispatchCheckpointPassPayload({
+              requestId: createCommunityRequestId(),
+              raceId: ev.raceId,
+              publicationId: ev.publicationId,
+              checkpointId: ev.checkpointId,
+              markerName: ev.markerName || ev.checkpointId,
+              lat: ev.lat,
+              lon: ev.lon,
+              rawLat: ev.rawLat,
+              rawLon: ev.rawLon,
+              accuracyM: ev.accuracyM,
+              chainageM: ev.chainageM,
+              headingDeg: ev.headingDeg ?? null,
+              crossedAt: ev.crossedAt || new Date().toISOString(),
+            });
+          }),
+        );
+        handles.push(
+          await WearSync.addListener('watchCommand', (ev) => {
+            if (cancelled) return;
+            if (ev.command === 'pause') void handlePauseRunRef.current?.({ notifyUser: false });
+            else if (ev.command === 'finish') void handleFinishRunRef.current?.();
+          }),
+        );
+      } catch {
+        // WearSync is optional on web/non-Wear devices.
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      for (const h of handles) {
+        void h.remove().catch(() => {});
+      }
+    };
+  }, [dispatchCheckpointPassPayload]);
+
+  // Sync active GPX course & timing checkpoints to paired Wear OS watch whenever course changes.
+  useEffect(() => {
+    if (!wearConnected || !loadedCourse || !courseRoute) return;
+    const timingCheckpoints = courseMarkers
+      .filter((m) => Boolean(m.timingCheckpointId))
+      .map((m) => ({
+        id: m.timingCheckpointId!,
+        label: m.name,
+        lat: m.latitude,
+        lon: m.longitude,
+        chainageM: m.chainageM,
+        mandatory: true,
+      }));
+    void WearSync.syncCourseContext({
+      raceId: loadedCourse.raceId,
+      raceName: loadedCourse.raceName,
+      distanceId: loadedCourse.distanceId,
+      distanceLabel: loadedCourse.distanceLabel,
+      publicationId: loadedCourse.id,
+      totalDistanceM: courseRoute.distanceM,
+      routeSnapEnabled,
+      polyline: decimateCourseForWear(courseRoute.points, 240),
+      checkpoints: timingCheckpoints,
+    }).catch(() => {});
+  }, [wearConnected, loadedCourse, courseRoute, courseMarkers, routeSnapEnabled]);
+
+  const handleRecalibrateSetup = useCallback(() => {
+    setCalibration((prev) => resetCalibrationState(prev, courseRouteRef.current));
+    pendingSetupLocateRef.current = true;
+    geo.startTracking();
+    if (deviceCompass.permissionState === 'prompt') {
+      void deviceCompass.requestPermission();
+    }
+    notify({
+      tone: 'info',
+      title: 'Recalibrating GPS and compass',
+      message: 'Hold steady outdoors for 3 fixes to align onto the route.',
+    });
+  }, [deviceCompass, geo, notify]);
+
+  const handleRecalibrateLive = useCallback(() => {
+    const current = sessionRef.current;
+    if (!current) return;
+    const nextSession: ActiveRunSession = {
+      ...current,
+      gpsFilter: {
+        ...current.gpsFilter,
+        varianceLatLonM2: 400,
+        pendingJump: null,
+      },
+    };
+    updateSession(nextSession);
+    notify({
+      tone: 'info',
+      title: 'GPS lock recalibrated',
+      message: 'Filter reset to snap cleanly onto your next satellite fixes.',
+    });
+  }, [notify, updateSession]);
 
   const localLatKey = geo.position ? geo.position.lat.toFixed(2) : null;
   const localLonKey = geo.position ? geo.position.lon.toFixed(2) : null;
@@ -753,8 +1035,14 @@ export default function RunnerRecordPanel({
     (fixes: NativeRunFix[], baseSession: ActiveRunSession): ActiveRunSession | null => {
       if (fixes.length === 0) return null;
       const weightKg = profileWeightRef.current;
+      const activeCourseRoute = baseSession.mode === 'course' ? courseRouteRef.current : null;
       const nextSession = fixes.reduce(
-        (acc, fix) => ingestRunFix(acc, toGpsRawFix(fix), { weightKg }),
+        (acc, fix) =>
+          ingestRunFix(acc, toGpsRawFix(fix), {
+            weightKg,
+            route: activeCourseRoute,
+            routeSnapEnabled: routeSnapEnabledRef.current,
+          }),
         baseSession,
       );
       lastRawTimestampRef.current = Math.max(
@@ -763,6 +1051,51 @@ export default function RunnerRecordPanel({
       );
       updateSession(nextSession);
       setLiveTrackingError(null);
+
+      // Evaluate course timing checkpoint crossings on live race runs and trigger Timing Console.
+      if (
+        nextSession.mode === 'course' &&
+        nextSession.courseRef?.raceId &&
+        courseMarkersRef.current.length > 0 &&
+        nextSession.gpsFilter.current
+      ) {
+        const cur = nextSession.gpsFilter.current;
+        const lastPt = nextSession.points[nextSession.points.length - 1];
+        const evalRes = evaluateCheckpointCrossings(
+          checkpointTriggerRef.current,
+          courseMarkersRef.current,
+          {
+            lat: lastPt?.lat ?? cur.lat,
+            lon: lastPt?.lon ?? cur.lon,
+            rawLat: cur.rawLat,
+            rawLon: cur.rawLon,
+            accuracyM: cur.accuracyM,
+            chainageM: nextSession.lastSnappedChainageM ?? lastPt?.chainageM ?? null,
+            onCourse: nextSession.wasOnCourse ?? true,
+            headingDeg: headingFusionRef.current.headingDeg ?? cur.headingDeg,
+            timestampMs: cur.updatedAtMs,
+          },
+        );
+        checkpointTriggerRef.current = evalRes.nextState;
+        for (const crossed of evalRes.triggered) {
+          void dispatchCheckpointPassPayload({
+            requestId: createCommunityRequestId(),
+            raceId: nextSession.courseRef.raceId,
+            distanceId: nextSession.courseRef.distanceId,
+            publicationId: nextSession.courseRef.publicationId ?? loadedCourseRef.current?.id,
+            checkpointId: crossed.checkpointId,
+            markerName: crossed.markerName,
+            lat: crossed.lat,
+            lon: crossed.lon,
+            rawLat: crossed.rawLat,
+            rawLon: crossed.rawLon,
+            accuracyM: crossed.accuracyM,
+            chainageM: crossed.chainageM,
+            headingDeg: crossed.headingDeg,
+            crossedAt: new Date(crossed.crossedAtMs).toISOString(),
+          });
+        }
+      }
 
       if (nextSession.points.length > baseSession.points.length) {
         const nowMs = Date.now();
@@ -805,7 +1138,7 @@ export default function RunnerRecordPanel({
       }
       return nextSession;
     },
-    [centerMapOn, persistSnapshotLatest, updateSession],
+    [centerMapOn, dispatchCheckpointPassPayload, persistSnapshotLatest, updateSession],
   );
 
   const flushQueuedFixesIntoSession = useCallback(
@@ -1245,7 +1578,11 @@ export default function RunnerRecordPanel({
         mode: courseRef ? 'course' : 'free',
         courseRef,
         homePrivacyTrimEnabled,
+        routeSnapEnabled: Boolean(courseRef && routeSnapEnabled),
+        calibratedAtMs: calibration.isReady ? calibration.updatedAtMs || Date.now() : undefined,
       });
+      checkpointTriggerRef.current = createCheckpointTriggerState();
+      setCheckpointStatuses({});
 
       segmentStartFloorMsRef.current = newSession.startedAtMs - 2000;
       lastRawTimestampRef.current = 0;
@@ -1850,46 +2187,177 @@ export default function RunnerRecordPanel({
     () => (session?.points ? session.points.map((pt) => ({ lat: pt.lat, lon: pt.lon })) : []),
     [session?.points],
   );
+  const sessionMode = session?.mode;
+  const sessionWasOnCourse = session?.wasOnCourse;
+  const effectiveLiveHeadingDeg = fusedHeading.headingDeg ?? gpsCurHeading ?? null;
+
+  const liveCorridor = useMemo(() => {
+    if (sessionMode !== 'course' || !courseRoute || gpsCurLat === undefined || gpsCurLon === undefined) {
+      return null;
+    }
+    return computeRunnerLocationRelativeToRoute(
+      courseRoute,
+      gpsCurLat,
+      gpsCurLon,
+      courseMarkers,
+      undefined,
+      {
+        accuracyM: gpsCurAcc,
+        previousChainageM: prevCorridorChainageRef.current,
+        headingDeg: effectiveLiveHeadingDeg,
+        wasOnCourse: sessionWasOnCourse,
+      },
+    );
+  }, [
+    sessionMode,
+    courseRoute,
+    courseMarkers,
+    gpsCurLat,
+    gpsCurLon,
+    gpsCurAcc,
+    effectiveLiveHeadingDeg,
+    sessionWasOnCourse,
+  ]);
+
+  useEffect(() => {
+    prevCorridorChainageRef.current = liveCorridor?.chainageM;
+  }, [liveCorridor?.chainageM]);
+
   const liveGpsPosition = useMemo(() => {
     if (gpsCurLat === undefined || gpsCurLon === undefined || gpsCurAcc === undefined) {
       return null;
     }
+    const isSnapped = Boolean(
+      sessionMode === 'course' && routeSnapEnabled && liveCorridor?.onCourse,
+    );
+    const isOffRoute = Boolean(
+      sessionMode === 'course' && liveCorridor && !liveCorridor.onCourse,
+    );
     return {
-      lat: gpsCurLat,
-      lon: gpsCurLon,
+      lat: isSnapped ? liveCorridor!.snappedLat : gpsCurLat,
+      lon: isSnapped ? liveCorridor!.snappedLon : gpsCurLon,
       accuracyM: gpsCurAcc,
-      headingDeg: gpsCurHeading,
+      headingDeg:
+        effectiveLiveHeadingDeg ?? (isSnapped ? liveCorridor?.routeTangentDeg ?? null : null),
       isStale: isGpsStale,
+      routeSnapped: isSnapped,
+      offRoute: isOffRoute,
+      headingSource: fusedHeading.source,
     };
-  }, [gpsCurLat, gpsCurLon, gpsCurAcc, gpsCurHeading, isGpsStale]);
+  }, [
+    gpsCurLat,
+    gpsCurLon,
+    gpsCurAcc,
+    sessionMode,
+    routeSnapEnabled,
+    liveCorridor,
+    effectiveLiveHeadingDeg,
+    isGpsStale,
+    fusedHeading.source,
+  ]);
 
   const liveTrailSegments = useMemo(
     () => buildLiveTrailSegments(session?.points ?? [], liveGpsPosition),
     [session?.points, liveGpsPosition],
   );
 
-  const sessionMode = session?.mode;
-  const liveCorridor = useMemo(() => {
-    if (sessionMode !== 'course' || !courseRoute || !liveGpsPosition) {
-      return null;
-    }
-    return computeRunnerLocationRelativeToRoute(
-      courseRoute,
-      liveGpsPosition.lat,
-      liveGpsPosition.lon,
-      courseMarkers,
-      undefined,
-      {
-        accuracyM: liveGpsPosition.accuracyM,
-        previousChainageM: prevCorridorChainageRef.current,
-        headingDeg: liveGpsPosition.headingDeg,
-      },
-    );
-  }, [sessionMode, courseRoute, courseMarkers, liveGpsPosition]);
+  const liveCheckpoints = useMemo<LiveCheckpointStatusItem[]>(() => {
+    if (sessionMode !== 'course') return [];
+    const seen = new Set<string>();
+    return [...courseMarkers]
+      .filter((m) => Boolean(m.timingCheckpointId))
+      .sort((a, b) => a.chainageM - b.chainageM)
+      .filter((m) => {
+        const id = m.timingCheckpointId!;
+        if (seen.has(id)) return false;
+        seen.add(id);
+        return true;
+      })
+      .map((m) => {
+        const id = m.timingCheckpointId!;
+        const rec = checkpointStatuses[id];
+        return {
+          checkpointId: id,
+          label: m.name,
+          chainageM: m.chainageM,
+          status: rec ? rec.status : 'upcoming',
+          passedAtMs: rec?.passedAtMs,
+        };
+      });
+  }, [sessionMode, courseMarkers, checkpointStatuses]);
 
+  const compassHudProps = useMemo(
+    () => ({
+      headingDeg: fusedHeading.headingDeg ?? (phase === 'live' ? gpsCurHeading ?? null : geo.position?.headingDeg ?? null),
+      source: fusedHeading.source,
+      needsCalibration: fusedHeading.needsCalibration,
+      permissionState: deviceCompass.permissionState,
+      onRequestPermission:
+        deviceCompass.permissionState === 'prompt'
+          ? () => {
+              void deviceCompass.requestPermission();
+            }
+          : undefined,
+    }),
+    [
+      fusedHeading.headingDeg,
+      fusedHeading.source,
+      fusedHeading.needsCalibration,
+      phase,
+      gpsCurHeading,
+      geo.position?.headingDeg,
+      deviceCompass,
+    ],
+  );
+
+  const setupGpsPosition = useMemo(() => {
+    if (!geo.position) return null;
+    const snapPreview = Boolean(
+      courseRoute && routeSnapEnabled && calibration.routeAligned && calibration.snappedLat !== null && calibration.snappedLon !== null,
+    );
+    return {
+      lat: snapPreview ? calibration.snappedLat! : geo.position.lat,
+      lon: snapPreview ? calibration.snappedLon! : geo.position.lon,
+      accuracyM: geo.position.accuracyM,
+      headingDeg: fusedHeading.headingDeg ?? geo.position.headingDeg ?? null,
+      isStale: geo.position.isStale,
+      routeSnapped: snapPreview,
+      offRoute: Boolean(courseRoute && calibration.offRouteMeters !== null && !calibration.routeAligned),
+      headingSource: fusedHeading.source,
+    };
+  }, [geo.position, courseRoute, routeSnapEnabled, calibration, fusedHeading]);
+
+  // Push throttled live status snapshots to paired Wear OS watches while recording.
   useEffect(() => {
-    prevCorridorChainageRef.current = liveCorridor?.chainageM;
-  }, [liveCorridor?.chainageM]);
+    if (!wearConnected || phase !== 'live' || !session) return;
+    const now = Date.now();
+    if (now - lastWearSyncAtRef.current < 1500) return;
+    lastWearSyncAtRef.current = now;
+    void WearSync.syncLiveState({
+      status: session.status,
+      elapsedMs: liveElapsedMs,
+      distanceM: session.distanceM,
+      paceSecPerKm: liveCurrentPaceSecPerKm ?? liveAvgPaceSecPerKm,
+      headingDeg: liveGpsPosition?.headingDeg ?? null,
+      onCourse: liveCorridor?.onCourse ?? true,
+      offRouteMeters: liveCorridor?.offRouteMeters ?? null,
+      calibrated: calibration.isReady,
+      nextCheckpointLabel: liveCorridor?.nextMarker?.name ?? null,
+      nextCheckpointDistM: liveCorridor?.nextMarkerDistanceAlongM ?? null,
+      passedCheckpointIds: Object.keys(checkpointStatuses),
+    }).catch(() => {});
+  }, [
+    wearConnected,
+    phase,
+    session,
+    liveElapsedMs,
+    liveCurrentPaceSecPerKm,
+    liveAvgPaceSecPerKm,
+    liveGpsPosition?.headingDeg,
+    liveCorridor,
+    calibration.isReady,
+    checkpointStatuses,
+  ]);
 
   const mapSelection = useMemo<RouteSelectionState>(() => {
     if (liveCorridor && courseRoute) {
@@ -2068,6 +2536,15 @@ export default function RunnerRecordPanel({
             : undefined
         }
         liveGpsPosition={liveGpsPosition}
+        headingUpMode={headingUpMode}
+        onToggleHeadingUp={setHeadingUpMode}
+        compassHud={compassHudProps}
+        routeSnapEnabled={routeSnapEnabled}
+        onToggleRouteSnap={setRouteSnapEnabled}
+        liveCheckpoints={liveCheckpoints}
+        pendingCheckpointCount={pendingCheckpointCount}
+        wearConnected={wearConnected}
+        onRecalibrateLive={handleRecalibrateLive}
         liveBreadcrumbPoints={liveBreadcrumbPoints}
         liveTrailSegments={liveTrailSegments}
         isAutoFollowing={autoFollowLive}
@@ -2237,7 +2714,10 @@ export default function RunnerRecordPanel({
             hideHud
             is3DEnabled={is3DEnabled}
             onToggle3D={setIs3DEnabled}
-            gpsLivePosition={geo.position}
+            gpsLivePosition={setupGpsPosition}
+            headingUpMode={headingUpMode}
+            onToggleHeadingUp={setHeadingUpMode}
+            compassHud={compassHudProps}
             locateStatus={geo.status}
             compactControls
             topLeftOverlay={setupMapTopOverlay}
@@ -2654,9 +3134,79 @@ export default function RunnerRecordPanel({
               </div>
             )}
 
+            {/* Pre-Start Recalibration, Compass & GPX Route Alignment Gate */}
+            <div
+              role="region"
+              aria-label="Pre-start GPS calibration and route alignment"
+              className="rounded-2xl border border-[var(--border-default)] bg-[var(--surface-inset)] p-3 space-y-2.5"
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <div className="flex items-center gap-1.5">
+                    <span
+                      className={`size-2 rounded-full shrink-0 ${
+                        calibration.phase === 'calibrated'
+                          ? 'bg-emerald-600 dark:bg-emerald-400'
+                          : calibration.phase === 'canopy-ready'
+                            ? 'bg-amber-500 dark:bg-amber-400'
+                            : 'bg-red-600 dark:bg-red-400'
+                      }`}
+                      aria-hidden="true"
+                    />
+                    <span className="text-xs font-semibold text-[var(--text-primary)] truncate">
+                      {calibration.phase === 'calibrated'
+                        ? 'GPS & Route Calibrated'
+                        : calibration.phase === 'canopy-ready'
+                          ? 'Canopy GPS Lock Ready'
+                          : calibration.phase === 'stabilizing'
+                            ? `Calibrating (${calibration.sampleCount}/${calibration.requiredSamples})`
+                            : 'Recalibrate Before Starting'}
+                    </span>
+                  </div>
+                  <p className="text-xs text-[var(--text-secondary)]">
+                    {calibration.statusMessage}
+                  </p>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={handleRecalibrateSetup}
+                  className="min-h-10 shrink-0 rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] hover:border-red-600/60 px-3 text-xs font-semibold text-[var(--text-primary)] inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+                >
+                  <RefreshCw className="w-3.5 h-3.5 text-red-700 dark:text-red-400 shrink-0" aria-hidden="true" />
+                  <span>Recalibrate</span>
+                </button>
+              </div>
+
+              {selectedCourseKey && (
+                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-2">
+                  <label className="inline-flex items-center gap-2 text-xs font-semibold text-[var(--text-primary)] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={routeSnapEnabled}
+                      onChange={(e) => setRouteSnapEnabled(e.target.checked)}
+                      className="rp-checkbox shrink-0"
+                    />
+                    <span>Snap trail to GPX route</span>
+                  </label>
+                  <span className="font-mono text-xs tabular-nums text-[var(--text-secondary)]">
+                    {calibration.routeAligned
+                      ? `Aligned · ${Math.round(calibration.offRouteMeters ?? 0)} m`
+                      : calibration.offRouteMeters !== null
+                        ? `${Math.round(calibration.offRouteMeters)} m from course`
+                        : 'Waiting for fix'}
+                  </span>
+                </div>
+              )}
+            </div>
+
             {/* Slide to Start Run Pill */}
             <SlideToStartControl
-              label="Slide to start run"
+              label={
+                calibration.isReady
+                  ? 'Slide to start run'
+                  : 'Slide to start (calibrating...)'
+              }
               loadingLabel="Loading route..."
               loading={Boolean(selectedCourseKey && courseLoading)}
               disabled={Boolean(selectedCourseKey && courseLoading)}

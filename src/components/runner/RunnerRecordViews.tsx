@@ -2,10 +2,13 @@ import React, { Suspense, lazy } from 'react';
 import {
   AlertTriangle,
   Check,
+  CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Compass,
   Download,
   Flag,
+  LocateFixed,
   Navigation,
   Pause,
   Play,
@@ -16,8 +19,13 @@ import {
   ShieldCheck,
   Square,
   Trash2,
+  Watch,
 } from 'lucide-react';
 import { computeRunXpBreakdown } from '../../lib/badges/progression';
+import {
+  cardinalDirectionLabel,
+  type FusedHeadingSource,
+} from '../../lib/routes/compassFusion';
 import type { ProcessedRoute } from '../../lib/routes/geometry';
 import type {
   CourseMapLayerProvenance,
@@ -39,6 +47,14 @@ import DialogSurface from '../ui/DialogSurface';
 
 const RouteMapCanvas = lazy(() => import('../routes/RouteMapCanvas'));
 
+export interface LiveCheckpointStatusItem {
+  checkpointId: string;
+  label: string;
+  chainageM: number;
+  status: 'upcoming' | 'synced' | 'queued';
+  passedAtMs?: number;
+}
+
 export interface RecordLiveViewProps {
   session: ActiveRunSession;
   theme: 'light' | 'dark';
@@ -55,7 +71,25 @@ export interface RecordLiveViewProps {
     accuracyM: number;
     headingDeg?: number | null;
     isStale?: boolean;
+    routeSnapped?: boolean;
+    offRoute?: boolean;
+    headingSource?: FusedHeadingSource;
   } | null;
+  headingUpMode?: boolean;
+  onToggleHeadingUp?: (next: boolean) => void;
+  compassHud?: {
+    headingDeg: number | null;
+    source?: FusedHeadingSource;
+    needsCalibration?: boolean;
+    permissionState?: 'granted' | 'prompt' | 'denied' | 'unsupported';
+    onRequestPermission?: () => void;
+  } | null;
+  routeSnapEnabled?: boolean;
+  onToggleRouteSnap?: (next: boolean) => void;
+  liveCheckpoints?: LiveCheckpointStatusItem[];
+  pendingCheckpointCount?: number;
+  wearConnected?: boolean;
+  onRecalibrateLive?: () => void;
   liveBreadcrumbPoints: Array<{ lat: number; lon: number }>;
   liveTrailSegments: LiveTrailSegment[];
   isAutoFollowing: boolean;
@@ -92,6 +126,15 @@ export function RecordLiveView({
   provenance,
   courseScopeId,
   liveGpsPosition,
+  headingUpMode = false,
+  onToggleHeadingUp,
+  compassHud = null,
+  routeSnapEnabled = true,
+  onToggleRouteSnap,
+  liveCheckpoints = [],
+  pendingCheckpointCount = 0,
+  wearConnected = false,
+  onRecalibrateLive,
   liveBreadcrumbPoints,
   liveTrailSegments,
   isAutoFollowing,
@@ -159,12 +202,23 @@ export function RecordLiveView({
             <span
               className={`size-9 rounded-xl flex items-center justify-center shrink-0 ${
                 liveCorridor.onCourse
-                  ? 'bg-red-700/12 text-red-700 dark:bg-red-500/20 dark:text-red-300'
+                  ? 'bg-emerald-600/15 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300'
                   : 'bg-amber-500/20 text-amber-900 dark:text-amber-300'
               }`}
               aria-hidden="true"
             >
-              <Flag className="w-4 h-4" />
+              {liveCorridor.onCourse ? (
+                <Flag className="w-4 h-4" />
+              ) : (
+                <Navigation
+                  className="w-4 h-4 motion-safe:transition-transform motion-safe:duration-200"
+                  style={
+                    typeof liveCorridor.bearingToCourseDeg === 'number'
+                      ? { transform: `rotate(${liveCorridor.bearingToCourseDeg}deg)` }
+                      : undefined
+                  }
+                />
+              )}
             </span>
             <div className="min-w-0">
               <p className="font-mono text-xs font-semibold tabular-nums text-[var(--text-primary)] truncate">
@@ -172,10 +226,14 @@ export function RecordLiveView({
                   ? `${formatShortDistance(liveCorridor.distanceRemainingM)} left`
                   : `Off route +${Math.round(liveCorridor.offRouteMeters)} m`}
               </p>
-              <p className="text-[11px] text-[var(--text-secondary)] truncate">
-                {liveCorridor.nextMarker
-                  ? `Next: ${liveCorridor.nextMarker.name}`
-                  : `On Route · ${liveCorridor.progressPct.toFixed(0)}%`}
+              <p className="text-xs text-[var(--text-secondary)] truncate">
+                {liveCorridor.onCourse
+                  ? liveCorridor.nextMarker
+                    ? `${routeSnapEnabled ? 'Route-snapped · ' : ''}Next: ${liveCorridor.nextMarker.name}`
+                    : `${routeSnapEnabled ? 'Route-snapped' : 'On course'} · ${liveCorridor.progressPct.toFixed(0)}%`
+                  : typeof liveCorridor.bearingToCourseDeg === 'number'
+                    ? `Head ${Math.round(liveCorridor.bearingToCourseDeg)}° ${cardinalDirectionLabel(liveCorridor.bearingToCourseDeg)} to course`
+                    : 'Return toward course polyline'}
               </p>
             </div>
           </>
@@ -265,6 +323,9 @@ export function RecordLiveView({
             is3DEnabled={is3DEnabled}
             onToggle3D={onToggle3D}
             gpsLivePosition={liveGpsPosition}
+            headingUpMode={headingUpMode}
+            onToggleHeadingUp={onToggleHeadingUp}
+            compassHud={compassHud}
             gpsBreadcrumbPoints={liveBreadcrumbPoints}
             gpsBreadcrumbSegments={liveTrailSegments}
             locateStatus={
@@ -283,13 +344,22 @@ export function RecordLiveView({
       <div className="relative z-10 -mt-6 px-3 pb-[max(0.75rem,var(--rp-safe-bottom))] md:mt-0 md:p-3 md:flex md:flex-col md:justify-center md:bg-[var(--surface-page)] md:border-l md:border-[var(--border-default)] md:overflow-y-auto lg:p-0 lg:bg-transparent lg:border-0 lg:overflow-visible lg:absolute lg:bottom-5 lg:left-5 lg:w-[440px] lg:max-w-[calc(100%-2.5rem)] lg:z-20">
         <section
           aria-label="Live run progress"
-          className="rounded-[24px] bg-[#121316] dark:bg-[#0e0f12] text-white border border-white/12 shadow-xl p-4 space-y-3.5"
+          className="rounded-[24px] bg-[#121316] dark:bg-[#0e0f12] text-white border border-white/12 shadow-xl p-4 space-y-3.5 lg:max-h-[calc(100dvh-7.5rem)] lg:overflow-y-auto"
         >
           {/* Title, Live Status Pill & Collapse Toggle */}
           <div className="flex items-center justify-between gap-2">
             <h2 className="font-display font-semibold text-base text-white truncate min-w-0 flex-1">
               {activeRunTitle}
             </h2>
+            {wearConnected && (
+              <span
+                title="Wear OS watch synced"
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-full border border-emerald-400/40 bg-emerald-500/15 text-xs font-semibold text-emerald-200 shrink-0"
+              >
+                <Watch className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                <span className="sr-only">Wear OS watch connected</span>
+              </span>
+            )}
             <span
               role="status"
               aria-label="Active run status"
@@ -381,8 +451,8 @@ export function RecordLiveView({
               </dl>
 
               {/* Route / Current-KM Progress Track */}
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between gap-2 font-mono text-[11px] tabular-nums text-zinc-400">
+              <div className="space-y-2">
+                <div className="flex items-center justify-between gap-2 font-mono text-xs tabular-nums text-zinc-300">
                   <span>{progressLeftLabel}</span>
                   <span>
                     +{Math.round(session.elevationGainM)} m · {session.totalKcal.toFixed(0)} kcal
@@ -406,6 +476,76 @@ export function RecordLiveView({
                     className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 size-3.5 rounded-full bg-white shadow ring-2 ring-red-600/80"
                   />
                 </div>
+
+                {/* Course Route-Snap + Live Checkpoint Progress Strip */}
+                {session.mode === 'course' && (
+                  <div className="space-y-2 pt-1">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      {onToggleRouteSnap && (
+                        <button
+                          type="button"
+                          onClick={() => onToggleRouteSnap(!routeSnapEnabled)}
+                          aria-pressed={routeSnapEnabled}
+                          className={`min-h-10 px-3 rounded-full border text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+                            routeSnapEnabled
+                              ? 'border-emerald-400/50 bg-emerald-500/15 text-emerald-200'
+                              : 'border-white/15 bg-white/5 text-zinc-300'
+                          }`}
+                        >
+                          <LocateFixed className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                          <span>{routeSnapEnabled ? 'GPX Route Lock On' : 'GPX Route Lock Off'}</span>
+                        </button>
+                      )}
+                      {onRecalibrateLive && (
+                        <button
+                          type="button"
+                          onClick={onRecalibrateLive}
+                          className="min-h-10 px-3 rounded-full border border-white/15 bg-white/8 hover:bg-white/15 text-xs font-semibold text-zinc-200 inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+                        >
+                          <Compass className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                          <span>Recalibrate</span>
+                        </button>
+                      )}
+                    </div>
+
+                    {liveCheckpoints.length > 0 && (
+                      <div
+                        role="list"
+                        aria-label="Course timing checkpoints"
+                        className="flex items-center gap-1.5 overflow-x-auto pb-0.5 racepulse-horizontal-scroll"
+                      >
+                        {liveCheckpoints.map((cp) => (
+                          <div
+                            key={cp.checkpointId}
+                            role="listitem"
+                            className={`shrink-0 inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-semibold ${
+                              cp.status === 'synced'
+                                ? 'border-emerald-400/50 bg-emerald-500/20 text-emerald-200'
+                                : cp.status === 'queued'
+                                  ? 'border-amber-400/50 bg-amber-500/20 text-amber-200'
+                                  : 'border-white/12 bg-white/5 text-zinc-300'
+                            }`}
+                          >
+                            {cp.status === 'synced' ? (
+                              <CheckCircle2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                            ) : (
+                              <Flag className="w-3 h-3 shrink-0 opacity-75" aria-hidden="true" />
+                            )}
+                            <span className="max-w-[120px] truncate">{cp.label}</span>
+                            <span className="font-mono text-zinc-400">
+                              {(cp.chainageM / 1000).toFixed(1)}k
+                            </span>
+                          </div>
+                        ))}
+                        {pendingCheckpointCount > 0 && (
+                          <span className="shrink-0 rounded-full border border-amber-400/40 bg-amber-500/15 px-2.5 py-1 text-xs font-semibold text-amber-200">
+                            {pendingCheckpointCount} queued offline
+                          </span>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
 
               {/* Expandable Per-KM Splits Drawer */}

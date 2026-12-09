@@ -58,7 +58,7 @@ import { computeBackoffMs, parseRetryAfterSeconds } from '../lib/resilientFetch'
 import { consumeAuthenticatedRfidStream } from '../lib/rfidStream';
 import { Checkpoint, Race, ChipRead, MandatoryGearPenalty, RunnerProfile, RunnerResult, WaveTimingSettings } from '../types';
 import { entryCategoryLabels, isUnnamedFreeSlot, runnerDivisionLabel, runnerEntryCategory, runnerWaveLabel } from '../lib/raceEntry';
-import { AlertTriangle, ArrowLeft, ArrowLeftRight, BookOpen, CheckCircle2, ChevronDown, Clock, Cpu, Database, Flag, FlaskConical, Headphones, Keyboard, ListChecks, QrCode, Radio, RefreshCw, ScanLine, Settings, Smartphone, Trophy, Undo2, Users2, Wifi, WifiOff, X } from 'lucide-react';
+import { AlertTriangle, ArrowLeft, ArrowLeftRight, BookOpen, CheckCircle2, ChevronDown, Clock, Cpu, Database, Flag, FlaskConical, Headphones, Keyboard, ListChecks, Navigation, QrCode, Radio, RefreshCw, ScanLine, Settings, Smartphone, Trophy, Undo2, Users2, Wifi, WifiOff, X } from 'lucide-react';
 import type { StationSpoolSummary } from './timing/SpoolImportModal';
 import type { SyntheticScenarioKind } from './timing/SandboxControlBar';
 import {
@@ -434,8 +434,52 @@ export function TimingConsoleForRace({
       setMode(initialMode);
     }
   }, [initialMode, initialModeNonce]);
-  const orderedCheckpoints = useMemo(() => [...race.checkpoints].sort((a, b) => a.order - b.order), [race.checkpoints]);
+  const [checkpointMandatoryOverrides, setCheckpointMandatoryOverrides] = useState<Record<string, boolean>>({});
+  const orderedCheckpoints = useMemo(
+    () =>
+      [...race.checkpoints]
+        .sort((a, b) => a.order - b.order)
+        .map((cp) =>
+          cp.id in checkpointMandatoryOverrides
+            ? { ...cp, mandatory: checkpointMandatoryOverrides[cp.id] }
+            : cp,
+        ),
+    [race.checkpoints, checkpointMandatoryOverrides],
+  );
   const [selectedCheckpointId, setSelectedCheckpointId] = useState(orderedCheckpoints[0]?.id || '');
+
+  const handleToggleCheckpointMandatory = async (checkpoint: Checkpoint) => {
+    if (isRaceCompleted) return;
+    const nextMandatory = checkpoint.mandatory === false;
+    setCheckpointMandatoryOverrides((prev) => ({ ...prev, [checkpoint.id]: nextMandatory }));
+    const nextCheckpoints = orderedCheckpoints.map((cp) =>
+      cp.id === checkpoint.id ? { ...cp, mandatory: nextMandatory } : cp,
+    );
+    if (!fixtureChipReads && !testMode) {
+      try {
+        await updateDoc(doc(db, 'races', race.id), { checkpoints: nextCheckpoints });
+      } catch (err) {
+        setCheckpointMandatoryOverrides((prev) => {
+          const copy = { ...prev };
+          delete copy[checkpoint.id];
+          return copy;
+        });
+        notify({
+          tone: 'error',
+          title: 'Could not update checkpoint rule',
+          message: err instanceof Error ? err.message : 'Check your race permissions and try again.',
+        });
+        return;
+      }
+    }
+    notify({
+      tone: 'info',
+      title: `${checkpoint.label}: ${nextMandatory ? 'Mandatory' : 'Optional'}`,
+      message: nextMandatory
+        ? 'Finishers missing this checkpoint will be flagged for review.'
+        : 'Missing this checkpoint will not flag finishers.',
+    });
+  };
   const [bibInput, setBibInput] = useState('');
   const [recording, setRecording] = useState(false);
   const [feedback, setFeedback] = useState<ScanFeedback | null>(null);
@@ -4704,6 +4748,19 @@ export function TimingConsoleForRace({
                             <div className="flex items-center gap-2 min-w-0">
                               <span className="font-mono font-semibold text-[var(--text-primary)] shrink-0">#{r.bibNumber}</span>
                               {r.source === 'rfid-bridge' && <Cpu className="w-3.5 h-3.5 text-emerald-700 dark:text-emerald-400 shrink-0" aria-label="RFID scan" />}
+                              {r.source === 'gps-checkpoint' && (
+                                <span
+                                  title={
+                                    typeof r.gpsAccuracyM === 'number'
+                                      ? `GPS checkpoint trigger (±${Math.round(r.gpsAccuracyM)} m)`
+                                      : 'GPS checkpoint trigger'
+                                  }
+                                  className="inline-flex items-center gap-1 rounded-md border border-sky-600/35 bg-sky-500/12 px-1.5 py-0.5 text-[10px] font-mono font-semibold text-sky-800 dark:text-sky-300 shrink-0"
+                                >
+                                  <Navigation className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
+                                  GPS
+                                </span>
+                              )}
                               {matchedRunner ? (
                                 <FreeSlotName runner={matchedRunner} fallbackBib={r.bibNumber} nameClassName="font-semibold text-[var(--text-primary)] truncate" />
                               ) : (
@@ -4793,8 +4850,14 @@ export function TimingConsoleForRace({
                     )}
                     {visibleLiveResults.map((r) => {
                       const splitIds = new Set(r.splits.map((split) => split.checkpointId));
+                      const gpsPassedSplits = r.splits.filter((split) => split.source === 'gps-checkpoint');
                       const missingCheckpoints = orderedCheckpoints
-                        .filter((checkpoint) => !splitIds.has(checkpoint.id))
+                        .filter((checkpoint, idx) => {
+                          const cpKind = checkpointType(checkpoint, idx, orderedCheckpoints.length);
+                          if (cpKind === 'checkin') return false;
+                          if (cpKind === 'intermediate' && checkpoint.mandatory === false) return false;
+                          return !splitIds.has(checkpoint.id);
+                        })
                         .map((checkpoint) => checkpointLabel(checkpoint.id));
                       const anomalies = !r.disqualified ? finisherAnomalyLabels(r) : [];
                       const exceptionCodes = !r.disqualified ? mapSequenceFlagsToAnomalyCodes(r) : [];
@@ -4850,6 +4913,16 @@ export function TimingConsoleForRace({
                                 penaltyLabel={r.penaltyLabel}
                                 missingGearNote={r.missingGearNote}
                               />
+                              {gpsPassedSplits.map((split) => (
+                                <span
+                                  key={`${r.bibNumber}-${split.checkpointId}-gps`}
+                                  title={`Passed ${checkpointLabel(split.checkpointId)} via runner GPS at ${formatClockTime(split.timestamp)}`}
+                                  className="inline-flex items-center gap-1 rounded-md border border-sky-600/35 bg-sky-500/12 px-1.5 py-0.5 text-xs font-semibold text-sky-800 dark:text-sky-300"
+                                >
+                                  <Navigation className="w-3 h-3 shrink-0" aria-hidden="true" />
+                                  <span>GPS: {checkpointLabel(split.checkpointId)}</span>
+                                </span>
+                              ))}
                               {r.disqualified && r.dqReason && (
                                 <span className="truncate font-semibold text-rose-700 dark:text-rose-400">DQ: {r.dqReason}</span>
                               )}
@@ -5050,10 +5123,41 @@ export function TimingConsoleForRace({
                       {showPhaseSuffix && (
                         <span className={`shrink-0 ${selectedCheckpointId === cp.id ? 'text-white/80' : 'text-[var(--text-secondary)]'}`}>({phaseLabel})</span>
                       )}
+                      {phase === 'intermediate' && cp.mandatory === false && (
+                        <span className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold ${selectedCheckpointId === cp.id ? 'bg-white/20 text-white' : 'bg-[var(--surface-card)] text-[var(--text-secondary)]'}`}>
+                          Optional
+                        </span>
+                      )}
                     </button>
                   );
                 })}
               </div>
+
+              {selectedCheckpoint && selectedCheckpointType === 'intermediate' && !isRaceCompleted && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] px-3 py-2 text-xs">
+                  <div className="min-w-0">
+                    <span className="font-semibold text-[var(--text-primary)]">{selectedCheckpoint.label}</span>
+                    <span className="ml-1.5 text-[var(--text-secondary)]">
+                      {selectedCheckpoint.mandatory !== false
+                        ? 'Mandatory checkpoint (missing scan flags finisher)'
+                        : 'Optional checkpoint (GPS/RFID split recorded without flagging misses)'}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={selectedCheckpoint.mandatory !== false}
+                    onClick={() => void handleToggleCheckpointMandatory(selectedCheckpoint)}
+                    className={`min-h-9 shrink-0 rounded-lg border px-3 text-xs font-semibold cursor-pointer transition-colors ${
+                      selectedCheckpoint.mandatory !== false
+                        ? 'border-red-700/45 bg-red-700/12 text-red-800 dark:text-red-300 hover:bg-red-700/20'
+                        : 'border-[var(--border-default)] bg-[var(--surface-card)] text-[var(--text-primary)] hover:border-red-600/50'
+                    }`}
+                  >
+                    {selectedCheckpoint.mandatory !== false ? 'Mandatory: ON' : 'Mandatory: OFF'}
+                  </button>
+                </div>
+              )}
 
               {(effectiveRace.distances || []).some((d) => d.startTime || d.finishTime) && (
                 <div className="flex flex-wrap gap-1.5">

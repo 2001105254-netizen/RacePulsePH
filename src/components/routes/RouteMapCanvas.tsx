@@ -38,6 +38,11 @@ import {
 import {
   buildGpsAccuracyCircleGeoJson,
 } from '../../lib/routes/gpsFilter';
+import {
+  normalizeAngleDeg,
+  type FusedHeadingSource,
+} from '../../lib/routes/compassFusion';
+import CompassHud from './CompassHud';
 import { buildLiveTrailGeoJson, type LiveTrailSegment } from '../../lib/runs/liveTrailTrack';
 import {
   ensureOfflineVectorProtocolRegistered,
@@ -103,7 +108,25 @@ interface RouteMapCanvasProps {
   onToggleFullscreen?: () => void;
   studioOverlaySlot?: React.ReactNode;
   topLeftOverlay?: React.ReactNode;
-  gpsLivePosition?: { lat: number; lon: number; accuracyM: number; headingDeg?: number | null; isStale?: boolean } | null;
+  gpsLivePosition?: {
+    lat: number;
+    lon: number;
+    accuracyM: number;
+    headingDeg?: number | null;
+    isStale?: boolean;
+    routeSnapped?: boolean;
+    offRoute?: boolean;
+    headingSource?: FusedHeadingSource;
+  } | null;
+  headingUpMode?: boolean;
+  onToggleHeadingUp?: (next: boolean) => void;
+  compassHud?: {
+    headingDeg: number | null;
+    source?: FusedHeadingSource;
+    needsCalibration?: boolean;
+    permissionState?: 'granted' | 'prompt' | 'denied' | 'unsupported';
+    onRequestPermission?: () => void;
+  } | null;
   gpsBreadcrumbPoints?: Array<{ lat: number; lon: number }>;
   gpsBreadcrumbSegments?: LiveTrailSegment[];
   locateStatus?: 'idle' | 'locating' | 'active' | 'denied' | 'unavailable' | 'error';
@@ -496,6 +519,9 @@ export default function RouteMapCanvas({
   studioOverlaySlot,
   topLeftOverlay,
   gpsLivePosition,
+  headingUpMode = false,
+  onToggleHeadingUp,
+  compassHud = null,
   gpsBreadcrumbPoints,
   gpsBreadcrumbSegments,
   locateStatus = 'idle',
@@ -531,6 +557,8 @@ export default function RouteMapCanvas({
   onCameraMove,
 }: RouteMapCanvasProps) {
   const [toolsExpanded, setToolsExpanded] = useState(false);
+  const [mapBearingDeg, setMapBearingDeg] = useState(0);
+  const lastHeadingUpAppliedRef = useRef<number | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const mapRef = useRef<maplibregl.Map | null>(null);
   const mountStartMsRef = useRef<number>(typeof performance !== 'undefined' ? performance.now() : 0);
@@ -1008,6 +1036,11 @@ export default function RouteMapCanvas({
 
     mapRef.current = map;
     appliedStyleKeyRef.current = `local-fallback:${theme}`;
+
+    map.on('rotate', () => {
+      if (cancelled || !map) return;
+      setMapBearingDeg(Math.round(normalizeAngleDeg(map.getBearing())));
+    });
 
     map.on('error', (ev) => {
       if (cancelled || !map) return;
@@ -1831,41 +1864,97 @@ export default function RouteMapCanvas({
       gpsNode.className = 'rp-gps-live-marker';
       gpsNode.style.cssText = [
         'position: relative',
-        'width: 24px',
-        'height: 24px',
-        'border-radius: 9999px',
-        'background: #dc2626',
-        'border: 2.5px solid #ffffff',
-        'box-shadow: 0 0 0 4px rgba(220, 38, 38, 0.35), 0 2px 8px rgba(0, 0, 0, 0.5)',
+        'width: 64px',
+        'height: 64px',
         'display: grid',
         'place-items: center',
         'pointer-events: none',
       ].join(';');
-      const arrowWrap = document.createElement('span');
-      arrowWrap.setAttribute('data-gps-arrow', '1');
-      arrowWrap.style.cssText = [
-        'position: absolute',
-        'inset: -8px',
-        'display: none',
-        'align-items: flex-start',
-        'justify-content: center',
-        'pointer-events: none',
-      ].join(';');
-      const tip = document.createElement('span');
-      tip.style.cssText = [
-        'width: 0',
-        'height: 0',
-        'border-left: 5px solid transparent',
-        'border-right: 5px solid transparent',
-        'border-bottom: 8px solid #dc2626',
-      ].join(';');
-      arrowWrap.appendChild(tip);
-      const centerDot = document.createElement('span');
-      centerDot.style.cssText =
-        'width: 8px; height: 8px; border-radius: 9999px; background: #ffffff;';
-      gpsNode.appendChild(arrowWrap);
-      gpsNode.appendChild(centerDot);
-      gpsLiveMarkerRef.current = new maplibregl.Marker({ element: gpsNode })
+
+      const ns = 'http://www.w3.org/2000/svg';
+      const svg = document.createElementNS(ns, 'svg');
+      svg.setAttribute('viewBox', '0 0 64 64');
+      svg.setAttribute('width', '64');
+      svg.setAttribute('height', '64');
+      svg.setAttribute('aria-hidden', 'true');
+      svg.style.overflow = 'visible';
+
+      const defs = document.createElementNS(ns, 'defs');
+      const grad = document.createElementNS(ns, 'linearGradient');
+      grad.setAttribute('id', 'rp-gps-cone-grad');
+      grad.setAttribute('x1', '0');
+      grad.setAttribute('y1', '1');
+      grad.setAttribute('x2', '0');
+      grad.setAttribute('y2', '0');
+      const stop1 = document.createElementNS(ns, 'stop');
+      stop1.setAttribute('offset', '0%');
+      stop1.setAttribute('stop-color', 'currentColor');
+      stop1.setAttribute('stop-opacity', '0.45');
+      const stop2 = document.createElementNS(ns, 'stop');
+      stop2.setAttribute('offset', '100%');
+      stop2.setAttribute('stop-color', 'currentColor');
+      stop2.setAttribute('stop-opacity', '0');
+      grad.appendChild(stop1);
+      grad.appendChild(stop2);
+      defs.appendChild(grad);
+      svg.appendChild(defs);
+
+      const coneGroup = document.createElementNS(ns, 'g');
+      coneGroup.setAttribute('data-gps-arrow', '1');
+      coneGroup.style.display = 'none';
+
+      // Directional radar beam pointing North (0 deg) in marker map space
+      const beam = document.createElementNS(ns, 'path');
+      beam.setAttribute('d', 'M32,32 L14,4 A28,28 0 0,1 50,4 Z');
+      beam.setAttribute('fill', 'url(#rp-gps-cone-grad)');
+      coneGroup.appendChild(beam);
+
+      // Sharp directional chevron head just ahead of the runner puck
+      const chevron = document.createElementNS(ns, 'polygon');
+      chevron.setAttribute('data-gps-chevron', '1');
+      chevron.setAttribute('points', '32,7 39,21 32,18 25,21');
+      chevron.setAttribute('fill', '#dc2626');
+      chevron.setAttribute('stroke', '#ffffff');
+      chevron.setAttribute('stroke-width', '2');
+      chevron.setAttribute('stroke-linejoin', 'round');
+      coneGroup.appendChild(chevron);
+
+      svg.appendChild(coneGroup);
+
+      // Halo ring (emerald when route-snapped, amber when off-course, crimson default)
+      const halo = document.createElementNS(ns, 'circle');
+      halo.setAttribute('data-gps-halo', '1');
+      halo.setAttribute('cx', '32');
+      halo.setAttribute('cy', '32');
+      halo.setAttribute('r', '14');
+      halo.setAttribute('fill', 'rgba(220, 38, 38, 0.22)');
+      svg.appendChild(halo);
+
+      // Primary puck
+      const puck = document.createElementNS(ns, 'circle');
+      puck.setAttribute('data-gps-puck', '1');
+      puck.setAttribute('cx', '32');
+      puck.setAttribute('cy', '32');
+      puck.setAttribute('r', '9.5');
+      puck.setAttribute('fill', '#dc2626');
+      puck.setAttribute('stroke', '#ffffff');
+      puck.setAttribute('stroke-width', '2.8');
+      svg.appendChild(puck);
+
+      const centerDot = document.createElementNS(ns, 'circle');
+      centerDot.setAttribute('cx', '32');
+      centerDot.setAttribute('cy', '32');
+      centerDot.setAttribute('r', '3.2');
+      centerDot.setAttribute('fill', '#ffffff');
+      svg.appendChild(centerDot);
+
+      gpsNode.appendChild(svg);
+      gpsLiveMarkerRef.current = new maplibregl.Marker({
+        element: gpsNode,
+        anchor: 'center',
+        rotationAlignment: 'map',
+        pitchAlignment: 'map',
+      })
         .setLngLat([gpsLivePosition.lon, gpsLivePosition.lat])
         .addTo(map);
     } else {
@@ -1873,21 +1962,84 @@ export default function RouteMapCanvas({
     }
 
     const el = gpsLiveMarkerRef.current.getElement();
-    el.setAttribute('aria-label', `Live GPS position (±${Math.round(gpsLivePosition.accuracyM)}m)`);
+    const stateDesc = gpsLivePosition.routeSnapped
+      ? 'aligned on GPX route'
+      : gpsLivePosition.offRoute
+        ? 'off route'
+        : 'live GPS';
+    el.setAttribute(
+      'aria-label',
+      `Runner position (${stateDesc}, ±${Math.round(gpsLivePosition.accuracyM)}m)`,
+    );
     el.style.opacity = gpsLivePosition.isStale ? '0.6' : '1';
-    const arrowEl = el.querySelector('[data-gps-arrow="1"]') as HTMLElement | null;
+    const accentColor = gpsLivePosition.offRoute
+      ? '#d97706'
+      : gpsLivePosition.routeSnapped
+        ? '#059669'
+        : '#dc2626';
+    el.style.color = accentColor;
+    const haloColor = gpsLivePosition.offRoute
+      ? 'rgba(217, 119, 6, 0.28)'
+      : gpsLivePosition.routeSnapped
+        ? 'rgba(5, 150, 105, 0.28)'
+        : 'rgba(220, 38, 38, 0.24)';
+
+    const puckEl = el.querySelector('[data-gps-puck="1"]') as SVGElement | null;
+    const haloEl = el.querySelector('[data-gps-halo="1"]') as SVGElement | null;
+    const chevronEl = el.querySelector('[data-gps-chevron="1"]') as SVGElement | null;
+    if (puckEl) puckEl.setAttribute('fill', accentColor);
+    if (haloEl) haloEl.setAttribute('fill', haloColor);
+    if (chevronEl) chevronEl.setAttribute('fill', accentColor);
+
+    const arrowEl = el.querySelector('[data-gps-arrow="1"]') as SVGElement | null;
     if (arrowEl) {
       if (
         typeof gpsLivePosition.headingDeg === 'number' &&
         Number.isFinite(gpsLivePosition.headingDeg)
       ) {
-        arrowEl.style.display = 'flex';
-        arrowEl.style.transform = `rotate(${Math.round(gpsLivePosition.headingDeg)}deg)`;
+        const normalizedHeading = normalizeAngleDeg(gpsLivePosition.headingDeg);
+        arrowEl.style.display = 'inline';
+        gpsLiveMarkerRef.current.setRotation(normalizedHeading);
       } else {
         arrowEl.style.display = 'none';
+        gpsLiveMarkerRef.current.setRotation(0);
       }
     }
   }, [gpsLivePosition, gpsBreadcrumbPoints, gpsBreadcrumbSegments, styleLoadedNonce]);
+
+  // Smooth Heading-Up camera orientation when enabled by runner
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+    if (!headingUpMode) {
+      if (lastHeadingUpAppliedRef.current !== null) {
+        lastHeadingUpAppliedRef.current = null;
+        try {
+          map.easeTo({ bearing: 0, duration: reducedMotion ? 0 : 220 });
+        } catch {
+          // Ignore if map torn down
+        }
+      }
+      return;
+    }
+    const heading = gpsLivePosition?.headingDeg;
+    if (typeof heading !== 'number' || !Number.isFinite(heading)) return;
+    const normalized = normalizeAngleDeg(heading);
+    const prev = lastHeadingUpAppliedRef.current;
+    if (prev !== null) {
+      const diff = Math.abs(((normalized - prev + 540) % 360) - 180);
+      if (diff < 3) return; // Ignore sub-3-degree sensor noise
+    }
+    lastHeadingUpAppliedRef.current = normalized;
+    try {
+      map.easeTo({
+        bearing: normalized,
+        duration: reducedMotion ? 0 : 200,
+      });
+    } catch {
+      // Ignore if map torn down
+    }
+  }, [headingUpMode, gpsLivePosition?.headingDeg, reducedMotion]);
 
   // Lock map pan/rotate & enforce tool-appropriate cursor + live brush/eraser pointer capture
   const lockCamera =
@@ -2379,13 +2531,31 @@ export default function RouteMapCanvas({
           </div>
         )}
 
-        {/* Top-left custom overlay and basemap, tile error, or terrain recovery banner */}
-        {(topLeftOverlay || tileErrorNotice || basemapNotice || terrainNotice) && (
-          <div className="pointer-events-none absolute left-3 top-3 z-10 flex max-w-[calc(100%-7.5rem)] flex-col items-start gap-2">
+        {/* Top-left custom overlay, live compass, and basemap recovery banner */}
+        {(topLeftOverlay || compassHud || tileErrorNotice || basemapNotice || terrainNotice) && (
+          <div className="pointer-events-none absolute left-3 top-3 z-10 flex max-w-[calc(100%-5.25rem)] flex-col items-start gap-2">
             {topLeftOverlay && (
               <div className="pointer-events-auto max-w-full">
                 {topLeftOverlay}
               </div>
+            )}
+            {compassHud && (
+              <CompassHud
+                headingDeg={compassHud.headingDeg}
+                mapBearingDeg={mapBearingDeg}
+                source={compassHud.source}
+                needsCalibration={compassHud.needsCalibration}
+                headingUpMode={headingUpMode}
+                onToggleHeadingUp={
+                  onToggleHeadingUp ? () => onToggleHeadingUp(!headingUpMode) : undefined
+                }
+                onResetNorth={() => {
+                  onToggleHeadingUp?.(false);
+                  mapRef.current?.easeTo({ bearing: 0, duration: reducedMotion ? 0 : 220 });
+                }}
+                permissionState={compassHud.permissionState}
+                onRequestPermission={compassHud.onRequestPermission}
+              />
             )}
             {(tileErrorNotice || basemapNotice || terrainNotice) && (
               <div

@@ -1316,3 +1316,112 @@ test('POST /manual-register validates fixed coupon atomically, supports idempote
   assert.equal(savedComp.couponCode, 'MANFREE');
   assert.equal(savedComp.bibNumber, '21-002');
 });
+
+test('POST /coupons/preview, /checkout, and /manual-register reject races with registrationRedirectEnabled', async () => {
+  const clockMs = Date.parse('2026-12-09T02:00:00Z');
+  const store = createMockFirestore({
+    'users/runner-1': { uid: 'runner-1', role: 'runner', approved: true, email: 'runner@example.com' },
+    'races/race_redirect_online': {
+      id: 'race_redirect_online',
+      name: 'Redirected Online Race',
+      date: '2026-12-20',
+      registrationOpen: true,
+      registrationRedirectEnabled: true,
+      registrationRedirectUrl: 'https://partner.example.ph/register',
+      onlinePaymentEnabled: true,
+      paymentFeeMode: 'absorbed',
+      distances: [{ id: 'd1', label: '21K', km: 21, price: 1500, hasCoupons: true }],
+      entryCategories: ['solo'],
+    },
+    'races/race_redirect_manual': {
+      id: 'race_redirect_manual',
+      name: 'Redirected Manual Race',
+      date: '2026-12-20',
+      registrationOpen: true,
+      registrationRedirectEnabled: true,
+      registrationRedirectUrl: 'https://partner.example.ph/register',
+      onlinePaymentEnabled: false,
+      manualPaymentEnabled: true,
+      manualPaymentInstructions: 'GCash',
+      distances: [{ id: 'd1', label: '21K', km: 21, price: 1500, hasCoupons: true }],
+      entryCategories: ['solo'],
+    },
+    'races/race_redirect_online/coupons/21K__SAVE200': {
+      id: '21K__SAVE200',
+      raceId: 'race_redirect_online',
+      distanceLabel: '21K',
+      code: 'SAVE200',
+      discountCentavos: 20000,
+      discountAmount: 200,
+      active: true,
+      maxUses: null,
+      usedCount: 0,
+      expiresAt: null,
+    },
+    'races/race_redirect_manual/coupons/21K__MAN300': {
+      id: '21K__MAN300',
+      raceId: 'race_redirect_manual',
+      distanceLabel: '21K',
+      code: 'MAN300',
+      discountCentavos: 30000,
+      discountAmount: 300,
+      active: true,
+      maxUses: null,
+      usedCount: 0,
+      expiresAt: null,
+    },
+  });
+  const admin = createMockAdmin({
+    'tok-1': { uid: 'runner-1', email: 'runner@example.com' },
+  });
+  const handler = createPaymentsApp({
+    admin,
+    db: store.db,
+    getPaymongoSecretKey: () => ['sk', 'test', 'unit000000000000'].join('_'),
+    getPaymongoWebhookSecret: () => ['whsec', 'unit000000000000'].join('_'),
+    getAppUrl: () => 'https://racepulseph.web.app',
+    appCheckMode: 'off',
+    turnstileMode: 'off',
+    now: () => clockMs,
+  });
+
+  const previewRes = makeRes();
+  await handler(
+    makeReq({
+      path: '/coupons/preview',
+      headers: { authorization: 'Bearer tok-1' },
+      body: { raceId: 'race_redirect_online', distance: '21K', couponCode: 'SAVE200' },
+    }),
+    previewRes,
+  );
+  assert.equal(previewRes.statusCode, 400);
+  assert.match(previewRes.body.error, /external link/i);
+
+  const checkoutRes = makeRes();
+  await handler(
+    makeReq({
+      path: '/checkout',
+      headers: { authorization: 'Bearer tok-1' },
+      body: { registration: { ...validRegistration(), raceId: 'race_redirect_online' } },
+    }),
+    checkoutRes,
+  );
+  assert.equal(checkoutRes.statusCode, 400);
+  assert.match(checkoutRes.body.error, /external link/i);
+
+  const manualRes = makeRes();
+  await handler(
+    makeReq({
+      path: '/manual-register',
+      headers: { authorization: 'Bearer tok-1' },
+      body: {
+        registration: { ...validRegistration(), raceId: 'race_redirect_manual' },
+        couponCode: 'MAN300',
+        paymentReference: 'GCASH-9999',
+      },
+    }),
+    manualRes,
+  );
+  assert.equal(manualRes.statusCode, 400);
+  assert.match(manualRes.body.error, /external link/i);
+});

@@ -12,7 +12,11 @@ import {
 } from 'lucide-react';
 import { isClientNavigationClick } from '../../lib/appRouting';
 import type { AthleteProgression, BadgeDefinition } from '../../lib/badges/types';
-import { isRaceRegistrationOpen } from '../../lib/raceRegistration';
+import {
+  getRaceRegistrationRedirectUrl,
+  isRaceRegistrationOpen,
+  openExternalRegistrationUrl,
+} from '../../lib/raceRegistration';
 import { buildRaceCoursePath } from '../../lib/routes/routing';
 import {
   ensureDemoCoursesSeeded,
@@ -345,12 +349,18 @@ export default function RunnerExplorePanel({
 
   const handleCatalogRegister = useCallback(
     (raceId: string) => {
+      const targetRace = races.find((candidate) => candidate.id === raceId);
+      const redirectUrl = getRaceRegistrationRedirectUrl(targetRace);
+      if (redirectUrl) {
+        openExternalRegistrationUrl(redirectUrl);
+        return;
+      }
       setCatalogRegisterRaceId(raceId);
       setCatalogRegisterAction('register');
       onSectionChange('races');
       onRacesFilterChange('open');
     },
-    [onSectionChange, onRacesFilterChange],
+    [onSectionChange, onRacesFilterChange, races],
   );
 
   const handleEventsMetricsChange = useCallback(

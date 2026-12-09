@@ -46,7 +46,11 @@ import { claimRaceBib, claimableEntryLabel, parseRaceBibQr, previewRaceBibClaim,
 import { getSharedRacesSnapshot, subscribeSharedRaces } from '../lib/racesStore';
 import { getRunnerDataStore } from '../lib/runnerDataStore';
 import { filterVisibleRaces, isMysteryRace, isTestRace } from '../lib/raceModes';
-import { isRaceRegistrationOpen } from '../lib/raceRegistration';
+import {
+  getRaceRegistrationRedirectUrl,
+  isRaceRegistrationOpen,
+  openExternalRegistrationUrl,
+} from '../lib/raceRegistration';
 import { seedTestRaceRunner } from '../lib/testRaceSeed';
 import {
   buildFriendActivitySyncFingerprint,
@@ -2665,6 +2669,12 @@ export default function RunnerDashboard({
                   onRegisterRace={
                     allowedTabs.includes('explore') && canRegister
                       ? (raceId) => {
+                          const targetRace = visibleRaces.find((candidate) => candidate.id === raceId);
+                          const redirectUrl = getRaceRegistrationRedirectUrl(targetRace, todayStr);
+                          if (redirectUrl) {
+                            openExternalRegistrationUrl(redirectUrl);
+                            return;
+                          }
                           setExploreSection('races');
                           setExploreRacesFilter('open');
                           setPendingDeepLinkAction('register');

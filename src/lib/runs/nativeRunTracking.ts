@@ -7,7 +7,15 @@ import {
   type DeviceRawFix,
 } from '../routes/deviceGeolocation';
 
+import type { CompassAccuracyLevel } from '../routes/compassFusion';
+
 export type { DeviceLocationError } from '../routes/deviceGeolocation';
+
+export interface NativeCompassHeading {
+  headingDeg: number;
+  accuracy: CompassAccuracyLevel;
+  timestamp: number;
+}
 
 export type NativeRunFixProvider = 'native-foreground-gnss' | 'web-geolocation';
 export type NativeRunTrackingMode = 'native-foreground-service' | 'web-wake-lock';
@@ -70,9 +78,15 @@ export interface RunTrackingPluginInterface extends Plugin {
   stopTracking(): Promise<{ active: boolean }>;
   getBufferedFixes(): Promise<{ fixes: NativeRunFix[] }>;
   getStatus(): Promise<NativeRunTrackingStatus>;
+  startCompass(): Promise<{ supported: boolean }>;
+  stopCompass(): Promise<void>;
   addListener(
     eventName: 'locationFix',
     listenerFunc: (fix: NativeRunFix) => void,
+  ): Promise<PluginListenerHandle>;
+  addListener(
+    eventName: 'headingUpdate',
+    listenerFunc: (heading: NativeCompassHeading) => void,
   ): Promise<PluginListenerHandle>;
   addListener(
     eventName: 'trackingError',
@@ -323,6 +337,14 @@ export class RunTrackingWeb extends WebPlugin implements RunTrackingPluginInterf
       bufferedCount: 0,
       mode: 'web-wake-lock',
     };
+  }
+
+  async startCompass(): Promise<{ supported: boolean }> {
+    return { supported: false };
+  }
+
+  async stopCompass(): Promise<void> {
+    // Web uses DeviceOrientationEvent directly inside useDeviceCompass.
   }
 }
 

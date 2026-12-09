@@ -4,6 +4,7 @@ import {
   Calendar,
   ChevronLeft,
   ChevronRight,
+  ExternalLink,
   Flag,
   LayoutGrid,
   Maximize2,
@@ -12,7 +13,11 @@ import {
   UserPlus,
   X,
 } from 'lucide-react';
-import { isRaceRegistrationOpen } from '../../lib/raceRegistration';
+import {
+  getRaceRegistrationRedirectUrl,
+  isRaceRegistrationOpen,
+  openExternalRegistrationUrl,
+} from '../../lib/raceRegistration';
 import { isMysteryRace, isTestRace } from '../../lib/raceModes';
 import { MysteryRaceArtwork } from '../ui/MysteryRaceArtwork';
 import { buildRaceFrameDefaultCaption } from '../../lib/frames/frameCompose';
@@ -184,16 +189,32 @@ function CatalogRaceCanvasView({
         }
         primaryAction={
           <div className="flex items-center gap-2">
-            {regOpen && !mystery ? (
-              <button
-                type="button"
-                onClick={() => onRegister(race.id)}
-                className="min-h-11 flex-1 px-4 rounded-xl bg-red-700 hover:bg-red-600 text-white text-xs font-semibold inline-flex items-center justify-center gap-2 transition-colors"
-              >
-                <UserPlus className="w-4 h-4" aria-hidden="true" />
-                <span>{isJoined ? 'Edit Entry' : 'Register Now'}</span>
-              </button>
-            ) : (
+            {regOpen && !mystery ? (() => {
+              const canvasRedirectUrl = getRaceRegistrationRedirectUrl(race);
+              return (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (canvasRedirectUrl) {
+                      openExternalRegistrationUrl(canvasRedirectUrl);
+                      return;
+                    }
+                    onRegister(race.id);
+                  }}
+                  className="min-h-11 flex-1 px-4 rounded-xl bg-red-700 hover:bg-red-600 text-white text-xs font-semibold inline-flex items-center justify-center gap-2 transition-colors"
+                >
+                  {canvasRedirectUrl ? (
+                    <ExternalLink className="w-4 h-4" aria-hidden="true" />
+                  ) : (
+                    <UserPlus className="w-4 h-4" aria-hidden="true" />
+                  )}
+                  <span>{canvasRedirectUrl ? 'Register' : isJoined ? 'Edit Entry' : 'Register Now'}</span>
+                  {canvasRedirectUrl && (
+                    <span className="sr-only"> (opens external registration in a new tab)</span>
+                  )}
+                </button>
+              );
+            })() : (
               <button
                 type="button"
                 onClick={() => setDetent((curr) => (curr === 'peek' ? 'half' : 'expanded'))}
@@ -726,16 +747,32 @@ export default function RunnerAllRacesPanel({
                         </div>
 
                         <div className="flex items-center gap-1.5 shrink-0">
-                          {selectedRegOpen && !selectedMystery && (
-                            <button
-                              type="button"
-                              onClick={() => onRegister(selectedRace.id)}
-                              className="min-h-11 lg:min-h-8 px-3 rounded-lg bg-red-700 hover:bg-red-600 text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors"
-                            >
-                              <UserPlus className="w-3.5 h-3.5" aria-hidden="true" />
-                              <span>{selectedJoined ? 'Edit Entry' : 'Register'}</span>
-                            </button>
-                          )}
+                          {selectedRegOpen && !selectedMystery && (() => {
+                            const selectedRedirectUrl = getRaceRegistrationRedirectUrl(selectedRace);
+                            return (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (selectedRedirectUrl) {
+                                    openExternalRegistrationUrl(selectedRedirectUrl);
+                                    return;
+                                  }
+                                  onRegister(selectedRace.id);
+                                }}
+                                className="min-h-11 lg:min-h-8 px-3 rounded-lg bg-red-700 hover:bg-red-600 text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors"
+                              >
+                                {selectedRedirectUrl ? (
+                                  <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
+                                ) : (
+                                  <UserPlus className="w-3.5 h-3.5" aria-hidden="true" />
+                                )}
+                                <span>{selectedRedirectUrl ? 'Register' : selectedJoined ? 'Edit Entry' : 'Register'}</span>
+                                {selectedRedirectUrl && (
+                                  <span className="sr-only"> (opens external registration in a new tab)</span>
+                                )}
+                              </button>
+                            );
+                          })()}
                           {selectedRace.posterImage && !selectedMystery && (
                             <button
                               type="button"

@@ -1,4 +1,5 @@
 import type { LegalDocKey } from './legalConfig';
+import { isValidRaceDocId } from './raceRegistration';
 import { matchRouteLocation } from './routes/routing';
 
 export type Theme = 'light' | 'dark';
@@ -18,7 +19,7 @@ export function normalizedPathname(pathname = typeof window !== 'undefined' ? wi
  */
 export function registrationRaceIdFromUrl(search = typeof window !== 'undefined' ? window.location.search : ''): string | null {
   const raceId = new URLSearchParams(search).get('register')?.trim();
-  return raceId || null;
+  return isValidRaceDocId(raceId) ? raceId : null;
 }
 
 export function utilityViewFromPath(path: string): SignedInUtilityView {

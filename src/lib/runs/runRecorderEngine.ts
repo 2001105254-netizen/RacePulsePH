@@ -1,10 +1,12 @@
-import { geodesicDistanceM } from '../routes/geometry';
+import { extractRouteSliceBetweenChainages } from '../routes/anchoring';
+import { geodesicDistanceM, type ProcessedRoute } from '../routes/geometry';
 import {
   createGpsFilterState,
   ingestGpsFix,
   isInsidePhilippinesBounds,
   type GpsRawFix,
 } from '../routes/gpsFilter';
+import { computeRunnerLocationRelativeToRoute } from '../routes/useRunnerGeolocation';
 import {
   samplePhilippineDemElevationM,
   sampleRealDemElevationBatch,
@@ -92,6 +94,8 @@ export function createActiveRunSession(input: {
   mode: RecordedRunMode;
   courseRef?: RecordedRunCourseRef;
   homePrivacyTrimEnabled?: boolean;
+  routeSnapEnabled?: boolean;
+  calibratedAtMs?: number;
   startedAtMs?: number;
 }): ActiveRunSession {
   const startedAtMs = input.startedAtMs ?? Date.now();
@@ -113,6 +117,8 @@ export function createActiveRunSession(input: {
     totalKcal: 0,
     maxSpeedMps: 0,
     homePrivacyTrimEnabled: input.homePrivacyTrimEnabled ?? true,
+    routeSnapEnabled: input.routeSnapEnabled ?? input.mode === 'course',
+    ...(input.calibratedAtMs ? { calibratedAtMs: input.calibratedAtMs } : {}),
     gpsFilter: createGpsFilterState(),
     points: [],
     lastAcceptedAtMs: startedAtMs,
@@ -125,7 +131,11 @@ export function createActiveRunSession(input: {
 export function ingestRunFix(
   session: ActiveRunSession,
   rawFix: GpsRawFix,
-  options?: { weightKg?: number | null },
+  options?: {
+    weightKg?: number | null;
+    route?: ProcessedRoute | null;
+    routeSnapEnabled?: boolean;
+  },
 ): ActiveRunSession {
   if (session.status === 'paused') {
     return session;
@@ -144,6 +154,37 @@ export function ingestRunFix(
     };
   }
 
+  const route = options?.route ?? null;
+  const shouldSnap = Boolean(
+    route &&
+      route.points.length >= 2 &&
+      (options?.routeSnapEnabled ?? session.routeSnapEnabled ?? session.mode === 'course'),
+  );
+  const routeProjection = shouldSnap
+    ? computeRunnerLocationRelativeToRoute(
+        route!,
+        nextCurrent.lat,
+        nextCurrent.lon,
+        [],
+        undefined,
+        {
+          accuracyM: nextCurrent.accuracyM,
+          previousChainageM: session.lastSnappedChainageM,
+          headingDeg: nextCurrent.headingDeg,
+          wasOnCourse: session.wasOnCourse,
+        },
+      )
+    : null;
+  const snappedToRoute = Boolean(routeProjection?.onCourse);
+  const effectiveLat = snappedToRoute ? routeProjection!.snappedLat : nextCurrent.lat;
+  const effectiveLon = snappedToRoute ? routeProjection!.snappedLon : nextCurrent.lon;
+  const effectiveEle =
+    nextCurrent.altitudeM !== null
+      ? nextCurrent.altitudeM
+      : snappedToRoute && routeProjection?.nearestElevationM !== undefined
+        ? routeProjection.nearestElevationM
+        : null;
+
   const lastPoint =
     session.points.length > 0 ? session.points[session.points.length - 1] : null;
   const isResumedBreak = Boolean(lastPoint && session.pendingSegmentBreak);
@@ -156,9 +197,22 @@ export function ingestRunFix(
     shouldRefineInitialAnchorPoint(lastPoint, nextCurrent)
   ) {
     const refinedStartPoint: RecordedTrackPoint = {
-      lat: nextCurrent.lat,
-      lon: nextCurrent.lon,
-      ...(nextCurrent.altitudeM !== null ? { ele: nextCurrent.altitudeM } : {}),
+      lat: effectiveLat,
+      lon: effectiveLon,
+      ...(shouldSnap
+        ? {
+            rawLat: nextCurrent.lat,
+            rawLon: nextCurrent.lon,
+            snappedToRoute,
+            ...(routeProjection
+              ? {
+                  chainageM: routeProjection.chainageM,
+                  offRouteMeters: routeProjection.offRouteMeters,
+                }
+              : {}),
+          }
+        : {}),
+      ...(effectiveEle !== null ? { ele: effectiveEle } : {}),
       accuracyM: nextCurrent.accuracyM,
       timestampMs: nextCurrent.updatedAtMs,
       speedMps: nextCurrent.speedMps,
@@ -167,20 +221,47 @@ export function ingestRunFix(
       ...session,
       gpsFilter: nextFilter,
       points: [refinedStartPoint],
-      lastElevationAnchorM: nextCurrent.altitudeM ?? null,
+      lastElevationAnchorM: effectiveEle,
       lastAcceptedAtMs: nextCurrent.updatedAtMs,
+      lastSnappedChainageM: snappedToRoute ? routeProjection!.chainageM : session.lastSnappedChainageM,
+      wasOnCourse: shouldSnap ? snappedToRoute : session.wasOnCourse,
       pendingSegmentBreak: false,
       updatedAtMs: nextCurrent.updatedAtMs,
     };
   }
 
-  const distM =
-    lastPoint && !isResumedBreak
-      ? geodesicDistanceM(
-          { latitude: lastPoint.lat, longitude: lastPoint.lon },
-          { latitude: nextCurrent.lat, longitude: nextCurrent.lon },
-        )
-      : 0;
+  // When both the previous point and current point are snapped to the GPX route and span a bend,
+  // follow intermediate route vertices so distance and rendered trail hug turns instead of cutting corners.
+  const canFollowRouteVertices =
+    snappedToRoute &&
+    !isResumedBreak &&
+    Boolean(lastPoint?.snappedToRoute) &&
+    typeof session.lastSnappedChainageM === 'number' &&
+    routeProjection !== null &&
+    Math.abs(routeProjection.chainageM - session.lastSnappedChainageM) <= 500;
+
+  const routeSlice = canFollowRouteVertices
+    ? extractRouteSliceBetweenChainages(
+        route!,
+        session.lastSnappedChainageM!,
+        routeProjection!.chainageM,
+        16,
+      )
+    : [];
+
+  let distM = 0;
+  if (lastPoint && !isResumedBreak) {
+    if (routeSlice.length >= 2) {
+      for (let i = 1; i < routeSlice.length; i += 1) {
+        distM += geodesicDistanceM(routeSlice[i - 1], routeSlice[i]);
+      }
+    } else {
+      distM = geodesicDistanceM(
+        { latitude: lastPoint.lat, longitude: lastPoint.lon },
+        { latitude: effectiveLat, longitude: effectiveLon },
+      );
+    }
+  }
   const dtMs =
     lastPoint && !isResumedBreak
       ? Math.max(0, nextCurrent.updatedAtMs - lastPoint.timestampMs)
@@ -197,14 +278,52 @@ export function ingestRunFix(
       ...session,
       gpsFilter: nextFilter,
       lastAcceptedAtMs: nextCurrent.updatedAtMs,
+      lastSnappedChainageM: snappedToRoute ? routeProjection!.chainageM : session.lastSnappedChainageM,
+      wasOnCourse: shouldSnap ? snappedToRoute : session.wasOnCourse,
       updatedAtMs: nextCurrent.updatedAtMs,
     };
   }
 
+  const intermediatePoints: RecordedTrackPoint[] = [];
+  if (lastPoint && routeSlice.length > 2) {
+    const interior = routeSlice.slice(1, -1);
+    const totalSpan = Math.max(1, routeProjection!.chainageM - session.lastSnappedChainageM!);
+    for (const v of interior) {
+      const frac = Math.max(0, Math.min(1, (v.chainageM - session.lastSnappedChainageM!) / totalSpan));
+      const interpTs = Math.round(lastPoint.timestampMs + dtMs * frac);
+      intermediatePoints.push({
+        lat: Number(v.latitude.toFixed(6)),
+        lon: Number(v.longitude.toFixed(6)),
+        rawLat: Number((lastPoint.rawLat ?? lastPoint.lat + (nextCurrent.lat - (lastPoint.rawLat ?? lastPoint.lat)) * frac).toFixed(6)),
+        rawLon: Number((lastPoint.rawLon ?? lastPoint.lon + (nextCurrent.lon - (lastPoint.rawLon ?? lastPoint.lon)) * frac).toFixed(6)),
+        snappedToRoute: true,
+        chainageM: v.chainageM,
+        offRouteMeters: routeProjection!.offRouteMeters,
+        ...(v.elevation !== undefined ? { ele: v.elevation } : effectiveEle !== null ? { ele: effectiveEle } : {}),
+        accuracyM: nextCurrent.accuracyM,
+        timestampMs: interpTs,
+        speedMps: nextCurrent.speedMps,
+      });
+    }
+  }
+
   const nextPoint: RecordedTrackPoint = {
-    lat: nextCurrent.lat,
-    lon: nextCurrent.lon,
-    ...(nextCurrent.altitudeM !== null ? { ele: nextCurrent.altitudeM } : {}),
+    lat: effectiveLat,
+    lon: effectiveLon,
+    ...(shouldSnap
+      ? {
+          rawLat: nextCurrent.lat,
+          rawLon: nextCurrent.lon,
+          snappedToRoute,
+          ...(routeProjection
+            ? {
+                chainageM: routeProjection.chainageM,
+                offRouteMeters: routeProjection.offRouteMeters,
+              }
+            : {}),
+        }
+      : {}),
+    ...(effectiveEle !== null ? { ele: effectiveEle } : {}),
     accuracyM: nextCurrent.accuracyM,
     timestampMs: nextCurrent.updatedAtMs,
     speedMps: nextCurrent.speedMps,
@@ -231,8 +350,8 @@ export function ingestRunFix(
     const deltaEleForCal =
       typeof lastPoint.ele === 'number' &&
       Number.isFinite(lastPoint.ele) &&
-      nextCurrent.altitudeM !== null
-        ? nextCurrent.altitudeM - lastPoint.ele
+      effectiveEle !== null
+        ? effectiveEle - lastPoint.ele
         : 0;
     const segCal = computeSegmentCaloriesKcal({
       distanceM: distM,
@@ -247,7 +366,7 @@ export function ingestRunFix(
 
   const eleState = isResumedBreak
     ? {
-        anchorM: nextCurrent.altitudeM ?? null,
+        anchorM: effectiveEle,
         gainM: session.elevationGainM,
         lossM: session.elevationLossM,
       }
@@ -255,7 +374,7 @@ export function ingestRunFix(
         session.lastElevationAnchorM,
         session.elevationGainM,
         session.elevationLossM,
-        nextCurrent.altitudeM,
+        effectiveEle,
       );
   const nextMaxSpeedMps =
     nextCurrent.speedMps !== null && Number.isFinite(nextCurrent.speedMps)
@@ -265,7 +384,7 @@ export function ingestRunFix(
   return {
     ...session,
     gpsFilter: nextFilter,
-    points: [...session.points, nextPoint],
+    points: [...session.points, ...intermediatePoints, nextPoint],
     distanceM: nextDistanceM,
     movingTimeMs: nextMovingTimeMs,
     elevationGainM: eleState.gainM,
@@ -276,6 +395,8 @@ export function ingestRunFix(
     totalKcal: nextTotalKcal,
     maxSpeedMps: nextMaxSpeedMps,
     lastAcceptedAtMs: nextCurrent.updatedAtMs,
+    lastSnappedChainageM: snappedToRoute ? routeProjection!.chainageM : session.lastSnappedChainageM,
+    wasOnCourse: shouldSnap ? snappedToRoute : session.wasOnCourse,
     pendingSegmentBreak: false,
     updatedAtMs: nextCurrent.updatedAtMs,
   };

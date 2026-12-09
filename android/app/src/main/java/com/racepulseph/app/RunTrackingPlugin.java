@@ -56,6 +56,7 @@ import java.util.List;
 public class RunTrackingPlugin extends Plugin {
 
     private static final String EVENT_LOCATION_FIX = "locationFix";
+    private static final String EVENT_HEADING_UPDATE = "headingUpdate";
     private static final String EVENT_TRACKING_ERROR = "trackingError";
     private static final String EVENT_BUFFERED_FIXES_AVAILABLE = "bufferedFixesAvailable";
     private static final String MODE_NATIVE = "native-foreground-service";
@@ -71,6 +72,8 @@ public class RunTrackingPlugin extends Plugin {
 
     private final RunTrackingForegroundService.FixListener fixListener = this::dispatchLocationFix;
     private final RunTrackingForegroundService.ErrorListener errorListener = this::dispatchTrackingError;
+    @Nullable
+    private CompassSensorManager compassManager;
 
     @Nullable
     private ActivityResultLauncher<IntentSenderRequest> locationSettingsLauncher;
@@ -315,6 +318,10 @@ public class RunTrackingPlugin extends Plugin {
     public void stopTracking(PluginCall call) {
         RunTrackingForegroundService.clearFixListener(fixListener);
         RunTrackingForegroundService.clearErrorListener(errorListener);
+        if (compassManager != null) {
+            compassManager.stop();
+            compassManager = null;
+        }
         RunTrackingForegroundService.setJsBackgrounded(false);
         Context context = getContext();
         context.stopService(new Intent(context, RunTrackingForegroundService.class));
@@ -371,6 +378,10 @@ public class RunTrackingPlugin extends Plugin {
     protected void handleOnDestroy() {
         RunTrackingForegroundService.clearFixListener(fixListener);
         RunTrackingForegroundService.clearErrorListener(errorListener);
+        if (compassManager != null) {
+            compassManager.stop();
+            compassManager = null;
+        }
         if (locationSettingsLauncher != null) {
             locationSettingsLauncher.unregister();
             locationSettingsLauncher = null;
@@ -502,6 +513,38 @@ public class RunTrackingPlugin extends Plugin {
         ret.put("active", true);
         ret.put("mode", MODE_NATIVE);
         call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void startCompass(PluginCall call) {
+        Context context = getContext();
+        if (context == null) {
+            JSObject ret = new JSObject();
+            ret.put("supported", false);
+            call.resolve(ret);
+            return;
+        }
+        if (compassManager == null) {
+            compassManager = new CompassSensorManager(context);
+        }
+        boolean started = compassManager.start((headingDeg, accuracy, timestampMs) -> {
+            JSObject obj = new JSObject();
+            obj.put("headingDeg", headingDeg);
+            obj.put("accuracy", accuracy);
+            obj.put("timestamp", timestampMs);
+            notifyListeners(EVENT_HEADING_UPDATE, obj);
+        });
+        JSObject ret = new JSObject();
+        ret.put("supported", started);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void stopCompass(PluginCall call) {
+        if (compassManager != null) {
+            compassManager.stop();
+        }
+        call.resolve();
     }
 
     private void dispatchLocationFix(@NonNull Bundle fixBundle) {

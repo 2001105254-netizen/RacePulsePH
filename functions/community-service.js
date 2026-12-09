@@ -9,6 +9,7 @@ let cachedClubMod = null;
 let cachedSocialMod = null;
 let cachedInboxMod = null;
 let cachedLeaderboardMod = null;
+let cachedCheckpointPassMod = null;
 
 function getRunMath() {
   if (!cachedRunMath) cachedRunMath = require('./run-math');
@@ -33,6 +34,10 @@ function getInboxMod() {
 function getLeaderboardMod() {
   if (!cachedLeaderboardMod) cachedLeaderboardMod = require('./leaderboard-service');
   return cachedLeaderboardMod;
+}
+function getCheckpointPassMod() {
+  if (!cachedCheckpointPassMod) cachedCheckpointPassMod = require('./checkpoint-pass-service');
+  return cachedCheckpointPassMod;
 }
 
 const COMMUNITY_READ_ONLY_PATHS = new Set([
@@ -115,6 +120,7 @@ function createCommunityService(db, storage = null, options = {}) {
   let socialService = null;
   let inboxService = null;
   let leaderboardService = null;
+  let checkpointPassService = null;
 
   const getBadgeService = () => (badgeService ||= getBadgeMod().createBadgeService(db, storage, options));
   const getClubService = () => (clubService ||= getClubMod().createClubService(db, storage, options));
@@ -122,6 +128,8 @@ function createCommunityService(db, storage = null, options = {}) {
   const getInboxService = () => (inboxService ||= getInboxMod().createInboxService(db));
   const getLeaderboardService = () =>
     (leaderboardService ||= getLeaderboardMod().createLeaderboardService(db, options));
+  const getCheckpointPassService = () =>
+    (checkpointPassService ||= getCheckpointPassMod().createCheckpointPassService(db));
   const getNowIso = () =>
     typeof options?.now === 'function' ? options.now() : new Date().toISOString();
 
@@ -428,6 +436,18 @@ function createCommunityService(db, storage = null, options = {}) {
         }
       }
       return outcome.response;
+    }
+
+    if (path === '/runs/checkpoint-pass') {
+      return getCheckpointPassService().recordGpsCheckpointPass({
+        actorUid,
+        userData: actor,
+        input,
+        idempRef,
+        reqDigest,
+        nowIso: now,
+        checkIdempotentReplay,
+      });
     }
 
     fail('Unknown community command.', 404);

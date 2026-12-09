@@ -6,6 +6,7 @@ const { spawnSync } = require('node:child_process');
 const path = require('node:path');
 
 const {
+  WEAR_VERSION_CODE_OFFSET,
   parseSemver,
   compareSemver,
   bumpSemver,
@@ -36,7 +37,7 @@ test('parseGradleVersion and parseIssVersion extract expected version metadata',
   assert.equal(parseIssVersion('#define AppVersion "1.4.2"\n'), '1.4.2');
 });
 
-test('checkParity reports zero issues when package, lockfile, gradle, and iss match', () => {
+test('checkParity reports zero issues when package, lockfile, gradle, wear gradle, and iss match', () => {
   const issues = checkParity({
     pkgName: 'racepulseph',
     pkgVersion: '1.0.1',
@@ -44,9 +45,26 @@ test('checkParity reports zero issues when package, lockfile, gradle, and iss ma
     lockRootPackageVersion: '1.0.1',
     gradleVersionCode: 2,
     gradleVersionName: '1.0.1',
+    wearGradleVersionCode: 2 + WEAR_VERSION_CODE_OFFSET,
+    wearGradleVersionName: '1.0.1',
     issVersion: '1.0.1',
   });
   assert.deepEqual(issues, []);
+});
+
+test('checkParity rejects mismatched Wear OS versionCode or versionName', () => {
+  const issues = checkParity({
+    pkgName: 'racepulseph',
+    pkgVersion: '1.0.1',
+    lockVersion: '1.0.1',
+    lockRootPackageVersion: '1.0.1',
+    gradleVersionCode: 2,
+    gradleVersionName: '1.0.1',
+    wearGradleVersionCode: 2,
+    wearGradleVersionName: '1.0.0',
+    issVersion: '1.0.1',
+  });
+  assert.equal(issues.length, 2);
 });
 
 test('computeAutoTarget increments patch and versionCode on ordinary commits and preserves manual bumps', () => {

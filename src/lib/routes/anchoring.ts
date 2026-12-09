@@ -377,3 +377,82 @@ export function deriveDefaultChapters(
 
   return chapters;
 }
+
+/**
+ * Extracts ordered route coordinates along the configured GPX polyline between
+ * `fromChainageM` and `toChainageM` (inclusive of start/end interpolated points
+ * plus intermediate canonical vertices) so snapped trails hug bends without cutting corners.
+ */
+export function extractRouteSliceBetweenChainages(
+  route: ProcessedRoute,
+  fromChainageM: number,
+  toChainageM: number,
+  maxIntermediateVertices = 24,
+): Array<{ latitude: number; longitude: number; elevation?: number; chainageM: number }> {
+  if (!route || route.points.length === 0) return [];
+  const startM = Math.max(0, Math.min(route.distanceM, fromChainageM));
+  const endM = Math.max(0, Math.min(route.distanceM, toChainageM));
+  if (Math.abs(endM - startM) < 0.5) {
+    const loc = locateAtChainage(route, endM, 1);
+    return [
+      {
+        latitude: loc.latitude,
+        longitude: loc.longitude,
+        elevation: loc.elevation,
+        chainageM: loc.chainageM,
+      },
+    ];
+  }
+
+  const forward = endM >= startM;
+  const lo = Math.min(startM, endM);
+  const hi = Math.max(startM, endM);
+  const startLoc = locateAtChainage(route, lo, 1);
+  const endLoc = locateAtChainage(route, hi, 1);
+
+  const intermediates: Array<{
+    latitude: number;
+    longitude: number;
+    elevation?: number;
+    chainageM: number;
+  }> = [];
+
+  for (const pt of route.points) {
+    if (pt.chainageM > lo + 1 && pt.chainageM < hi - 1) {
+      intermediates.push({
+        latitude: pt.latitude,
+        longitude: pt.longitude,
+        elevation: pt.elevation,
+        chainageM: pt.chainageM,
+      });
+    }
+  }
+
+  let sampled = intermediates;
+  if (intermediates.length > maxIntermediateVertices && maxIntermediateVertices > 0) {
+    sampled = [];
+    const lastIdx = intermediates.length - 1;
+    for (let i = 0; i < maxIntermediateVertices; i += 1) {
+      const idx = Math.round((i / Math.max(1, maxIntermediateVertices - 1)) * lastIdx);
+      sampled.push(intermediates[idx]);
+    }
+  }
+
+  const ordered = [
+    {
+      latitude: startLoc.latitude,
+      longitude: startLoc.longitude,
+      elevation: startLoc.elevation,
+      chainageM: startLoc.chainageM,
+    },
+    ...sampled,
+    {
+      latitude: endLoc.latitude,
+      longitude: endLoc.longitude,
+      elevation: endLoc.elevation,
+      chainageM: endLoc.chainageM,
+    },
+  ];
+
+  return forward ? ordered : ordered.reverse();
+}

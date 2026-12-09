@@ -7,6 +7,11 @@ export type RecordedRunVerificationStatus = 'verified' | 'flagged';
 export interface RecordedTrackPoint {
   lat: number;
   lon: number;
+  rawLat?: number;
+  rawLon?: number;
+  snappedToRoute?: boolean;
+  chainageM?: number;
+  offRouteMeters?: number;
   ele?: number;
   accuracyM: number;
   timestampMs: number;
@@ -115,6 +120,10 @@ export interface ActiveRunSession {
   lastAcceptedAtMs: number;
   lastElevationAnchorM: number | null;
   pendingSegmentBreak?: boolean;
+  routeSnapEnabled?: boolean;
+  lastSnappedChainageM?: number;
+  wasOnCourse?: boolean;
+  calibratedAtMs?: number;
   updatedAtMs: number;
 }
 

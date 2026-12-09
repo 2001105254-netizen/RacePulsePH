@@ -336,6 +336,9 @@ function createPaymentsApp({
         throw new HttpError(400, 'This race is no longer available.');
       }
       const race = raceSnapshot.data();
+      if (race.registrationRedirectEnabled === true) {
+        throw new HttpError(400, 'Registration for this race uses an external link.');
+      }
       if (
         race.registrationOpen === false ||
         race.isMysteryRace === true ||
@@ -440,6 +443,9 @@ function createPaymentsApp({
       const raceSnapshot = await raceRef.get();
       if (!raceSnapshot.exists) throw new HttpError(400, 'This race is no longer available.');
       race = raceSnapshot.data();
+      if (race.registrationRedirectEnabled === true) {
+        throw new HttpError(400, 'Registration for this race uses an external link.');
+      }
       if (race.registrationOpen === false || race.isMysteryRace === true || !race.onlinePaymentEnabled) {
         throw new HttpError(400, 'Online registration is not open for this race.');
       }
@@ -857,6 +863,9 @@ function createPaymentsApp({
       const raceSnapshot = await raceRef.get();
       if (!raceSnapshot.exists) throw new HttpError(400, 'This race is no longer available.');
       race = raceSnapshot.data();
+      if (race.registrationRedirectEnabled === true) {
+        throw new HttpError(400, 'Registration for this race uses an external link.');
+      }
       if (
         race.registrationOpen === false ||
         race.isMysteryRace === true ||

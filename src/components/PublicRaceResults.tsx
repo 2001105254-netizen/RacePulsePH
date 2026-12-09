@@ -1,6 +1,6 @@
 import { formatClockTime, formatDateTime, parseRaceDurationSeconds } from '../lib/preciseTime';
 import { useEffect, useMemo, useState } from 'react';
-import { AlertTriangle, Calendar, CheckCircle2, FileDown, Medal, RefreshCw, Search, ShieldAlert, Trophy, UserPlus, X } from 'lucide-react';
+import { AlertTriangle, Calendar, CheckCircle2, ExternalLink, FileDown, Medal, RefreshCw, Search, ShieldAlert, Trophy, UserPlus, X } from 'lucide-react';
 import { ResultsSkeletonList } from './ui/MotionPrimitives';
 import GearPenaltyBadge from './ui/GearPenaltyBadge';
 import RaceTimeText from './ui/RaceTimeText';
@@ -10,7 +10,11 @@ import { buildFinisherCertificateViewModel, downloadFinisherCertificate } from '
 import { formatPenaltyDuration, formatPenaltyNoticeLabel } from '../lib/penalties';
 import { isUnnamedFreeSlot } from '../lib/raceEntry';
 import { FreeSlotName } from './ui/FreeSlotName';
-import { isRaceRegistrationOpen } from '../lib/raceRegistration';
+import {
+  getRaceRegistrationRedirectUrl,
+  isRaceRegistrationOpen,
+  openExternalRegistrationUrl,
+} from '../lib/raceRegistration';
 import { isMysteryRace } from '../lib/raceModes';
 import { MysteryRaceDetailsNotice } from './ui/MysteryRaceArtwork';
 import { filterPublicLeaderboardByAgeCategory } from '../lib/rankingFolders';
@@ -242,6 +246,7 @@ export default function PublicRaceResults({
     });
   }, [distance, dnsResults, search]);
   const registrationOpen = isRaceRegistrationOpen(race);
+  const registrationRedirectUrl = getRaceRegistrationRedirectUrl(race);
   const mystery = isMysteryRace(race);
   const verifiedFinisher = useMemo(() => {
     if (!selectedBib) return null;
@@ -298,10 +303,24 @@ export default function PublicRaceResults({
             {registrationOpen && !mystery && (
               <button
                 type="button"
-                onClick={() => onRegister(race.id)}
+                onClick={() => {
+                  if (registrationRedirectUrl) {
+                    openExternalRegistrationUrl(registrationRedirectUrl);
+                    return;
+                  }
+                  onRegister(race.id);
+                }}
                 className="shrink-0 min-h-11 h-11 px-5 rounded-xl font-semibold text-xs text-white bg-red-700 hover:bg-red-600 border border-red-800 dark:border-red-500/40 cursor-pointer transition-[background-color,transform] duration-150 flex items-center justify-center gap-2 motion-safe:active:scale-[0.98]"
               >
-                <UserPlus className="w-4 h-4" aria-hidden="true" /> {registerLabel}
+                {registrationRedirectUrl ? (
+                  <ExternalLink className="w-4 h-4" aria-hidden="true" />
+                ) : (
+                  <UserPlus className="w-4 h-4" aria-hidden="true" />
+                )}{' '}
+                <span>{registrationRedirectUrl ? 'Register' : registerLabel}</span>
+                {registrationRedirectUrl && (
+                  <span className="sr-only"> (opens external registration in a new tab)</span>
+                )}
               </button>
             )}
           </div>

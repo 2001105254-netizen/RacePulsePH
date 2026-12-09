@@ -446,7 +446,13 @@ export function computeResults(
       readsByBib.set(bibKey, checkpointMap);
     }
     const existing = checkpointMap.get(read.checkpointId);
-    if (!existing || compareReadOrderCached(read, existing) < 0) {
+    const isOfficialRead = read.source !== 'gps-checkpoint';
+    const existingIsOfficial = existing ? existing.source !== 'gps-checkpoint' : false;
+    if (
+      !existing
+      || (isOfficialRead && !existingIsOfficial)
+      || (isOfficialRead === existingIsOfficial && compareReadOrderCached(read, existing) < 0)
+    ) {
       checkpointMap.set(read.checkpointId, read);
     }
   }
@@ -583,12 +589,21 @@ export function computeResults(
       for (const cp of startCheckpoints) {
         const candidates = startMap.get(cp.id);
         if (!candidates || candidates.length === 0) continue;
-        const selection = selectValidStartReadCached(candidates, gunStart);
-        ignoredPreGunStartReads += selection.ignoredPreGunStartReads;
-        if (selection.validStartRead) {
-          checkpointMap.set(cp.id, selection.validStartRead);
-          if (!validStartRead) {
-            validStartRead = selection.validStartRead;
+        // Official RFID/manual start reads always take precedence over gps-checkpoint reads.
+        const officialCandidates = candidates.filter((r) => r.source !== 'gps-checkpoint');
+        const gpsCandidates = candidates.filter((r) => r.source === 'gps-checkpoint');
+        const officialSel = officialCandidates.length > 0
+          ? selectValidStartReadCached(officialCandidates, gunStart)
+          : { validStartRead: undefined, ignoredPreGunStartReads: 0 };
+        const fallbackSel = !officialSel.validStartRead && gpsCandidates.length > 0
+          ? selectValidStartReadCached(gpsCandidates, gunStart)
+          : { validStartRead: undefined, ignoredPreGunStartReads: 0 };
+        ignoredPreGunStartReads += officialSel.ignoredPreGunStartReads + fallbackSel.ignoredPreGunStartReads;
+        const chosenStart = officialSel.validStartRead ?? fallbackSel.validStartRead;
+        if (chosenStart) {
+          checkpointMap.set(cp.id, chosenStart);
+          if (!validStartRead || (validStartRead.source === 'gps-checkpoint' && chosenStart.source !== 'gps-checkpoint')) {
+            validStartRead = chosenStart;
           }
         }
       }
@@ -600,15 +615,21 @@ export function computeResults(
       const chipStart = validStartRead?.timestamp;
       const effectiveBasisStart = runnerProfile.startsAfterBib ? sequenceStartTime : (gunStart ?? chipStart);
       const effectiveStartTicks = effectiveBasisStart ? cachedPreciseTicks(effectiveBasisStart) : undefined;
+      let firstValidOfficialFinish: ChipRead | undefined;
+      let firstValidGpsFinish: ChipRead | undefined;
       for (const candidate of candidateFinishReads) {
         const readTicks = cachedPreciseTicks(candidate.timestamp);
         if (effectiveStartTicks !== undefined && readTicks !== undefined && readTicks < effectiveStartTicks) {
           ignoredPreStartFinishReads += 1;
           continue;
         }
-        validFinishRead = candidate;
-        break;
+        if (candidate.source !== 'gps-checkpoint') {
+          if (!firstValidOfficialFinish) firstValidOfficialFinish = candidate;
+        } else if (!firstValidGpsFinish) {
+          firstValidGpsFinish = candidate;
+        }
       }
+      validFinishRead = firstValidOfficialFinish ?? firstValidGpsFinish;
       if (validFinishRead) {
         checkpointMap.set(finishCheckpoint.id, validFinishRead);
       }
@@ -670,7 +691,7 @@ export function computeResults(
     const splits: RunnerSplit[] = [];
     for (const cp of orderedCheckpoints) {
       const cpRead = checkpointMap.get(cp.id);
-      if (cpRead) splits.push({ checkpointId: cp.id, timestamp: cpRead.timestamp });
+      if (cpRead) splits.push({ checkpointId: cp.id, timestamp: cpRead.timestamp, source: cpRead.source });
     }
 
     const dqRead = controls?.get('__dq__');
@@ -768,9 +789,10 @@ export function computeResults(
           : startStatus === 'corral-fallback'
             ? 'in-corral'
             : 'pending';
+    const mandatoryIntermediateCheckpoints = intermediateCheckpoints.filter((cp) => cp.mandatory !== false);
     const missingIntermediateLabels =
-      finishTime && intermediateCheckpoints.length > 0
-        ? intermediateCheckpoints.filter((cp) => !checkpointMap.has(cp.id)).map((cp) => cp.label)
+      finishTime && mandatoryIntermediateCheckpoints.length > 0
+        ? mandatoryIntermediateCheckpoints.filter((cp) => !checkpointMap.has(cp.id)).map((cp) => cp.label)
         : [];
 
     const result: RunnerResult = {

@@ -3760,6 +3760,245 @@ test('runners/{regId} blocks client coupon forgery, supports backend coupon regi
   }));
 });
 
+test('races/{raceId} validates registrationRedirectEnabled/Url, race.registration permission, and blocks self-registration', async () => {
+  await env.withSecurityRulesDisabled(async (ctx) => {
+    const root = ctx.firestore();
+    for (const staleId of [
+      'race_redirect_valid',
+      'race_redirect_off',
+      'race_redirect_missing_url',
+      'race_redirect_bad_scheme',
+      'race_redirect_bad_data',
+      'race_redirect_no_scheme',
+      'race_redirect_too_long',
+      'race_redirect_bad_bool',
+      'race_redirect_no_perm',
+      'race_paid_collab_redirect',
+      'race_redirect_manual_paid',
+    ]) {
+      await deleteDoc(doc(root, 'races', staleId));
+    }
+    for (const staleRunnerId of [
+      'runner_race_redirect_valid',
+      'runner_race_redirect_off',
+      'runner_race_redirect_manual_paid',
+    ]) {
+      await deleteDoc(doc(root, 'runners', staleRunnerId));
+    }
+    const regOnlyUser = { uid: 'org_reg_only', role: 'organizer', approved: true };
+    const regOnlyState = { status: 'active', scope: 'owned-assigned', raceIds: [], overrides: { 'payment.configure': false } };
+    await setDoc(doc(root, 'users', regOnlyUser.uid), {
+      ...regOnlyUser,
+      email: 'org_reg_only@example.com',
+      displayName: 'Org Reg Only',
+      createdAt: '2026-01-01',
+    });
+    await setDoc(doc(root, 'userAccess', regOnlyUser.uid), {
+      ...regOnlyState,
+      permissions: Object.fromEntries(policy.keys.map((key) => [key, policy.can(regOnlyUser, regOnlyState, key)])),
+    });
+
+    const noRegUser = { uid: 'org_no_reg', role: 'organizer', approved: true };
+    const noRegState = { status: 'active', scope: 'owned-assigned', raceIds: [], overrides: { 'race.registration': false } };
+    await setDoc(doc(root, 'users', noRegUser.uid), {
+      ...noRegUser,
+      email: 'org_no_reg@example.com',
+      displayName: 'Org No Reg',
+      createdAt: '2026-01-01',
+    });
+    await setDoc(doc(root, 'userAccess', noRegUser.uid), {
+      ...noRegState,
+      permissions: Object.fromEntries(policy.keys.map((key) => [key, policy.can(noRegUser, noRegState, key)])),
+    });
+
+    await setDoc(doc(root, 'races', 'race_paid_collab_redirect'), {
+      id: 'race_paid_collab_redirect',
+      createdBy: 'organizer',
+      organizerIds: ['org_reg_only', 'org_no_reg'],
+      createdAt: '2026-12-08T00:00:00Z',
+      name: 'Paid Collab Redirect Race',
+      date: '2026-12-20',
+      registrationOpen: true,
+      onlinePaymentEnabled: true,
+      checkpoints: [],
+      distances: [{ id: '10K', label: '10K', km: 10, price: 850 }],
+    });
+
+    await setDoc(doc(root, 'races', 'race_redirect_manual_paid'), {
+      id: 'race_redirect_manual_paid',
+      createdBy: 'organizer',
+      createdAt: '2026-12-08T00:00:00Z',
+      name: 'Redirected Manual Paid Race',
+      date: '2026-12-20',
+      registrationOpen: true,
+      registrationRedirectEnabled: true,
+      registrationRedirectUrl: 'https://partner.example.ph/manual-paid',
+      onlinePaymentEnabled: false,
+      manualPaymentEnabled: true,
+      manualPaymentInstructions: 'GCash',
+      checkpoints: [],
+      distances: [{ id: '10K', label: '10K', km: 10, price: 850 }],
+    });
+  });
+
+  const orgDb = db('organizer');
+  const regOnlyDb = db('org_reg_only');
+  const noRegDb = db('org_no_reg');
+  const runnerDb = db('runner');
+
+  // Create succeeds with enabled + valid https URL, and with disabled + empty URL.
+  await assertSucceeds(setDoc(doc(orgDb, 'races', 'race_redirect_valid'), {
+    id: 'race_redirect_valid',
+    createdBy: 'organizer',
+    createdAt: '2026-12-09T00:00:00Z',
+    name: 'External Redirect Race',
+    date: '2026-12-20',
+    registrationOpen: true,
+    registrationRedirectEnabled: true,
+    registrationRedirectUrl: 'https://partner.example.ph/register/manila',
+    checkpoints: [],
+    distances: [{ id: '5K', label: '5K', km: 5, price: 0 }],
+  }));
+  await assertSucceeds(setDoc(doc(orgDb, 'races', 'race_redirect_off'), {
+    id: 'race_redirect_off',
+    createdBy: 'organizer',
+    createdAt: '2026-12-09T00:00:00Z',
+    name: 'Redirect Off Race',
+    date: '2026-12-20',
+    registrationOpen: true,
+    registrationRedirectEnabled: false,
+    registrationRedirectUrl: '',
+    checkpoints: [],
+    distances: [{ id: '5K', label: '5K', km: 5, price: 0 }],
+  }));
+
+  // Create rejects enabled without URL, unsafe URL scheme, or non-bool flag.
+  await assertFails(setDoc(doc(orgDb, 'races', 'race_redirect_missing_url'), {
+    id: 'race_redirect_missing_url',
+    createdBy: 'organizer',
+    createdAt: '2026-12-09T00:00:00Z',
+    name: 'Missing URL',
+    date: '2026-12-20',
+    registrationRedirectEnabled: true,
+    registrationRedirectUrl: '',
+  }));
+  await assertFails(setDoc(doc(orgDb, 'races', 'race_redirect_bad_scheme'), {
+    id: 'race_redirect_bad_scheme',
+    createdBy: 'organizer',
+    createdAt: '2026-12-09T00:00:00Z',
+    name: 'Bad Scheme',
+    date: '2026-12-20',
+    registrationRedirectEnabled: true,
+    registrationRedirectUrl: 'javascript:alert(1)',
+  }));
+  await assertFails(setDoc(doc(orgDb, 'races', 'race_redirect_bad_data'), {
+    id: 'race_redirect_bad_data',
+    createdBy: 'organizer',
+    createdAt: '2026-12-09T00:00:00Z',
+    name: 'Bad Data Scheme',
+    date: '2026-12-20',
+    registrationRedirectEnabled: true,
+    registrationRedirectUrl: 'data:text/html,<script>alert(1)</script>',
+  }));
+  await assertFails(setDoc(doc(orgDb, 'races', 'race_redirect_no_scheme'), {
+    id: 'race_redirect_no_scheme',
+    createdBy: 'organizer',
+    createdAt: '2026-12-09T00:00:00Z',
+    name: 'Missing Scheme',
+    date: '2026-12-20',
+    registrationRedirectEnabled: true,
+    registrationRedirectUrl: 'example.com/no-scheme',
+  }));
+  await assertFails(setDoc(doc(orgDb, 'races', 'race_redirect_too_long'), {
+    id: 'race_redirect_too_long',
+    createdBy: 'organizer',
+    createdAt: '2026-12-09T00:00:00Z',
+    name: 'Overlong URL',
+    date: '2026-12-20',
+    registrationRedirectEnabled: true,
+    registrationRedirectUrl: `https://partner.example.ph/${'a'.repeat(2030)}`,
+  }));
+  await assertFails(setDoc(doc(orgDb, 'races', 'race_redirect_bad_bool'), {
+    id: 'race_redirect_bad_bool',
+    createdBy: 'organizer',
+    createdAt: '2026-12-09T00:00:00Z',
+    name: 'Bad Bool',
+    date: '2026-12-20',
+    registrationRedirectEnabled: 'yes',
+    registrationRedirectUrl: 'https://partner.example.ph/register',
+  }));
+  // Create without race.registration permission cannot enable redirection.
+  await assertFails(setDoc(doc(noRegDb, 'races', 'race_redirect_no_perm'), {
+    id: 'race_redirect_no_perm',
+    createdBy: 'org_no_reg',
+    createdAt: '2026-12-09T00:00:00Z',
+    name: 'No Reg Perm',
+    date: '2026-12-20',
+    registrationRedirectEnabled: true,
+    registrationRedirectUrl: 'https://partner.example.ph/register',
+  }));
+
+  // Collaborator with race.registration (and without payment.configure) can toggle redirect on an existing paid race.
+  await assertSucceeds(updateDoc(doc(regOnlyDb, 'races', 'race_paid_collab_redirect'), {
+    registrationRedirectEnabled: true,
+    registrationRedirectUrl: 'https://partner.example.ph/paid-race',
+  }));
+  // Disabling preserves URL cleanly via deleteField() or false.
+  await assertSucceeds(updateDoc(doc(regOnlyDb, 'races', 'race_paid_collab_redirect'), {
+    registrationRedirectEnabled: deleteField(),
+  }));
+  // Re-enabling without changing URL works because saved URL is still valid; clearing URL while enabled fails.
+  await assertSucceeds(updateDoc(doc(regOnlyDb, 'races', 'race_paid_collab_redirect'), {
+    registrationRedirectEnabled: true,
+  }));
+  await assertFails(updateDoc(doc(regOnlyDb, 'races', 'race_paid_collab_redirect'), {
+    registrationRedirectUrl: '',
+  }));
+  await assertFails(updateDoc(doc(regOnlyDb, 'races', 'race_paid_collab_redirect'), {
+    registrationRedirectUrl: 'javascript:alert(1)',
+  }));
+
+  // Collaborator without race.registration cannot change redirect fields.
+  await assertFails(updateDoc(doc(noRegDb, 'races', 'race_paid_collab_redirect'), {
+    registrationRedirectEnabled: false,
+  }));
+  await assertFails(updateDoc(doc(runnerDb, 'races', 'race_paid_collab_redirect'), {
+    registrationRedirectEnabled: false,
+  }));
+
+  // Runner self-registration with valid core schema succeeds on race_redirect_off (positive control)
+  // and is blocked on both free and manual-payment races when registrationRedirectEnabled == true.
+  const validFreeRunnerPayload = {
+    uid: 'runner',
+    fullName: 'Verified Runner',
+    gender: 'male',
+    age: 28,
+    distance: '5K',
+    entryCategory: 'solo',
+    bibNumber: '5-001',
+    shirtSize: 'M',
+    createdAt: '2026-12-09T01:00:00Z',
+  };
+  await assertSucceeds(setDoc(doc(runnerDb, 'runners', 'runner_race_redirect_off'), {
+    ...validFreeRunnerPayload,
+    raceId: 'race_redirect_off',
+  }));
+  await assertFails(setDoc(doc(runnerDb, 'runners', 'runner_race_redirect_valid'), {
+    ...validFreeRunnerPayload,
+    raceId: 'race_redirect_valid',
+  }));
+  await assertFails(setDoc(doc(runnerDb, 'runners', 'runner_race_redirect_manual_paid'), {
+    ...validFreeRunnerPayload,
+    raceId: 'race_redirect_manual_paid',
+    distance: '10K',
+    bibNumber: '10-001',
+    paymentStatus: 'pending',
+    paymentMethod: 'manual',
+    paymentAmount: 850,
+    paymentReference: 'GCASH-9999',
+  }));
+});
+
 
 
 

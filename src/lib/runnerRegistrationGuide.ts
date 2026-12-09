@@ -1,5 +1,6 @@
 import { validatePersonNameParts } from './personName';
 import { entryCategoryLabels, entryMemberCount } from './raceEntry';
+import { safeRegistrationRedirectUrl } from './raceRegistration';
 import type { ExploreRacesFilter, ExploreSection, RunnerTab, YouSection } from './runnerShell';
 import type { Race, RaceEntryCategory } from '../types';
 
@@ -54,15 +55,22 @@ export function computeRegistrationCountdown(
 }
 
 export interface RacePaymentModeSummary {
-  mode: 'online' | 'manual' | 'free';
+  mode: 'online' | 'manual' | 'free' | 'external';
   badgeLabel: string;
   nextStepHint: string;
 }
 
 export function summarizeRacePaymentMode(
-  race: Pick<Race, 'onlinePaymentEnabled' | 'manualPaymentEnabled'>,
+  race: Pick<Race, 'onlinePaymentEnabled' | 'manualPaymentEnabled' | 'registrationRedirectEnabled' | 'registrationRedirectUrl'>,
   selectedFee: number,
 ): RacePaymentModeSummary {
+  if (race.registrationRedirectEnabled === true && safeRegistrationRedirectUrl(race.registrationRedirectUrl)) {
+    return {
+      mode: 'external',
+      badgeLabel: 'External Link',
+      nextStepHint: 'Registration for this race opens on the organizer external link.',
+    };
+  }
   const fee = Number.isFinite(selectedFee) && selectedFee > 0 ? selectedFee : 0;
   if (fee > 0 && race.onlinePaymentEnabled) {
     return {

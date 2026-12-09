@@ -1,0 +1,79 @@
+apply plugin: 'com.android.application'
+apply plugin: 'org.jetbrains.kotlin.android'
+apply plugin: 'org.jetbrains.kotlin.plugin.compose'
+
+base {
+    archivesName = "RacePulsePH-Wear"
+}
+
+android {
+    namespace = "com.racepulseph.app.wear"
+    compileSdk = rootProject.ext.compileSdkVersion
+
+    defaultConfig {
+        // Must share the exact applicationId with :app for Play Console Wear OS track pairing,
+        // with a strictly distinct versionCode (200000 + phoneVersionCode).
+        applicationId "com.racepulseph.app"
+        minSdk = 30
+        targetSdk = 35
+        versionCode 200112
+        versionName "1.0.111"
+        testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
+    }
+
+    buildFeatures {
+        compose = true
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    kotlinOptions {
+        jvmTarget = '17'
+    }
+
+    signingConfigs {
+        release {
+            def storePath = System.getenv('KEYSTORE_PATH') ?: (project.hasProperty('RELEASE_STORE_FILE') ? project.property('RELEASE_STORE_FILE') : null)
+            if (storePath) {
+                def storePass = System.getenv('KEYSTORE_PASSWORD') ?: (project.hasProperty('RELEASE_STORE_PASSWORD') ? project.property('RELEASE_STORE_PASSWORD') : '')
+                def aliasName = System.getenv('KEYSTORE_ALIAS') ?: (project.hasProperty('RELEASE_KEY_ALIAS') ? project.property('RELEASE_KEY_ALIAS') : '')
+                def keyPass = System.getenv('KEYSTORE_ALIAS_PASSWORD') ?: (project.hasProperty('RELEASE_KEY_PASSWORD') ? project.property('RELEASE_KEY_PASSWORD') : '')
+                if (!storePass?.trim() || !aliasName?.trim() || !keyPass?.trim()) {
+                    throw new GradleException('Missing release signing credentials for Wear OS build.')
+                }
+                storeFile file(storePath)
+                storePassword storePass
+                keyAlias aliasName
+                keyPassword keyPass
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled = true
+            shrinkResources = true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            if (signingConfigs.release.storeFile != null) {
+                signingConfig signingConfigs.release
+            }
+        }
+    }
+}
+
+dependencies {
+    implementation "androidx.core:core-ktx:1.15.0"
+    implementation "androidx.activity:activity-compose:1.9.3"
+    implementation "androidx.compose.ui:ui:1.7.6"
+    implementation "androidx.compose.foundation:foundation:1.7.6"
+    implementation "androidx.wear.compose:compose-foundation:1.4.1"
+    implementation "androidx.wear.compose:compose-material:1.4.1"
+    implementation "org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0"
+    implementation "com.google.android.gms:play-services-location:21.3.0"
+    implementation "com.google.android.gms:play-services-wearable:19.0.0"
+
+    testImplementation "junit:junit:4.13.2"
+}
