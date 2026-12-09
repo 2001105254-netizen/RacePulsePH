@@ -243,6 +243,9 @@ export interface RaceBibTemplate {
 export interface Race {
   finishReviewWindowMs?: number;
   disqualifiedBibs?: Record<string, string>;
+  // Finishers who completed the course and appear in official results with their
+  // time, but are excluded from overall/category/special podiums (e.g. sub-runners).
+  podiumIneligibleBibs?: Record<string, string>;
   // Non-destructive mandatory gear penalties keyed by bib number.
   gearPenalties?: Record<string, MandatoryGearPenalty>;
   // When true, +30:00 mandatory gear penalties can push a borderline finisher past final category cut-off.
@@ -349,6 +352,8 @@ export interface PublicLeaderboardEntry {
   categoryRank?: number;
   categoryLabel?: string;
   specialAgeAwards?: string[];
+  podiumIneligible?: boolean;
+  podiumIneligibleReason?: string;
   timingMethod?: 'chip' | 'gun' | 'transition';
   sequenceStartTime?: string;
   // Both elapsed views are published for transparent certificates. `finishTime`
@@ -507,7 +512,7 @@ export interface PublicDnfEntry {
   isFreeSlot?: boolean;
   distance: string;
   entryCategory?: RaceEntryCategory;
-  status: 'dnf' | 'disqualified';
+  status: 'dnf' | 'disqualified' | 'dns';
   reason: string;
   lastCheckpointLabel?: string;
   lastCheckpointTime?: string;
@@ -688,6 +693,8 @@ export interface RunnerResult {
   categoryRank?: number;
   categoryLabel?: string;
   specialAgeAwards?: string[];
+  podiumIneligible?: boolean;
+  podiumIneligibleReason?: string;
   // Roll Call gun time is the official basis for a normal wave. A transition
   // entry starts at the prior entry's validated finish; chip is legacy fallback.
   timingMethod?: 'chip' | 'gun' | 'transition';

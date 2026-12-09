@@ -269,22 +269,36 @@ export default function PublicLiveRaceHub({ races }: PublicLiveRaceHubProps) {
                 ) : (
                   <div className="space-y-2 max-h-[30rem] overflow-y-auto pr-1">
                     {filteredOfficialResults.map((result) => {
-                      const showingCat = effectiveCategoryFilter !== 'all' && result.categoryRank !== undefined;
-                      const shownRank = showingCat ? result.categoryRank! : (result.overallRank ?? result.rank);
+                      const isPodiumIneligible = Boolean(result.podiumIneligible);
+                      const showingCat = !isPodiumIneligible && effectiveCategoryFilter !== 'all' && result.categoryRank !== undefined;
+                      const shownRank = isPodiumIneligible
+                        ? undefined
+                        : showingCat
+                          ? result.categoryRank!
+                          : (result.overallRank ?? (result.rank > 0 ? result.rank : undefined));
                       return (
                         <div key={`${result.distance}_${result.rank}_${result.bibNumber}`} className="glass-inset px-4 py-3 flex items-center gap-3">
-                          <span className="w-7 text-center font-mono font-semibold text-red-700 dark:text-red-400 shrink-0">#{shownRank}</span>
+                          {shownRank !== undefined ? (
+                            <span className="w-7 text-center font-mono font-semibold text-red-700 dark:text-red-400 shrink-0">#{shownRank}</span>
+                          ) : (
+                            <span className="w-7 text-center font-mono text-[11px] font-semibold uppercase rounded bg-amber-500/15 text-amber-800 dark:text-amber-300 py-0.5 shrink-0">NR</span>
+                          )}
                           <span className="min-w-0 flex-1">
                             <FreeSlotName runner={result} nameClassName="block text-sm font-semibold text-[var(--text-primary)] truncate" />
                             <span className="block text-xs text-[var(--text-secondary)] truncate">
                               {result.distance} · Bib #{result.bibNumber}
-                              {showingCat
+                              {!isPodiumIneligible && (showingCat
                                 ? ` · Overall #${result.overallRank ?? result.rank}`
                                 : result.categoryLabel
                                   ? ` · ${result.categoryLabel}${result.categoryRank ? ` #${result.categoryRank}` : ''}`
-                                  : ''}
-                              {result.specialAgeAwards?.length ? ` · ${result.specialAgeAwards.join(' / ')}` : ''}
+                                  : '')}
+                              {!isPodiumIneligible && result.specialAgeAwards?.length ? ` · ${result.specialAgeAwards.join(' / ')}` : ''}
                             </span>
+                            {isPodiumIneligible && (
+                              <span className="block text-xs font-medium text-amber-800 dark:text-amber-300 mt-0.5">
+                                {result.podiumIneligibleReason || 'Not eligible for podium'}
+                              </span>
+                            )}
                           </span>
                           <span className="inline-flex flex-wrap items-center justify-end gap-1.5 shrink-0">
                             <span className="font-mono font-semibold text-sm text-emerald-700 dark:text-emerald-400">{formatRaceTime(result.finishTime)}{result.finishReviewRequired && " · Provisional"}</span>

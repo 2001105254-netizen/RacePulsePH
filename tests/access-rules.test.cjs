@@ -103,6 +103,33 @@ test('disqualifiedBibs requires timing permission, race scope, and a map', async
  await assertFails(updateDoc(doc(db('admin'),'races','race_a'),{disqualifiedBibs:['5-001']}));
 });
 
+test('podiumIneligibleBibs requires timing permission, race scope, a bounded map, and cannot be forged on race create', async()=>{
+ await assertSucceeds(updateDoc(doc(db('organizer'),'races','race_a'),{podiumIneligibleBibs:{'5-001':'Guest pacer'}}));
+ await assertSucceeds(updateDoc(doc(db('admin'),'races','race_a'),{podiumIneligibleBibs:{}}));
+ await assertFails(updateDoc(doc(db('organizer'),'races','race_b'),{podiumIneligibleBibs:{'5-001':'Out of scope'}}));
+ await assertFails(updateDoc(doc(db('runner'),'races','race_a'),{podiumIneligibleBibs:{'5-001':'Forbidden'}}));
+ await assertFails(updateDoc(doc(env.unauthenticatedContext().firestore(),'races','race_a'),{podiumIneligibleBibs:{'5-001':'Unauthenticated'}}));
+ await assertFails(updateDoc(doc(db('admin'),'races','race_a'),{podiumIneligibleBibs:['5-001']}));
+ await assertFails(updateDoc(doc(db('admin'),'races','race_a'),{podiumIneligibleBibs:'5-001'}));
+ await assertFails(updateDoc(doc(db('admin'),'races','race_a'),{podiumIneligibleBibs:null}));
+ const oversized=Object.fromEntries(Array.from({length:501},(_,i)=>[`5-${i+1}`,'Non-podium']));
+ await assertFails(updateDoc(doc(db('admin'),'races','race_a'),{podiumIneligibleBibs:oversized}));
+
+ await env.withSecurityRulesDisabled(async ctx=>{
+  const root=ctx.firestore();
+  const noTimingUser={uid:'org_no_timing',role:'organizer',approved:true,email:'org_no_timing@example.com',displayName:'Org No Timing',createdAt:'2026-01-01'};
+  const noTimingState={status:'active',scope:'owned-assigned',raceIds:[],overrides:{'timing.scan':false,'timing.correct':false}};
+  await setDoc(doc(root,'users','org_no_timing'),noTimingUser);
+  await setDoc(doc(root,'userAccess','org_no_timing'),{...noTimingState,permissions:Object.fromEntries(policy.keys.map(key=>[key,policy.can(noTimingUser,noTimingState,key)]))});
+  await setDoc(doc(root,'races','race_podium_perm'),{id:'race_podium_perm',createdBy:'org_no_timing',createdAt:'2026-01-01',name:'No Timing Race',date:'2026-12-01',registrationOpen:true,checkpoints:[],distances:[]});
+ });
+ await assertFails(updateDoc(doc(db('org_no_timing'),'races','race_podium_perm'),{podiumIneligibleBibs:{'5-001':'No timing permission'}}));
+
+ await assertFails(setDoc(doc(db('organizer'),'races','race_forged_podium'),{id:'race_forged_podium',createdBy:'organizer',createdAt:'2026-01-01',name:'Forged Podium',date:'2026-12-01',podiumIneligibleBibs:{'5-001':'Forged'}}));
+ await assertFails(setDoc(doc(db('organizer'),'races','race_forged_dq'),{id:'race_forged_dq',createdBy:'organizer',createdAt:'2026-01-01',name:'Forged DQ',date:'2026-12-01',disqualifiedBibs:{'5-001':'Forged'}}));
+ await assertSucceeds(setDoc(doc(db('organizer'),'races','race_clean_podium_create'),{id:'race_clean_podium_create',createdBy:'organizer',createdAt:'2026-01-01',name:'Clean Race',date:'2026-12-01'}));
+});
+
 test('gearPenalties requires timing permission, race scope, and a map, and cannot be pre-populated on create', async()=>{
  await assertSucceeds(updateDoc(doc(db('organizer'),'races','race_a'),{gearPenalties:{'5-001':{penaltySeconds:1800,penaltyLabel:'Without Mandatory Gear',missingGearNote:'Headlamp',checkpointId:'cp_mid',flaggedAt:'2026-12-01T06:00:00Z'}}}));
  await assertSucceeds(updateDoc(doc(db('admin'),'races','race_a'),{gearPenalties:{}}));

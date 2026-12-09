@@ -1441,7 +1441,11 @@ export function computePublicLandingBundle({
 
   // Top finishers diversified across distances (up to 6)
   const topCandidates = [...scopedFinishers]
-    .filter((item) => (item.entry.overallRank ?? item.entry.rank) <= 3 && item.secs !== null)
+    .filter((item) => {
+      if (item.entry.podiumIneligible) return false;
+      const rank = item.entry.overallRank ?? item.entry.rank;
+      return rank >= 1 && rank <= 3 && item.secs !== null;
+    })
     .sort((a, b) => {
       const ra = a.entry.overallRank ?? a.entry.rank;
       const rb = b.entry.overallRank ?? b.entry.rank;

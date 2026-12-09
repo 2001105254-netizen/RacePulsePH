@@ -27,6 +27,7 @@ interface PublicRaceResultsProps {
 }
 
 function certificateResult(entry: PublicLeaderboardEntry): RunnerResult {
+  const podiumIneligible = Boolean(entry.podiumIneligible);
   return {
     bibNumber: entry.bibNumber,
     finishTime: entry.finishTime,
@@ -34,12 +35,14 @@ function certificateResult(entry: PublicLeaderboardEntry): RunnerResult {
     ...(entry.penaltySeconds ? { penaltySeconds: entry.penaltySeconds, penaltyLabel: entry.penaltyLabel } : {}),
     ...(entry.missingGearNote ? { missingGearNote: entry.missingGearNote } : {}),
     finishReviewRequired: entry.finishReviewRequired,
-    rank: entry.rank,
-    overallRank: entry.overallRank ?? entry.rank,
-    ...(entry.genderRank ? { genderRank: entry.genderRank } : {}),
-    categoryRank: entry.categoryRank,
-    categoryLabel: entry.categoryLabel,
-    specialAgeAwards: entry.specialAgeAwards,
+    rank: podiumIneligible ? undefined : (entry.rank > 0 ? entry.rank : undefined),
+    overallRank: podiumIneligible ? undefined : (entry.overallRank ?? (entry.rank > 0 ? entry.rank : undefined)),
+    ...(!podiumIneligible && entry.genderRank ? { genderRank: entry.genderRank } : {}),
+    categoryRank: podiumIneligible ? undefined : entry.categoryRank,
+    categoryLabel: podiumIneligible ? undefined : entry.categoryLabel,
+    specialAgeAwards: podiumIneligible ? undefined : entry.specialAgeAwards,
+    ...(podiumIneligible ? { podiumIneligible: true } : {}),
+    ...(podiumIneligible && entry.podiumIneligibleReason ? { podiumIneligibleReason: entry.podiumIneligibleReason } : {}),
     timingMethod: entry.timingMethod,
     sequenceStartTime: entry.sequenceStartTime,
     chipTime: entry.chipTime,
@@ -66,7 +69,7 @@ export default function PublicRaceResults({
   const [search, setSearch] = useState('');
   const [distance, setDistance] = useState('all');
   const [categoryFilter, setCategoryFilter] = useState('all');
-  const [resultsView, setResultsView] = useState<'finishers' | 'dnf'>('finishers');
+  const [resultsView, setResultsView] = useState<'finishers' | 'dnf' | 'dns'>('finishers');
   const [selectedBib, setSelectedBib] = useState<string | null>(() => (initialBib?.trim() || null));
   const [downloadingKey, setDownloadingKey] = useState<string | null>(null);
   const [certError, setCertError] = useState('');
@@ -126,23 +129,34 @@ export default function PublicRaceResults({
   const officialResults = resultsArePublic
     ? (summary?.officialResults || []).filter((entry) => entry.distance !== 'Unknown')
     : [];
-  const dnfResults = useMemo(
+  const nonFinisherResults = useMemo(
     () => (resultsArePublic ? (summary?.dnfResults || []).filter((entry) => entry.distance !== 'Unknown') : []),
     [resultsArePublic, summary?.dnfResults],
   );
+  const dnfResults = useMemo(
+    () => nonFinisherResults.filter((entry) => entry.status !== 'dns'),
+    [nonFinisherResults],
+  );
+  const dnsResults = useMemo(
+    () => nonFinisherResults.filter((entry) => entry.status === 'dns'),
+    [nonFinisherResults],
+  );
   const distances = useMemo(
-    () => [...new Set([...officialResults.map((entry) => entry.distance), ...dnfResults.map((entry) => entry.distance)])]
+    () => [...new Set([...officialResults.map((entry) => entry.distance), ...nonFinisherResults.map((entry) => entry.distance)])]
       .sort((a, b) => a.localeCompare(b, undefined, { numeric: true })),
-    [dnfResults, officialResults],
+    [nonFinisherResults, officialResults],
   );
 
   useEffect(() => {
     if (resultsView === 'dnf' && dnfResults.length === 0) {
-      setResultsView('finishers');
-    } else if (officialResults.length === 0 && dnfResults.length > 0) {
-      setResultsView('dnf');
+      setResultsView(officialResults.length > 0 ? 'finishers' : dnsResults.length > 0 ? 'dns' : 'finishers');
+    } else if (resultsView === 'dns' && dnsResults.length === 0) {
+      setResultsView(officialResults.length > 0 ? 'finishers' : dnfResults.length > 0 ? 'dnf' : 'finishers');
+    } else if (officialResults.length === 0 && resultsView === 'finishers') {
+      if (dnfResults.length > 0) setResultsView('dnf');
+      else if (dnsResults.length > 0) setResultsView('dns');
     }
-  }, [dnfResults.length, officialResults.length, resultsView]);
+  }, [dnfResults.length, dnsResults.length, officialResults.length, resultsView]);
 
   const categories = useMemo(() => {
     const counts = new Map<string, { label: string; count: number; fastestSecs: number | null; fastestRaw: string }>();
@@ -219,6 +233,14 @@ export default function PublicRaceResults({
       return matchesDistance && matchesSearch;
     });
   }, [distance, dnfResults, search]);
+  const filteredDnsResults = useMemo(() => {
+    const term = search.trim().toLowerCase();
+    return dnsResults.filter((entry) => {
+      const matchesDistance = distance === 'all' || entry.distance === distance;
+      const matchesSearch = !term || entry.fullName.toLowerCase().includes(term) || entry.bibNumber.toLowerCase().includes(term);
+      return matchesDistance && matchesSearch;
+    });
+  }, [distance, dnsResults, search]);
   const registrationOpen = isRaceRegistrationOpen(race);
   const mystery = isMysteryRace(race);
   const verifiedFinisher = useMemo(() => {
@@ -296,7 +318,7 @@ export default function PublicRaceResults({
         )}
         {summary === undefined ? (
           <ResultsSkeletonList rows={5} />
-        ) : summary === null || (officialResults.length === 0 && dnfResults.length === 0) ? (
+        ) : summary === null || (officialResults.length === 0 && dnfResults.length === 0 && dnsResults.length === 0) ? (
           <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-inset)] px-4 py-6 text-center space-y-1.5">
             <Medal className="w-7 h-7 mx-auto text-[var(--text-secondary)]" aria-hidden="true" />
             <p className="text-sm font-semibold text-[var(--text-primary)]">Official results are not published yet</p>
@@ -307,17 +329,23 @@ export default function PublicRaceResults({
             <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-2">
               <div>
                 <h3 className="text-sm font-semibold text-[var(--text-primary)]">
-                  {resultsView === 'dnf' ? 'Did Not Finish (DNF) records' : 'Official ranking'}
+                  {resultsView === 'dnf'
+                    ? 'Did Not Finish (DNF) records'
+                    : resultsView === 'dns'
+                      ? 'Did Not Start (DNS) records'
+                      : 'Official ranking'}
                 </h3>
                 <p className="mt-0.5 text-xs tabular-nums text-[var(--text-secondary)]">
                   {resultsView === 'dnf'
                     ? `${dnfResults.length} DNF participant${dnfResults.length === 1 ? '' : 's'} · Search name or bib to download stamped DNF certificate`
-                    : `${officialResults.length} official finishers · Search name or bib to download certificate`}
+                    : resultsView === 'dns'
+                      ? `${dnsResults.length} DNS participant${dnsResults.length === 1 ? '' : 's'} · Registered runners with no race-day scan`
+                      : `${officialResults.length} official finishers · Search name or bib to download certificate`}
                 </p>
               </div>
               {summary.updatedAt && <span className="text-xs tabular-nums text-[var(--text-secondary)]">Updated {formatDateTime(summary.updatedAt)}</span>}
             </div>
-            {dnfResults.length > 0 && (
+            {(dnfResults.length > 0 || dnsResults.length > 0) && (
               <div className="flex flex-wrap items-center gap-2" role="group" aria-label="Result view">
                 <button
                   type="button"
@@ -331,18 +359,34 @@ export default function PublicRaceResults({
                 >
                   Official finishers ({officialResults.length})
                 </button>
-                <button
-                  type="button"
-                  aria-pressed={resultsView === 'dnf'}
-                  onClick={() => setResultsView('dnf')}
-                  className={`min-h-11 px-3.5 rounded-xl border text-xs font-semibold tabular-nums transition-colors ${
-                    resultsView === 'dnf'
-                      ? 'border-red-700 bg-red-700 text-white'
-                      : 'border-red-700/30 bg-red-500/10 text-red-700 dark:text-red-400 hover:bg-red-700 hover:text-white'
-                  }`}
-                >
-                  Did Not Finish ({dnfResults.length})
-                </button>
+                {dnfResults.length > 0 && (
+                  <button
+                    type="button"
+                    aria-pressed={resultsView === 'dnf'}
+                    onClick={() => setResultsView('dnf')}
+                    className={`min-h-11 px-3.5 rounded-xl border text-xs font-semibold tabular-nums transition-colors ${
+                      resultsView === 'dnf'
+                        ? 'border-red-700 bg-red-700 text-white'
+                        : 'border-red-700/30 bg-red-500/10 text-red-700 dark:text-red-400 hover:bg-red-700 hover:text-white'
+                    }`}
+                  >
+                    Did Not Finish ({dnfResults.length})
+                  </button>
+                )}
+                {dnsResults.length > 0 && (
+                  <button
+                    type="button"
+                    aria-pressed={resultsView === 'dns'}
+                    onClick={() => setResultsView('dns')}
+                    className={`min-h-11 px-3.5 rounded-xl border text-xs font-semibold tabular-nums transition-colors ${
+                      resultsView === 'dns'
+                        ? 'border-slate-700 bg-slate-700 text-white dark:border-slate-500 dark:bg-slate-600'
+                        : 'border-slate-500/35 bg-slate-500/10 text-slate-700 dark:text-slate-300 hover:bg-slate-700 hover:text-white'
+                    }`}
+                  >
+                    Did Not Start ({dnsResults.length})
+                  </button>
+                )}
               </div>
             )}
 
@@ -634,7 +678,33 @@ export default function PublicRaceResults({
               </div>
             )}
 
-            {resultsView === 'dnf' ? (
+            {resultsView === 'dns' ? (
+              filteredDnsResults.length === 0 ? (
+                <p className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-inset)] px-4 py-6 text-center text-xs text-[var(--text-secondary)]">
+                  {search.trim() ? `No DNS record matches "${search}".` : 'No Did Not Start records for the selected distance.'}
+                </p>
+              ) : (
+                <div className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] divide-y divide-[var(--border-subtle)] max-h-[38rem] overflow-y-auto">
+                  {filteredDnsResults.map((entry) => {
+                    const entryKey = `dns_${entry.distance}_${entry.bibNumber}`;
+                    const participantLabel = isUnnamedFreeSlot(entry) ? `Bib ${entry.bibNumber}` : entry.fullName;
+                    return (
+                      <div key={entryKey} className="px-3 py-2.5 flex items-center gap-2.5">
+                        <span className="px-2 py-1 rounded bg-slate-500/15 font-mono text-xs font-semibold tabular-nums text-slate-700 dark:text-slate-300 shrink-0">
+                          DNS
+                        </span>
+                        <span className="min-w-0 flex-1">
+                          <span className="block truncate text-sm font-semibold text-[var(--text-primary)]">{participantLabel}</span>
+                          <span className="block truncate text-xs tabular-nums text-[var(--text-secondary)]">
+                            Bib {entry.bibNumber} · {entry.distance} · {entry.reason || 'No race-day scan recorded'}
+                          </span>
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              )
+            ) : resultsView === 'dnf' ? (
               filteredDnfResults.length === 0 ? (
                 <p className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-inset)] px-4 py-6 text-center text-xs text-[var(--text-secondary)]">
                   {search.trim() ? `No DNF record matches "${search}".` : 'No Did Not Finish records for the selected distance.'}
@@ -695,13 +765,27 @@ export default function PublicRaceResults({
                   const entryKey = `${entry.distance}_${entry.rank}_${entry.bibNumber}`;
                   const isDownloading = downloadingKey === entryKey;
                   const finisherLabel = isUnnamedFreeSlot(entry) ? `Bib ${entry.bibNumber}` : entry.fullName;
-                  const showingCategoryRank = categoryFilter !== 'all' && entry.categoryRank !== undefined;
-                  const primaryRank = showingCategoryRank ? entry.categoryRank! : (entry.overallRank ?? entry.rank);
+                  const isPodiumIneligible = Boolean(entry.podiumIneligible);
+                  const showingCategoryRank = !isPodiumIneligible && categoryFilter !== 'all' && entry.categoryRank !== undefined;
+                  const primaryRank = isPodiumIneligible
+                    ? undefined
+                    : showingCategoryRank
+                      ? entry.categoryRank!
+                      : (entry.overallRank ?? (entry.rank > 0 ? entry.rank : undefined));
                   return (
                     <div key={entryKey} className="px-3 py-2.5 flex items-center gap-2.5">
-                      <span className="w-8 text-center font-mono text-xs font-semibold tabular-nums text-red-700 dark:text-red-400 shrink-0">
-                        #{primaryRank}
-                      </span>
+                      {primaryRank !== undefined ? (
+                        <span className="w-8 text-center font-mono text-xs font-semibold tabular-nums text-red-700 dark:text-red-400 shrink-0">
+                          #{primaryRank}
+                        </span>
+                      ) : (
+                        <span
+                          title={entry.podiumIneligibleReason || 'Not eligible for podium'}
+                          className="w-8 text-center font-mono text-[11px] font-semibold uppercase rounded bg-amber-500/15 text-amber-800 dark:text-amber-300 py-0.5 shrink-0"
+                        >
+                          NR
+                        </span>
+                      )}
                       <button
                         type="button"
                         onClick={() => setSelectedBib(entry.bibNumber)}
@@ -711,15 +795,20 @@ export default function PublicRaceResults({
                         <FreeSlotName runner={entry} nameClassName="block truncate text-sm font-semibold text-[var(--text-primary)] hover:text-red-700 dark:hover:text-red-400 transition-colors" />
                         <span className="block mt-0.5 text-xs tabular-nums text-[var(--text-secondary)] truncate">
                           {entry.distance} · Bib #{entry.bibNumber}
-                          {showingCategoryRank
+                          {!isPodiumIneligible && (showingCategoryRank
                             ? ` · Overall #${entry.overallRank ?? entry.rank}`
                             : entry.categoryRank
                               ? ` · ${entry.categoryLabel || 'Cat'} #${entry.categoryRank}`
-                              : ''}
-                          {entry.specialAgeAwards?.length ? ` · ${entry.specialAgeAwards.join(' / ')}` : ''}
+                              : '')}
+                          {!isPodiumIneligible && entry.specialAgeAwards?.length ? ` · ${entry.specialAgeAwards.join(' / ')}` : ''}
                           {entry.timingMethod === 'gun' ? ' · Gun' : ''}
                           {entry.penaltySeconds ? ` · ${formatPenaltyDuration(entry.penaltySeconds)}` : ''}
                         </span>
+                        {isPodiumIneligible && (
+                          <span className="block mt-0.5 text-xs font-medium text-amber-800 dark:text-amber-300">
+                            {entry.podiumIneligibleReason || 'Not eligible for podium'}
+                          </span>
+                        )}
                       </button>
                       <span className="shrink-0 text-right font-mono text-xs sm:text-sm font-semibold tabular-nums text-emerald-800 dark:text-emerald-300">
                         <span className="inline-flex flex-wrap items-center justify-end gap-1.5">

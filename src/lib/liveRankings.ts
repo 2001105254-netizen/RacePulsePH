@@ -47,7 +47,7 @@ export interface BroadcastShortcutItem {
 export function finishScanOrder(results: RunnerResult[], race: Pick<Race, 'checkpoints'>): FinishScanEntry[] {
   const finishId = getCheckpointByType(race.checkpoints, 'finish')?.id
     ?? [...race.checkpoints].sort((a, b) => a.order - b.order).at(-1)?.id;
-  return results.filter((result) => result.rank !== undefined).map((result) => {
+  return results.filter((result) => result.rank !== undefined || (result.podiumIneligible && result.finishTime !== undefined && !result.disqualified)).map((result) => {
     const timestamps = result.splits.filter((split) => split.checkpointId === finishId)
       .map((split) => timestampTicks(split.timestamp)).filter((value): value is bigint => value !== undefined);
     const ticks = timestamps.reduce<bigint | undefined>((a, b) => a === undefined || b < a ? b : a, undefined);
@@ -150,7 +150,8 @@ export function buildBroadcastCourseFeed(
 
   for (const result of scopedResults) {
     if (result.disqualified) continue;
-    const isFinished = getRunnerCourseStatus(result, finishId) === 'finished';
+    const isFinished = getRunnerCourseStatus(result, finishId) === 'finished'
+      || (result.finishTime !== undefined && Boolean(result.podiumIneligible));
     const waveStart = result.runnerProfile
       ? getWaveStartTime(race, result.runnerProfile.distance, runnerEntryCategory(result.runnerProfile))
       : race.gunStartTime;
@@ -328,7 +329,7 @@ export function buildDistanceDivisionViews(
         label: sub.label.replace(/\s+rankings$/i, ' Overall'),
         ranking: sub.ranking === 'age' ? 'age' : sub.ranking === 'special' ? 'special' : 'overall',
         divisionLabel: divLabel,
-        results: sub.results,
+        results: sub.results.filter((r) => !r.podiumIneligible),
         waveKeys: [divLabel, distanceLabel],
       });
     }

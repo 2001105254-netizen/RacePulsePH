@@ -32,7 +32,10 @@ import { formatClockTime, formatDateTime, formatRaceTime } from '../lib/preciseT
 import GearPenaltyBadge from './ui/GearPenaltyBadge';
 import { SAFE_IFRAME_SANDBOX } from '../lib/security';
 import { isUnnamedFreeSlot, runnerDivisionLabel } from '../lib/raceEntry';
-import { buildPublicLeaderboardEntry } from '../lib/liveResultsPayload';
+import {
+  buildPublicLeaders,
+  buildPublicOfficialResults,
+} from '../lib/liveResultsPayload';
 import { buildPublicRaceStats } from '../lib/publicLandingStats';
 import { hasAnyLiveWave } from '../lib/liveRankings';
 import { getRunnerCourseStatus } from '../lib/courseTracking';
@@ -62,7 +65,7 @@ interface LiveBroadcastPanelProps {
 
 type MasterTab = 'leaderboard' | 'scans';
 type PreviewTab = 'stream' | 'map';
-type LeaderboardStatusFilter = 'all' | 'finished' | 'on-course' | 'missing-start' | 'review';
+type LeaderboardStatusFilter = 'all' | 'finished' | 'on-course' | 'dns' | 'missing-start' | 'review';
 
 const DESKTOP_QUERY = '(min-width: 1024px)';
 const ACTIVE_RACE_STORAGE_KEY = 'racepulse_active_race';
@@ -105,14 +108,6 @@ function formatDisplayTimestamp(value?: string): string {
 function runnerPublicName(profile?: RunnerProfile, bibNumber = ''): string {
   if (isUnnamedFreeSlot(profile)) return `Bib ${bibNumber}`;
   return profile?.fullName || `Bib ${bibNumber}`;
-}
-
-function buildPublicEntry(
-  result: RunnerResult,
-  checkpoints: Race['checkpoints'],
-  divisionOverride?: string,
-): PublicLeaderboardEntry {
-  return buildPublicLeaderboardEntry(result, divisionOverride, checkpoints);
 }
 
 function timingMethodLabel(method?: 'chip' | 'gun' | 'transition'): string {
@@ -412,6 +407,23 @@ export default function LiveBroadcastPanel({ uid: _uid, launchRequest }: LiveBro
     [finishedResults],
   );
 
+  const dnsCount = useMemo(
+    () =>
+      results.reduce(
+        (count, result) =>
+          count +
+          (!result.finishTime &&
+          !result.disqualified &&
+          !startedBibSet.has(result.bibNumber) &&
+          !result.corralVerified &&
+          result.splits.length === 0
+            ? 1
+            : 0),
+        0,
+      ),
+    [results, startedBibSet],
+  );
+
   const reviewRequiredCount = useMemo(
     () => finishedResults.filter((result) => result.finishReviewRequired).length,
     [finishedResults],
@@ -456,19 +468,8 @@ export default function LiveBroadcastPanel({ uid: _uid, launchRequest }: LiveBro
       publishingRef.current = true;
       setPublishing(true);
       try {
-        const finishedWithRank = results.filter((result) => result.finishTime && result.rank);
-        const divisions = [
-          ...new Set(finishedWithRank.map((result) => runnerDivisionLabel(result.runnerProfile))),
-        ];
-        const leaders: PublicLeaderboardEntry[] = divisions.flatMap((division) =>
-          finishedWithRank
-            .filter((result) => runnerDivisionLabel(result.runnerProfile) === division)
-            .slice(0, 5)
-            .map((result) => buildPublicEntry(result, activeRace.checkpoints, division)),
-        );
-        const officialResults: PublicLeaderboardEntry[] = finishedWithRank
-          .map((result) => buildPublicEntry(result, activeRace.checkpoints))
-          .sort((a, b) => a.distance.localeCompare(b.distance) || a.rank - b.rank);
+        const leaders: PublicLeaderboardEntry[] = buildPublicLeaders(results, activeRace.checkpoints);
+        const officialResults: PublicLeaderboardEntry[] = buildPublicOfficialResults(results, activeRace.checkpoints);
 
         const summary: PublicLiveResults = {
           raceId: activeRace.id,
@@ -666,9 +667,11 @@ export default function LiveBroadcastPanel({ uid: _uid, launchRequest }: LiveBro
       const isFinished = courseStatus === 'finished';
       const isOnCourse = courseStatus === 'on-course';
       const isMissingStart = Boolean(result.missingStartScan);
+      const isDns = !isFinished && !result.disqualified && !startedBibSet.has(result.bibNumber) && !result.corralVerified && result.splits.length === 0;
 
       if (statusFilter === 'finished' && !isFinished) return false;
       if (statusFilter === 'on-course' && !isOnCourse) return false;
+      if (statusFilter === 'dns' && !isDns) return false;
       if (statusFilter === 'missing-start' && !isMissingStart) return false;
       if (statusFilter === 'review' && !result.finishReviewRequired) return false;
 
@@ -1221,6 +1224,7 @@ export default function LiveBroadcastPanel({ uid: _uid, launchRequest }: LiveBro
                             { value: 'all', label: 'All runners' },
                             { value: 'finished', label: `Finished (${finishedCount})` },
                             { value: 'on-course', label: 'On course (started)' },
+                            { value: 'dns', label: `DNS / No scan (${dnsCount})` },
                             { value: 'missing-start', label: `No start scan (${missingStartBibs.size})` },
                             ...(reviewRequiredCount > 0
                               ? [{ value: 'review', label: `Needs finish review (${reviewRequiredCount})` }]
@@ -1411,6 +1415,7 @@ export default function LiveBroadcastPanel({ uid: _uid, launchRequest }: LiveBro
                             const isFinished = courseStatus === 'finished';
                             const isOnCourse = courseStatus === 'on-course';
                             const isMissingStart = Boolean(result.missingStartScan);
+                            const isDns = !isFinished && !result.disqualified && !startedBibSet.has(result.bibNumber) && !result.corralVerified && result.splits.length === 0;
                             const division = runnerDivisionLabel(result.runnerProfile);
 
                             return (
@@ -1419,7 +1424,7 @@ export default function LiveBroadcastPanel({ uid: _uid, launchRequest }: LiveBro
                                 className="hover:bg-[var(--surface-inset)] transition-colors duration-150"
                               >
                                 <td className="py-3 pl-4 pr-2 font-mono tabular-nums font-semibold text-[var(--text-primary)]">
-                                  {result.rank ? `#${result.rank}` : '--'}
+                                  {result.podiumIneligible ? 'NR' : result.rank ? `#${result.rank}` : '--'}
                                 </td>
                                 <td className="py-3 px-2 min-w-0">
                                   <div className="flex items-center gap-2 min-w-0">
@@ -1430,19 +1435,27 @@ export default function LiveBroadcastPanel({ uid: _uid, launchRequest }: LiveBro
                                       {runnerPublicName(result.runnerProfile, result.bibNumber)}
                                     </span>
                                   </div>
-                                  {(result.categoryLabel || result.specialAgeAwards?.length) && (
-                                    <div className="text-xs text-[var(--text-secondary)] mt-1 truncate">
-                                      {result.categoryLabel && (
-                                        <span>
-                                          {result.categoryLabel}
-                                          {result.categoryRank ? ` (#${result.categoryRank})` : ''}
+                                  {(result.podiumIneligible || result.categoryLabel || result.specialAgeAwards?.length) && (
+                                    <div className="text-xs text-[var(--text-secondary)] mt-1">
+                                      {result.podiumIneligible ? (
+                                        <span className="text-amber-700 dark:text-amber-300 font-medium">
+                                          {result.podiumIneligibleReason || 'Not eligible for podium'}
                                         </span>
+                                      ) : (
+                                        <>
+                                          {result.categoryLabel && (
+                                            <span>
+                                              {result.categoryLabel}
+                                              {result.categoryRank ? ` (#${result.categoryRank})` : ''}
+                                            </span>
+                                          )}
+                                          {result.specialAgeAwards?.length ? (
+                                            <span className="ml-2 text-emerald-700 dark:text-emerald-400">
+                                              {result.specialAgeAwards.join(', ')}
+                                            </span>
+                                          ) : null}
+                                        </>
                                       )}
-                                      {result.specialAgeAwards?.length ? (
-                                        <span className="ml-2 text-emerald-700 dark:text-emerald-400">
-                                          {result.specialAgeAwards.join(', ')}
-                                        </span>
-                                      ) : null}
                                     </div>
                                   )}
                                 </td>
@@ -1509,6 +1522,13 @@ export default function LiveBroadcastPanel({ uid: _uid, launchRequest }: LiveBro
                                       <span className="px-2 py-1 rounded-full text-xs font-semibold border bg-sky-100 text-sky-900 border-sky-300 dark:bg-sky-950/60 dark:text-sky-300 dark:border-sky-800">
                                         Checked In
                                       </span>
+                                    ) : isDns && canPublishBoard ? (
+                                      <span
+                                        title="Did Not Start: no checkpoint or corral scan recorded on race day"
+                                        className="px-2 py-1 rounded-full text-xs font-semibold border bg-slate-500/15 text-slate-700 border-slate-500/35 dark:text-slate-300"
+                                      >
+                                        DNS
+                                      </span>
                                     ) : (
                                       <span className="px-2 py-1 rounded-full text-xs font-semibold border bg-[var(--surface-inset)] text-[var(--text-secondary)] border-[var(--border-default)]">
                                         Registered
@@ -1530,13 +1550,14 @@ export default function LiveBroadcastPanel({ uid: _uid, launchRequest }: LiveBro
                           const isFinished = courseStatus === 'finished';
                           const isOnCourse = courseStatus === 'on-course';
                           const isMissingStart = Boolean(result.missingStartScan);
+                          const isDns = !isFinished && !result.disqualified && !startedBibSet.has(result.bibNumber) && !result.corralVerified && result.splits.length === 0;
                           return (
                             <div key={result.bibNumber} className="p-4 space-y-2">
                               <div className="flex items-start justify-between gap-2">
                                 <div className="min-w-0">
                                   <div className="flex items-center gap-2">
                                     <span className="font-mono text-xs font-semibold text-[var(--text-secondary)]">
-                                      {result.rank ? `#${result.rank}` : '--'}
+                                      {result.podiumIneligible ? 'NR' : result.rank ? `#${result.rank}` : '--'}
                                     </span>
                                     <span className="font-mono text-xs font-semibold px-2 py-1 rounded bg-[var(--surface-inset)] border border-[var(--border-default)] text-[var(--text-primary)]">
                                       {result.bibNumber}
@@ -1547,8 +1568,13 @@ export default function LiveBroadcastPanel({ uid: _uid, launchRequest }: LiveBro
                                   </div>
                                   <p className="text-xs text-[var(--text-secondary)] mt-1">
                                     {runnerDivisionLabel(result.runnerProfile)}
-                                    {result.categoryLabel ? ` · ${result.categoryLabel}` : ''}
+                                    {!result.podiumIneligible && result.categoryLabel ? ` · ${result.categoryLabel}` : ''}
                                   </p>
+                                  {result.podiumIneligible && (
+                                    <p className="text-xs font-medium text-amber-700 dark:text-amber-300 mt-0.5">
+                                      {result.podiumIneligibleReason || 'Not eligible for podium'}
+                                    </p>
+                                  )}
                                 </div>
                                 <div className="text-right shrink-0 space-y-1">
                                   <p className="inline-flex flex-wrap items-center justify-end gap-1.5 font-mono tabular-nums text-sm font-semibold text-[var(--text-primary)]">
@@ -1572,22 +1598,26 @@ export default function LiveBroadcastPanel({ uid: _uid, launchRequest }: LiveBro
                                             ? 'bg-emerald-700 text-white border-emerald-500/40'
                                             : isOnCourse
                                               ? 'bg-blue-100 text-blue-900 border-blue-300 dark:bg-blue-950/60 dark:text-blue-300 dark:border-blue-800'
+                                                : courseStatus === 'in-corral'
+                                                  ? 'bg-sky-100 text-sky-900 border-sky-300 dark:bg-sky-950/60 dark:text-sky-300 dark:border-sky-800'
+                                                  : isDns && canPublishBoard
+                                                    ? 'bg-slate-500/15 text-slate-700 border-slate-500/35 dark:text-slate-300'
+                                                    : 'bg-[var(--surface-inset)] text-[var(--text-secondary)] border-[var(--border-default)]'
+                                          }`}
+                                      >
+                                        {isDisqualified
+                                          ? 'Disqualified'
+                                          : isFinished
+                                            ? 'Finished'
+                                            : isOnCourse
+                                              ? (result.startStatus === 'course-fallback' ? 'On Course (No Start)' : 'On Course')
                                               : courseStatus === 'in-corral'
-                                                ? 'bg-sky-100 text-sky-900 border-sky-300 dark:bg-sky-950/60 dark:text-sky-300 dark:border-sky-800'
-                                                : 'bg-[var(--surface-inset)] text-[var(--text-secondary)] border-[var(--border-default)]'
-                                        }`}
-                                    >
-                                      {isDisqualified
-                                        ? 'Disqualified'
-                                        : isFinished
-                                          ? 'Finished'
-                                          : isOnCourse
-                                            ? (result.startStatus === 'course-fallback' ? 'On Course (No Start)' : 'On Course')
-                                            : courseStatus === 'in-corral'
-                                              ? 'Checked In'
-                                              : 'Registered'}
-                                    </span>
-                                  </div>
+                                                ? 'Checked In'
+                                                : isDns && canPublishBoard
+                                                  ? 'DNS'
+                                                  : 'Registered'}
+                                      </span>
+                                    </div>
                                 </div>
                               </div>
                             </div>

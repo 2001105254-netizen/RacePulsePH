@@ -13,11 +13,12 @@ import { formatClockTime, formatRaceTime, parseRaceDurationSeconds } from './pre
 import { entryCategoryLabels, isUnnamedFreeSlot, runnerDivisionLabel, runnerEntryCategory } from './raceEntry';
 import { checkpointType, getWaveStartTime } from './timing';
 
-export type CertificateStatus = 'finisher' | 'dnf' | 'disqualified' | 'pending';
+export type CertificateStatus = 'finisher' | 'dnf' | 'dns' | 'disqualified' | 'pending';
 
 export interface CertificateEvaluation {
   eligible: boolean;
   isDnf: boolean;
+  isDns: boolean;
   status: CertificateStatus;
   reason?: string;
   lastCheckpointLabel?: string;
@@ -120,6 +121,30 @@ function formatSafeClockTime(value?: string | null): string {
   return sanitizeAsciiLabel(formatted) || '--';
 }
 
+export function hasAnyRaceDayScan(
+  race: Pick<Race, 'checkpoints'>,
+  result: RunnerResult | null | undefined,
+): boolean {
+  if (!result) return false;
+  if (result.finishTime) return true;
+  if (result.corralVerified) return true;
+  if (
+    result.startStatus === 'scanned' ||
+    result.startStatus === 'course-fallback' ||
+    result.startStatus === 'corral-fallback'
+  ) {
+    return true;
+  }
+  const orderedCheckpoints = [...(race.checkpoints || [])].sort((a, b) => a.order - b.order);
+  const finishCheckpointIds = new Set(
+    orderedCheckpoints
+      .filter((cp, index) => checkpointType(cp, index, orderedCheckpoints.length) === 'finish')
+      .map((cp) => cp.id),
+  );
+  const validSplits = (result.splits ?? []).filter((split) => !finishCheckpointIds.has(split.checkpointId));
+  return validSplits.length > 0;
+}
+
 function resolveCertificateDistanceKm(
   race: Pick<Race, 'distances'>,
   rawDistance?: string,
@@ -204,21 +229,30 @@ export function buildFinisherCertificateViewModel(
   const averagePace = computeRunnerPace(officialSeconds, distanceKm) || '--';
   const movingPace = hasPenalty ? (computeRunnerPace(rawSeconds, distanceKm) || undefined) : undefined;
 
-  const overallRankNum = result?.overallRank ?? result?.rank;
+  const isPodiumIneligible = Boolean(result?.podiumIneligible);
+  const overallRankNum = isPodiumIneligible ? undefined : (result?.overallRank ?? result?.rank);
   const overallRankLabel =
-    typeof overallRankNum === 'number' && Number.isFinite(overallRankNum) ? `#${overallRankNum}` : '--';
+    !isPodiumIneligible && typeof overallRankNum === 'number' && Number.isFinite(overallRankNum) && overallRankNum > 0
+      ? `#${overallRankNum}`
+      : isPodiumIneligible
+        ? 'Unranked'
+        : '--';
 
   const gender = inferCertificateGender(runner, result);
   const genderRankLabel =
-    typeof result?.genderRank === 'number' && Number.isFinite(result.genderRank)
+    !isPodiumIneligible && typeof result?.genderRank === 'number' && Number.isFinite(result.genderRank)
       ? `${gender === 'female' ? 'F ' : gender === 'male' ? 'M ' : ''}#${result.genderRank}`
       : '--';
 
   const ageRankLabel =
-    typeof result?.categoryRank === 'number' && Number.isFinite(result.categoryRank)
+    !isPodiumIneligible && typeof result?.categoryRank === 'number' && Number.isFinite(result.categoryRank)
       ? `#${result.categoryRank}`
       : '--';
-  const ageCategoryLabel = result?.categoryLabel ? sanitizeAsciiLabel(result.categoryLabel) : 'Open';
+  const ageCategoryLabel = isPodiumIneligible
+    ? sanitizeAsciiLabel(result?.podiumIneligibleReason || 'Not eligible for podium')
+    : result?.categoryLabel
+      ? sanitizeAsciiLabel(result.categoryLabel)
+      : 'Open';
 
   const verificationUrl = buildResultVerificationUrl(race.id, runner.bibNumber, options?.verificationOrigin);
 
@@ -361,6 +395,7 @@ export function evaluateCertificateEligibility(
     return {
       eligible: true,
       isDnf: true,
+      isDns: false,
       status: 'disqualified',
       reason: sanitizeAsciiLabel(result.dqReason || options?.dnfReason || 'Disqualified by race official'),
       ...baseFields,
@@ -375,6 +410,7 @@ export function evaluateCertificateEligibility(
     return {
       eligible: true,
       isDnf: true,
+      isDns: false,
       status: 'dnf',
       reason: sanitizeAsciiLabel(options?.dnfReason || defaultCutoffReason),
       ...baseFields,
@@ -385,6 +421,7 @@ export function evaluateCertificateEligibility(
     return {
       eligible: true,
       isDnf: false,
+      isDns: false,
       status: 'finisher',
       ...baseFields,
     };
@@ -394,6 +431,7 @@ export function evaluateCertificateEligibility(
     return {
       eligible: true,
       isDnf: true,
+      isDns: false,
       status: 'dnf',
       reason: sanitizeAsciiLabel(options.dnfReason || 'Did Not Finish'),
       ...baseFields,
@@ -424,6 +462,7 @@ export function evaluateCertificateEligibility(
         return {
           eligible: true,
           isDnf: true,
+          isDns: false,
           status: 'dnf',
           reason: `Missed ${cp.label} cutoff (${cp.cutoffMinutes}m)`,
           ...baseFields,
@@ -434,6 +473,7 @@ export function evaluateCertificateEligibility(
         return {
           eligible: true,
           isDnf: true,
+          isDns: false,
           status: 'dnf',
           reason: `Missed ${cp.label} cutoff (${cp.cutoffMinutes}m)`,
           ...baseFields,
@@ -443,14 +483,22 @@ export function evaluateCertificateEligibility(
   }
 
   if (race.completedAt) {
-    const fallbackReason = hasStartedCourseOrCorral
-      ? 'Did not reach finish line before race closure'
-      : 'Did not finish event';
+    if (!hasStartedCourseOrCorral) {
+      return {
+        eligible: false,
+        isDnf: false,
+        isDns: true,
+        status: 'dns',
+        reason: 'No race-day scan recorded',
+        ...baseFields,
+      };
+    }
     return {
       eligible: true,
       isDnf: true,
+      isDns: false,
       status: 'dnf',
-      reason: sanitizeAsciiLabel(options?.dnfReason || fallbackReason),
+      reason: sanitizeAsciiLabel(options?.dnfReason || 'Did not reach finish line before race closure'),
       ...baseFields,
     };
   }
@@ -458,6 +506,7 @@ export function evaluateCertificateEligibility(
   return {
     eligible: false,
     isDnf: false,
+    isDns: false,
     status: 'pending',
     ...baseFields,
   };

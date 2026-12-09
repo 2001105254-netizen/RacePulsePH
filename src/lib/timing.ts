@@ -20,6 +20,7 @@ export type RaceTimingOptions = Partial<Pick<
   | 'youngestRunnerAwardEnabled'
   | 'oldestRunnerAwardEnabled'
   | 'disqualifiedBibs'
+  | 'podiumIneligibleBibs'
   | 'distances'
   | 'gearPenalties'
   | 'penaltyAffectsCutoff'
@@ -181,6 +182,7 @@ export function orderFemaleOverallResults(
   const automatic = [...results]
     .filter((result) => result.finishSeconds !== undefined
       && !result.disqualified
+      && !result.podiumIneligible
       && !result.cutoffExceeded
       && Boolean(result.runnerProfile)
       && runnerEntryCategory(result.runnerProfile!) === 'solo'
@@ -683,6 +685,12 @@ export function computeResults(
     const dqReason = disqualified
       ? (raceDqReason || dqRead?.chipId || 'Invalidated by race official').trim()
       : undefined;
+    const racePodiumIneligibleReason = raceTiming?.podiumIneligibleBibs?.[bibNumber]
+      ?? raceTiming?.podiumIneligibleBibs?.[bibKey];
+    const podiumIneligible = racePodiumIneligibleReason !== undefined;
+    const podiumIneligibleReason = podiumIneligible
+      ? (String(racePodiumIneligibleReason || '').trim() || 'Not eligible for podium')
+      : undefined;
     const hasValidStart = Boolean(validStartRead);
     const firstCheckInRead =
       checkInCheckpoints.length === 0
@@ -788,6 +796,7 @@ export function computeResults(
       startStatus,
       courseStatus,
       ...(disqualified ? { disqualified: true, dqReason } : {}),
+      ...(podiumIneligible ? { podiumIneligible: true, podiumIneligibleReason } : {}),
       ...(missingStartScan ? { missingStartScan: true } : {}),
       ...(sequenceStatus ? { sequenceStatus } : {}),
       ...(sequenceFlags.length > 0 ? { sequenceFlags } : {}),
@@ -819,7 +828,7 @@ export function computeResults(
   }
   const thresholdTicks = BigInt(Math.max(0, Math.round((raceTiming?.finishReviewWindowMs ?? 0) * 10000)));
   for (const list of byDivision.values()) {
-    const ranked = list.filter(r => r.finishSeconds !== undefined && !r.disqualified && !r.cutoffExceeded)
+    const ranked = list.filter(r => r.finishSeconds !== undefined && !r.disqualified && !r.podiumIneligible && !r.cutoffExceeded)
       .sort((a, b) => compareFinishMeasurements(a, b) || compareResultFinishOrderCached(a, b));
     ranked.forEach((r, idx) => {
       const previous = ranked[idx - 1];
@@ -843,7 +852,7 @@ export function computeResults(
   const ageCategoryAwardExclusions = new Set<string>();
   for (const [division, list] of byDivision.entries()) {
     const eligibleSolo = list
-      .filter((result) => result.finishSeconds !== undefined && !result.disqualified && !result.cutoffExceeded && runnerEntryCategory(result.runnerProfile) === 'solo')
+      .filter((result) => result.finishSeconds !== undefined && !result.disqualified && !result.podiumIneligible && !result.cutoffExceeded && runnerEntryCategory(result.runnerProfile) === 'solo')
       .sort((a, b) => compareFinishMeasurements(a, b) || compareResultFinishOrderCached(a, b));
     let soloRank = 0;
     eligibleSolo.forEach((result, idx) => {
@@ -880,7 +889,7 @@ export function computeResults(
   // distance/entry division, so a 5K runner can never rank against a 10K one.
   const byAgeCategory = new Map<string, RunnerResult[]>();
   for (const result of results) {
-    if (result.finishSeconds === undefined || result.disqualified || result.cutoffExceeded || !result.runnerProfile) continue;
+    if (result.finishSeconds === undefined || result.disqualified || result.podiumIneligible || result.cutoffExceeded || !result.runnerProfile) continue;
     // Duo and Trio are team divisions: the representative/captain's age must
     // not decide the team's ranking. They receive their own overall division
     // rank only (e.g. 10K Duo #1), while age categories stay Solo-only.
@@ -920,7 +929,7 @@ export function computeResults(
     const candidatesByDivisionAndGender = new Map<string, RunnerResult[]>();
     for (const result of results) {
       const runner = result.runnerProfile;
-      if (!runner || result.finishSeconds === undefined || result.disqualified || result.cutoffExceeded || runner.ageNotProvided || runnerEntryCategory(runner) !== 'solo') continue;
+      if (!runner || result.finishSeconds === undefined || result.disqualified || result.podiumIneligible || result.cutoffExceeded || runner.ageNotProvided || runnerEntryCategory(runner) !== 'solo') continue;
       const key = `${runnerDivisionLabel(runner)}|${runner.gender}`;
       const list = candidatesByDivisionAndGender.get(key) || [];
       list.push(result);

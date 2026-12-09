@@ -96,7 +96,7 @@ export function groupRankingFolders(
   // so filtering by name/bib preserves each runner's true gender-overall position.
   const soloByDistance = new Map<string, RunnerResult[]>();
   for (const result of results) {
-    if (result.rank === undefined) continue;
+    if (result.rank === undefined || result.podiumIneligible) continue;
     const runner = result.runnerProfile;
     if (!runner || runnerEntryCategory(runner) !== 'solo') continue;
     const distance = runner.distance || 'Unknown';
@@ -129,9 +129,13 @@ export function groupRankingFolders(
     }
   }
 
+  const sourceOrder = new Map<string, number>();
+  results.forEach((r, idx) => sourceOrder.set(r.bibNumber, idx));
+
   const folders = new Map<string, RankingFolder>();
   for (const result of results) {
-    if (result.rank === undefined) continue;
+    const isPodiumIneligibleFinisher = Boolean(result.podiumIneligible && result.finishTime && !result.disqualified);
+    if (result.rank === undefined && !isPodiumIneligibleFinisher) continue;
     const runner = result.runnerProfile;
     if (term) {
       const searchableValues = [result.bibNumber, `Bib ${result.bibNumber}`];
@@ -168,7 +172,7 @@ export function groupRankingFolders(
     };
     if (!ageCategoryFilter) {
       addResult(divisionId, `${divisionLabel} rankings`, 'overall');
-      if (entry === 'solo') {
+      if (entry === 'solo' && !result.podiumIneligible) {
         if (runner?.gender === 'male') {
           addResult(
             'solo-male-overall',
@@ -186,11 +190,11 @@ export function groupRankingFolders(
         }
       }
     }
-    // Only use official age places; team divisions do not qualify for Solo age-category rankings.
-    if (entry === 'solo' && result.categoryRank !== undefined && result.categoryLabel) {
+    // Only use official age places; team divisions and podium-ineligible runners do not qualify for Solo age-category rankings.
+    if (entry === 'solo' && !result.podiumIneligible && result.categoryRank !== undefined && result.categoryLabel) {
       addResult(`${divisionId}-age-${result.categoryLabel}`, `${divisionLabel} · ${result.categoryLabel}`, 'age');
     }
-    if (!ageCategoryFilter && entry === 'solo') {
+    if (!ageCategoryFilter && entry === 'solo' && !result.podiumIneligible) {
       for (const award of result.specialAgeAwards || []) {
         addResult(`${divisionId}-special-${award}`, `${divisionLabel} · ${award}`, 'special');
       }
@@ -218,6 +222,21 @@ export function groupRankingFolders(
           category.results = ordered;
           continue;
         }
+      }
+      if (category.ranking === 'overall') {
+        category.results.sort((a, b) => {
+          if (a.finishSeconds !== undefined && b.finishSeconds !== undefined && a.finishSeconds !== b.finishSeconds) {
+            return a.finishSeconds - b.finishSeconds;
+          }
+          if (!a.podiumIneligible && !b.podiumIneligible) {
+            const ra = a.overallRank ?? a.rank ?? Number.MAX_SAFE_INTEGER;
+            const rb = b.overallRank ?? b.rank ?? Number.MAX_SAFE_INTEGER;
+            if (ra !== rb) return ra - rb;
+          }
+          return (sourceOrder.get(a.bibNumber) ?? 0) - (sourceOrder.get(b.bibNumber) ?? 0)
+            || a.bibNumber.localeCompare(b.bibNumber);
+        });
+        continue;
       }
       const rank = (result: RunnerResult) => {
         if (category.ranks?.[result.bibNumber] !== undefined) return category.ranks[result.bibNumber];

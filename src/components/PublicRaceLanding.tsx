@@ -143,6 +143,7 @@ function formatRaceScheduleNote(race: Race, todayStr: string): string | null {
 }
 
 function toRunnerResult(entry: PublicLeaderboardEntry): RunnerResult {
+  const podiumIneligible = Boolean(entry.podiumIneligible);
   return {
     bibNumber: entry.bibNumber,
     finishTime: entry.finishTime,
@@ -150,12 +151,14 @@ function toRunnerResult(entry: PublicLeaderboardEntry): RunnerResult {
     ...(entry.penaltySeconds ? { penaltySeconds: entry.penaltySeconds, penaltyLabel: entry.penaltyLabel } : {}),
     ...(entry.missingGearNote ? { missingGearNote: entry.missingGearNote } : {}),
     finishReviewRequired: entry.finishReviewRequired,
-    rank: entry.rank,
-    overallRank: entry.overallRank ?? entry.rank,
-    ...(entry.genderRank ? { genderRank: entry.genderRank } : {}),
-    categoryRank: entry.categoryRank,
-    categoryLabel: entry.categoryLabel,
-    specialAgeAwards: entry.specialAgeAwards,
+    rank: podiumIneligible ? undefined : (entry.rank > 0 ? entry.rank : undefined),
+    overallRank: podiumIneligible ? undefined : (entry.overallRank ?? (entry.rank > 0 ? entry.rank : undefined)),
+    ...(!podiumIneligible && entry.genderRank ? { genderRank: entry.genderRank } : {}),
+    categoryRank: podiumIneligible ? undefined : entry.categoryRank,
+    categoryLabel: podiumIneligible ? undefined : entry.categoryLabel,
+    specialAgeAwards: podiumIneligible ? undefined : entry.specialAgeAwards,
+    ...(podiumIneligible ? { podiumIneligible: true } : {}),
+    ...(podiumIneligible && entry.podiumIneligibleReason ? { podiumIneligibleReason: entry.podiumIneligibleReason } : {}),
     timingMethod: entry.timingMethod,
     sequenceStartTime: entry.sequenceStartTime,
     chipTime: entry.chipTime,
@@ -424,8 +427,12 @@ export default function PublicRaceLanding({
 
     const queues = Array.from(buckets.values()).map((items) =>
       [...items].sort((a, b) => {
-        const ra = a.entry.overallRank ?? a.entry.rank;
-        const rb = b.entry.overallRank ?? b.entry.rank;
+        const ra = a.entry.podiumIneligible || !(a.entry.overallRank ?? a.entry.rank)
+          ? Number.MAX_SAFE_INTEGER
+          : (a.entry.overallRank ?? a.entry.rank);
+        const rb = b.entry.podiumIneligible || !(b.entry.overallRank ?? b.entry.rank)
+          ? Number.MAX_SAFE_INTEGER
+          : (b.entry.overallRank ?? b.entry.rank);
         return ra - rb;
       }),
     );
@@ -1788,8 +1795,11 @@ export default function PublicRaceLanding({
                   const headerDist = parsedDist.baseDistance || entry.distance;
                   const headerFormat =
                     parsedDist.entryCategory !== 'solo' ? entryCategoryLabels[parsedDist.entryCategory] : '';
-                  const overallRank = entry.overallRank ?? entry.rank;
-                  const isTopThree = overallRank <= 3;
+                  const isPodiumIneligible = Boolean(entry.podiumIneligible);
+                  const overallRank = isPodiumIneligible
+                    ? undefined
+                    : (entry.overallRank ?? (entry.rank > 0 ? entry.rank : undefined));
+                  const isTopThree = overallRank !== undefined && overallRank <= 3;
                   const timingLabel =
                     entry.timingMethod === 'gun'
                       ? 'Gun timed'
@@ -1874,15 +1884,20 @@ export default function PublicRaceLanding({
                                 {displayName}
                               </h3>
                               <p className="type-caption font-mono text-[var(--text-secondary)]">
-                                Rank #{overallRank} Overall
-                                {entry.categoryRank ? ` · ${entry.categoryLabel || 'Category'} #${entry.categoryRank}` : ''}
+                                {overallRank !== undefined ? `Rank #${overallRank} Overall` : 'Official Finisher (Unranked)'}
+                                {!isPodiumIneligible && entry.categoryRank ? ` · ${entry.categoryLabel || 'Category'} #${entry.categoryRank}` : ''}
                                 {' · '}
                                 {timingLabel}
                               </p>
                               <p className="type-caption font-mono text-[var(--text-secondary)]">
                                 {formatReadableRaceDate(race.date)}
                               </p>
-                              {entry.specialAgeAwards && entry.specialAgeAwards.length > 0 && (
+                              {isPodiumIneligible && (
+                                <p className="text-xs font-mono font-semibold text-amber-700 dark:text-amber-400 pt-0.5">
+                                  {entry.podiumIneligibleReason || 'Not eligible for podium'}
+                                </p>
+                              )}
+                              {!isPodiumIneligible && entry.specialAgeAwards && entry.specialAgeAwards.length > 0 && (
                                 <p className="text-xs font-mono font-semibold text-red-700 dark:text-red-400 truncate pt-0.5">
                                   {entry.specialAgeAwards.join(' · ')}
                                 </p>

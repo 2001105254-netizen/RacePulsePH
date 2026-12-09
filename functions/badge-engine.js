@@ -1567,7 +1567,7 @@ function collectVerifiedOfficialFinishes(races, liveResultsByRaceId, userRegistr
       const { entry, reg } = cleanMatch;
       const distanceLabel = entry.distance || reg.distance || reg.runner?.distance || '';
       const distanceKm = parseOfficialFinishDistanceKm(distanceLabel, race?.distances);
-      const rawRank = Number(entry.overallRank ?? entry.rank ?? 0);
+      const rawRank = entry.podiumIneligible ? 0 : Number(entry.overallRank ?? entry.rank ?? 0);
       const rank = Number.isInteger(rawRank) && rawRank > 0 ? rawRank : 0;
       finishes.push({ raceId, distanceKm, rank });
     }

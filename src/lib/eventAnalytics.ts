@@ -822,7 +822,7 @@ export function buildEventViewerBundle({
         gBucket.paceCount += 1;
       }
 
-      if (res.runnerProfile && distEntry.topFinishers.length < 3) {
+      if (res.runnerProfile && !res.podiumIneligible && distEntry.topFinishers.length < 3) {
         const entryCat = runnerEntryCategory(res.runnerProfile);
         distEntry.topFinishers.push({
           bibNumber: res.bibNumber,

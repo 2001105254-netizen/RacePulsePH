@@ -86,8 +86,9 @@ type MasterView = 'queue' | 'roster';
 
 /** Rank text stored on an order, e.g. "#12 (M 30-39 #3)" (max 50 chars per Firestore rules). */
 function buildFinisherRankText(entry: PublicLeaderboardEntry): string {
+  if (entry.podiumIneligible) return '';
   const overall = entry.overallRank ?? entry.rank;
-  if (!overall) return '';
+  if (!overall || overall <= 0) return '';
   const category = entry.categoryRank ? ` (${entry.categoryLabel || 'Cat'} #${entry.categoryRank})` : '';
   return `#${overall}${category}`.slice(0, 50);
 }

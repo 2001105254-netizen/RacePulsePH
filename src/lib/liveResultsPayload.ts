@@ -38,6 +38,8 @@ export function buildPublicLeaderboardEntry(
   precomputedLabelById?: Map<string, string> | null,
 ): PublicLeaderboardEntry {
   const unnamedFreeSlot = isUnnamedFreeSlot(result.runnerProfile);
+  const podiumIneligible = Boolean(result.podiumIneligible);
+  const effectiveOverallRank = podiumIneligible ? undefined : (result.overallRank ?? result.rank);
   const labelById = precomputedLabelById ?? (checkpoints ? new Map(checkpoints.map((cp) => [cp.id, cp.label])) : null);
   const splits: PublicLeaderboardSplit[] = labelById
     ? result.splits.map((split) => ({
@@ -52,12 +54,14 @@ export function buildPublicLeaderboardEntry(
     ...(unnamedFreeSlot ? { isFreeSlot: true } : {}),
     ...(result.runnerProfile && !unnamedFreeSlot ? { gender: result.runnerProfile.gender } : {}),
     distance: divisionOverride ?? runnerDivisionLabel(result.runnerProfile),
-    rank: result.rank!,
-    overallRank: result.overallRank ?? result.rank,
-    ...(result.genderRank ? { genderRank: result.genderRank } : {}),
-    ...(result.categoryRank ? { categoryRank: result.categoryRank } : {}),
-    ...(result.categoryLabel ? { categoryLabel: result.categoryLabel } : {}),
-    ...(result.specialAgeAwards?.length ? { specialAgeAwards: result.specialAgeAwards } : {}),
+    rank: podiumIneligible ? 0 : (result.rank ?? 0),
+    ...(effectiveOverallRank !== undefined ? { overallRank: effectiveOverallRank } : {}),
+    ...(!podiumIneligible && result.genderRank ? { genderRank: result.genderRank } : {}),
+    ...(!podiumIneligible && result.categoryRank ? { categoryRank: result.categoryRank } : {}),
+    ...(!podiumIneligible && result.categoryLabel ? { categoryLabel: result.categoryLabel } : {}),
+    ...(!podiumIneligible && result.specialAgeAwards?.length ? { specialAgeAwards: result.specialAgeAwards } : {}),
+    ...(podiumIneligible ? { podiumIneligible: true } : {}),
+    ...(podiumIneligible && result.podiumIneligibleReason ? { podiumIneligibleReason: result.podiumIneligibleReason } : {}),
     ...(result.timingMethod ? { timingMethod: result.timingMethod } : {}),
     ...(result.sequenceStartTime ? { sequenceStartTime: result.sequenceStartTime } : {}),
     ...(result.chipTime ? { chipTime: result.chipTime } : {}),
@@ -80,7 +84,7 @@ export function buildPublicLeaders(
   const labelById = checkpoints ? new Map(checkpoints.map((cp) => [cp.id, cp.label])) : null;
   const byDivision = new Map<string, PublicLeaderboardEntry[]>();
   for (const result of results) {
-    if (!result.finishTime || !result.rank) continue;
+    if (!result.finishTime || !result.rank || result.disqualified || result.podiumIneligible) continue;
     const division = runnerDivisionLabel(result.runnerProfile);
     const list = byDivision.get(division) ?? [];
     if (list.length >= 5) continue;
@@ -96,9 +100,25 @@ export function buildPublicOfficialResults(
 ): PublicLeaderboardEntry[] {
   const labelById = checkpoints ? new Map(checkpoints.map((cp) => [cp.id, cp.label])) : null;
   return results
-    .filter((result) => result.finishTime && result.rank)
-    .map((result) => buildPublicLeaderboardEntry(result, undefined, checkpoints, labelById))
-    .sort((a, b) => DISTANCE_COLLATOR.compare(a.distance, b.distance) || a.rank - b.rank);
+    .map((result, sourceIndex) => ({ result, sourceIndex }))
+    .filter(({ result }) => Boolean(result.finishTime) && !result.disqualified && (Boolean(result.rank) || Boolean(result.podiumIneligible)))
+    .map(({ result, sourceIndex }) => ({
+      entry: buildPublicLeaderboardEntry(result, undefined, checkpoints, labelById),
+      sourceIndex,
+      finishSeconds: result.finishSeconds,
+    }))
+    .sort((a, b) => {
+      const divCmp = DISTANCE_COLLATOR.compare(a.entry.distance, b.entry.distance);
+      if (divCmp !== 0) return divCmp;
+      if (a.finishSeconds !== undefined && b.finishSeconds !== undefined && a.finishSeconds !== b.finishSeconds) {
+        return a.finishSeconds - b.finishSeconds;
+      }
+      if (!a.entry.podiumIneligible && !b.entry.podiumIneligible && a.entry.rank !== b.entry.rank) {
+        return a.entry.rank - b.entry.rank;
+      }
+      return a.sourceIndex - b.sourceIndex;
+    })
+    .map(({ entry }) => entry);
 }
 
 export function buildPublicDnfEntries(
@@ -108,20 +128,25 @@ export function buildPublicDnfEntries(
   return sourceResults
     .map((result): PublicDnfEntry | null => {
       const evalResult = evaluateCertificateEligibility(targetRace, result.runnerProfile, result);
-      if (!evalResult.eligible || !evalResult.isDnf) return null;
+      if (!((evalResult.eligible && evalResult.isDnf) || evalResult.isDns)) return null;
       return {
         bibNumber: result.bibNumber,
         fullName: publicLeaderboardDisplayName(result.runnerProfile, result.bibNumber),
         ...(isUnnamedFreeSlot(result.runnerProfile) ? { isFreeSlot: true } : {}),
         distance: runnerDivisionLabel(result.runnerProfile),
         ...(result.runnerProfile ? { entryCategory: runnerEntryCategory(result.runnerProfile) } : {}),
-        status: evalResult.status === 'disqualified' ? ('disqualified' as const) : ('dnf' as const),
-        reason: evalResult.reason || 'Did Not Finish',
+        status:
+          evalResult.status === 'disqualified'
+            ? ('disqualified' as const)
+            : evalResult.status === 'dns'
+              ? ('dns' as const)
+              : ('dnf' as const),
+        reason: evalResult.reason || (evalResult.isDns ? 'No race-day scan recorded' : 'Did Not Finish'),
         ...(evalResult.lastCheckpointLabel ? { lastCheckpointLabel: evalResult.lastCheckpointLabel } : {}),
         ...(evalResult.lastCheckpointTime ? { lastCheckpointTime: evalResult.lastCheckpointTime } : {}),
         checkpointsCompleted: evalResult.checkpointsCompleted,
         totalCheckpoints: evalResult.totalCheckpoints,
-        ...(evalResult.startedAt ? { startedAt: evalResult.startedAt } : {}),
+        ...(evalResult.startedAt && !evalResult.isDns ? { startedAt: evalResult.startedAt } : {}),
         ...(result.rawFinishTime ? { rawFinishTime: result.rawFinishTime } : {}),
         ...(result.finishTime ? { finishTime: result.finishTime } : {}),
         ...(result.penaltySeconds ? { penaltySeconds: result.penaltySeconds, penaltyLabel: result.penaltyLabel || MANDATORY_GEAR_PENALTY_LABEL } : {}),
