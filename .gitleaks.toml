@@ -48,6 +48,7 @@ regexes = [
   '''racepulse_(?:e2e|hint)_[a-z0-9_]+''',
   '''rp_hint_[a-z0-9_]+''',
   '''0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef''',
+  '''0123456789abcdef0123456789abcdef_secret_test_key''',
   '''race-sumilao_2107''',
 ]
 commits = ["0630298297dc012469949fc439df5b4a6f2bdf1d"]
