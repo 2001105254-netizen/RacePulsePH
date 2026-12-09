@@ -1,7 +1,21 @@
 import { ChipRead, Race, RunnerProfile } from '../types';
+import {
+  isValidMiddleInitialInput,
+  normalizeMiddleInitial,
+  normalizeNamePart,
+  splitLegacyFullName,
+} from './personName';
 import { entryCategoryLabels, isUnnamedFreeSlot, runnerEntryCategory } from './raceEntry';
 
 export type CheckInStatusFilter = 'all' | 'checked-in' | 'not-checked-in';
+
+export interface RunnerDetailNameParts {
+  lastName: string;
+  firstName: string;
+  middleName: string;
+  formatted: string;
+  isUnnamed: boolean;
+}
 
 export interface DistanceCheckInSummary {
   distance: string;
@@ -36,6 +50,82 @@ export function normalizeCheckInBib(value: string): string {
 
 export function normalizeRunnerDistance(distance?: string): string {
   return (distance || '').trim() || 'Unspecified';
+}
+
+function normalizeMiddleNameValue(value?: string): string {
+  const cleaned = normalizeNamePart(value || '');
+  if (!cleaned) return '';
+  return isValidMiddleInitialInput(cleaned) ? normalizeMiddleInitial(cleaned) : cleaned;
+}
+
+export function resolveRunnerDetailNameParts(
+  runner: Pick<RunnerProfile, 'fullName' | 'firstName' | 'middleInitial' | 'lastName' | 'isFreeSlot' | 'bibNumber'> & {
+    middleName?: string;
+  },
+): RunnerDetailNameParts {
+  if (isUnnamedFreeSlot(runner)) {
+    return {
+      lastName: '',
+      firstName: '',
+      middleName: '',
+      formatted: `Free Slot #${runner.bibNumber}`,
+      isUnnamed: true,
+    };
+  }
+
+  const explicitFirst = normalizeNamePart(runner.firstName || '');
+  const explicitLast = normalizeNamePart(runner.lastName || '');
+  const explicitMiddle = normalizeMiddleNameValue(runner.middleName || runner.middleInitial || '');
+
+  let lastName = explicitLast;
+  let firstName = explicitFirst;
+  let middleName = explicitMiddle;
+
+  if (!explicitFirst && !explicitLast) {
+    const rawFull = normalizeNamePart(runner.fullName || '');
+    if (rawFull.includes(',')) {
+      const commaParts = rawFull
+        .split(',')
+        .map((part) => normalizeNamePart(part))
+        .filter(Boolean);
+      lastName = commaParts[0] || '';
+      if (commaParts.length >= 3) {
+        firstName = commaParts[1] || '';
+        middleName = normalizeMiddleNameValue(commaParts.slice(2).join(' '));
+      } else if (commaParts.length === 2) {
+        const rightTokens = commaParts[1].split(' ');
+        const trailing = rightTokens[rightTokens.length - 1] || '';
+        if (
+          rightTokens.length >= 2 &&
+          ((isValidMiddleInitialInput(trailing) && trailing.endsWith('.')) || /^\p{L}$/u.test(trailing))
+        ) {
+          firstName = rightTokens.slice(0, -1).join(' ');
+          middleName = normalizeMiddleNameValue(trailing);
+        } else {
+          firstName = commaParts[1];
+          middleName = explicitMiddle;
+        }
+      }
+    } else {
+      const parsed = splitLegacyFullName(rawFull, {
+        firstName: runner.firstName,
+        middleInitial: runner.middleName || runner.middleInitial,
+        lastName: runner.lastName,
+      });
+      lastName = parsed.lastName;
+      firstName = parsed.firstName;
+      middleName = normalizeMiddleNameValue(parsed.middleInitial);
+    }
+  }
+
+  const formatted = [lastName, firstName, middleName].filter(Boolean).join(', ') || normalizeNamePart(runner.fullName || '');
+  return {
+    lastName,
+    firstName,
+    middleName,
+    formatted,
+    isUnnamed: false,
+  };
 }
 
 function normalizeSearchToken(value: string): string {

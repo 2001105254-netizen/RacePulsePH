@@ -6,6 +6,7 @@ import {
   buildCheckInReadMap,
   buildCheckInRosterGroups,
   buildDistanceCheckInSummaries,
+  resolveRunnerDetailNameParts,
 } from '../src/lib/mobileCheckIn.ts';
 
 function makeRunner(
@@ -274,4 +275,118 @@ test('buildCheckInCsv exports filtered attendance by distance and escapes spread
     raceDistances,
   });
   assert.equal(csvUnchecked10k.trim().split('\n').length, 2);
+});
+
+test('resolveRunnerDetailNameParts returns last, first, and middle name across explicit, legacy, comma, and free-slot runners', () => {
+  const explicit = resolveRunnerDetailNameParts(
+    makeRunner({
+      uid: 'u-explicit',
+      bibNumber: '8-001',
+      fullName: 'MARIA ANA A. SANTOS',
+      firstName: 'MARIA ANA',
+      middleInitial: 'A',
+      lastName: 'SANTOS',
+    }),
+  );
+  assert.deepEqual(explicit, {
+    lastName: 'SANTOS',
+    firstName: 'MARIA ANA',
+    middleName: 'A.',
+    formatted: 'SANTOS, MARIA ANA, A.',
+    isUnnamed: false,
+  });
+
+  const explicitFullMiddle = resolveRunnerDetailNameParts({
+    ...makeRunner({
+      uid: 'u-middle',
+      bibNumber: '8-002',
+      fullName: 'ALJOVIC REYES ALARIN',
+      firstName: 'ALJOVIC',
+      lastName: 'ALARIN',
+    }),
+    middleName: 'REYES',
+  });
+  assert.deepEqual(explicitFullMiddle, {
+    lastName: 'ALARIN',
+    firstName: 'ALJOVIC',
+    middleName: 'REYES',
+    formatted: 'ALARIN, ALJOVIC, REYES',
+    isUnnamed: false,
+  });
+
+  const legacyWithInitial = resolveRunnerDetailNameParts(
+    makeRunner({
+      uid: 'u-legacy-mi',
+      bibNumber: '8-003',
+      fullName: 'FRANCIS G. VILLANUEVA',
+    }),
+  );
+  assert.deepEqual(legacyWithInitial, {
+    lastName: 'VILLANUEVA',
+    firstName: 'FRANCIS',
+    middleName: 'G.',
+    formatted: 'VILLANUEVA, FRANCIS, G.',
+    isUnnamed: false,
+  });
+
+  const compoundSurname = resolveRunnerDetailNameParts(
+    makeRunner({
+      uid: 'u-compound',
+      bibNumber: '8-004',
+      fullName: 'MARIA CLARA DE LOS SANTOS',
+    }),
+  );
+  assert.deepEqual(compoundSurname, {
+    lastName: 'DE LOS SANTOS',
+    firstName: 'MARIA CLARA',
+    middleName: '',
+    formatted: 'DE LOS SANTOS, MARIA CLARA',
+    isUnnamed: false,
+  });
+
+  const commaSeparated = resolveRunnerDetailNameParts(
+    makeRunner({
+      uid: 'u-comma',
+      bibNumber: '8-005',
+      fullName: 'REYES, CARLOS M.',
+    }),
+  );
+  assert.deepEqual(commaSeparated, {
+    lastName: 'REYES',
+    firstName: 'CARLOS',
+    middleName: 'M.',
+    formatted: 'REYES, CARLOS, M.',
+    isUnnamed: false,
+  });
+
+  const commaThreeParts = resolveRunnerDetailNameParts(
+    makeRunner({
+      uid: 'u-comma-3',
+      bibNumber: '8-006',
+      fullName: 'DELA CRUZ, JUAN, SANTOS',
+    }),
+  );
+  assert.deepEqual(commaThreeParts, {
+    lastName: 'DELA CRUZ',
+    firstName: 'JUAN',
+    middleName: 'SANTOS',
+    formatted: 'DELA CRUZ, JUAN, SANTOS',
+    isUnnamed: false,
+  });
+
+  const freeSlot = resolveRunnerDetailNameParts(
+    makeRunner({
+      uid: 'u-free',
+      bibNumber: '8-010',
+      fullName: 'Free Slot #8-010',
+      isFreeSlot: true,
+    }),
+  );
+  assert.deepEqual(freeSlot, {
+    lastName: '',
+    firstName: '',
+    middleName: '',
+    formatted: 'Free Slot #8-010',
+    isUnnamed: true,
+  });
 });

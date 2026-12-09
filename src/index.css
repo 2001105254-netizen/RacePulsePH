@@ -545,13 +545,18 @@ html[data-live-rankings-open="true"] .brand-nav {
   }
 }
 
-/* Sticky distance headers: flush top alignment + progressive scroll-state shadow */
+/* Sticky distance headers: unconditional sticky positioning + progressive scroll-state shadow */
 .rp-sticky-group-container {
   position: sticky;
   top: 0;
-  z-index: 10;
-  container-type: scroll-state;
-  container-name: rp-group-header;
+  z-index: 20;
+}
+
+@supports (container-type: scroll-state) {
+  .rp-sticky-group-container {
+    container-type: scroll-state;
+    container-name: rp-group-header;
+  }
 }
 
 .rp-sticky-group-header {
@@ -561,6 +566,7 @@ html[data-live-rankings-open="true"] .brand-nav {
 
 @container rp-group-header scroll-state(stuck: top) {
   .rp-sticky-group-header {
+    border-bottom-color: var(--border-strong);
     box-shadow: 0 4px 10px rgb(0 0 0 / 0.14);
   }
 }

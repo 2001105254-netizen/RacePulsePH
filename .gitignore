@@ -32,6 +32,8 @@ rfid-station/obj/
 release/
 
 # Scratch files, test artifacts, and evidence screenshots
+.worktrees/
+.licenses/
 scratch/
 .scratch/
 tmp/

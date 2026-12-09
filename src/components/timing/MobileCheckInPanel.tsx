@@ -1,5 +1,5 @@
-import { useMemo, useState } from 'react';
-import { QrCode, CheckCircle2, Circle, Smartphone, Search, UserCheck, ShieldAlert, FileDown, Undo2, ChevronDown, ChevronUp } from 'lucide-react';
+import { lazy, Suspense, useMemo, useState } from 'react';
+import { QrCode, CheckCircle2, Circle, Smartphone, Search, UserCheck, ShieldAlert, FileDown, Undo2, X } from 'lucide-react';
 import { useAccess } from '../../lib/access';
 import {
   buildCheckInReadMap,
@@ -7,6 +7,7 @@ import {
   buildDistanceCheckInSummaries,
   downloadCheckInCsv,
   normalizeCheckInBib,
+  resolveRunnerDetailNameParts,
   type CheckInStatusFilter,
 } from '../../lib/mobileCheckIn';
 import {
@@ -17,12 +18,13 @@ import {
 import { formatClockTime } from '../../lib/preciseTime';
 import { entryCategoryLabels, isUnnamedFreeSlot, runnerEntryCategory } from '../../lib/raceEntry';
 import { FreeSlotName } from '../ui/FreeSlotName';
-import QrScannerModal from '../QrScannerModal';
 import DialogSurface from '../ui/DialogSurface';
 import GearPenaltyBadge from '../ui/GearPenaltyBadge';
 import { ChipRead, MandatoryGearPenalty, Race, RunnerProfile } from '../../types';
 import { MandatoryGearPenaltyControl } from './MandatoryGearPenaltyControl';
 import { ScanFeedback, normalizeScanValue, runnerTimingName } from './timingConsoleHelpers';
+
+const QrScannerModal = lazy(() => import('../QrScannerModal'));
 
 export interface CheckInGearOptions {
   withoutMandatoryGear?: boolean;
@@ -78,9 +80,9 @@ export function MobileCheckInPanel({
   const [showQrScanner, setShowQrScanner] = useState(false);
   const [qrScanError, setQrScanError] = useState('');
   const [pendingQrRunner, setPendingQrRunner] = useState<RunnerProfile | null>(null);
-  const [expandedRunnerBib, setExpandedRunnerBib] = useState<string | null>(null);
+  const [detailRunnerBib, setDetailRunnerBib] = useState<string | null>(null);
   const [runnerGearDrafts, setRunnerGearDrafts] = useState<Record<string, RunnerGearDraft>>({});
-  const [savingInlineGearBib, setSavingInlineGearBib] = useState<string | null>(null);
+  const [savingDetailGearBib, setSavingDetailGearBib] = useState<string | null>(null);
   const [pendingQrMissingGear, setPendingQrMissingGear] = useState(false);
   const [pendingQrPenaltyMinutes, setPendingQrPenaltyMinutes] = useState(DEFAULT_MANDATORY_GEAR_PENALTY_MINUTES);
   const [pendingQrGearNote, setPendingQrGearNote] = useState('');
@@ -99,6 +101,7 @@ export function MobileCheckInPanel({
     () => new Map(runners.map((runner) => [normalizeCheckInBib(runner.bibNumber), runner])),
     [runners],
   );
+  const detailRunner = detailRunnerBib ? runnerByBib.get(detailRunnerBib) ?? null : null;
 
   const distanceSummaries = useMemo(
     () => buildDistanceCheckInSummaries(runners, checkInReadByBib, raceDistances, {
@@ -285,10 +288,10 @@ export function MobileCheckInPanel({
     clearRunnerGearDraft(runner.bibNumber);
   };
 
-  const handleSaveInlineGear = async (runner: RunnerProfile, existingPenalty?: MandatoryGearPenalty) => {
+  const handleSaveDetailGear = async (runner: RunnerProfile, existingPenalty?: MandatoryGearPenalty) => {
     if (!onUpdateGearPenalty) return;
     const draft = getRunnerGearDraft(runner, existingPenalty);
-    setSavingInlineGearBib(runner.bibNumber);
+    setSavingDetailGearBib(runner.bibNumber);
     try {
       await onUpdateGearPenalty(
         runner,
@@ -298,7 +301,7 @@ export function MobileCheckInPanel({
       );
       clearRunnerGearDraft(runner.bibNumber);
     } finally {
-      setSavingInlineGearBib(null);
+      setSavingDetailGearBib(null);
     }
   };
 
@@ -361,155 +364,6 @@ export function MobileCheckInPanel({
     ].filter(Boolean).join(' · ');
   };
 
-  const renderExpandedRunnerDetails = (
-    runner: RunnerProfile,
-    checkedIn: boolean,
-    checkInRead: ChipRead | undefined,
-    gearPenalty: MandatoryGearPenalty | undefined,
-    keyPrefix: string,
-  ) => {
-    const bibKey = normalizeCheckInBib(runner.bibNumber);
-    const entry = runnerEntryCategory(runner);
-    const draft = getRunnerGearDraft(runner, gearPenalty);
-    const isBusy = checkingBib === runner.bibNumber || savingInlineGearBib === runner.bibNumber;
-    const emergencyContact = [runner.emergencyContactName, runner.emergencyContactPhone].filter(Boolean).join(' · ');
-    const canModifyGear = checkedIn ? canEditGearFlag : canCheckInRunner;
-    const showGearAction = checkedIn && canEditGearFlag;
-
-    return (
-      <div className="mt-3 pt-3 border-t border-[var(--border-default)] space-y-3">
-        <dl className="grid grid-cols-2 sm:grid-cols-3 gap-x-4 gap-y-2.5 text-xs">
-          <div>
-            <dt className="font-semibold uppercase tracking-wider text-[var(--text-secondary)]">Race bib</dt>
-            <dd className="mt-0.5 font-mono font-semibold text-[var(--text-primary)]">#{runner.bibNumber}</dd>
-          </div>
-          <div>
-            <dt className="font-semibold uppercase tracking-wider text-[var(--text-secondary)]">Distance</dt>
-            <dd className="mt-0.5 font-semibold text-[var(--text-primary)]">{runner.distance || '--'}</dd>
-          </div>
-          <div>
-            <dt className="font-semibold uppercase tracking-wider text-[var(--text-secondary)]">Category</dt>
-            <dd className="mt-0.5 font-semibold text-[var(--text-primary)]">
-              {isUnnamedFreeSlot(runner) ? 'Free Slot' : entryCategoryLabels[entry] || entry}
-            </dd>
-          </div>
-          {!isUnnamedFreeSlot(runner) && (
-            <>
-              <div>
-                <dt className="font-semibold uppercase tracking-wider text-[var(--text-secondary)]">Gender</dt>
-                <dd className="mt-0.5 font-semibold capitalize text-[var(--text-primary)]">{runner.gender}</dd>
-              </div>
-              <div>
-                <dt className="font-semibold uppercase tracking-wider text-[var(--text-secondary)]">Age</dt>
-                <dd className="mt-0.5 font-semibold text-[var(--text-primary)]">
-                  {runner.ageNotProvided ? 'Not provided' : runner.age}
-                </dd>
-              </div>
-            </>
-          )}
-          <div>
-            <dt className="font-semibold uppercase tracking-wider text-[var(--text-secondary)]">Shirt size</dt>
-            <dd className="mt-0.5 font-semibold text-[var(--text-primary)]">{runner.shirtSize || '--'}</dd>
-          </div>
-          <div className="col-span-2 sm:col-span-2">
-            <dt className="font-semibold uppercase tracking-wider text-[var(--text-secondary)]">RFID chip</dt>
-            <dd className="mt-0.5 truncate font-mono font-semibold text-[var(--text-primary)]">
-              {runner.chipId || 'Not assigned'}
-            </dd>
-          </div>
-          <div>
-            <dt className="font-semibold uppercase tracking-wider text-[var(--text-secondary)]">Kit claim</dt>
-            <dd className="mt-0.5 font-semibold text-[var(--text-primary)]">
-              {runner.kitClaimedAt ? formatClockTime(runner.kitClaimedAt) : runner.kitClaimed ? 'Claimed' : 'Unclaimed'}
-            </dd>
-          </div>
-          {runner.paymentStatus && (
-            <div>
-              <dt className="font-semibold uppercase tracking-wider text-[var(--text-secondary)]">Payment</dt>
-              <dd className="mt-0.5 font-semibold capitalize text-[var(--text-primary)]">
-                {runner.paymentStatus}
-                {runner.paymentMethod ? ` (${runner.paymentMethod})` : ''}
-              </dd>
-            </div>
-          )}
-          <div>
-            <dt className="font-semibold uppercase tracking-wider text-[var(--text-secondary)]">Check-in</dt>
-            <dd className="mt-0.5 font-mono font-semibold text-[var(--text-primary)]">
-              {checkedIn && checkInRead ? formatClockTime(checkInRead.timestamp) : 'Not checked in'}
-            </dd>
-          </div>
-        </dl>
-
-        {(runner.teamName || (runner.teamMembers?.length || 0) > 1) && (
-          <div className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] px-3 py-2 text-xs">
-            <p className="font-semibold uppercase tracking-wider text-[var(--text-secondary)]">Team / members</p>
-            <p className="mt-0.5 font-semibold text-[var(--text-primary)]">
-              {runner.teamName || runner.teamMembers?.join(' · ')}
-            </p>
-          </div>
-        )}
-
-        {emergencyContact && (
-          <div className="rounded-xl border border-amber-700/30 bg-amber-500/10 px-3 py-2 text-xs">
-            <p className="font-semibold uppercase tracking-wider text-amber-800 dark:text-amber-300">Emergency contact</p>
-            <p className="mt-0.5 font-semibold text-[var(--text-primary)]">{emergencyContact}</p>
-          </div>
-        )}
-
-        {canModifyGear && (
-          <div className="space-y-2">
-            <MandatoryGearPenaltyControl
-              idPrefix={`${keyPrefix}-${bibKey}`}
-              checked={draft.checked}
-              note={draft.note}
-              penaltyMinutes={draft.penaltyMinutes}
-              onCheckedChange={(checked) => updateRunnerGearDraft(runner, { checked }, gearPenalty)}
-              onNoteChange={(note) => updateRunnerGearDraft(runner, { note }, gearPenalty)}
-              onPenaltyMinutesChange={(penaltyMinutes) => updateRunnerGearDraft(runner, { penaltyMinutes }, gearPenalty)}
-              disabled={raceCompleted || isBusy}
-              compact
-            />
-            {!checkedIn && canCheckInRunner && (
-              <button
-                type="button"
-                disabled={raceCompleted || isBusy || Boolean(checkingBib)}
-                onClick={() => { void handleQuickCheckIn(runner); }}
-                className="w-full min-h-11 rounded-xl bg-red-700 hover:bg-red-600 disabled:opacity-55 px-4 text-xs font-semibold uppercase tracking-wider text-white transition-colors inline-flex items-center justify-center gap-2"
-              >
-                <UserCheck className="w-4 h-4" aria-hidden="true" />
-                <span>
-                  {isBusy
-                    ? 'Saving...'
-                    : draft.checked
-                      ? `Check in + Flag (+${draft.penaltyMinutes}m)`
-                      : 'Confirm Check-In'}
-                </span>
-              </button>
-            )}
-            {showGearAction && (
-              <button
-                type="button"
-                disabled={raceCompleted || isBusy}
-                onClick={() => { void handleSaveInlineGear(runner, gearPenalty); }}
-                className={`w-full min-h-11 rounded-xl px-4 text-xs font-semibold uppercase tracking-wider transition-colors disabled:opacity-55 ${
-                  draft.checked
-                    ? 'bg-orange-700 hover:bg-orange-600 text-white'
-                    : 'border border-emerald-700/40 bg-emerald-500/12 text-emerald-800 hover:bg-emerald-700 hover:text-white dark:border-emerald-400/40 dark:text-emerald-300'
-                }`}
-              >
-                {savingInlineGearBib === runner.bibNumber
-                  ? 'Saving...'
-                  : draft.checked
-                    ? `Save Gear Flag (+${draft.penaltyMinutes}m)`
-                    : 'Clear Gear Penalty'}
-              </button>
-            )}
-          </div>
-        )}
-      </div>
-    );
-  };
-
   return (
     <div className="flex flex-col lg:flex-1 lg:min-h-0 lg:grid lg:grid-cols-[minmax(0,64fr)_minmax(0,36fr)] lg:grid-rows-[auto_minmax(0,1fr)] gap-3 lg:gap-4 lg:overflow-hidden">
       {/* Top Mobile / Right Top Desktop: QR Scan & Quick Lookup */}
@@ -570,24 +424,24 @@ export function MobileCheckInPanel({
                   const alreadyCheckedIn = Boolean(checkInRead);
                   const gearPenalty = gearPenaltiesByBib?.get(bibKey);
                   const isBusy = checkingBib === runner.bibNumber;
-                  const isExpanded = expandedRunnerBib === bibKey;
                   const inlineMeta = formatRunnerInlineMeta(runner, gearPenalty, { includeDistance: true });
                   return (
                     <div
                       key={`${runner.uid}_${runner.bibNumber}`}
-                      className={`rounded-xl border p-3 ${
+                      data-checkin-card={runner.bibNumber}
+                      className={`relative rounded-xl border p-3 cursor-pointer transition-colors ${
                         alreadyCheckedIn
-                          ? 'border-emerald-700/30 bg-emerald-500/10'
-                          : 'glass-inset border-[var(--border-default)]'
+                          ? 'border-emerald-700/30 bg-emerald-500/10 hover:border-emerald-600/50 hover:bg-emerald-500/15'
+                          : 'glass-inset border-[var(--border-default)] hover:border-red-600/45 hover:bg-[var(--surface-hover)]'
                       }`}
                     >
                       <div className="flex items-center gap-2.5">
                         <span className="shrink-0 font-mono font-semibold text-xs text-[var(--text-primary)]">#{runner.bibNumber}</span>
                         <button
                           type="button"
-                          onClick={() => setExpandedRunnerBib(isExpanded ? null : bibKey)}
-                          aria-expanded={isExpanded}
-                          className="min-w-0 flex-1 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 rounded-lg"
+                          onClick={() => setDetailRunnerBib(bibKey)}
+                          aria-label={`View details for ${runnerTimingName(runner)} bib ${runner.bibNumber}`}
+                          className="min-w-0 flex-1 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 rounded-lg after:absolute after:inset-0 after:rounded-xl after:content-['']"
                         >
                           <div className="flex flex-wrap items-center gap-1.5 min-w-0">
                             <FreeSlotName runner={runner} nameClassName="font-semibold text-sm text-[var(--text-primary)] truncate" />
@@ -605,16 +459,6 @@ export function MobileCheckInPanel({
                             </p>
                           )}
                         </button>
-                        <button
-                          type="button"
-                          onClick={() => setExpandedRunnerBib(isExpanded ? null : bibKey)}
-                          aria-expanded={isExpanded}
-                          aria-label={`${isExpanded ? 'Hide' : 'Show'} details and gear for ${runnerTimingName(runner)} bib ${runner.bibNumber}`}
-                          className="shrink-0 min-h-11 px-2.5 rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] text-xs font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center gap-1 transition-colors"
-                        >
-                          <span>Details</span>
-                          {isExpanded ? <ChevronUp className="w-3.5 h-3.5" aria-hidden="true" /> : <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />}
-                        </button>
                         {alreadyCheckedIn ? (
                           <span className="shrink-0 inline-flex items-center gap-1 text-xs font-semibold uppercase tracking-wider text-emerald-700 dark:text-emerald-400">
                             <CheckCircle2 className="w-4 h-4" aria-hidden="true" /> Done
@@ -623,9 +467,12 @@ export function MobileCheckInPanel({
                           <button
                             type="button"
                             disabled={raceCompleted || !!checkingBib}
-                            onClick={() => { void handleQuickCheckIn(runner); }}
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              void handleQuickCheckIn(runner);
+                            }}
                             aria-label={`Check in ${runnerTimingName(runner)} bib ${runner.bibNumber}`}
-                            className="shrink-0 min-h-11 rounded-xl bg-red-700 hover:bg-red-600 disabled:opacity-55 px-3 text-xs font-semibold uppercase tracking-wider text-white transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
+                            className="relative z-10 shrink-0 min-h-11 rounded-xl bg-red-700 hover:bg-red-600 disabled:opacity-55 px-3 text-xs font-semibold uppercase tracking-wider text-white transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
                           >
                             {isBusy ? 'Saving...' : <span className="inline-flex items-center gap-1.5"><UserCheck className="w-4 h-4" aria-hidden="true" /> Check in</span>}
                           </button>
@@ -635,7 +482,6 @@ export function MobileCheckInPanel({
                           </span>
                         )}
                       </div>
-                      {isExpanded && renderExpandedRunnerDetails(runner, alreadyCheckedIn, checkInRead, gearPenalty, 'checkin-search')}
                     </div>
                   );
                 })}
@@ -770,11 +616,11 @@ export function MobileCheckInPanel({
           </div>
         </div>
 
-        <div className="px-4 pb-4 pt-0 scroll-pt-10 space-y-4 max-h-[28rem] overflow-y-auto lg:flex-1 lg:min-h-0 lg:max-h-none">
+        <div className="pb-4 pt-0 scroll-pt-11 space-y-4 max-h-[28rem] sm:max-h-[32rem] overflow-y-auto lg:flex-1 lg:min-h-0 lg:max-h-none">
           {runners.length === 0 ? (
-            <p className="text-xs text-[var(--text-secondary)] py-3">No runners registered yet.</p>
+            <p className="px-4 text-xs text-[var(--text-secondary)] py-3">No runners registered yet.</p>
           ) : rosterGroups.length === 0 ? (
-            <p className="text-xs text-[var(--text-secondary)] py-3">
+            <p className="px-4 text-xs text-[var(--text-secondary)] py-3">
               {search.trim()
                 ? `No runners in ${activeScope.label} match "${search.trim()}".`
                 : statusFilter === 'checked-in'
@@ -788,7 +634,7 @@ export function MobileCheckInPanel({
           ) : (
             rosterGroups.map((group) => (
               <div key={group.distance} className="space-y-2 [overflow-anchor:none]">
-                <div className="rp-sticky-group-container -mx-4">
+                <div className="rp-sticky-group-container sticky top-0 z-20">
                   <div className="rp-sticky-group-header flex items-center justify-between gap-2 px-4 pt-2.5 pb-2 border-b border-[var(--border-default)]">
                     <h3 className="text-xs font-semibold uppercase tracking-wider text-red-700 dark:text-red-400">
                       {group.distance}
@@ -798,87 +644,60 @@ export function MobileCheckInPanel({
                     </span>
                   </div>
                 </div>
-                <ul role="list" className="space-y-2">
+                <ul role="list" className="px-4 space-y-2">
                   {group.entries.map((entry) => {
                     const { runner, checkedIn, checkInRead } = entry;
                     const bibKey = normalizeCheckInBib(runner.bibNumber);
                     const gearPenalty = gearPenaltiesByBib?.get(bibKey);
                     const isBusy = checkingBib === runner.bibNumber;
-                    const isExpanded = expandedRunnerBib === bibKey;
                     const inlineMeta = formatRunnerInlineMeta(runner, gearPenalty);
                     return (
                       <li
                         key={`${runner.uid}_${runner.bibNumber}`}
-                        className={`rounded-xl border px-3 py-3 ${
+                        data-checkin-card={runner.bibNumber}
+                        className={`relative rounded-xl border px-3 py-3 cursor-pointer transition-colors ${
                           checkedIn
-                            ? 'border-emerald-700/30 bg-emerald-500/10'
-                            : 'glass-inset border-[var(--border-default)]'
+                            ? 'border-emerald-700/30 bg-emerald-500/10 hover:border-emerald-600/50 hover:bg-emerald-500/15'
+                            : 'glass-inset border-[var(--border-default)] hover:border-red-600/45 hover:bg-[var(--surface-hover)]'
                         }`}
                       >
-                        <div className="flex flex-wrap sm:flex-nowrap items-center gap-2.5">
-                          {checkedIn ? (
-                            <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-700 dark:text-emerald-400" aria-hidden="true" />
-                          ) : (
-                            <Circle className="w-4 h-4 shrink-0 text-[var(--text-secondary)]" aria-hidden="true" />
-                          )}
-                          <span className="font-mono font-semibold text-xs text-[var(--text-primary)] w-16 shrink-0">
-                            #{runner.bibNumber}
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => setExpandedRunnerBib(isExpanded ? null : bibKey)}
-                            aria-expanded={isExpanded}
-                            className="min-w-0 flex-1 text-left rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
-                          >
-                            <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-                              <FreeSlotName runner={runner} nameClassName="text-sm font-semibold text-[var(--text-primary)] truncate" />
-                              {gearPenalty && (
-                                <GearPenaltyBadge
-                                  penaltySeconds={gearPenalty.penaltySeconds}
-                                  penaltyLabel={gearPenalty.penaltyLabel}
-                                  missingGearNote={gearPenalty.missingGearNote}
-                                />
-                              )}
-                            </div>
-                            {inlineMeta && (
-                              <p className="text-xs text-[var(--text-secondary)] truncate">
-                                {inlineMeta}
-                              </p>
+                        <div className="flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-2.5">
+                          <div className="flex items-center gap-2.5 min-w-0 sm:flex-1">
+                            {checkedIn ? (
+                              <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-700 dark:text-emerald-400" aria-hidden="true" />
+                            ) : (
+                              <Circle className="w-4 h-4 shrink-0 text-[var(--text-secondary)]" aria-hidden="true" />
                             )}
-                          </button>
-                          <div className="shrink-0 flex items-center gap-2 ml-auto">
+                            <span className="font-mono font-semibold text-xs text-[var(--text-primary)] w-16 shrink-0">
+                              #{runner.bibNumber}
+                            </span>
                             <button
                               type="button"
-                              onClick={() => setExpandedRunnerBib(isExpanded ? null : bibKey)}
-                              aria-expanded={isExpanded}
-                              aria-label={`${isExpanded ? 'Hide' : 'Show'} details and gear for ${runnerTimingName(runner)} bib ${runner.bibNumber}`}
-                              className={`min-h-11 px-2.5 rounded-xl border text-xs font-semibold transition-colors inline-flex items-center gap-1 ${
-                                isExpanded
-                                  ? 'border-red-600/50 bg-red-500/10 text-red-700 dark:text-red-300'
-                                  : 'border-[var(--border-default)] bg-[var(--surface-card)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                              }`}
+                              onClick={() => setDetailRunnerBib(bibKey)}
+                              aria-label={`View details for ${runnerTimingName(runner)} bib ${runner.bibNumber}`}
+                              className="min-w-0 flex-1 text-left rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 after:absolute after:inset-0 after:rounded-xl after:content-['']"
                             >
-                              <span className="hidden sm:inline">Details</span>
-                              {isExpanded ? <ChevronUp className="w-3.5 h-3.5" aria-hidden="true" /> : <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />}
+                              <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                                <FreeSlotName runner={runner} nameClassName="text-sm font-semibold text-[var(--text-primary)] truncate" />
+                                {gearPenalty && (
+                                  <GearPenaltyBadge
+                                    penaltySeconds={gearPenalty.penaltySeconds}
+                                    penaltyLabel={gearPenalty.penaltyLabel}
+                                    missingGearNote={gearPenalty.missingGearNote}
+                                  />
+                                )}
+                              </div>
+                              {inlineMeta && (
+                                <p className="text-xs text-[var(--text-secondary)] truncate">
+                                  {inlineMeta}
+                                </p>
+                              )}
                             </button>
+                          </div>
+                          <div className="shrink-0 flex items-center justify-between sm:justify-end gap-2 pt-2 border-t border-[var(--border-default)]/60 sm:border-t-0 sm:pt-0 sm:ml-auto">
                             {checkedIn ? (
                               <>
-                                {canEditGearFlag && (
-                                  <button
-                                    type="button"
-                                    onClick={() => openGearEdit(runner)}
-                                    aria-label={`Gear check for ${runnerTimingName(runner)} bib ${runner.bibNumber}`}
-                                    className={`min-h-11 px-2.5 rounded-xl border text-xs font-semibold transition-colors inline-flex items-center gap-1 ${
-                                      gearPenalty
-                                        ? 'border-orange-700/45 bg-orange-500/15 text-orange-900 dark:text-amber-300'
-                                        : 'border-[var(--border-default)] bg-[var(--surface-card)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                                    }`}
-                                  >
-                                    <ShieldAlert className="w-3.5 h-3.5" aria-hidden="true" />
-                                    <span className="hidden sm:inline">{gearPenalty ? 'Edit Gear' : 'Gear'}</span>
-                                  </button>
-                                )}
-                                <div className="text-right">
+                                <div className="text-left sm:text-right sm:order-2">
                                   <p className="text-xs font-semibold text-emerald-700 dark:text-emerald-400">Checked in</p>
                                   {checkInRead && (
                                     <p className="font-mono text-xs text-[var(--text-secondary)] tabular-nums">
@@ -886,28 +705,59 @@ export function MobileCheckInPanel({
                                     </p>
                                   )}
                                 </div>
-                                {canUndoCheckIn && onUndoCheckIn && checkInRead && (
-                                  <button
-                                    type="button"
-                                    onClick={() => { void onUndoCheckIn(checkInRead); }}
-                                    aria-label={`Undo check-in for ${runnerTimingName(runner)} bib ${runner.bibNumber}`}
-                                    title="Remove check-in scan"
-                                    className="min-h-11 min-w-11 rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] hover:border-red-600/50 hover:text-red-700 dark:hover:text-red-400 text-[var(--text-secondary)] flex items-center justify-center transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
-                                  >
-                                    <Undo2 className="w-4 h-4" aria-hidden="true" />
-                                  </button>
-                                )}
+                                <div className="flex items-center gap-2 sm:contents">
+                                  {canEditGearFlag && (
+                                    <button
+                                      type="button"
+                                      onClick={(event) => {
+                                        event.stopPropagation();
+                                        openGearEdit(runner);
+                                      }}
+                                      aria-label={`Gear check for ${runnerTimingName(runner)} bib ${runner.bibNumber}`}
+                                      className={`relative z-10 sm:order-1 min-h-11 px-2.5 rounded-xl border text-xs font-semibold transition-colors inline-flex items-center gap-1 ${
+                                        gearPenalty
+                                          ? 'border-orange-700/45 bg-orange-500/15 text-orange-900 dark:text-amber-300'
+                                          : 'border-[var(--border-default)] bg-[var(--surface-card)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                                      }`}
+                                    >
+                                      <ShieldAlert className="w-3.5 h-3.5" aria-hidden="true" />
+                                      <span>{gearPenalty ? 'Edit Gear' : 'Gear'}</span>
+                                    </button>
+                                  )}
+                                  {canUndoCheckIn && onUndoCheckIn && checkInRead && (
+                                    <button
+                                      type="button"
+                                      onClick={(event) => {
+                                        event.stopPropagation();
+                                        void onUndoCheckIn(checkInRead);
+                                      }}
+                                      aria-label={`Undo check-in for ${runnerTimingName(runner)} bib ${runner.bibNumber}`}
+                                      title="Remove check-in scan"
+                                      className="relative z-10 sm:order-3 min-h-11 min-w-11 rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] hover:border-red-600/50 hover:text-red-700 dark:hover:text-red-400 text-[var(--text-secondary)] flex items-center justify-center transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
+                                    >
+                                      <Undo2 className="w-4 h-4" aria-hidden="true" />
+                                    </button>
+                                  )}
+                                </div>
                               </>
                             ) : canCheckInRunner ? (
-                              <button
-                                type="button"
-                                disabled={!!checkingBib}
-                                onClick={() => { void handleQuickCheckIn(runner); }}
-                                aria-label={`Check in ${runnerTimingName(runner)} bib ${runner.bibNumber}`}
-                                className="min-h-11 rounded-xl bg-red-700 hover:bg-red-600 disabled:opacity-55 px-3 text-xs font-semibold uppercase tracking-wider text-white transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
-                              >
-                                {isBusy ? 'Saving...' : 'Check in'}
-                              </button>
+                              <>
+                                <span className="sm:hidden text-xs font-semibold text-[var(--text-secondary)]">
+                                  Not checked in
+                                </span>
+                                <button
+                                  type="button"
+                                  disabled={!!checkingBib}
+                                  onClick={(event) => {
+                                    event.stopPropagation();
+                                    void handleQuickCheckIn(runner);
+                                  }}
+                                  aria-label={`Check in ${runnerTimingName(runner)} bib ${runner.bibNumber}`}
+                                  className="relative z-10 min-h-11 rounded-xl bg-red-700 hover:bg-red-600 disabled:opacity-55 px-3 text-xs font-semibold uppercase tracking-wider text-white transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
+                                >
+                                  {isBusy ? 'Saving...' : 'Check in'}
+                                </button>
+                              </>
                             ) : (
                               <span className="text-xs font-semibold text-[var(--text-secondary)]">
                                 Not checked in
@@ -915,7 +765,6 @@ export function MobileCheckInPanel({
                             )}
                           </div>
                         </div>
-                        {isExpanded && renderExpandedRunnerDetails(runner, checkedIn, checkInRead, gearPenalty, 'checkin-roster')}
                       </li>
                     );
                   })}
@@ -959,27 +808,274 @@ export function MobileCheckInPanel({
       </section>
 
       {showQrScanner && (
-        <QrScannerModal
-          onClose={() => setShowQrScanner(false)}
-          onScanSuccess={handleCheckInQr}
-          successMessage=""
-          errorMessage={qrScanError}
-          title="Mobile Race Bib Scanner"
-          subtitle="SCAN TO CHECK IN"
-          instructions="Point the phone camera at the QR code printed on the runner's race bib. Review the runner details, then confirm their check-in."
-        />
+        <Suspense fallback={null}>
+          <QrScannerModal
+            onClose={() => setShowQrScanner(false)}
+            onScanSuccess={handleCheckInQr}
+            successMessage=""
+            errorMessage={qrScanError}
+            title="Mobile Race Bib Scanner"
+            subtitle="SCAN TO CHECK IN"
+            instructions="Point the phone camera at the QR code printed on the runner's race bib. Review the runner details, then confirm their check-in."
+          />
+        </Suspense>
       )}
+
+      {detailRunner && (() => {
+        const bibKey = normalizeCheckInBib(detailRunner.bibNumber);
+        const checkInRead = checkInReadByBib.get(bibKey);
+        const checkedIn = Boolean(checkInRead);
+        const gearPenalty = gearPenaltiesByBib?.get(bibKey);
+        const entry = runnerEntryCategory(detailRunner);
+        const draft = getRunnerGearDraft(detailRunner, gearPenalty);
+        const isBusy = checkingBib === detailRunner.bibNumber || savingDetailGearBib === detailRunner.bibNumber;
+        const emergencyContact = [detailRunner.emergencyContactName, detailRunner.emergencyContactPhone].filter(Boolean).join(' · ');
+        const canModifyGear = checkedIn ? canEditGearFlag : canCheckInRunner;
+        const showGearAction = checkedIn && canEditGearFlag && (draft.checked || Boolean(gearPenalty));
+        const nameParts = resolveRunnerDetailNameParts(detailRunner);
+
+        return (
+          <DialogSurface
+            className="rp-confirm !max-w-lg"
+            titleId="checkin-runner-details-title"
+            descriptionId="checkin-runner-details-desc"
+            dismissOnBackdropClick={!isBusy}
+            onRequestClose={() => { if (!isBusy) setDetailRunnerBib(null); }}
+          >
+            <div className="space-y-4">
+              <div className="flex items-start justify-between gap-3 border-b border-[var(--border-default)] pb-3">
+                <div className="min-w-0">
+                  <h3 id="checkin-runner-details-title" className="font-display text-lg font-semibold text-[var(--text-primary)]">
+                    Runner Details
+                  </h3>
+                  <p id="checkin-runner-details-desc" className="mt-1 text-xs font-semibold text-[var(--text-secondary)]">
+                    {detailRunner.distance || 'Unspecified'} ·{' '}
+                    <span className={checkedIn ? 'text-emerald-700 dark:text-emerald-400' : 'text-[var(--text-secondary)]'}>
+                      {checkedIn ? 'Checked in' : 'Not checked in'}
+                    </span>
+                  </p>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <span className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] px-3 py-2 font-mono text-xs font-semibold text-[var(--text-primary)]">
+                    #{detailRunner.bibNumber}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    onClick={() => setDetailRunnerBib(null)}
+                    aria-label="Close runner details"
+                    className="rp-icon-button border border-[var(--border-default)] bg-[var(--surface-inset)] hover:text-[var(--text-primary)] disabled:opacity-55"
+                  >
+                    <X className="w-4 h-4" aria-hidden="true" />
+                  </button>
+                </div>
+              </div>
+
+              <div className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] p-3.5 space-y-2.5">
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <p className="text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
+                      Name
+                    </p>
+                    <p className="mt-0.5 text-base font-semibold text-[var(--text-primary)] break-words">
+                      {nameParts.isUnnamed ? (
+                        <FreeSlotName runner={detailRunner} nameClassName="text-base font-semibold text-[var(--text-primary)]" />
+                      ) : (
+                        nameParts.formatted || runnerTimingName(detailRunner)
+                      )}
+                    </p>
+                  </div>
+                  {gearPenalty && (
+                    <GearPenaltyBadge
+                      penaltySeconds={gearPenalty.penaltySeconds}
+                      penaltyLabel={gearPenalty.penaltyLabel}
+                      missingGearNote={gearPenalty.missingGearNote}
+                    />
+                  )}
+                </div>
+                {!nameParts.isUnnamed && (
+                  <dl className="grid grid-cols-1 min-[420px]:grid-cols-3 gap-x-4 gap-y-2 pt-2.5 border-t border-[var(--border-default)] text-xs">
+                    <div>
+                      <dt className="font-semibold uppercase tracking-wider text-[var(--text-secondary)]">Last name</dt>
+                      <dd className="mt-0.5 font-semibold text-[var(--text-primary)] break-words">{nameParts.lastName || '--'}</dd>
+                    </div>
+                    <div>
+                      <dt className="font-semibold uppercase tracking-wider text-[var(--text-secondary)]">First name</dt>
+                      <dd className="mt-0.5 font-semibold text-[var(--text-primary)] break-words">{nameParts.firstName || '--'}</dd>
+                    </div>
+                    <div>
+                      <dt className="font-semibold uppercase tracking-wider text-[var(--text-secondary)]">Middle name</dt>
+                      <dd className="mt-0.5 font-semibold text-[var(--text-primary)] break-words">{nameParts.middleName || '--'}</dd>
+                    </div>
+                  </dl>
+                )}
+              </div>
+
+              <dl className="grid grid-cols-2 sm:grid-cols-3 gap-x-4 gap-y-3 text-xs">
+                <div>
+                  <dt className="font-semibold uppercase tracking-wider text-[var(--text-secondary)]">Race bib</dt>
+                  <dd className="mt-0.5 font-mono font-semibold text-[var(--text-primary)]">#{detailRunner.bibNumber}</dd>
+                </div>
+                <div>
+                  <dt className="font-semibold uppercase tracking-wider text-[var(--text-secondary)]">Distance</dt>
+                  <dd className="mt-0.5 font-semibold text-[var(--text-primary)]">{detailRunner.distance || '--'}</dd>
+                </div>
+                <div>
+                  <dt className="font-semibold uppercase tracking-wider text-[var(--text-secondary)]">Category</dt>
+                  <dd className="mt-0.5 font-semibold text-[var(--text-primary)]">
+                    {isUnnamedFreeSlot(detailRunner) ? 'Free Slot' : entryCategoryLabels[entry] || entry}
+                  </dd>
+                </div>
+                {!isUnnamedFreeSlot(detailRunner) && (
+                  <>
+                    <div>
+                      <dt className="font-semibold uppercase tracking-wider text-[var(--text-secondary)]">Gender</dt>
+                      <dd className="mt-0.5 font-semibold capitalize text-[var(--text-primary)]">{detailRunner.gender}</dd>
+                    </div>
+                    <div>
+                      <dt className="font-semibold uppercase tracking-wider text-[var(--text-secondary)]">Age</dt>
+                      <dd className="mt-0.5 font-semibold text-[var(--text-primary)]">
+                        {detailRunner.ageNotProvided ? 'Not provided' : detailRunner.age}
+                      </dd>
+                    </div>
+                  </>
+                )}
+                <div>
+                  <dt className="font-semibold uppercase tracking-wider text-[var(--text-secondary)]">Shirt size</dt>
+                  <dd className="mt-0.5 font-semibold text-[var(--text-primary)]">{detailRunner.shirtSize || '--'}</dd>
+                </div>
+                <div className="col-span-2 sm:col-span-2">
+                  <dt className="font-semibold uppercase tracking-wider text-[var(--text-secondary)]">RFID chip</dt>
+                  <dd className="mt-0.5 break-all font-mono font-semibold text-[var(--text-primary)]">
+                    {detailRunner.chipId || 'Not assigned'}
+                  </dd>
+                </div>
+                <div>
+                  <dt className="font-semibold uppercase tracking-wider text-[var(--text-secondary)]">Kit claim</dt>
+                  <dd className="mt-0.5 font-semibold text-[var(--text-primary)]">
+                    {detailRunner.kitClaimedAt ? formatClockTime(detailRunner.kitClaimedAt) : detailRunner.kitClaimed ? 'Claimed' : 'Unclaimed'}
+                  </dd>
+                </div>
+                {detailRunner.paymentStatus && (
+                  <div>
+                    <dt className="font-semibold uppercase tracking-wider text-[var(--text-secondary)]">Payment</dt>
+                    <dd className="mt-0.5 font-semibold capitalize text-[var(--text-primary)]">
+                      {detailRunner.paymentStatus}
+                      {detailRunner.paymentMethod ? ` (${detailRunner.paymentMethod})` : ''}
+                    </dd>
+                  </div>
+                )}
+                <div>
+                  <dt className="font-semibold uppercase tracking-wider text-[var(--text-secondary)]">Check-in</dt>
+                  <dd className="mt-0.5 font-mono font-semibold text-[var(--text-primary)]">
+                    {checkedIn && checkInRead ? formatClockTime(checkInRead.timestamp) : 'Not checked in'}
+                  </dd>
+                </div>
+              </dl>
+
+              {(detailRunner.teamName || (detailRunner.teamMembers?.length || 0) > 1) && (
+                <div className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] px-3 py-2.5 text-xs">
+                  <p className="font-semibold uppercase tracking-wider text-[var(--text-secondary)]">Team / members</p>
+                  <p className="mt-0.5 font-semibold text-[var(--text-primary)]">
+                    {detailRunner.teamName || detailRunner.teamMembers?.join(' · ')}
+                  </p>
+                </div>
+              )}
+
+              {emergencyContact && (
+                <div className="rounded-xl border border-amber-700/30 bg-amber-500/10 px-3 py-2.5 text-xs">
+                  <p className="font-semibold uppercase tracking-wider text-amber-800 dark:text-amber-300">Emergency contact</p>
+                  <p className="mt-0.5 font-semibold text-[var(--text-primary)]">{emergencyContact}</p>
+                </div>
+              )}
+
+              {canModifyGear && (
+                <MandatoryGearPenaltyControl
+                  idPrefix={`checkin-detail-${bibKey}`}
+                  checked={draft.checked}
+                  note={draft.note}
+                  penaltyMinutes={draft.penaltyMinutes}
+                  onCheckedChange={(checked) => updateRunnerGearDraft(detailRunner, { checked }, gearPenalty)}
+                  onNoteChange={(note) => updateRunnerGearDraft(detailRunner, { note }, gearPenalty)}
+                  onPenaltyMinutesChange={(penaltyMinutes) => updateRunnerGearDraft(detailRunner, { penaltyMinutes }, gearPenalty)}
+                  disabled={raceCompleted || isBusy}
+                  compact
+                />
+              )}
+
+              <div className="flex flex-wrap gap-2 pt-3 border-t border-[var(--border-default)]">
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={() => setDetailRunnerBib(null)}
+                  className="min-h-11 flex-1 rounded-xl border border-[var(--border-default)] px-4 text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] hover:text-[var(--text-primary)] disabled:opacity-55"
+                >
+                  Close
+                </button>
+                {checkedIn && canUndoCheckIn && onUndoCheckIn && checkInRead && (
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    onClick={() => { void onUndoCheckIn(checkInRead); }}
+                    className="min-h-11 rounded-xl border border-red-600/40 bg-red-500/10 hover:bg-red-700 hover:text-white px-4 text-xs font-semibold uppercase tracking-wider text-red-700 dark:text-red-300 transition-colors inline-flex items-center justify-center gap-1.5 disabled:opacity-55"
+                  >
+                    <Undo2 className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Undo check-in</span>
+                  </button>
+                )}
+                {!checkedIn && canCheckInRunner && (
+                  <button
+                    type="button"
+                    disabled={raceCompleted || isBusy || Boolean(checkingBib)}
+                    onClick={() => { void handleQuickCheckIn(detailRunner); }}
+                    className="min-h-11 flex-[1.4] rounded-xl bg-red-700 hover:bg-red-600 disabled:opacity-55 px-4 text-xs font-semibold uppercase tracking-wider text-white transition-colors inline-flex items-center justify-center gap-2"
+                  >
+                    <UserCheck className="w-4 h-4" aria-hidden="true" />
+                    <span>
+                      {isBusy
+                        ? 'Saving...'
+                        : draft.checked
+                          ? `Check in + Flag (+${draft.penaltyMinutes}m)`
+                          : 'Confirm Check-In'}
+                    </span>
+                  </button>
+                )}
+                {showGearAction && (
+                  <button
+                    type="button"
+                    disabled={raceCompleted || isBusy}
+                    onClick={() => { void handleSaveDetailGear(detailRunner, gearPenalty); }}
+                    className={`min-h-11 flex-[1.4] rounded-xl px-4 text-xs font-semibold uppercase tracking-wider transition-colors disabled:opacity-55 ${
+                      draft.checked
+                        ? 'bg-orange-700 hover:bg-orange-600 text-white'
+                        : 'border border-emerald-700/40 bg-emerald-500/12 text-emerald-800 hover:bg-emerald-700 hover:text-white dark:border-emerald-400/40 dark:text-emerald-300'
+                    }`}
+                  >
+                    {savingDetailGearBib === detailRunner.bibNumber
+                      ? 'Saving...'
+                      : draft.checked
+                        ? `Save Gear Flag (+${draft.penaltyMinutes}m)`
+                        : 'Clear Gear Penalty'}
+                  </button>
+                )}
+              </div>
+            </div>
+          </DialogSurface>
+        );
+      })()}
 
       {pendingQrRunner && (() => {
         const alreadyCheckedIn = checkInReadByBib.has(normalizeCheckInBib(pendingQrRunner.bibNumber));
         const isSaving = checkingBib === pendingQrRunner.bibNumber;
         const entry = runnerEntryCategory(pendingQrRunner);
         const emergencyContact = [pendingQrRunner.emergencyContactName, pendingQrRunner.emergencyContactPhone].filter(Boolean).join(' · ');
+        const qrNameParts = resolveRunnerDetailNameParts(pendingQrRunner);
         return (
           <DialogSurface
             className="rp-confirm !max-w-lg"
             titleId="checkin-confirm-title"
             descriptionId="checkin-confirm-desc"
+            dismissOnBackdropClick={!isSaving}
             onRequestClose={() => { if (!isSaving) setPendingQrRunner(null); }}
           >
             <div className="space-y-4">
@@ -994,11 +1090,31 @@ export function MobileCheckInPanel({
                 </span>
               </div>
 
-              <div className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] p-4">
-                <p className="text-base font-semibold text-[var(--text-primary)]">{runnerTimingName(pendingQrRunner)}</p>
-                <p className="mt-1 text-xs font-semibold uppercase tracking-wider text-red-700 dark:text-red-400">
-                  {pendingQrRunner.distance} &bull; {entryCategoryLabels[entry]}
-                </p>
+              <div className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] p-4 space-y-2.5">
+                <div>
+                  <p className="text-base font-semibold text-[var(--text-primary)] break-words">
+                    {qrNameParts.isUnnamed ? runnerTimingName(pendingQrRunner) : qrNameParts.formatted || runnerTimingName(pendingQrRunner)}
+                  </p>
+                  <p className="mt-1 text-xs font-semibold uppercase tracking-wider text-red-700 dark:text-red-400">
+                    {pendingQrRunner.distance} &bull; {entryCategoryLabels[entry]}
+                  </p>
+                </div>
+                {!qrNameParts.isUnnamed && (
+                  <dl className="grid grid-cols-1 min-[420px]:grid-cols-3 gap-x-4 gap-y-2 pt-2.5 border-t border-[var(--border-default)] text-xs">
+                    <div>
+                      <dt className="font-semibold uppercase tracking-wider text-[var(--text-secondary)]">Last name</dt>
+                      <dd className="mt-0.5 font-semibold text-[var(--text-primary)] break-words">{qrNameParts.lastName || '--'}</dd>
+                    </div>
+                    <div>
+                      <dt className="font-semibold uppercase tracking-wider text-[var(--text-secondary)]">First name</dt>
+                      <dd className="mt-0.5 font-semibold text-[var(--text-primary)] break-words">{qrNameParts.firstName || '--'}</dd>
+                    </div>
+                    <div>
+                      <dt className="font-semibold uppercase tracking-wider text-[var(--text-secondary)]">Middle name</dt>
+                      <dd className="mt-0.5 font-semibold text-[var(--text-primary)] break-words">{qrNameParts.middleName || '--'}</dd>
+                    </div>
+                  </dl>
+                )}
               </div>
 
               <dl className="grid grid-cols-2 gap-x-4 gap-y-3 text-xs">
