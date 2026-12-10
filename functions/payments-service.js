@@ -29,6 +29,70 @@ const ALLOWED_ENTRY_CATEGORIES = new Set(['solo', 'duo', 'trio', 'group']);
 const CREATING_LOCK_WINDOW_MS = 60 * 1000;
 const PENDING_REUSE_WINDOW_MS = 30 * 60 * 1000;
 const WEBHOOK_MAX_AGE_SECONDS = 300;
+const DEFAULT_APP_URL = 'https://racepulseph.com';
+const PUBLIC_RETURN_ORIGINS = new Set([
+  'https://racepulseph.com',
+  'https://www.racepulseph.com',
+  'https://racepulseph.web.app',
+  'https://racepulseph.firebaseapp.com',
+]);
+const DEFAULT_PAYMENT_METHOD_TYPES = ['card', 'gcash', 'paymaya', 'qrph'];
+const ALLOWED_PAYMENT_METHOD_TYPES = new Set([
+  'card',
+  'gcash',
+  'paymaya',
+  'qrph',
+  'grab_pay',
+  'dob',
+  'dob_ubp',
+  'billease',
+  'brankas_bdo',
+  'brankas_landbank',
+  'brankas_metrobank',
+]);
+
+function normalizeSecret(value) {
+  return String(value || '').trim();
+}
+
+function isValidEmailAddress(value) {
+  return typeof value === 'string' && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value);
+}
+
+function resolveCheckoutReturnOrigin(request, configuredAppUrl) {
+  const rawOrigin = typeof request?.get === 'function' ? String(request.get('origin') || '').trim() : '';
+  if (PUBLIC_RETURN_ORIGINS.has(rawOrigin)) {
+    return rawOrigin;
+  }
+  const candidate = String(configuredAppUrl || DEFAULT_APP_URL).trim().replace(/\/+$/, '');
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol === 'https:') {
+      return parsed.origin;
+    }
+  } catch {
+    // Fall back to canonical production origin when env config is malformed.
+  }
+  return DEFAULT_APP_URL;
+}
+
+function resolvePaymentMethodTypes(raw) {
+  const items = Array.isArray(raw)
+    ? raw
+    : typeof raw === 'string'
+      ? raw.split(',')
+      : [];
+  const filtered = [];
+  const seen = new Set();
+  for (const item of items) {
+    const method = String(item || '').trim().toLowerCase();
+    if (ALLOWED_PAYMENT_METHOD_TYPES.has(method) && !seen.has(method)) {
+      seen.add(method);
+      filtered.push(method);
+    }
+  }
+  return filtered.length > 0 ? filtered : [...DEFAULT_PAYMENT_METHOD_TYPES];
+}
 
 class HttpError extends Error {
   constructor(status, message, retryAfter = 0, code = 'payment_rejected') {
@@ -37,6 +101,16 @@ class HttpError extends Error {
     this.status = status;
     this.retryAfter = retryAfter;
     this.code = code;
+  }
+}
+
+class PaymongoApiError extends Error {
+  constructor(message, { httpStatus = 0, paymongoCode = '', paymongoPointer = '' } = {}) {
+    super(message);
+    this.name = 'PaymongoApiError';
+    this.httpStatus = httpStatus;
+    this.paymongoCode = paymongoCode;
+    this.paymongoPointer = paymongoPointer;
   }
 }
 
@@ -206,7 +280,8 @@ function createPaymentsApp({
   fetchImpl = globalThis.fetch,
   getPaymongoSecretKey,
   getPaymongoWebhookSecret,
-  getAppUrl = () => 'https://racepulseph.web.app',
+  getAppUrl = () => DEFAULT_APP_URL,
+  getPaymentMethodTypes = () => '',
   getRateLimitSecret = () => process.env.RATE_LIMIT_SALT || '',
   appCheckMode,
   turnstileMode,
@@ -260,21 +335,23 @@ function createPaymentsApp({
       return false;
     }
 
-    const secretKey = String(getPaymongoSecretKey() || '');
+    const secretKey = normalizeSecret(getPaymongoSecretKey());
+    const webhookSecret = normalizeSecret(getPaymongoWebhookSecret());
+    if (!webhookSecret) return false;
     const expectsLive = secretKey.startsWith('sk_' + 'live_');
     const payload = request.body || {};
-    const livemode = Boolean(payload?.data?.attributes?.livemode);
+    const livemode = Boolean(payload?.data?.attributes?.livemode ?? payload?.data?.livemode);
     if (expectsLive && !livemode) {
       return false;
     }
 
     const candidate = livemode ? fields.li : fields.te;
     const expected = crypto
-      .createHmac('sha256', getPaymongoWebhookSecret())
+      .createHmac('sha256', webhookSecret)
       .update(`${timestamp}.${rawBody}`)
       .digest('hex');
     if (!candidate || candidate.length !== expected.length) return false;
-    return crypto.timingSafeEqual(Buffer.from(candidate), Buffer.from(expected));
+    return crypto.timingSafeEqual(Buffer.from(candidate, 'utf8'), Buffer.from(expected, 'utf8'));
   }
 
   async function previewCoupon(request, response) {
@@ -474,6 +551,7 @@ function createPaymentsApp({
     const distance = race.distances.find((item) => item.label === registration.distance);
     const originalCentavos = pesosToCentavos(distance.price);
     const passOnFees = race.paymentFeeMode === 'passed_on';
+    const returnOrigin = resolveCheckoutReturnOrigin(request, getAppUrl());
     const currentMs = now();
     const todayManila = manilaDateToday(currentMs);
     const paymentId = `pay_${currentMs}_${crypto.randomBytes(9).toString('hex')}`;
@@ -573,6 +651,8 @@ function createPaymentsApp({
           pending.registration?.distance === registration.distance &&
           pending.registration?.entryCategory === registration.entryCategory &&
           (pending.couponCode || null) === (appliedCouponCode || null) &&
+          Boolean(pending.passOnFees) === passOnFees &&
+          (!pending.returnOrigin || pending.returnOrigin === returnOrigin) &&
           pending.amount === totals.finalCentavos;
         if (freshPending && pending.checkoutUrl && pending.paymentId && !totals.isFreeComp) {
           reusable = { paymentId: pending.paymentId, checkoutUrl: pending.checkoutUrl };
@@ -691,6 +771,7 @@ function createPaymentsApp({
           amount: totals.finalCentavos,
           currency: 'PHP',
           passOnFees,
+          returnOrigin,
           status: 'creating',
           registration,
           ...couponRecordFields,
@@ -711,30 +792,40 @@ function createPaymentsApp({
     if (compResult) return sendJson(response, 200, compResult);
 
     try {
-      const origin = String(getAppUrl() || 'https://racepulseph.web.app').replace(/\/$/, '');
+      const secretKey = normalizeSecret(getPaymongoSecretKey());
+      if (!secretKey) {
+        throw new Error('PayMongo secret key is not configured.');
+      }
       const lineItemName = appliedCouponCode
         ? `${race.name}: ${registration.distance} (Coupon ${appliedCouponCode})`
         : `${race.name}: ${registration.distance}`;
+      const billingEmail = typeof decoded.email === 'string' ? decoded.email.trim() : '';
+      const billingPhone = typeof registration.emergencyContactPhone === 'string'
+        ? registration.emergencyContactPhone.trim()
+        : '';
+      const billing = {
+        name: registration.fullName,
+        ...(isValidEmailAddress(billingEmail) ? { email: billingEmail } : {}),
+        ...(billingPhone ? { phone: billingPhone } : {}),
+      };
+      const paymentMethodTypes = resolvePaymentMethodTypes(getPaymentMethodTypes());
       const paymongoResponse = await fetchImpl('https://api.paymongo.com/v2/checkout_sessions', {
         method: 'POST',
         headers: {
-          Authorization: `Basic ${Buffer.from(`${getPaymongoSecretKey()}:`).toString('base64')}`,
+          Authorization: `Basic ${Buffer.from(`${secretKey}:`).toString('base64')}`,
           'Content-Type': 'application/json',
           'Idempotency-Key': paymentId,
         },
         body: JSON.stringify({
           data: {
             attributes: {
-              billing: {
-                name: registration.fullName,
-                email: decoded.email || '',
-                phone: registration.emergencyContactPhone,
-              },
+              billing,
+              description: lineItemName,
               line_items: [{ name: lineItemName, amount: checkoutAmount, currency: 'PHP', quantity: 1 }],
-              payment_method_types: ['card', 'gcash', 'paymaya', 'qrph'],
+              payment_method_types: paymentMethodTypes,
               reference_number: paymentId,
-              success_url: `${origin}/?payment=${encodeURIComponent(paymentId)}`,
-              cancel_url: `${origin}/?payment=${encodeURIComponent(paymentId)}`,
+              success_url: `${returnOrigin}/?payment=${encodeURIComponent(paymentId)}`,
+              cancel_url: `${returnOrigin}/?payment=${encodeURIComponent(paymentId)}&payment_status=cancelled`,
               send_email_receipt: true,
               show_description: true,
               show_line_items: true,
@@ -744,10 +835,16 @@ function createPaymentsApp({
         }),
         signal: AbortSignal.timeout(15000),
       });
-      const result = await paymongoResponse.json();
+      const result = await paymongoResponse.json().catch(() => ({}));
       const checkoutUrl = result?.data?.attributes?.checkout_url;
       if (!paymongoResponse.ok || !checkoutUrl) {
-        throw new Error(result?.errors?.[0]?.detail || 'PayMongo did not create a checkout session.');
+        const firstErr = result?.errors?.[0];
+        const detail = firstErr?.detail || 'PayMongo did not create a checkout session.';
+        throw new PaymongoApiError(detail, {
+          httpStatus: paymongoResponse.status,
+          paymongoCode: firstErr?.code || '',
+          paymongoPointer: firstErr?.source?.pointer || '',
+        });
       }
       const checkoutSessionId = result.data.id;
       const updatedIso = new Date(now()).toISOString();
@@ -757,7 +854,13 @@ function createPaymentsApp({
       ]);
       return sendJson(response, 200, { paymentId, checkoutUrl });
     } catch (error) {
-      console.error('PayMongo checkout creation failed', { paymentId, message: error.message });
+      console.error('PayMongo checkout creation failed', {
+        paymentId,
+        httpStatus: error?.httpStatus || 0,
+        paymongoCode: error?.paymongoCode || '',
+        paymongoPointer: error?.paymongoPointer || '',
+        message: error.message,
+      });
       const failedIso = new Date(now()).toISOString();
       try {
         if (couponRef) {
@@ -1200,6 +1303,12 @@ function createPaymentsApp({
       } catch (err) {
         return sendGuardError(response, err);
       }
+    }
+    if (request.method === 'GET' && path === '/health') {
+      const configured = Boolean(
+        normalizeSecret(getPaymongoSecretKey()) && normalizeSecret(getPaymongoWebhookSecret()),
+      );
+      return sendJson(response, 200, { ok: true, configured });
     }
     if (request.method === 'POST' && path === '/coupons/preview') return previewCoupon(request, response);
     if (request.method === 'POST' && path === '/checkout') return createCheckout(request, response);

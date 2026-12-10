@@ -78,6 +78,22 @@ export function buildLiveTrailGeoJson(
   };
 }
 
+/** Highlight only observed, contiguous snapped points, not skipped GPX sections or detours. */
+export function buildMatchedCourseSegments(points: ReadonlyArray<RecordedTrackPoint>): LiveTrailSegment[] {
+  const segments: LiveTrailSegment[] = [];
+  let current: LiveTrailSegment = [];
+  let previous: RecordedTrackPoint | undefined;
+  const flush = () => { if (current.length >= 2) segments.push(current); current = []; };
+  for (const point of points) {
+    const gap = typeof point.chainageM === 'number' && typeof previous?.chainageM === 'number' && Math.abs(point.chainageM - previous.chainageM) > 500;
+    if (point.segmentBreak || gap || !point.snappedToRoute || !isFiniteCoord(point.lat, point.lon)) flush();
+    if (point.snappedToRoute && isFiniteCoord(point.lat, point.lon)) current.push([point.lon, point.lat]);
+    previous = point;
+  }
+  flush();
+  return segments;
+}
+
 /**
  * Returns true when an opening coarse cell/Wi-Fi anchor (> 35m) should be replaced
  * in-place by a much sharper GNSS satellite lock (<= 25m and <= 50% of prior radius)

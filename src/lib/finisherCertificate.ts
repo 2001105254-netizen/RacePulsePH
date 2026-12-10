@@ -11,7 +11,7 @@ import {
 } from './penalties';
 import { formatClockTime, formatRaceTime, parseRaceDurationSeconds } from './preciseTime';
 import { entryCategoryLabels, isUnnamedFreeSlot, runnerDivisionLabel, runnerEntryCategory } from './raceEntry';
-import { checkpointType, getWaveStartTime } from './timing';
+import { checkpointAppliesToDistance, checkpointType, getWaveStartTime } from './timing';
 
 export type CertificateStatus = 'finisher' | 'dnf' | 'dns' | 'disqualified' | 'pending';
 
@@ -336,7 +336,7 @@ export function evaluateCertificateEligibility(
   result: RunnerResult | null | undefined,
   options?: CertificateOptions,
 ): CertificateEvaluation {
-  const orderedCheckpoints = [...(race.checkpoints || [])].sort((a, b) => a.order - b.order);
+  const orderedCheckpoints = [...(race.checkpoints || [])].filter((cp) => checkpointAppliesToDistance(cp, runner?.distance || result?.runnerProfile?.distance || '')).sort((a, b) => a.order - b.order);
   const totalCheckpoints = options?.totalCheckpoints ?? orderedCheckpoints.length;
   const rawSplits = result?.splits ?? [];
   const finishCheckpointIds = new Set(

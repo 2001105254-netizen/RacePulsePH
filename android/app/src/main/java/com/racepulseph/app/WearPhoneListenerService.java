@@ -20,6 +20,8 @@ public class WearPhoneListenerService extends WearableListenerService {
             WearSyncPlugin.dispatchWatchCommand(payload);
         } else if (WearSyncPlugin.PATH_WATCH_CHECKPOINT_PASS.equals(path)) {
             WearSyncPlugin.dispatchWatchCheckpointPass(payload);
+        } else if (WearSyncPlugin.PATH_WATCH_BEACON.equals(path)) {
+            WearSyncPlugin.dispatchWatchBeacon(payload);
         } else {
             super.onMessageReceived(messageEvent);
         }

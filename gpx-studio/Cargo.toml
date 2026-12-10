@@ -1,0 +1,31 @@
+[package]
+name = "racepulse-gpx-studio"
+version = "1.0.0"
+description = "RacePulse GPX Studio native Rust desktop GPX route creator"
+authors = ["RacePulsePH"]
+edition = "2021"
+
+[[bin]]
+name = "RacePulseGpxStudio"
+path = "src/main.rs"
+
+[dependencies]
+eframe = "0.31"
+egui = "0.31"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls-native-roots", "json", "gzip"] }
+quick-xml = "0.37"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rfd = "0.15"
+dirs = "6"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+panic = "abort"
+strip = true

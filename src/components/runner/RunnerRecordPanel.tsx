@@ -1,4 +1,9 @@
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { doc, onSnapshot } from 'firebase/firestore';
+import { db } from '../../firebase';
+import { getWaveStartTime } from '../../lib/timing';
+import type { Race, RunnerProfile } from '../../types';
+import { getRunnerDataStore } from '../../lib/runnerDataStore';
 import type { PluginListenerHandle } from '@capacitor/core';
 import {
   AlertTriangle,
@@ -23,6 +28,7 @@ import {
   UploadCloud,
   X,
 } from 'lucide-react';
+import { authenticatedFetch } from '../../lib/access';
 import { isClientNavigationClick } from '../../lib/appRouting';
 import { useAndroidBackHandler } from '../../lib/capacitorAndroid';
 import type { MapThemeMode } from '../../lib/routes/mapProviders';
@@ -42,10 +48,12 @@ import type {
   RouteSelectionState,
 } from '../../lib/routes/types';
 import {
-  createHeadingFusionState,
-  updateFusedHeading,
-  type HeadingFusionState,
-} from '../../lib/routes/compassFusion';
+  resolveMapLocationButtonState,
+} from '../../lib/routes/compassSmoothing';
+import {
+  createHeadingStream,
+  type HeadingStreamMetadata,
+} from '../../lib/routes/headingStream';
 import {
   createCalibrationState,
   ingestCalibrationSample,
@@ -70,6 +78,7 @@ import {
   createRecordedRunId,
   prepareCompleteRecordedRunInput,
   submitGpsCheckpointPass,
+  postCommunityApiJson,
   type CompleteRecordedRunInput,
   type CompleteRecordedRunResponse,
 } from '../../lib/runs/communityRunsClient';
@@ -82,6 +91,35 @@ import {
   type CheckpointTriggerState,
   type PendingCheckpointPassPayload,
 } from '../../lib/runs/checkpointTrigger';
+import {
+  appendLiveTrackingSample,
+  LIVE_POSITION_INTERVAL_MS,
+  LIVE_POSITION_STALE_MS,
+  reconcileOfflineSessionWithGunStart,
+} from '../../lib/runs/livePositionSync';
+import {
+  createHybridTransportState,
+  dispatchLivePositionHybrid,
+} from '../../lib/runs/livePositionTransport';
+import {
+  isTrustedLanApiUrl,
+  loadConfiguredLanRelayUrl,
+  loadOfflineRaceContext,
+  saveConfiguredLanRelayUrl,
+  saveOfflineRaceContext,
+} from '../../lib/runs/offlineRaceContext';
+import {
+  computeAdaptiveBeaconIntervalMs,
+  createSignedMeshBeacon,
+  decodeMeshBeacon,
+  encodeMeshBeacon,
+  ingestPeerMeshBeacon,
+  loadMeshMuleBuffer,
+  markRelayBeaconsUploaded,
+  selectCarriedBeaconsForRebroadcast,
+  selectPendingRelayBeacons,
+} from '../../lib/runs/opportunisticMeshRelay';
+import { MeshRelay } from '../../lib/runs/nativeMeshRelay';
 import {
   decimateCourseForWear,
   WearSync,
@@ -103,7 +141,7 @@ import {
   savePendingRunUpload,
 } from '../../lib/runs/runCrashRecovery';
 import { BufferedFixCoordinator } from '../../lib/runs/bufferedFixCoordinator';
-import { buildLiveTrailSegments } from '../../lib/runs/liveTrailTrack';
+import { buildLiveTrailSegments, buildMatchedCourseSegments } from '../../lib/runs/liveTrailTrack';
 import {
   buildCourseKey,
   buildDefaultRunTitle,
@@ -194,7 +232,7 @@ export default function RunnerRecordPanel({
 
   const [phase, setPhase] = useState<RecordPhase>('setup');
   const [mapStyleTheme, setMapStyleTheme] = useState<MapThemeMode>('light');
-  const [sheetExpanded, setSheetExpanded] = useState(true);
+  const [sheetExpanded, setSheetExpanded] = useState(false);
   const [runPickerOpen, setRunPickerOpen] = useState(false);
   const sheetDragStartYRef = useRef<number | null>(null);
   const [settingsSheetOpen, setSettingsSheetOpen] = useState(false);
@@ -207,6 +245,7 @@ export default function RunnerRecordPanel({
   const [loadedCourse, setLoadedCourse] = useState<PublishedRaceRoute | null>(null);
   const [courseLoading, setCourseLoading] = useState(false);
   const [courseLoadError, setCourseLoadError] = useState<string | null>(null);
+  const [courseRetryNonce, setCourseRetryNonce] = useState(0);
   const [homePrivacyTrimEnabled, setHomePrivacyTrimEnabled] = useState(true);
   const [calorieInfoOpen, setCalorieInfoOpen] = useState(false);
 
@@ -227,22 +266,50 @@ export default function RunnerRecordPanel({
   const [calibration, setCalibration] = useState<RouteCalibrationState>(() =>
     createCalibrationState({ route: null }),
   );
-  const [fusedHeading, setFusedHeading] = useState<HeadingFusionState>(() =>
-    createHeadingFusionState(),
+  const headingStream = useMemo(() => createHeadingStream(), []);
+  const [compassMeta, setCompassMeta] = useState<HeadingStreamMetadata>(() =>
+    headingStream.getMetadata(),
   );
+  useEffect(() => headingStream.subscribeMetadata(setCompassMeta), [headingStream]);
   const [checkpointStatuses, setCheckpointStatuses] = useState<
-    Record<string, { status: 'synced' | 'queued'; passedAtMs: number }>
+    Record<string, { status: 'detected' | 'synced' | 'queued' | 'review'; passedAtMs: number }>
   >({});
   const [pendingCheckpointCount, setPendingCheckpointCount] = useState<number>(() =>
     loadPendingCheckpointQueue(profile.uid).length,
   );
   const [wearConnected, setWearConnected] = useState(false);
-  const deviceCompass = useDeviceCompass(phase === 'setup' || phase === 'live');
-  const headingFusionRef = useRef<HeadingFusionState>(fusedHeading);
-  headingFusionRef.current = fusedHeading;
+  const deviceCompass = useDeviceCompass(phase === 'setup' || phase === 'live', {
+    onHeadingSample: (sample) => {
+      headingStream.pushCompass(sample.headingDeg, sample.accuracy, sample.timestampMs);
+    },
+  });
   const routeSnapEnabledRef = useRef(routeSnapEnabled);
   routeSnapEnabledRef.current = routeSnapEnabled;
   const checkpointTriggerRef = useRef<CheckpointTriggerState>(createCheckpointTriggerState());
+  const raceTimingRef = useRef<Race | null>(null);
+  const raceRegistrationRef = useRef<RunnerProfile | null>(null);
+  const [courseRegistration, setCourseRegistration] = useState<{ courseId: string; registration: RunnerProfile | null } | null>(null);
+  const [courseRace, setCourseRace] = useState<{ raceId: string; race: Race | null } | null>(null);
+  const shareLiveRef = useRef(false);
+  const liveUploadRef = useRef(createHybridTransportState(''));
+  const beaconKeyRef = useRef<string | null>(null);
+  const lastMeshBroadcastAtRef = useRef(0);
+  const lastOwnMeshWireRef = useRef<string | null>(null);
+  const lastOwnMeshIntervalRef = useRef<number>(15_000);
+  const meshRotateIdxRef = useRef(0);
+  const [carriedMeshCount, setCarriedMeshCount] = useState<number>(() =>
+    loadMeshMuleBuffer(profile.uid).length,
+  );
+  const [lanRelaySavedUrl, setLanRelaySavedUrl] = useState<string | null>(() => loadConfiguredLanRelayUrl());
+  const [lanRelayDraft, setLanRelayDraft] = useState<string>(() => loadConfiguredLanRelayUrl() || '');
+  const [lanRelayError, setLanRelayError] = useState<string | null>(null);
+  const [lanRelayNonce, setLanRelayNonce] = useState(0);
+  const [liveShareStatus, setLiveShareStatus] = useState<'waiting' | 'live' | 'lan-relay' | 'buffering'>('waiting');
+  const finishTriggeredRef = useRef(false);
+  const autoFinishAtRef = useRef<number | null>(null);
+  const gunArmedRef = useRef(false);
+  const waitingForGunRef = useRef(false);
+  const [waitingForGun, setWaitingForGun] = useState(false);
   const lastWearSyncAtRef = useRef(0);
   const [flyToTrigger, setFlyToTrigger] = useState<{
     lat: number;
@@ -548,7 +615,7 @@ export default function RunnerRecordPanel({
   }, []);
 
   useEffect(() => {
-    if (!preselectedCourse) return;
+    if (!preselectedCourse || sessionRef.current) return;
     setSelectedCourseKey(buildCourseKey(preselectedCourse.raceId, preselectedCourse.distanceId));
   }, [preselectedCourse]);
 
@@ -609,13 +676,16 @@ export default function RunnerRecordPanel({
         : undefined;
 
     const publicationId =
-      selectedCatalogEntry?.currentPublicationId ??
+      session?.courseRef?.publicationId ?? recoveredPubId ?? selectedCatalogEntry?.currentPublicationId ??
       (preselectedCourse &&
       buildCourseKey(preselectedCourse.raceId, preselectedCourse.distanceId) === selectedCourseKey
         ? preselectedCourse.publicationId
         : recoveredPubId);
 
     let cancelled = false;
+    const currentCourse = loadedCourseRef.current;
+    if (currentCourse && currentCourse.id === publicationId && currentCourse.raceId === raceId && currentCourse.distanceId === distanceId) return;
+    setLoadedCourse(null);
     setCourseLoading(true);
     setCourseLoadError(null);
 
@@ -651,6 +721,8 @@ export default function RunnerRecordPanel({
     selectedCatalogEntry?.currentPublicationId,
     preselectedCourse,
     recoveredCourseRef,
+    session?.courseRef?.publicationId,
+    courseRetryNonce,
   ]);
 
   const emptyFreeRunRoute = useMemo(
@@ -662,6 +734,10 @@ export default function RunnerRecordPanel({
     () => (loadedCourse ? processCanonicalGeometry(loadedCourse.canonicalGeometry) : null),
     [loadedCourse],
   );
+  const exactRegistration = courseRegistration?.courseId === loadedCourse?.id ? courseRegistration?.registration : null;
+  const officialCourse = Boolean(exactRegistration?.bibNumber && courseRace?.raceId === loadedCourse?.raceId && courseRace?.race && !courseRace.race.completedAt);
+  const awaitingCourseContext = Boolean(loadedCourse && registeredRaceIds?.has(loadedCourse.raceId) && (courseRegistration?.courseId !== loadedCourse.id || (exactRegistration?.bibNumber && (courseRace?.raceId !== loadedCourse.raceId || !courseRace?.race))));
+  const courseStartBlocked = Boolean(selectedCourseKey && (courseLoading || !loadedCourse || buildCourseKey(loadedCourse.raceId, loadedCourse.distanceId) !== selectedCourseKey || !courseRoute || courseRoute.points.length < 2 || awaitingCourseContext));
 
   const courseMarkers = useMemo(() => loadedCourse?.markers ?? [], [loadedCourse]);
   const courseRouteRef = useRef(courseRoute);
@@ -670,6 +746,150 @@ export default function RunnerRecordPanel({
   courseMarkersRef.current = courseMarkers;
   const loadedCourseRef = useRef(loadedCourse);
   loadedCourseRef.current = loadedCourse;
+  useEffect(() => {
+    if (!loadedCourse?.raceId) {
+      raceTimingRef.current = null;
+      return;
+    }
+    const cachedCtx = loadOfflineRaceContext(profile.uid, loadedCourse.raceId, loadedCourse.distanceLabel);
+    if (cachedCtx?.race) {
+      raceTimingRef.current = cachedCtx.race;
+      setCourseRace({ raceId: loadedCourse.raceId, race: cachedCtx.race });
+    } else {
+      raceTimingRef.current = null;
+    }
+    return onSnapshot(doc(db, 'races', loadedCourse.raceId), (snapshot) => {
+      if (snapshot.exists()) {
+        const liveRace = snapshot.data() as Race;
+        raceTimingRef.current = liveRace;
+        setCourseRace({ raceId: loadedCourse.raceId, race: liveRace });
+      } else if (!cachedCtx?.race) {
+        raceTimingRef.current = null;
+        setCourseRace({ raceId: loadedCourse.raceId, race: null });
+      }
+    }, () => {
+      if (!raceTimingRef.current && cachedCtx?.race) {
+        raceTimingRef.current = cachedCtx.race;
+        setCourseRace({ raceId: loadedCourse.raceId, race: cachedCtx.race });
+      } else if (!raceTimingRef.current) {
+        setCourseRace({ raceId: loadedCourse.raceId, race: null });
+      }
+    });
+  }, [profile.uid, loadedCourse?.raceId, loadedCourse?.distanceLabel]);
+  useEffect(() => {
+    if (!loadedCourse?.raceId) {
+      raceRegistrationRef.current = null;
+      return;
+    }
+    const cachedCtx = loadOfflineRaceContext(profile.uid, loadedCourse.raceId, loadedCourse.distanceLabel);
+    if (cachedCtx?.registration) {
+      raceRegistrationRef.current = cachedCtx.registration;
+      setCourseRegistration({ courseId: loadedCourse.id, registration: cachedCtx.registration });
+    } else {
+      raceRegistrationRef.current = null;
+    }
+    return getRunnerDataStore().subscribeRunnerProfiles(profile.uid, (snapshot) => {
+      const matched = snapshot.profiles?.find((registration) => registration.raceId === loadedCourse.raceId && registration.distance === loadedCourse.distanceLabel) || null;
+      if (matched) {
+        raceRegistrationRef.current = matched;
+        setCourseRegistration({ courseId: loadedCourse.id, registration: matched });
+      } else if (snapshot.loaded && !cachedCtx?.registration) {
+        raceRegistrationRef.current = null;
+        setCourseRegistration({ courseId: loadedCourse.id, registration: null });
+      }
+    });
+  }, [profile.uid, loadedCourse?.id, loadedCourse?.raceId, loadedCourse?.distanceLabel]);
+
+  const resolveLanRelayEndpoint = useCallback((pathSuffix: string): string | null => {
+    const configured = loadConfiguredLanRelayUrl();
+    if (configured) {
+      const full = `${configured}${pathSuffix}`;
+      return isTrustedLanApiUrl(full) ? full : null;
+    }
+    if (typeof window !== 'undefined' && window.location) {
+      const { protocol, hostname } = window.location;
+      const isPrivateOrigin =
+        protocol !== 'capacitor:'
+        && protocol !== 'file:'
+        && !hostname.endsWith('.web.app')
+        && !hostname.endsWith('.firebaseapp.com')
+        && hostname !== 'racepulseph.com'
+        && hostname !== 'www.racepulseph.com';
+      if (isPrivateOrigin && isTrustedLanApiUrl(pathSuffix)) {
+        return pathSuffix;
+      }
+    }
+    return null;
+  }, []);
+
+  // Persist verified race + bib registration locally and pre-fetch race-scoped mesh beacon signing key.
+  useEffect(() => {
+    if (!loadedCourse || !exactRegistration?.bibNumber) return;
+    if (courseRace?.raceId !== loadedCourse.raceId || !courseRace.race) return;
+    const saved = saveOfflineRaceContext(profile.uid, {
+      race: courseRace.race,
+      registration: exactRegistration,
+      publicationId: loadedCourse.id,
+      lanRelayUrl: loadConfiguredLanRelayUrl(),
+    });
+    if (saved?.beaconKey) {
+      beaconKeyRef.current = saved.beaconKey;
+      return;
+    }
+    let cancelled = false;
+    void (async () => {
+      try {
+        const res = await postCommunityApiJson(
+          '/runs/beacon-key',
+          { raceId: loadedCourse.raceId, requestId: createCommunityRequestId() },
+          'Mesh beacon key',
+        );
+        if (!cancelled && typeof res.beaconKey === 'string' && res.beaconKey.length >= 16) {
+          beaconKeyRef.current = res.beaconKey;
+          saveOfflineRaceContext(profile.uid, {
+            race: courseRace.race!,
+            registration: exactRegistration,
+            publicationId: loadedCourse.id,
+            lanRelayUrl: loadConfiguredLanRelayUrl(),
+            beaconKey: res.beaconKey,
+          });
+        }
+      } catch {
+        // Fallback to local LAN beacon-key endpoint if venue Wi-Fi is reachable without internet
+        const lanKeyUrl = resolveLanRelayEndpoint('/api/live-positions/beacon-key');
+        if (!lanKeyUrl) return;
+        try {
+          const lanRes = await authenticatedFetch(lanKeyUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              raceId: loadedCourse.raceId,
+              bibNumber: exactRegistration.bibNumber,
+              displayName: exactRegistration.fullName || profile.displayName || '',
+              distance: exactRegistration.distance,
+            }),
+          });
+          if (!lanRes.ok) return;
+          const data = (await lanRes.json()) as { beaconKey?: unknown };
+          if (!cancelled && typeof data.beaconKey === 'string' && data.beaconKey.length >= 16) {
+            beaconKeyRef.current = data.beaconKey;
+            saveOfflineRaceContext(profile.uid, {
+              race: courseRace.race!,
+              registration: exactRegistration,
+              publicationId: loadedCourse.id,
+              lanRelayUrl: loadConfiguredLanRelayUrl(),
+              beaconKey: data.beaconKey,
+            });
+          }
+        } catch {
+          // Offline without cached key; beacon signing activates automatically once key is fetched
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [profile.uid, profile.displayName, loadedCourse, exactRegistration, courseRace, resolveLanRelayEndpoint, lanRelayNonce]);
 
   // Reset pre-start calibration whenever the selected GPX route changes.
   useEffect(() => {
@@ -690,25 +910,19 @@ export default function RunnerRecordPanel({
     );
   }, [phase, geo.position, deviceCompass.accuracy]);
 
-  // Continuously fuse hardware/web compass heading with GNSS Course-Over-Ground.
+  // Continuously push GNSS Course-Over-Ground updates into the imperative heading stream.
   useEffect(() => {
     if (phase !== 'setup' && phase !== 'live') return;
     const activePos = phase === 'live' ? sessionRef.current?.gpsFilter.current : geo.position;
-    const next = updateFusedHeading(headingFusionRef.current, {
-      compassHeadingDeg: deviceCompass.headingDeg,
-      compassAccuracy: deviceCompass.accuracy,
+    headingStream.pushGps({
       gpsHeadingDeg: activePos?.headingDeg ?? null,
       gpsAccuracyM: activePos?.accuracyM ?? null,
       speedMps: activePos?.speedMps ?? 0,
-      timestampMs: Math.max(deviceCompass.updatedAtMs, activePos?.updatedAtMs ?? 0) || Date.now(),
+      timestampMs: activePos?.updatedAtMs ?? Date.now(),
     });
-    headingFusionRef.current = next;
-    setFusedHeading(next);
   }, [
     phase,
-    deviceCompass.headingDeg,
-    deviceCompass.accuracy,
-    deviceCompass.updatedAtMs,
+    headingStream,
     geo.position?.headingDeg,
     geo.position?.speedMps,
     geo.position?.accuracyM,
@@ -719,70 +933,379 @@ export default function RunnerRecordPanel({
     session?.gpsFilter.current?.updatedAtMs,
   ]);
 
-  const dispatchCheckpointPassPayload = useCallback(
-    async (payload: PendingCheckpointPassPayload) => {
+  const flushCheckpoints = useCallback(async () => {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+    if (sessionRef.current?.provisionalOfflineStart) return;
+    const outcome = await flushPendingCheckpointQueue(profile.uid, async (item) => {
+      const res = await submitGpsCheckpointPass(item);
+      if (sessionRef.current?.courseRef?.publicationId === item.publicationId) setCheckpointStatuses((prev) => ({ ...prev, [item.checkpointId]: { status: 'synced', passedAtMs: Date.parse(item.crossedAt) || Date.now() } }));
+      if (!res.replayed) notify({ tone: 'success', title: `Checkpoint passed: ${res.checkpointLabel || item.markerName}`, message: 'GPS checkpoint synchronized with race timing.' });
+    }, undefined, (item) => {
+      if (sessionRef.current?.courseRef?.publicationId === item.publicationId) setCheckpointStatuses((prev) => ({ ...prev, [item.checkpointId]: { status: 'review', passedAtMs: Date.parse(item.crossedAt) || Date.now() } }));
+      notify({ tone: 'error', title: `Checkpoint needs review: ${item.markerName}`, message: 'Official timing did not accept this GPS pass. Contact the race organizer.' });
+    });
+    if (isMountedRef.current) setPendingCheckpointCount(outcome.remaining);
+  }, [notify, profile.uid]);
+
+  const dispatchCheckpointPassPayload = useCallback(async (payload: PendingCheckpointPassPayload) => {
+    const queued = enqueuePendingCheckpointPass(profile.uid, payload);
+    setPendingCheckpointCount(queued.length);
+    setCheckpointStatuses((prev) => ({ ...prev, [payload.checkpointId]: { status: 'queued', passedAtMs: Date.parse(payload.crossedAt) || Date.now() } }));
+    await flushCheckpoints();
+  }, [flushCheckpoints, profile.uid]);
+
+  const publishLivePosition = useCallback(async (snapshot: ActiveRunSession) => {
+    if (snapshot.status !== 'recording' || !snapshot.shareLiveRace || !snapshot.raceArmed) return;
+    if (liveUploadRef.current.sessionId !== snapshot.sessionId) {
+      liveUploadRef.current = createHybridTransportState(snapshot.sessionId);
+    }
+    const state = liveUploadRef.current;
+    const now = Date.now();
+    const online = typeof navigator === 'undefined' ? true : navigator.onLine !== false;
+    const lanEndpoint = resolveLanRelayEndpoint('/api/live-positions');
+    const reg = raceRegistrationRef.current;
+
+    const result = await dispatchLivePositionHybrid({
+      session: snapshot,
+      state,
+      nowMs: now,
+      online,
+      sendCloud: (payload) =>
+        postCommunityApiJson(
+          '/runs/checkpoint-pass',
+          { ...payload, requestId: createCommunityRequestId() },
+          'Live position',
+        ),
+      sendLan:
+        lanEndpoint && reg?.bibNumber
+          ? async (payload) => {
+              const response = await authenticatedFetch(lanEndpoint, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  ...payload,
+                  bibNumber: reg.bibNumber,
+                  displayName: reg.fullName || profile.displayName || `Bib ${reg.bibNumber}`,
+                  distance: reg.distance || snapshot.courseRef?.distanceLabel || '',
+                  passedCheckpointIds: Object.keys(snapshot.passedRaceCheckpointIds || {}),
+                }),
+              });
+              if (!response.ok) {
+                throw new CommunityRunApiError(`LAN relay failed (${response.status})`, response.status);
+              }
+              return (await response.json()) as { recorded?: boolean; acceptedFixAt?: string };
+            }
+          : null,
+    });
+
+    if (isMountedRef.current && liveUploadRef.current === state) {
+      if (result.mode === 'cloud') setLiveShareStatus('live');
+      else if (result.mode === 'lan-relay') setLiveShareStatus('lan-relay');
+      else if (result.mode === 'buffering') setLiveShareStatus('buffering');
+    }
+  }, [profile.displayName, resolveLanRelayEndpoint]);
+
+  // Allow runners at no-signal mountain trailheads to start GPS-only recording immediately
+  // without waiting for a cloud gun push; official gun time reconciles automatically on reconnect.
+  const handleStartGpsOnlyOffline = useCallback(() => {
+    const current = sessionRef.current;
+    if (!current || !current.raceArmed || !waitingForGunRef.current) return;
+    const startedAtMs = Date.now();
+    const nextSession: ActiveRunSession = {
+      ...current,
+      awaitingGun: false,
+      provisionalOfflineStart: true,
+      startedAtMs,
+      updatedAtMs: startedAtMs,
+    };
+    waitingForGunRef.current = false;
+    setWaitingForGun(false);
+    setLiveShareStatus('buffering');
+    updateSession(nextSession);
+    void persistSnapshotLatest(nextSession);
+    notify({
+      tone: 'info',
+      title: 'GPS-only recording started',
+      message: 'Tracking route, pace, and checkpoints offline. Official wave start and live trail sync when a connection returns.',
+    });
+  }, [notify, persistSnapshotLatest, updateSession]);
+
+  // Reconcile a GPS-only offline start as soon as official wave gun time arrives via Firestore or LAN.
+  useEffect(() => {
+    if (phase !== 'live' || !session?.raceArmed || !session.courseRef) return;
+    if (!session.provisionalOfflineStart && !waitingForGun) return;
+    const timing = courseRace?.raceId === session.courseRef.raceId ? courseRace.race : raceTimingRef.current;
+    const waveIso = timing
+      ? getWaveStartTime(timing, session.courseRef.distanceLabel, raceRegistrationRef.current?.entryCategory || 'solo')
+      : undefined;
+    const observedGunMs = waveIso ? Date.parse(waveIso) : NaN;
+    if (Number.isFinite(observedGunMs) && !timing?.completedAt) {
+      if (session.provisionalOfflineStart) {
+        const reconciled = reconcileOfflineSessionWithGunStart(sessionRef.current || session, observedGunMs);
+        updateSession(reconciled);
+        void persistSnapshotLatest(reconciled);
+        void publishLivePosition(reconciled);
+        void flushCheckpoints();
+      }
+      return;
+    }
+
+    // If cloud wave start is unavailable, check on-site Timing Station LAN `/api/wave-starts`
+    const lanWaveUrl = resolveLanRelayEndpoint(
+      `/api/wave-starts?raceId=${encodeURIComponent(session.courseRef.raceId)}`,
+    );
+    if (!lanWaveUrl) return;
+    let active = true;
+    const pollLanWave = async () => {
       try {
-        const res = await submitGpsCheckpointPass(payload);
-        setCheckpointStatuses((prev) => ({
-          ...prev,
-          [payload.checkpointId]: {
-            status: 'synced',
-            passedAtMs: Date.parse(payload.crossedAt) || Date.now(),
-          },
-        }));
-        if (!res.replayed) {
-          notify({
-            tone: 'success',
-            title: `Checkpoint passed: ${res.checkpointLabel || payload.markerName}`,
-            message: 'Recorded on the Timing Console via GPS.',
-          });
+        const res = await authenticatedFetch(lanWaveUrl, { cache: 'no-store' });
+        if (!active || !res.ok) return;
+        const data = (await res.json()) as { waveStartTimes?: Record<string, string>; gunStartTime?: string };
+        const lanTiming = {
+          ...(raceTimingRef.current || ({} as Race)),
+          waveStartTimes: data.waveStartTimes || {},
+          ...(data.gunStartTime ? { gunStartTime: data.gunStartTime } : {}),
+        } as Race;
+        const lanGunIso = getWaveStartTime(
+          lanTiming,
+          session.courseRef!.distanceLabel,
+          raceRegistrationRef.current?.entryCategory || 'solo',
+        );
+        const lanGunMs = lanGunIso ? Date.parse(lanGunIso) : NaN;
+        if (active && Number.isFinite(lanGunMs)) {
+          raceTimingRef.current = lanTiming;
+          setCourseRace({ raceId: session.courseRef!.raceId, race: lanTiming });
         }
-      } catch (err) {
-        const apiErr = err instanceof CommunityRunApiError ? err : null;
-        if (!apiErr || apiErr.retryable) {
-          const queued = enqueuePendingCheckpointPass(profile.uid, payload);
-          setPendingCheckpointCount(queued.length);
-          setCheckpointStatuses((prev) => ({
-            ...prev,
-            [payload.checkpointId]: {
-              status: 'queued',
-              passedAtMs: Date.parse(payload.crossedAt) || Date.now(),
+      } catch {
+        // On-site LAN not reachable; stay in offline GPS-only mode
+      }
+    };
+    void pollLanWave();
+    const timer = window.setInterval(() => void pollLanWave(), 10_000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [
+    phase,
+    session?.sessionId,
+    session?.raceArmed,
+    session?.provisionalOfflineStart,
+    session?.courseRef,
+    waitingForGun,
+    courseRace,
+    flushCheckpoints,
+    persistSnapshotLatest,
+    publishLivePosition,
+    resolveLanRelayEndpoint,
+    updateSession,
+  ]);
+
+  // A Wi-Fi network can be connected without internet; retry periodically as well as on reconnect.
+  useEffect(() => {
+    const flushNow = () => { void flushCheckpoints(); };
+    flushNow();
+    const timer = window.setInterval(flushNow, 12_000);
+    window.addEventListener('online', flushNow);
+    return () => { window.clearInterval(timer); window.removeEventListener('online', flushNow); };
+  }, [flushCheckpoints]);
+
+  useEffect(() => {
+    if (phase !== 'live' || session?.status !== 'recording' || !session.shareLiveRace) return;
+    const publish = () => { const current = sessionRef.current; if (current) void publishLivePosition(current); };
+    const timer = window.setInterval(publish, LIVE_POSITION_INTERVAL_MS);
+    window.addEventListener('online', publish);
+    publish();
+    return () => { window.clearInterval(timer); window.removeEventListener('online', publish); };
+  }, [phase, session?.status, session?.shareLiveRace, publishLivePosition]);
+
+  // Opportunistic BLE peer-mesh listener + automatic mule relay upload to Cloud and/or LAN
+  const flushCarriedPeerBeacons = useCallback(async () => {
+    const nowMs = Date.now();
+    const online = typeof navigator === 'undefined' ? true : navigator.onLine !== false;
+    const lanRelayUrl = resolveLanRelayEndpoint('/api/live-positions/relay');
+
+    if (online) {
+      const cloudPending = selectPendingRelayBeacons(profile.uid, 'cloud', nowMs);
+      if (cloudPending.length > 0) {
+        try {
+          await postCommunityApiJson(
+            '/runs/relay-beacons',
+            {
+              requestId: createCommunityRequestId(),
+              beacons: cloudPending.map((e) => e.beacon),
             },
-          }));
-          notify({
-            tone: 'info',
-            title: `Checkpoint queued offline: ${payload.markerName}`,
-            message: 'Will sync to Timing Console as soon as connection returns.',
-          });
+            'Peer mesh relay',
+          );
+          const remaining = markRelayBeaconsUploaded(
+            profile.uid,
+            'cloud',
+            cloudPending.map((e) => e.key),
+          );
+          if (isMountedRef.current) setCarriedMeshCount(remaining);
+        } catch {
+          // Keep carried peer beacons buffered until cloud connectivity returns
         }
       }
+    }
+
+    if (lanRelayUrl) {
+      const lanPending = selectPendingRelayBeacons(profile.uid, 'lan', nowMs);
+      if (lanPending.length > 0) {
+        const byRace = new Map<string, typeof lanPending>();
+        for (const entry of lanPending) {
+          const list = byRace.get(entry.beacon.raceId) ?? [];
+          list.push(entry);
+          byRace.set(entry.beacon.raceId, list);
+        }
+        for (const [raceId, entries] of byRace.entries()) {
+          try {
+            const res = await authenticatedFetch(lanRelayUrl, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ raceId, beacons: entries.map((e) => e.beacon) }),
+            });
+            if (res.ok) {
+              const remaining = markRelayBeaconsUploaded(
+                profile.uid,
+                'lan',
+                entries.map((e) => e.key),
+              );
+              if (isMountedRef.current) setCarriedMeshCount(remaining);
+            }
+          } catch {
+            // Venue LAN unreachable; carried beacons stay queued
+          }
+        }
+      }
+    }
+  }, [profile.uid, resolveLanRelayEndpoint]);
+
+  const broadcastSignedMeshBeacon = useCallback(
+    async (
+      snapshot: ActiveRunSession,
+      coords: { lat: number; lon: number; accuracyM: number; fixAtMs: number; onCourse?: boolean; chainageM?: number },
+      originSource: 'phone-gps' | 'watch-gps' = 'phone-gps',
+    ) => {
+      const beaconKey = beaconKeyRef.current;
+      const reg = raceRegistrationRef.current;
+      const course = snapshot.courseRef;
+      if (
+        !beaconKey
+        || !reg?.bibNumber
+        || !course?.publicationId
+        || !snapshot.raceArmed
+        || !snapshot.shareLiveRace
+        || snapshot.awaitingGun
+      ) {
+        return;
+      }
+      const intervalMs = computeAdaptiveBeaconIntervalMs({
+        onCourse: coords.onCourse,
+        watchBatterySaver: originSource === 'watch-gps',
+      });
+      const nowMs = Date.now();
+      if (nowMs - lastMeshBroadcastAtRef.current < intervalMs) return;
+      lastMeshBroadcastAtRef.current = nowMs;
+      try {
+        const passedIds = Object.keys(snapshot.passedRaceCheckpointIds || {});
+        const signed = await createSignedMeshBeacon(
+          {
+            raceId: course.raceId,
+            publicationId: course.publicationId,
+            bibNumber: reg.bibNumber,
+            lat: coords.lat,
+            lon: coords.lon,
+            accuracyM: coords.accuracyM,
+            fixAtMs: coords.fixAtMs,
+            onCourse: coords.onCourse !== false,
+            chainageM: coords.chainageM,
+            lastCheckpointId: passedIds[passedIds.length - 1],
+            shareLive: true,
+            originSource,
+          },
+          beaconKey,
+        );
+        const wire = encodeMeshBeacon(signed);
+        lastOwnMeshWireRef.current = wire;
+        lastOwnMeshIntervalRef.current = intervalMs;
+        await MeshRelay.updateBeacon({ beaconWire: wire, intervalMs });
+      } catch {
+        // Mesh BLE broadcast is best-effort on web or when Bluetooth is off
+      }
     },
-    [notify, profile.uid],
+    [],
   );
 
-  // Flush offline-queued checkpoint passes whenever connectivity returns.
   useEffect(() => {
-    if (typeof window === 'undefined') return undefined;
-    const flushNow = () => {
-      void flushPendingCheckpointQueue(profile.uid, (item) => submitGpsCheckpointPass(item)).then(
-        (outcome) => {
-          setPendingCheckpointCount(outcome.remaining);
-          if (outcome.synced > 0) {
-            notify({
-              tone: 'success',
-              title:
-                outcome.synced === 1
-                  ? 'Synced 1 queued checkpoint'
-                  : `Synced ${outcome.synced} queued checkpoints`,
-            });
+    if (phase !== 'live' || session?.status !== 'recording' || !session.raceArmed) return;
+    let cancelled = false;
+    let handle: PluginListenerHandle | null = null;
+    void (async () => {
+      try {
+        const availability = await MeshRelay.isAvailable();
+        if (cancelled) return;
+        if (availability.available && !availability.permissionsGranted) {
+          await MeshRelay.requestRelayPermissions().catch(() => ({ granted: false }));
+          if (cancelled) return;
+        }
+        handle = await MeshRelay.addListener('peerBeaconReceived', (ev) => {
+          if (cancelled) return;
+          const decoded = decodeMeshBeacon(ev.wire);
+          if (!decoded) return;
+          const ownBib = raceRegistrationRef.current?.bibNumber?.trim().toUpperCase();
+          if (ownBib && decoded.bibNumber.trim().toUpperCase() === ownBib) return;
+          const res = ingestPeerMeshBeacon(profile.uid, decoded, ev.receivedAtMs || Date.now());
+          if (res.accepted && isMountedRef.current) {
+            setCarriedMeshCount(res.carriedCount);
+            void flushCarriedPeerBeacons();
           }
-        },
-      );
+        });
+        await MeshRelay.startRelay({
+          beaconWire: lastOwnMeshWireRef.current || undefined,
+          intervalMs: lastOwnMeshIntervalRef.current,
+        });
+      } catch {
+        // Web or unsupported Bluetooth device
+      }
+    })();
+    const flushTimer = window.setInterval(() => void flushCarriedPeerBeacons(), 15_000);
+    // Multi-hop BLE time-slicing: alternate broadcasting our own latest beacon with
+    // un-uploaded carried peer beacons (hopCount + 1) so offline Phone B hands off to Phone C.
+    const rotateTimer = window.setInterval(() => {
+      if (cancelled) return;
+      const ownBib = raceRegistrationRef.current?.bibNumber;
+      const peers = selectCarriedBeaconsForRebroadcast(profile.uid, Date.now(), {
+        excludeBibNumber: ownBib,
+        limit: 8,
+      });
+      if (peers.length === 0) return;
+      const slot = meshRotateIdxRef.current;
+      meshRotateIdxRef.current = (slot + 1) % (peers.length + 1);
+      if (slot === 0 && lastOwnMeshWireRef.current) {
+        void MeshRelay.updateBeacon({
+          beaconWire: lastOwnMeshWireRef.current,
+          intervalMs: lastOwnMeshIntervalRef.current,
+        }).catch(() => {});
+        return;
+      }
+      const peerBeacon = peers[slot === 0 ? 0 : slot - 1];
+      if (!peerBeacon) return;
+      const peerWire = encodeMeshBeacon(peerBeacon);
+      const peerInterval = peerBeacon.onCourse === false ? 5_000 : 15_000;
+      void MeshRelay.updateBeacon({ beaconWire: peerWire, intervalMs: peerInterval }).catch(() => {});
+    }, 8_000);
+    const onOnline = () => void flushCarriedPeerBeacons();
+    window.addEventListener('online', onOnline);
+    return () => {
+      cancelled = true;
+      window.clearInterval(flushTimer);
+      window.clearInterval(rotateTimer);
+      window.removeEventListener('online', onOnline);
+      void handle?.remove().catch(() => {});
+      void MeshRelay.stopRelay().catch(() => {});
     };
-    flushNow();
-    window.addEventListener('online', flushNow);
-    return () => window.removeEventListener('online', flushNow);
-  }, [notify, profile.uid]);
+  }, [phase, session?.status, session?.raceArmed, profile.uid, flushCarriedPeerBeacons]);
 
   // Wear OS Data Layer bridge: monitor paired watches, push course context, and accept watch commands/checkpoints.
   useEffect(() => {
@@ -825,6 +1348,25 @@ export default function RunnerRecordPanel({
             else if (ev.command === 'finish') void handleFinishRunRef.current?.();
           }),
         );
+        handles.push(
+          await WearSync.addListener('watchBeaconReceived', (ev) => {
+            if (cancelled) return;
+            const current = sessionRef.current;
+            if (!current || current.status !== 'recording') return;
+            void broadcastSignedMeshBeacon(
+              current,
+              {
+                lat: ev.lat,
+                lon: ev.lon,
+                accuracyM: ev.accuracyM,
+                fixAtMs: ev.fixAtMs || Date.now(),
+                onCourse: ev.onCourse,
+                chainageM: ev.chainageM,
+              },
+              'watch-gps',
+            );
+          }),
+        );
       } catch {
         // WearSync is optional on web/non-Wear devices.
       }
@@ -836,20 +1378,22 @@ export default function RunnerRecordPanel({
         void h.remove().catch(() => {});
       }
     };
-  }, [dispatchCheckpointPassPayload]);
+  }, [dispatchCheckpointPassPayload, broadcastSignedMeshBeacon]);
 
-  // Sync active GPX course & timing checkpoints to paired Wear OS watch whenever course changes.
+  // Sync active GPX course & intermediate timing checkpoints to paired Wear OS watch whenever course changes.
+  // Start and Finish are strictly RFID scanner gates; intermediate checkpoints are GPS/GPX only.
   useEffect(() => {
     if (!wearConnected || !loadedCourse || !courseRoute) return;
     const timingCheckpoints = courseMarkers
-      .filter((m) => Boolean(m.timingCheckpointId))
+      .filter((m) => m.kind !== 'start' && m.kind !== 'finish' && (Boolean(m.timingCheckpointId) || m.kind === 'timing'))
       .map((m) => ({
-        id: m.timingCheckpointId!,
+        id: m.timingCheckpointId || m.id,
         label: m.name,
         lat: m.latitude,
         lon: m.longitude,
         chainageM: m.chainageM,
         mandatory: true,
+        kind: 'checkpoint' as const,
       }));
     void WearSync.syncCourseContext({
       raceId: loadedCourse.raceId,
@@ -1034,31 +1578,43 @@ export default function RunnerRecordPanel({
   const applyAcceptedFixBatch = useCallback(
     (fixes: NativeRunFix[], baseSession: ActiveRunSession): ActiveRunSession | null => {
       if (fixes.length === 0) return null;
+      if (gunArmedRef.current && finishTriggeredRef.current) return baseSession;
+      if (gunArmedRef.current && waitingForGunRef.current && baseSession.courseRef) {
+        const timing = raceTimingRef.current;
+        const observedGunMs = timing ? Date.parse(getWaveStartTime(timing, baseSession.courseRef.distanceLabel, raceRegistrationRef.current?.entryCategory || 'solo') || '') : NaN;
+        const gunMs = Number.isFinite(observedGunMs) ? observedGunMs : baseSession.officialGunStartAtMs ?? NaN;
+        if (!Number.isFinite(gunMs) || timing?.completedAt) return null;
+        fixes = fixes.filter((fix) => fix.timestamp >= gunMs);
+        if (!fixes.length) return null;
+        baseSession = { ...createActiveRunSession({ ...baseSession, startedAtMs: gunMs }), raceArmed: true, awaitingGun: false, officialGunStartAtMs: gunMs, shareLiveRace: shareLiveRef.current };
+        waitingForGunRef.current = false;
+        setWaitingForGun(false);
+      }
       const weightKg = profileWeightRef.current;
       const activeCourseRoute = baseSession.mode === 'course' ? courseRouteRef.current : null;
-      const nextSession = fixes.reduce(
-        (acc, fix) =>
-          ingestRunFix(acc, toGpsRawFix(fix), {
-            weightKg,
-            route: activeCourseRoute,
-            routeSnapEnabled: routeSnapEnabledRef.current,
-          }),
-        baseSession,
-      );
-      lastRawTimestampRef.current = Math.max(
-        lastRawTimestampRef.current,
-        fixes[fixes.length - 1].timestamp,
-      );
-      updateSession(nextSession);
-      setLiveTrackingError(null);
-
-      // Evaluate course timing checkpoint crossings on live race runs and trigger Timing Console.
-      if (
-        nextSession.mode === 'course' &&
-        nextSession.courseRef?.raceId &&
-        courseMarkersRef.current.length > 0 &&
-        nextSession.gpsFilter.current
-      ) {
+      let nextSession = baseSession;
+      const activeCourse = baseSession.courseRef;
+      const raceTiming = raceTimingRef.current;
+      const knownGunMs = raceTiming && activeCourse
+        ? Date.parse(getWaveStartTime(raceTiming, activeCourse.distanceLabel, raceRegistrationRef.current?.entryCategory || 'solo') || '')
+        : NaN;
+      const gunMs = baseSession.officialGunStartAtMs ?? (Number.isFinite(knownGunMs) ? knownGunMs : baseSession.raceArmed && !baseSession.awaitingGun ? baseSession.startedAtMs : NaN);
+      for (const fix of fixes) {
+        const previousFixTime = nextSession.gpsFilter.current?.updatedAtMs;
+        nextSession = ingestRunFix(nextSession, toGpsRawFix(fix), {
+          weightKg,
+          route: activeCourseRoute,
+          routeSnapEnabled: gunArmedRef.current || routeSnapEnabledRef.current,
+        });
+        lastRawTimestampRef.current = Math.max(lastRawTimestampRef.current, fix.timestamp);
+        if (
+          nextSession.mode === 'course' &&
+          activeCourse?.raceId && activeCourseRoute &&
+          (!gunArmedRef.current || (Number.isFinite(gunMs) && !raceTiming?.completedAt && !finishTriggeredRef.current)) &&
+          nextSession.gpsFilter.current &&
+          nextSession.gpsFilter.current.updatedAtMs !== previousFixTime &&
+          (!gunArmedRef.current || nextSession.gpsFilter.current.updatedAtMs >= gunMs)
+        ) {
         const cur = nextSession.gpsFilter.current;
         const lastPt = nextSession.points[nextSession.points.length - 1];
         const evalRes = evaluateCheckpointCrossings(
@@ -1071,18 +1627,38 @@ export default function RunnerRecordPanel({
             rawLon: cur.rawLon,
             accuracyM: cur.accuracyM,
             chainageM: nextSession.lastSnappedChainageM ?? lastPt?.chainageM ?? null,
-            onCourse: nextSession.wasOnCourse ?? true,
-            headingDeg: headingFusionRef.current.headingDeg ?? cur.headingDeg,
+            onCourse: nextSession.wasOnCourse === true,
+            headingDeg: headingStream.getSnapshot().headingDeg ?? cur.headingDeg,
             timestampMs: cur.updatedAtMs,
           },
         );
         checkpointTriggerRef.current = evalRes.nextState;
+        nextSession = { ...nextSession, passedRaceCheckpointIds: evalRes.nextState.triggeredCheckpointIds };
+        nextSession = appendLiveTrackingSample(nextSession, { lat: cur.rawLat, lon: cur.rawLon, accuracyM: cur.accuracyM, fixAtMs: cur.updatedAtMs, onCourse: nextSession.wasOnCourse === true, ...(nextSession.wasOnCourse ? { chainageM: nextSession.lastSnappedChainageM } : {}) });
+        void broadcastSignedMeshBeacon(
+          nextSession,
+          {
+            lat: cur.rawLat,
+            lon: cur.rawLon,
+            accuracyM: cur.accuracyM,
+            fixAtMs: cur.updatedAtMs,
+            onCourse: nextSession.wasOnCourse === true,
+            ...(nextSession.wasOnCourse ? { chainageM: nextSession.lastSnappedChainageM } : {}),
+          },
+          'phone-gps',
+        );
         for (const crossed of evalRes.triggered) {
+          setCheckpointStatuses((prev) => ({ ...prev, [crossed.checkpointId]: { status: 'detected', passedAtMs: crossed.crossedAtMs } }));
+          if (!gunArmedRef.current) {
+            notify({ tone: 'success', title: `Checkpoint passed: ${crossed.markerName}`, message: 'Recorded in this course run.' });
+            continue;
+          }
           void dispatchCheckpointPassPayload({
             requestId: createCommunityRequestId(),
-            raceId: nextSession.courseRef.raceId,
-            distanceId: nextSession.courseRef.distanceId,
-            publicationId: nextSession.courseRef.publicationId ?? loadedCourseRef.current?.id,
+            raceId: activeCourse.raceId,
+            shareLive: shareLiveRef.current,
+            distanceId: activeCourse.distanceId,
+            publicationId: activeCourse.publicationId ?? loadedCourseRef.current?.id,
             checkpointId: crossed.checkpointId,
             markerName: crossed.markerName,
             lat: crossed.lat,
@@ -1095,9 +1671,15 @@ export default function RunnerRecordPanel({
             crossedAt: new Date(crossed.crossedAtMs).toISOString(),
           });
         }
+        }
+        if (finishTriggeredRef.current) break;
       }
 
-      if (nextSession.points.length > baseSession.points.length) {
+      setLiveTrackingError(null);
+      updateSession(nextSession);
+      void publishLivePosition(nextSession);
+
+      if (nextSession.points.length > baseSession.points.length || nextSession.liveTrackingSamples !== baseSession.liveTrackingSamples) {
         const nowMs = Date.now();
         const pointsSinceSave = nextSession.points.length - lastSnapshotPointCountRef.current;
         if (
@@ -1138,7 +1720,7 @@ export default function RunnerRecordPanel({
       }
       return nextSession;
     },
-    [centerMapOn, dispatchCheckpointPassPayload, persistSnapshotLatest, updateSession],
+    [centerMapOn, dispatchCheckpointPassPayload, persistSnapshotLatest, updateSession, publishLivePosition, broadcastSignedMeshBeacon],
   );
 
   const flushQueuedFixesIntoSession = useCallback(
@@ -1439,6 +2021,9 @@ export default function RunnerRecordPanel({
   }, [phase, session?.status, persistSnapshotLatest, triggerWakeDrain]);
 
   const handleCourseChange = (nextKey: string) => {
+    if (nextKey === selectedCourseKey || sessionRef.current) return;
+    setLoadedCourse(null);
+    setCourseLoading(Boolean(nextKey));
     setSelectedCourseKey(nextKey);
     setRecoveredCourseRef(null);
     if (!nextKey) {
@@ -1488,6 +2073,10 @@ export default function RunnerRecordPanel({
 
   const handleStartRun = async () => {
     if (transitionLockRef.current || !isMountedRef.current) return;
+    if (courseStartBlocked || (selectedCourseKey && loadedCourse && buildCourseKey(loadedCourse.raceId, loadedCourse.distanceId) !== selectedCourseKey)) {
+      notify({ tone: 'error', title: 'Course not ready', message: 'Wait for the published GPX course to load or select Free Run.' });
+      return;
+    }
     transitionLockRef.current = true;
     try {
       const readyCheck = await ensureTrackingReadySafely(true);
@@ -1548,31 +2137,13 @@ export default function RunnerRecordPanel({
             advertisedKm: loadedCourse.advertisedKm,
             ...(selectedCatalogEntry?.region ? { region: selectedCatalogEntry.region } : {}),
           };
-        } else if (selectedCatalogEntry && !courseLoadError) {
-          courseRef = {
-            raceId: selectedCatalogEntry.raceId,
-            distanceId: selectedCatalogEntry.distanceId,
-            publicationId: selectedCatalogEntry.currentPublicationId,
-            raceName: selectedCatalogEntry.raceName,
-            distanceLabel: selectedCatalogEntry.distanceLabel,
-            advertisedKm: selectedCatalogEntry.advertisedKm,
-            region: selectedCatalogEntry.region,
-          };
         } else {
-          const fallbackToFree = await confirm({
-            title: 'Selected course unavailable',
-            message:
-              courseLoadError ||
-              'The selected course map could not load. Start this session as a Free Run instead?',
-            confirmLabel: 'Start Free Run',
-            cancelLabel: 'Cancel',
-          });
-          if (!fallbackToFree || !isMountedRef.current) return;
+          return;
         }
       }
       if (!isMountedRef.current) return;
 
-      const newSession = createActiveRunSession({
+      let newSession = createActiveRunSession({
         sessionId: createRecordedRunId(),
         uid: profile.uid,
         mode: courseRef ? 'course' : 'free',
@@ -1582,6 +2153,23 @@ export default function RunnerRecordPanel({
         calibratedAtMs: calibration.isReady ? calibration.updatedAtMs || Date.now() : undefined,
       });
       checkpointTriggerRef.current = createCheckpointTriggerState();
+      finishTriggeredRef.current = false;
+      autoFinishAtRef.current = null;
+      setLiveShareStatus('waiting');
+      shareLiveRef.current = false;
+      gunArmedRef.current = false;
+      waitingForGunRef.current = false;
+      setWaitingForGun(false);
+      if (courseRef && officialCourse) {
+        gunArmedRef.current = await confirm({ title: 'Start official race?', message: 'Follow your registered course and record GPS checkpoints. If your wave has not started, tracking waits for the official gun start.', confirmLabel: 'Start race', cancelLabel: 'Record training run' });
+        waitingForGunRef.current = gunArmedRef.current;
+        setWaitingForGun(gunArmedRef.current);
+        if (gunArmedRef.current) setRouteSnapEnabled(true);
+      }
+      if (gunArmedRef.current) {
+        shareLiveRef.current = await confirm({ title: 'Share live race location?', message: 'Organizers and enabled Live Hub viewers can see your race position and recent trail. GPS keeps recording offline; updates reach the map when a connection returns. Sharing is optional.', confirmLabel: 'Share location', cancelLabel: 'Keep private' });
+      }
+      newSession = { ...newSession, raceArmed: gunArmedRef.current, awaitingGun: waitingForGunRef.current, shareLiveRace: shareLiveRef.current };
       setCheckpointStatuses({});
 
       segmentStartFloorMsRef.current = newSession.startedAtMs - 2000;
@@ -1612,6 +2200,15 @@ export default function RunnerRecordPanel({
     if (!recoveredDraft || transitionLockRef.current) return;
     transitionLockRef.current = true;
     try {
+      gunArmedRef.current = recoveredDraft.raceArmed === true;
+      waitingForGunRef.current = recoveredDraft.awaitingGun === true;
+      setWaitingForGun(waitingForGunRef.current);
+      shareLiveRef.current = recoveredDraft.shareLiveRace === true;
+      setLiveShareStatus('waiting');
+      checkpointTriggerRef.current = createCheckpointTriggerState(recoveredDraft.passedRaceCheckpointIds);
+      setCheckpointStatuses(Object.fromEntries(Object.entries(recoveredDraft.passedRaceCheckpointIds || {}).map(([id, passedAtMs]) => [id, { status: 'detected' as const, passedAtMs }])));
+      finishTriggeredRef.current = false;
+      autoFinishAtRef.current = null;
       geo.stopTracking();
       hasAutoCenteredRef.current = false;
       mapReadyForFreeCenterRef.current = false;
@@ -1810,7 +2407,7 @@ export default function RunnerRecordPanel({
 
       const flushed = await stopAndFlushActiveSession();
       if (!flushed) return;
-      const nowMs = Date.now();
+      const nowMs = autoFinishAtRef.current ?? Date.now();
       const paused = pauseActiveRun(flushed, nowMs);
       updateSession(paused);
       await persistSnapshotLatest(paused);
@@ -1924,11 +2521,32 @@ export default function RunnerRecordPanel({
     }
 
     const title = summaryTitle.trim() || 'RacePulsePH Recorded Run';
+    const courseWaypoints =
+      summaryData.courseRef && courseMarkers.length > 0
+        ? courseMarkers
+            .filter((m) => m.visibility === 'public')
+            .sort((a, b) => a.chainageM - b.chainageM || (a.passNumber || 1) - (b.passNumber || 1))
+            .map((m) => ({
+              name: m.name,
+              lat: m.latitude,
+              lon: m.longitude,
+              description: m.description || undefined,
+              comment: `KM ${(m.chainageM / 1000).toFixed(2)} | Pass ${m.passNumber || 1}`,
+              type: m.kind,
+            }))
+        : undefined;
     const xml = buildRunGpxXml({
       title,
       startedAt: summaryData.startedAt,
       points: summaryData.trimmedPoints,
       privacyTrimApplied: summaryData.homePrivacyTrimEnabled,
+      distanceM: summaryData.clientDistanceM,
+      elevationGainM: summaryData.elevationGainM,
+      elevationLossM: summaryData.elevationLossM,
+      courseName: summaryData.courseRef
+        ? `${summaryData.courseRef.raceName} ${summaryData.courseRef.distanceLabel}`.trim()
+        : undefined,
+      waypoints: courseWaypoints,
     });
     const blob = new Blob([xml], { type: 'application/gpx+xml' });
     const url = URL.createObjectURL(blob);
@@ -2162,7 +2780,7 @@ export default function RunnerRecordPanel({
   });
 
   // Live telemetry derived values (primitive deps avoid 1 Hz GeoJSON churn)
-  const liveElapsedMs = session ? computeActiveElapsedTimeMs(session, nowTickMs) : 0;
+  const liveElapsedMs = session && !waitingForGun ? computeActiveElapsedTimeMs(session, nowTickMs) : 0;
   const liveAvgPaceSecPerKm =
     session && session.distanceM >= 10 && session.movingTimeMs > 0
       ? (session.movingTimeMs / 1000 / session.distanceM) * 1000
@@ -2172,6 +2790,8 @@ export default function RunnerRecordPanel({
   const gpsCurLon = gpsCur?.lon;
   const gpsCurAcc = gpsCur?.accuracyM;
   const gpsCurHeading = gpsCur?.headingDeg;
+  const gpsRawLat = gpsCur?.rawLat;
+  const gpsRawLon = gpsCur?.rawLon;
   const gpsCurUpdatedAt = gpsCur?.updatedAtMs ?? 0;
   const liveCurrentSpeed = gpsCur?.speedMps ?? null;
   const liveCurrentPaceSecPerKm =
@@ -2189,22 +2809,22 @@ export default function RunnerRecordPanel({
   );
   const sessionMode = session?.mode;
   const sessionWasOnCourse = session?.wasOnCourse;
-  const effectiveLiveHeadingDeg = fusedHeading.headingDeg ?? gpsCurHeading ?? null;
 
   const liveCorridor = useMemo(() => {
     if (sessionMode !== 'course' || !courseRoute || gpsCurLat === undefined || gpsCurLon === undefined) {
       return null;
     }
+    const currentHeadingDeg = headingStream.getSnapshot().headingDeg ?? gpsCurHeading ?? null;
     return computeRunnerLocationRelativeToRoute(
       courseRoute,
-      gpsCurLat,
-      gpsCurLon,
+      gpsRawLat ?? gpsCurLat,
+      gpsRawLon ?? gpsCurLon,
       courseMarkers,
       undefined,
       {
         accuracyM: gpsCurAcc,
-        previousChainageM: prevCorridorChainageRef.current,
-        headingDeg: effectiveLiveHeadingDeg,
+        previousChainageM: session?.lastSnappedChainageM ?? (session?.raceArmed ? 0 : prevCorridorChainageRef.current),
+        headingDeg: currentHeadingDeg,
         wasOnCourse: sessionWasOnCourse,
       },
     );
@@ -2215,7 +2835,12 @@ export default function RunnerRecordPanel({
     gpsCurLat,
     gpsCurLon,
     gpsCurAcc,
-    effectiveLiveHeadingDeg,
+    gpsRawLat,
+    gpsRawLon,
+    session?.lastSnappedChainageM,
+    session?.raceArmed,
+    gpsCurHeading,
+    headingStream,
     sessionWasOnCourse,
   ]);
 
@@ -2228,53 +2853,58 @@ export default function RunnerRecordPanel({
       return null;
     }
     const isSnapped = Boolean(
-      sessionMode === 'course' && routeSnapEnabled && liveCorridor?.onCourse,
+      sessionMode === 'course' && (gunArmedRef.current || routeSnapEnabled) && liveCorridor?.onCourse && !isGpsStale && !waitingForGun,
     );
     const isOffRoute = Boolean(
-      sessionMode === 'course' && liveCorridor && !liveCorridor.onCourse,
+      sessionMode === 'course' && liveCorridor && !liveCorridor.onCourse && gpsCurAcc <= 65 && !isGpsStale && !waitingForGun,
     );
     return {
-      lat: isSnapped ? liveCorridor!.snappedLat : gpsCurLat,
-      lon: isSnapped ? liveCorridor!.snappedLon : gpsCurLon,
+      lat: isSnapped ? liveCorridor!.snappedLat : isOffRoute ? gpsRawLat ?? gpsCurLat : gpsCurLat,
+      lon: isSnapped ? liveCorridor!.snappedLon : isOffRoute ? gpsRawLon ?? gpsCurLon : gpsCurLon,
       accuracyM: gpsCurAcc,
       headingDeg:
-        effectiveLiveHeadingDeg ?? (isSnapped ? liveCorridor?.routeTangentDeg ?? null : null),
+        gpsCurHeading ?? (isSnapped ? liveCorridor?.routeTangentDeg ?? null : null),
       isStale: isGpsStale,
       routeSnapped: isSnapped,
       offRoute: isOffRoute,
-      headingSource: fusedHeading.source,
+      headingSource: compassMeta.source,
     };
   }, [
     gpsCurLat,
     gpsCurLon,
     gpsCurAcc,
+    gpsRawLat,
+    gpsRawLon,
+    gpsCurHeading,
     sessionMode,
     routeSnapEnabled,
     liveCorridor,
-    effectiveLiveHeadingDeg,
     isGpsStale,
-    fusedHeading.source,
+    waitingForGun,
+    compassMeta.source,
   ]);
 
   const liveTrailSegments = useMemo(
     () => buildLiveTrailSegments(session?.points ?? [], liveGpsPosition),
     [session?.points, liveGpsPosition],
   );
+  const matchedCourseSegments = useMemo(() => buildMatchedCourseSegments(session?.points ?? []), [session?.points]);
 
   const liveCheckpoints = useMemo<LiveCheckpointStatusItem[]>(() => {
     if (sessionMode !== 'course') return [];
     const seen = new Set<string>();
     return [...courseMarkers]
-      .filter((m) => Boolean(m.timingCheckpointId))
+      // Start and Finish are strictly RFID scanner gates; GPS/GPX tracks intermediate checkpoints only.
+      .filter((m) => m.kind !== 'start' && m.kind !== 'finish' && (Boolean(m.timingCheckpointId) || m.kind === 'timing'))
       .sort((a, b) => a.chainageM - b.chainageM)
       .filter((m) => {
-        const id = m.timingCheckpointId!;
+        const id = m.timingCheckpointId || m.id;
         if (seen.has(id)) return false;
         seen.add(id);
         return true;
       })
       .map((m) => {
-        const id = m.timingCheckpointId!;
+        const id = m.timingCheckpointId || m.id;
         const rec = checkpointStatuses[id];
         return {
           checkpointId: id,
@@ -2288,9 +2918,11 @@ export default function RunnerRecordPanel({
 
   const compassHudProps = useMemo(
     () => ({
-      headingDeg: fusedHeading.headingDeg ?? (phase === 'live' ? gpsCurHeading ?? null : geo.position?.headingDeg ?? null),
-      source: fusedHeading.source,
-      needsCalibration: fusedHeading.needsCalibration,
+      headingDeg:
+        headingStream.getSnapshot().headingDeg ??
+        (phase === 'live' ? gpsCurHeading ?? null : geo.position?.headingDeg ?? null),
+      source: compassMeta.source,
+      needsCalibration: compassMeta.needsCalibration,
       permissionState: deviceCompass.permissionState,
       onRequestPermission:
         deviceCompass.permissionState === 'prompt'
@@ -2300,13 +2932,14 @@ export default function RunnerRecordPanel({
           : undefined,
     }),
     [
-      fusedHeading.headingDeg,
-      fusedHeading.source,
-      fusedHeading.needsCalibration,
+      headingStream,
+      compassMeta.source,
+      compassMeta.needsCalibration,
       phase,
       gpsCurHeading,
       geo.position?.headingDeg,
-      deviceCompass,
+      deviceCompass.permissionState,
+      deviceCompass.requestPermission,
     ],
   );
 
@@ -2319,13 +2952,13 @@ export default function RunnerRecordPanel({
       lat: snapPreview ? calibration.snappedLat! : geo.position.lat,
       lon: snapPreview ? calibration.snappedLon! : geo.position.lon,
       accuracyM: geo.position.accuracyM,
-      headingDeg: fusedHeading.headingDeg ?? geo.position.headingDeg ?? null,
+      headingDeg: geo.position.headingDeg ?? null,
       isStale: geo.position.isStale,
       routeSnapped: snapPreview,
       offRoute: Boolean(courseRoute && calibration.offRouteMeters !== null && !calibration.routeAligned),
-      headingSource: fusedHeading.source,
+      headingSource: compassMeta.source,
     };
-  }, [geo.position, courseRoute, routeSnapEnabled, calibration, fusedHeading]);
+  }, [geo.position, courseRoute, routeSnapEnabled, calibration, compassMeta.source]);
 
   // Push throttled live status snapshots to paired Wear OS watches while recording.
   useEffect(() => {
@@ -2338,7 +2971,7 @@ export default function RunnerRecordPanel({
       elapsedMs: liveElapsedMs,
       distanceM: session.distanceM,
       paceSecPerKm: liveCurrentPaceSecPerKm ?? liveAvgPaceSecPerKm,
-      headingDeg: liveGpsPosition?.headingDeg ?? null,
+      headingDeg: headingStream.getSnapshot().headingDeg ?? liveGpsPosition?.headingDeg ?? null,
       onCourse: liveCorridor?.onCourse ?? true,
       offRouteMeters: liveCorridor?.offRouteMeters ?? null,
       calibrated: calibration.isReady,
@@ -2353,6 +2986,7 @@ export default function RunnerRecordPanel({
     liveElapsedMs,
     liveCurrentPaceSecPerKm,
     liveAvgPaceSecPerKm,
+    headingStream,
     liveGpsPosition?.headingDeg,
     liveCorridor,
     calibration.isReady,
@@ -2516,6 +3150,20 @@ export default function RunnerRecordPanel({
   }, [handleDiscardLiveOrSummaryRun]);
 
   if (phase === 'live' && session) {
+    const liveLocationState = resolveMapLocationButtonState({
+      readinessEnabled: readiness?.locationEnabled,
+      readinessPermission: readiness?.locationPermission,
+      readinessLoading,
+      geoStatus:
+        session.status === 'paused'
+          ? 'idle'
+          : liveTrackingError
+            ? 'error'
+            : liveGpsPosition
+              ? 'active'
+              : 'locating',
+      hasPosition: Boolean(liveGpsPosition),
+    });
     return (
       <RecordLiveView
         session={session}
@@ -2538,21 +3186,47 @@ export default function RunnerRecordPanel({
         liveGpsPosition={liveGpsPosition}
         headingUpMode={headingUpMode}
         onToggleHeadingUp={setHeadingUpMode}
+        headingStream={headingStream}
+        locationState={liveLocationState}
         compassHud={compassHudProps}
-        routeSnapEnabled={routeSnapEnabled}
-        onToggleRouteSnap={setRouteSnapEnabled}
+        routeSnapEnabled={gunArmedRef.current || routeSnapEnabled}
+        onToggleRouteSnap={gunArmedRef.current ? undefined : setRouteSnapEnabled}
         liveCheckpoints={liveCheckpoints}
         pendingCheckpointCount={pendingCheckpointCount}
+        liveShareStatus={(() => {
+          const meshSuffix = carriedMeshCount > 0 ? ` · ${carriedMeshCount} peer relay` : '';
+          if (session.shareLiveRace) {
+            if (waitingForGun) return 'Waiting for wave start (GPS ready)';
+            if (session.provisionalOfflineStart) return `GPS-only offline + BLE mesh${meshSuffix}`;
+            if (session.status === 'paused') return 'Sharing paused';
+            if (liveShareStatus === 'lan-relay') return `On-site LAN relay active${meshSuffix}`;
+            const latestAck = Math.max(liveUploadRef.current.cloudAcknowledgedAtMs, liveUploadRef.current.lanAcknowledgedAtMs);
+            if (liveShareStatus === 'buffering' || (latestAck > 0 && nowTickMs - latestAck > LIVE_POSITION_STALE_MS)) {
+              return `GPS-only + BLE mesh buffering${meshSuffix}`;
+            }
+            if (liveShareStatus === 'live') return `Cloud live + BLE mesh${meshSuffix}`;
+            return `Waiting for GPS upload${meshSuffix}`;
+          }
+          if (session.raceArmed) {
+            if (waitingForGun) return 'Waiting for wave start (GPS ready)';
+            if (session.provisionalOfflineStart) return `GPS-only offline mode${meshSuffix}`;
+            return `Live sharing off${meshSuffix}`;
+          }
+          return undefined;
+        })()}
+        canStartGpsOnlyOffline={Boolean(session.raceArmed && waitingForGun)}
+        onStartGpsOnlyOffline={handleStartGpsOnlyOffline}
         wearConnected={wearConnected}
         onRecalibrateLive={handleRecalibrateLive}
         liveBreadcrumbPoints={liveBreadcrumbPoints}
         liveTrailSegments={liveTrailSegments}
+        matchedCourseSegments={matchedCourseSegments}
         isAutoFollowing={autoFollowLive}
         is3DEnabled={is3DEnabled}
         onToggle3D={setIs3DEnabled}
         onUserPanMap={handleUserPanMap}
         liveCorridor={liveCorridor}
-        liveTrackingError={liveTrackingError}
+        liveTrackingError={waitingForGun ? 'Armed. Waiting for your official wave gun start.' : liveTrackingError}
         liveElapsedMs={liveElapsedMs}
         liveAvgPaceSecPerKm={liveAvgPaceSecPerKm}
         liveCurrentPaceSecPerKm={liveCurrentPaceSecPerKm}
@@ -2598,19 +3272,18 @@ export default function RunnerRecordPanel({
     );
   }
 
-  const setupGpsDotClass =
-    readiness && (!readiness.locationEnabled || readiness.locationPermission === 'denied')
-      ? 'bg-red-600 dark:bg-red-400'
-      : geo.position
-        ? 'bg-emerald-600 dark:bg-emerald-400'
-        : geo.status === 'locating'
-          ? 'bg-amber-500 dark:bg-amber-400'
-          : 'bg-zinc-400 dark:bg-zinc-500';
-
   const setupNeedsLocationEnable = Boolean(
     (readiness && (!readiness.locationEnabled || readiness.locationPermission !== 'granted')) ||
       (!readiness && !geo.position && geo.status !== 'locating'),
   );
+
+  const setupLocationState = resolveMapLocationButtonState({
+    readinessEnabled: readiness?.locationEnabled,
+    readinessPermission: readiness?.locationPermission,
+    readinessLoading,
+    geoStatus: geo.status,
+    hasPosition: Boolean(geo.position),
+  });
 
   const activeRunTitle = selectedCatalogEntry
     ? selectedCatalogEntry.raceName
@@ -2629,44 +3302,6 @@ export default function RunnerRecordPanel({
   const activeRunSubtitle = selectedCatalogEntry
     ? `${selectedCatalogEntry.distanceLabel} · ${activeRunDistanceKm} km`
     : 'Run anywhere from here';
-
-  const setupOverlayText =
-    readiness && !readiness.locationEnabled
-      ? 'Location off'
-      : readiness?.locationPermission === 'denied'
-        ? 'Allow location'
-        : geo.status === 'locating' && !geo.position
-          ? 'Finding you...'
-          : selectedCatalogEntry
-            ? `${selectedCatalogEntry.raceName} · ${selectedCatalogEntry.distanceLabel}`
-            : 'Free Run';
-
-  const setupMapTopOverlay = (
-    <div className="rounded-full border border-[var(--border-default)] bg-[var(--surface-card)]/95 pl-3 pr-2 py-1.5 shadow-sm flex items-center gap-2 max-w-[calc(100vw-5.5rem)]">
-      <span className={`size-2.5 rounded-full shrink-0 ${setupGpsDotClass}`} aria-hidden="true" />
-      <button
-        type="button"
-        onClick={() => setSheetExpanded(true)}
-        className="min-h-8 min-w-0 text-left text-xs font-semibold text-[var(--text-primary)] truncate cursor-pointer"
-      >
-        {setupOverlayText}
-      </button>
-      {setupNeedsLocationEnable && (
-        <button
-          type="button"
-          onClick={() => void handleEnableLocation('setup')}
-          disabled={readinessLoading}
-          className="min-h-8 shrink-0 rounded-full bg-red-700 hover:bg-red-600 px-3 text-xs font-semibold text-white cursor-pointer disabled:opacity-60 transition-colors"
-        >
-          {readinessLoading
-            ? 'Checking...'
-            : readiness && !readiness.locationEnabled
-              ? 'Turn on'
-              : 'Allow'}
-        </button>
-      )}
-    </div>
-  );
 
   const inlineMapRoutes = sortedMapRoutes.slice(0, 12);
 
@@ -2717,13 +3352,17 @@ export default function RunnerRecordPanel({
             gpsLivePosition={setupGpsPosition}
             headingUpMode={headingUpMode}
             onToggleHeadingUp={setHeadingUpMode}
+            headingStream={headingStream}
             compassHud={compassHudProps}
             locateStatus={geo.status}
+            locationState={setupLocationState}
             compactControls
-            topLeftOverlay={setupMapTopOverlay}
+            onMapCanvasTap={() => setSheetExpanded(false)}
             flyToTrigger={geo.position ? flyToTrigger : null}
             onLocateMe={() => {
-              if (geo.position) {
+              if (setupLocationState === 'off') {
+                void handleEnableLocation('setup');
+              } else if (geo.position) {
                 centerMapOn(geo.position.lat, geo.position.lon, 17);
               } else {
                 pendingSetupLocateRef.current = true;
@@ -2758,7 +3397,12 @@ export default function RunnerRecordPanel({
         </div>
 
         <div className="px-4 pb-2.5 flex items-center justify-between gap-2.5">
-          <div className="min-w-0 flex items-center gap-2.5 flex-1">
+          <button
+            type="button"
+            onClick={() => setSheetExpanded((prev) => !prev)}
+            aria-expanded={sheetExpanded}
+            className="min-w-0 flex items-center gap-2.5 flex-1 text-left cursor-pointer rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-500"
+          >
             <span
               aria-hidden="true"
               className="size-10 shrink-0 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-inset)] flex items-center justify-center text-red-700 dark:text-red-400"
@@ -2777,18 +3421,18 @@ export default function RunnerRecordPanel({
                 {activeRunSubtitle}
               </p>
             </div>
-          </div>
+          </button>
 
           <div className="flex items-center gap-1.5 shrink-0">
             {!sheetExpanded ? (
               <button
                 type="button"
                 onClick={() => void handleStartRun()}
-                disabled={Boolean(selectedCourseKey && courseLoading)}
+                disabled={courseStartBlocked}
                 className="min-h-11 px-4 rounded-full bg-red-700 hover:bg-red-600 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60 transition-colors"
               >
                 <Play className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                <span>Start</span>
+                <span>{officialCourse ? 'Start race' : selectedCourseKey ? 'Start course' : 'Start'}</span>
               </button>
             ) : (
               <button
@@ -2807,12 +3451,18 @@ export default function RunnerRecordPanel({
               aria-expanded={sheetExpanded}
               aria-label={sheetExpanded ? 'Hide run panel to view map' : 'Show run panel'}
               title={sheetExpanded ? 'Minimize sheet' : 'Expand sheet'}
-              className="min-h-11 min-w-11 rounded-full border border-[var(--border-default)] bg-[var(--surface-inset)] hover:bg-[var(--surface-hover)] text-[var(--text-primary)] inline-flex items-center justify-center cursor-pointer transition-colors"
+              className="relative min-h-11 min-w-11 rounded-full border border-[var(--border-default)] bg-[var(--surface-inset)] hover:bg-[var(--surface-hover)] text-[var(--text-primary)] inline-flex items-center justify-center cursor-pointer transition-colors"
             >
               {sheetExpanded ? (
                 <ChevronDown className="w-4 h-4" aria-hidden="true" />
               ) : (
                 <ChevronUp className="w-4 h-4" aria-hidden="true" />
+              )}
+              {!sheetExpanded && recoveryLoaded && recoveredDraft && (
+                <span
+                  aria-label="Unfinished run draft waiting"
+                  className="absolute top-1.5 right-1.5 size-2 rounded-full bg-amber-500 ring-2 ring-[var(--surface-card)]"
+                />
               )}
             </button>
           </div>
@@ -3011,6 +3661,8 @@ export default function RunnerRecordPanel({
             {/* Active Run Summary / Location Prompt */}
             {(readinessError || setupNeedsLocationEnable || selectedCatalogEntry || courseLoadError || offlineError) && (
               <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-inset)] px-3 py-2.5 text-xs space-y-2">
+                {selectedCourseKey && loadedCourse && <p role="status" className="text-sm font-semibold text-[var(--text-primary)]">{awaitingCourseContext ? 'Checking your race registration...' : officialCourse ? `Registered race course · Bib ${exactRegistration?.bibNumber}` : 'Course run · GPS checkpoints saved locally'}</p>}
+                {selectedCourseKey && loadedCourse && <p className="text-xs text-[var(--text-secondary)]">The GPS head follows the GPX within its accuracy-adjusted corridor. Green marks the recorded route. If you leave the trail, follow the return prompt.</p>}
                 {readinessError || setupNeedsLocationEnable ? (
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <p className="text-red-800 dark:text-red-300 font-semibold min-w-0 flex-1">
@@ -3123,6 +3775,7 @@ export default function RunnerRecordPanel({
                   >
                     <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" aria-hidden="true" />
                     <span>{courseLoadError}</span>
+                    <button type="button" onClick={() => setCourseRetryNonce((nonce) => nonce + 1)} className="min-h-11 shrink-0 px-2 text-red-700 dark:text-red-400 font-semibold underline">Retry course</button>
                   </p>
                 )}
 
@@ -3198,18 +3851,98 @@ export default function RunnerRecordPanel({
                   </span>
                 </div>
               )}
+
+              {selectedCourseKey && (
+                <details className="border-t border-[var(--border-subtle)] pt-2">
+                  <summary className="cursor-pointer list-none flex items-center justify-between gap-2 text-xs font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)] select-none min-h-8">
+                    <span>Venue Wi-Fi LAN relay (optional)</span>
+                    <span className="font-mono text-[11px] text-[var(--text-secondary)] truncate max-w-[160px]">
+                      {lanRelaySavedUrl || 'Auto / Off'}
+                    </span>
+                  </summary>
+                  <div className="mt-2 space-y-2">
+                    <p className="text-xs text-[var(--text-secondary)]">
+                      Connect to the organizer timing Wi-Fi when mobile data is absent. Private LAN addresses only.
+                    </p>
+                    <div className="flex items-center gap-2">
+                      <label htmlFor={`${baseId}-lan-relay-input`} className="sr-only">
+                        Venue Wi-Fi LAN relay URL
+                      </label>
+                      <input
+                        id={`${baseId}-lan-relay-input`}
+                        type="url"
+                        inputMode="url"
+                        value={lanRelayDraft}
+                        onChange={(e) => {
+                          setLanRelayDraft(e.target.value);
+                          if (lanRelayError) setLanRelayError(null);
+                        }}
+                        placeholder="http://192.168.1.50:3000"
+                        className="min-h-10 min-w-0 flex-1 rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] px-3 text-xs font-mono text-[var(--text-primary)] placeholder:text-[var(--text-secondary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const trimmed = lanRelayDraft.trim();
+                          if (!trimmed) {
+                            saveConfiguredLanRelayUrl(null);
+                            setLanRelaySavedUrl(null);
+                            setLanRelayError(null);
+                            setLanRelayNonce((n) => n + 1);
+                            notify({ tone: 'info', title: 'Venue LAN relay cleared' });
+                            return;
+                          }
+                          const saved = saveConfiguredLanRelayUrl(trimmed);
+                          if (!saved) {
+                            setLanRelayError('Enter a private LAN URL (e.g. http://192.168.1.50:3000 or http://timing.local:3000).');
+                            return;
+                          }
+                          setLanRelayDraft(saved);
+                          setLanRelaySavedUrl(saved);
+                          setLanRelayError(null);
+                          setLanRelayNonce((n) => n + 1);
+                          notify({ tone: 'success', title: 'Venue LAN relay saved', message: saved });
+                        }}
+                        className="min-h-10 shrink-0 rounded-xl bg-red-700 hover:bg-red-600 text-white px-3 text-xs font-semibold cursor-pointer transition-colors"
+                      >
+                        Save
+                      </button>
+                      {lanRelaySavedUrl && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            saveConfiguredLanRelayUrl(null);
+                            setLanRelayDraft('');
+                            setLanRelaySavedUrl(null);
+                            setLanRelayError(null);
+                            setLanRelayNonce((n) => n + 1);
+                          }}
+                          className="min-h-10 shrink-0 rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] hover:border-red-600/60 px-2.5 text-xs font-semibold text-[var(--text-primary)] cursor-pointer transition-colors"
+                        >
+                          Clear
+                        </button>
+                      )}
+                    </div>
+                    {lanRelayError && (
+                      <p role="alert" className="text-xs font-semibold text-red-700 dark:text-red-400">
+                        {lanRelayError}
+                      </p>
+                    )}
+                  </div>
+                </details>
+              )}
             </div>
 
             {/* Slide to Start Run Pill */}
             <SlideToStartControl
               label={
                 calibration.isReady
-                  ? 'Slide to start run'
+                  ? (officialCourse ? 'Slide to start race' : selectedCourseKey ? 'Slide to start course run' : 'Slide to start run')
                   : 'Slide to start (calibrating...)'
               }
               loadingLabel="Loading route..."
               loading={Boolean(selectedCourseKey && courseLoading)}
-              disabled={Boolean(selectedCourseKey && courseLoading)}
+              disabled={courseStartBlocked}
               onComplete={() => void handleStartRun()}
             />
           </div>

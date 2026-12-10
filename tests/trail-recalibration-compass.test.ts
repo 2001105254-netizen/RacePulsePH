@@ -10,6 +10,12 @@ import {
   updateFusedHeading,
 } from '../src/lib/routes/compassFusion';
 import {
+  CircularOneEuroFilter,
+  computeTiltCompensatedAzimuthFromMatrix,
+  resolveMapLocationButtonState,
+  stepAngularSpring,
+} from '../src/lib/routes/compassSmoothing';
+import {
   createCalibrationState,
   ingestCalibrationSample,
   resetCalibrationState,
@@ -253,4 +259,156 @@ test('runRecorderEngine: snaps live course trail to configured GPX route, preser
     { latitude: last.rawLat!, longitude: last.rawLon! },
   );
   assert.ok(distFromRaw < 1, 'Off-course point should not be snapped back to route');
+});
+
+test('CircularOneEuroFilter: wraps cleanly across 0/360, damps jitter, and tracks fast turns', () => {
+  const filter = new CircularOneEuroFilter({ minCutoffHz: 0.65, beta: 0.035, dCutoffHz: 1.0 });
+
+  // Boundary crossing 355 -> 5 must stay near 0 (never swing backward through 180)
+  let t = 1_000;
+  let out = filter.filter(355, t);
+  assert.equal(out, 355);
+  for (let i = 1; i <= 15; i += 1) {
+    t += 16;
+    out = filter.filter(5, t);
+    const distFrom180 = Math.abs(shortestAngleDeltaDeg(out, 180));
+    assert.ok(distFrom180 > 150, `Filter swung backward toward 180: ${out}`);
+  }
+  assert.ok(Math.abs(shortestAngleDeltaDeg(out, 5)) < 4, `Expected convergence near 5 deg, got ${out}`);
+
+  // Stationary ±2° jitter attenuation
+  filter.reset();
+  const jitterSamples = [100, 102, 98, 102, 98, 101.8, 98.2, 102, 98, 101.5, 98.5, 102];
+  const outputs: number[] = [];
+  let jt = 5_000;
+  for (const s of jitterSamples) {
+    jt += 20;
+    outputs.push(filter.filter(s, jt));
+  }
+  const maxDev = Math.max(...outputs.slice(2).map((v) => Math.abs(shortestAngleDeltaDeg(v, 100))));
+  assert.ok(maxDev < 1.35, `Expected ±2° jitter to attenuate below 1.35°, got ${maxDev}`);
+
+  // Fast 90° turn tracks quickly with low lag
+  filter.reset();
+  let ft = 10_000;
+  filter.filter(0, ft);
+  for (let i = 1; i <= 15; i += 1) {
+    ft += 16;
+    out = filter.filter(90, ft);
+  }
+  assert.ok(Math.abs(shortestAngleDeltaDeg(out, 90)) < 5, `Expected fast turn within 5° of 90°, got ${out}`);
+});
+
+test('stepAngularSpring: crosses North monotonically, settles cleanly, and handles varied dt', () => {
+  let state = { angleDeg: 350, velocityDegPerSec: 0 };
+  let prevErr = Math.abs(shortestAngleDeltaDeg(state.angleDeg, 20));
+  let settled = false;
+
+  for (let i = 0; i < 60; i += 1) {
+    const next = stepAngularSpring(state, 20, 1 / 60, 12);
+    const err = Math.abs(shortestAngleDeltaDeg(next.angleDeg, 20));
+    assert.ok(err <= prevErr + 1e-6, `Expected monotonic approach without overshoot: prev=${prevErr}, curr=${err}`);
+    prevErr = err;
+    state = { angleDeg: next.angleDeg, velocityDegPerSec: next.velocityDegPerSec };
+    if (next.settled) {
+      settled = true;
+      break;
+    }
+  }
+  assert.equal(settled, true);
+  assert.equal(state.angleDeg, 20);
+  assert.equal(state.velocityDegPerSec, 0);
+
+  // Stability across 120Hz, 30Hz, and huge spike dt=5s (clamped to 0.1s)
+  for (const dt of [1 / 120, 1 / 30, 5]) {
+    const res = stepAngularSpring({ angleDeg: 10, velocityDegPerSec: 40 }, 45, dt, 12);
+    assert.ok(Number.isFinite(res.angleDeg) && Number.isFinite(res.velocityDegPerSec));
+    assert.ok(res.angleDeg >= 0 && res.angleDeg < 360);
+  }
+});
+
+test('computeTiltCompensatedAzimuthFromMatrix: consistent across 0/45/90 deg pitch and null when degenerate', () => {
+  // Build ENU rotation matrix R = Rz(-yaw) * Rx(pitch), row-major 3x3
+  // At pitch=0 (flat), phone +Y points along world heading azimuth yaw clockwise from North:
+  //   screen +X = [cos(yaw), -sin(yaw), 0], screen +Y = [sin(yaw), cos(yaw), 0], screen +Z = [0, 0, 1]
+  // Tilting phone upright by pitch theta around screen +X rotates +Y and +Z in the heading/Up plane:
+  //   col0 (+X) = [cos(yaw), -sin(yaw), 0]
+  //   col1 (+Y) = [sin(yaw)*cos(p), cos(yaw)*cos(p), sin(p)]
+  //   col2 (+Z) = [-sin(yaw)*sin(p), -cos(yaw)*sin(p), cos(p)]
+  const makeMatrix = (yawDeg: number, pitchDeg: number): number[] => {
+    const y = (yawDeg * Math.PI) / 180;
+    const p = (pitchDeg * Math.PI) / 180;
+    const cy = Math.cos(y);
+    const sy = Math.sin(y);
+    const cp = Math.cos(p);
+    const sp = Math.sin(p);
+    return [
+      cy, sy * cp, -sy * sp,
+      -sy, cy * cp, -cy * sp,
+      0, sp, cp,
+    ];
+  };
+
+  for (const yaw of [0, 90, 180, 270]) {
+    for (const pitch of [0, 45, 90]) {
+      const az = computeTiltCompensatedAzimuthFromMatrix(makeMatrix(yaw, pitch));
+      assert.ok(az !== null, `Expected non-null azimuth for yaw=${yaw}, pitch=${pitch}`);
+      assert.ok(
+        Math.abs(shortestAngleDeltaDeg(az!, yaw)) < 0.05,
+        `Expected azimuth ${yaw}° at pitch=${pitch}°, got ${az}`,
+      );
+    }
+  }
+
+  // Degenerate zero matrix returns null
+  assert.equal(computeTiltCompensatedAzimuthFromMatrix([0, 0, 0, 0, 0, 0, 0, 0, 0]), null);
+});
+
+test('resolveMapLocationButtonState: maps readiness and geo status to off, locating, and active', () => {
+  assert.equal(
+    resolveMapLocationButtonState({
+      readinessEnabled: false,
+      readinessPermission: 'granted',
+      geoStatus: 'idle',
+      hasPosition: false,
+    }),
+    'off',
+  );
+  assert.equal(
+    resolveMapLocationButtonState({
+      readinessEnabled: true,
+      readinessPermission: 'denied',
+      geoStatus: 'idle',
+      hasPosition: true,
+    }),
+    'off',
+  );
+  assert.equal(
+    resolveMapLocationButtonState({
+      readinessEnabled: true,
+      readinessPermission: 'granted',
+      readinessLoading: true,
+      geoStatus: 'idle',
+      hasPosition: false,
+    }),
+    'locating',
+  );
+  assert.equal(
+    resolveMapLocationButtonState({
+      readinessEnabled: true,
+      readinessPermission: 'granted',
+      geoStatus: 'locating',
+      hasPosition: false,
+    }),
+    'locating',
+  );
+  assert.equal(
+    resolveMapLocationButtonState({
+      readinessEnabled: true,
+      readinessPermission: 'granted',
+      geoStatus: 'active',
+      hasPosition: true,
+    }),
+    'active',
+  );
 });

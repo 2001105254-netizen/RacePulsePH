@@ -13,7 +13,13 @@ import {
   reverseCanonicalGeometry,
 } from '../src/lib/gpxRoute';
 import { createEmptyRouteGeometry, processCanonicalGeometry } from '../src/lib/routes/geometry';
-import { locateAtChainage, projectCoordinateToRoute, reanchorMarkersForRoute, deriveDefaultChapters } from '../src/lib/routes/anchoring';
+import {
+  buildRouteMarkersFromGpxWaypoints,
+  deriveDefaultChapters,
+  locateAtChainage,
+  projectCoordinateToRoute,
+  reanchorMarkersForRoute,
+} from '../src/lib/routes/anchoring';
 import {
   bindAndPublishRaceRouteCommand,
   createPresetDraftCommand,
@@ -1727,4 +1733,169 @@ test('24. Route Studio and mobile GPS precision distinguishes manual map anchor 
   assert.equal(coarseState.acceptedPoints.length, 1); // Only the manual anchor was accepted
   assert.equal(coarseState.rejectedCount, 1);
   assert.match(coarseState.lastRejectReason || '', /exceeds 25m gate/);
+});
+
+test('25. GPX export emits rich checkpoints and course metadata and round-trips cleanly via parseGpxRoute + buildRouteMarkersFromGpxWaypoints', () => {
+  const geometry = {
+    version: 1 as const,
+    sourceKind: 'drawn' as const,
+    segments: [
+      {
+        id: 'seg_1',
+        name: 'Malaybalay Loop',
+        sourceKind: 'drawn' as const,
+        surfaceType: 'paved' as const,
+        points: [
+          { lat: 8.1510, lon: 125.1250, ele: 620 },
+          { lat: 8.1528, lon: 125.1268, ele: 628 },
+          { lat: 8.1558, lon: 125.1286, ele: 642 },
+          { lat: 8.1574, lon: 125.1296, ele: 650 },
+          { lat: 8.1511, lon: 125.1251, ele: 621 },
+        ],
+      },
+    ],
+  };
+  const processed = processCanonicalGeometry(geometry);
+  const markers = [
+    {
+      id: 'm_start',
+      kind: 'start' as const,
+      name: 'Start',
+      description: 'Sawaga Bridge start line',
+      latitude: 8.1510,
+      longitude: 125.1250,
+      chainageM: 0,
+      segmentIndex: 0,
+      pointIndex: 0,
+      passNumber: 1,
+      offsetMeters: 0,
+      needsReview: false,
+      offCourseBlocked: false,
+      offCourseConfirmed: false,
+      services: ['Timing mat'],
+      photos: [],
+      visibility: 'draft' as const,
+    },
+    {
+      id: 'm_cp1',
+      kind: 'timing' as const,
+      name: 'Checkpoint 1',
+      description: 'Fortich junction split',
+      instruction: 'Stay on right shoulder',
+      latitude: 8.1528,
+      longitude: 125.1268,
+      chainageM: 280,
+      segmentIndex: 0,
+      pointIndex: 1,
+      passNumber: 1,
+      offsetMeters: 0,
+      needsReview: false,
+      offCourseBlocked: false,
+      offCourseConfirmed: false,
+      timingCheckpointId: 'cp_1',
+      cutoffMinutes: 45,
+      services: ['Water', 'Timing mat'],
+      photos: [],
+      visibility: 'public' as const,
+    },
+    {
+      id: 'm_cp2',
+      kind: 'aid' as const,
+      name: 'Checkpoint 2',
+      description: 'Barangay 9 Aid',
+      latitude: 8.1558,
+      longitude: 125.1286,
+      chainageM: 650,
+      segmentIndex: 0,
+      pointIndex: 2,
+      passNumber: 1,
+      offsetMeters: 0,
+      needsReview: false,
+      offCourseBlocked: false,
+      offCourseConfirmed: false,
+      services: ['Water', 'Electrolytes'],
+      photos: [],
+      visibility: 'public' as const,
+    },
+    {
+      id: 'm_finish',
+      kind: 'finish' as const,
+      name: 'Finish',
+      description: 'Sawaga Bridge finish arch',
+      latitude: 8.1511,
+      longitude: 125.1251,
+      chainageM: processed.distanceM,
+      segmentIndex: 0,
+      pointIndex: 4,
+      passNumber: 2,
+      offsetMeters: 0,
+      needsReview: false,
+      offCourseBlocked: false,
+      offCourseConfirmed: false,
+      services: ['Medal', 'Timing mat'],
+      photos: [],
+      visibility: 'draft' as const,
+    },
+  ];
+
+  // Authoring export (Route Studio): includes draft + public markers and rich GPX 1.1 metadata
+  const studioXml = exportSanitizedGpx(geometry, {
+    title: 'Test Run For Checkpoint Feature',
+    description: 'Malaybalay city test loop',
+    region: 'Bukidnon',
+    activity: 'trail',
+    raceName: 'Test Run For Checkpoint Feature',
+    raceDate: '2026-12-09',
+    distanceLabel: '5K',
+    advertisedKm: 5,
+    author: 'RacePulsePH',
+    distanceM: processed.distanceM,
+    elevationGainM: processed.elevationGainM,
+    elevationLossM: processed.elevationLossM,
+    markers,
+    includeDraftMarkers: true,
+  });
+
+  // Still strictly sanitized: no raw device timestamps or vendor extensions
+  assert.ok(!studioXml.includes('<time>'));
+  assert.ok(!studioXml.includes('<extensions>'));
+  // Full standard GPX 1.1 metadata + bounds + track type
+  assert.ok(studioXml.includes('<metadata>'));
+  assert.ok(studioXml.includes('<author><name>RacePulsePH</name></author>'));
+  assert.ok(studioXml.includes('<keywords>'));
+  assert.ok(studioXml.includes('<bounds '));
+  assert.ok(studioXml.includes('<type>trail_running</type>'));
+  assert.ok(studioXml.includes('Region: Bukidnon'));
+  // All 4 waypoints exported (including draft Start & Finish when includeDraftMarkers=true)
+  assert.ok(studioXml.includes('<name>Start</name>'));
+  assert.ok(studioXml.includes('<name>Checkpoint 1</name>'));
+  assert.ok(studioXml.includes('<name>Checkpoint 2</name>'));
+  assert.ok(studioXml.includes('<name>Finish</name>'));
+  assert.ok(studioXml.includes('<ele>628.0</ele>'));
+  assert.ok(studioXml.includes('<sym>Flag, Blue</sym>'));
+  assert.ok(studioXml.includes('<cmt>'));
+  assert.ok(studioXml.includes('Cutoff 45 min'));
+  assert.ok(studioXml.includes('Services: Water, Timing mat'));
+
+  // Round-trip parse restores metadata AND all 4 checkpoints
+  const reparsed = parseGpxRoute(studioXml);
+  assert.equal(reparsed.waypoints.length, 4);
+  assert.equal(reparsed.metadata?.title, 'Test Run For Checkpoint Feature');
+  assert.equal(reparsed.metadata?.region, 'Bukidnon');
+  assert.equal(reparsed.metadata?.activity, 'trail');
+  assert.equal(reparsed.metadata?.raceName, 'Test Run For Checkpoint Feature');
+  assert.equal(reparsed.metadata?.distanceLabel, '5K');
+
+  const rebuilt = buildRouteMarkersFromGpxWaypoints(reparsed);
+  assert.equal(rebuilt.length, 4);
+  assert.deepEqual(rebuilt.map((m) => m.name), ['Start', 'Checkpoint 1', 'Checkpoint 2', 'Finish']);
+  assert.deepEqual(rebuilt.map((m) => m.kind), ['start', 'timing', 'aid', 'finish']);
+  const cp1 = rebuilt.find((m) => m.name === 'Checkpoint 1')!;
+  assert.equal(cp1.cutoffMinutes, 45);
+  assert.deepEqual(cp1.services, ['Water', 'Timing mat']);
+  assert.equal(cp1.instruction, 'Stay on right shoulder');
+  assert.equal(cp1.timingCheckpointId, 'cp_1');
+  assert.equal(cp1.description, 'Fortich junction split');
+  const finish = rebuilt.find((m) => m.name === 'Finish')!;
+  assert.equal(finish.passNumber, 2);
 });

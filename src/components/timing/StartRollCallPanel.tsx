@@ -13,6 +13,7 @@ import { resolveWaveReadinessPhase, resolveWaveTimingSettings } from '../../lib/
 import { getCheckpointByType, getWaveStartTime } from '../../lib/timing';
 import { ChipRead, Race, RunnerProfile, RunnerResult, WaveTimingSettings } from '../../types';
 import { useFeedback } from '../ui/FeedbackProvider';
+import { DatePicker } from '../ui/DatePicker';
 import { FreeSlotName } from '../ui/FreeSlotName';
 import { Select } from '../ui/Select';
 import { WaveSettingsDrawer } from './WaveSettingsDrawer';
@@ -832,13 +833,14 @@ export function StartRollCallPanel({
                     <label className="block text-xs font-semibold uppercase tracking-wider text-amber-800 dark:text-amber-300">
                       {waveStartTime ? 'Verified official gun time' : 'Schedule wave gun start time'}
                     </label>
-                    <input
-                      type="datetime-local"
-                      step="1"
+                    <DatePicker
+                      mode="datetime"
+                      includeSeconds
+                      aria-label={waveStartTime ? 'Verified official gun time' : 'Schedule wave gun start time'}
                       value={gunTimeInput}
-                      onChange={(event) => setGunTimeInput(event.target.value)}
+                      onChange={setGunTimeInput}
                       disabled={!!settingDistance}
-                      className="w-full min-h-11 glass-inset px-3 py-2 text-xs font-semibold font-mono text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-amber-500/50 disabled:opacity-60"
+                      triggerClassName="text-xs"
                     />
                     <p className="text-xs font-mono text-[var(--text-secondary)] tabular-nums">{gunTimeInput ? formatClockTime(new Date(gunTimeInput)) : '--'}</p>
                     <p className="text-xs leading-relaxed text-[var(--text-secondary)]">

@@ -1,7 +1,18 @@
 function can(s, key) { return s?.permissions?.[key] === true; }
 function scope(s, raceId) { return s?.scope === 'all' || (s?.allowedRaceIds || []).includes(raceId); }
+function normalizeBibKey(bib) { return String(bib || '').trim().toUpperCase().replace(/[^A-Z0-9_-]+/g, '-'); }
+function ownsBib(s, raceId, bibNumber) {
+  if (!can(s, 'personal.results') || typeof raceId !== 'string' || typeof bibNumber !== 'string') return false;
+  const target = normalizeBibKey(bibNumber);
+  if (!target) return false;
+  return (s.ownSplits || []).some(r => r.raceId === raceId && normalizeBibKey(r.bibNumber) === target);
+}
 function visible(s, type, record) {
   if (type === 'orders') return can(s, 'engraving.view') || (can(s, 'personal.engraving') && record.ownerUid === s.uid);
+  if (type === 'livePositions') {
+    if (record?.shareLive !== true) return false;
+    return ((can(s, 'timing.view') || can(s, 'hub.view') || can(s, 'hub.manage')) && scope(s, record.raceId)) || ownsBib(s, record.raceId, record.bibNumber);
+  }
   return (can(s, 'timing.view') && scope(s, record.raceId)) || (can(s, 'personal.results') && (s.ownSplits || []).some(r => r.raceId === record.raceId && r.bibNumber === record.bibNumber));
 }
 function authorize(s, method, route, body, existing) {
@@ -58,9 +69,33 @@ function authorize(s, method, route, body, existing) {
   if (cleanRoute === '/api/bridge/spool/ack') {
     return method === 'POST' && can(s, 'timing.scan') && typeof payload.raceId === 'string' && scope(s, payload.raceId);
   }
+  if (cleanRoute === '/api/live-positions') {
+    if (typeof payload.raceId !== 'string' || !payload.raceId.trim()) return false;
+    if (method === 'GET') {
+      return ((can(s, 'timing.view') || can(s, 'hub.view') || can(s, 'hub.manage')) && scope(s, payload.raceId))
+        || (can(s, 'personal.results') && (s.ownSplits || []).some(r => r.raceId === payload.raceId));
+    }
+    if (method === 'POST') {
+      if (payload.shareLive !== true || typeof payload.bibNumber !== 'string' || !payload.bibNumber.trim()) return false;
+      return ownsBib(s, payload.raceId, payload.bibNumber) || (can(s, 'timing.scan') && scope(s, payload.raceId));
+    }
+    return false;
+  }
+  if (cleanRoute === '/api/live-positions/beacon-key') {
+    if (method !== 'POST' || typeof payload.raceId !== 'string' || !payload.raceId.trim() || typeof payload.bibNumber !== 'string' || !payload.bibNumber.trim()) return false;
+    return ownsBib(s, payload.raceId, payload.bibNumber);
+  }
+  if (cleanRoute === '/api/live-positions/relay') {
+    if (method !== 'POST' || typeof payload.raceId !== 'string' || !payload.raceId.trim()) return false;
+    return ((can(s, 'timing.scan') || can(s, 'timing.view') || can(s, 'hub.manage')) && scope(s, payload.raceId))
+      || (can(s, 'personal.results') && (s.ownSplits || []).some(r => r.raceId === payload.raceId));
+  }
   if (cleanRoute === '/api/wave-starts') {
     if (method === 'GET') {
-      return (can(s, 'timing.view') || can(s, 'timing.start')) && typeof payload.raceId === 'string' && scope(s, payload.raceId);
+      return typeof payload.raceId === 'string' && (
+        ((can(s, 'timing.view') || can(s, 'timing.start')) && scope(s, payload.raceId))
+        || (can(s, 'personal.results') && (s.ownSplits || []).some(r => r.raceId === payload.raceId))
+      );
     }
     if (method === 'POST') {
       if (typeof payload.raceId !== 'string' || !scope(s, payload.raceId)) return false;

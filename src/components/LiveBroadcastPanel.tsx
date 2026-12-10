@@ -1,5 +1,6 @@
 import { createPortal } from 'react-dom';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import LiveRunnerMap from './routes/LiveRunnerMap';
 import { doc, onSnapshot, setDoc, updateDoc } from 'firebase/firestore';
 import {
   AlertTriangle,
@@ -1681,7 +1682,9 @@ export default function LiveBroadcastPanel({ uid: _uid, launchRequest }: LiveBro
                                 <span className="px-2 py-1 rounded-md border border-[var(--border-default)] bg-[var(--surface-inset)] text-xs font-mono text-[var(--text-secondary)]">
                                   {read.source === 'rfid-bridge'
                                     ? `RFID${read.antenna ? ` · ANT ${read.antenna}` : ''}`
-                                    : 'Manual'}
+                                    : read.source === 'gps-checkpoint'
+                                      ? 'GPS/GPX'
+                                      : 'Manual'}
                                 </span>
                               </td>
                             </tr>
@@ -1714,7 +1717,11 @@ export default function LiveBroadcastPanel({ uid: _uid, launchRequest }: LiveBro
                                 {formatDisplayClock(read.timestamp)}
                               </p>
                               <p className="text-xs font-mono text-[var(--text-secondary)]">
-                                {read.source === 'rfid-bridge' ? 'RFID' : 'Manual'}
+                                {read.source === 'rfid-bridge'
+                                  ? 'RFID'
+                                  : read.source === 'gps-checkpoint'
+                                    ? 'GPS/GPX'
+                                    : 'Manual'}
                               </p>
                             </div>
                           </div>
@@ -1806,6 +1813,15 @@ export default function LiveBroadcastPanel({ uid: _uid, launchRequest }: LiveBro
                     )}
                   </div>
 
+                  {activeRace && (canViewTiming || activeRace.liveBroadcastEnabled) && (
+                    <LiveRunnerMap
+                      race={activeRace}
+                      chipReads={chipReads}
+                      runners={runnerProfiles}
+                      enableLanRelay={canViewTiming}
+                      includeRfidOnlyParticipants={canViewTiming}
+                    />
+                  )}
                   {/* Course Map URL Input */}
                   <div>
                     <div className="flex items-center justify-between gap-2 mb-1">

@@ -28,7 +28,6 @@ function scheduleIdleTeardown() {
     if (subscribers.size === 0 && unsubscribeFirestore) {
       unsubscribeFirestore();
       unsubscribeFirestore = null;
-      hasSnapshot = false;
       finishLoadingTask('store:races');
     }
   }, IDLE_TEARDOWN_MS);
@@ -42,10 +41,10 @@ function notifyAll() {
 
 function ensureStarted() {
   clearTeardownTimer();
-  if (unsubscribeFirestore) return;
-  if (!hasSnapshot) {
+  if (!hasSnapshot && !lastError && subscribers.size > 0) {
     startLoadingTask('store:races', { label: 'Loading races' });
   }
+  if (unsubscribeFirestore) return;
   unsubscribeFirestore = onSnapshot(
     collection(db, 'races'),
     (snapshot) => {
@@ -100,6 +99,7 @@ export function subscribeSharedRaces(listener: RacesSubscriber): () => void {
   ensureStarted();
   return () => {
     subscribers.delete(listener);
+    if (subscribers.size === 0) finishLoadingTask('store:races');
     scheduleIdleTeardown();
   };
 }

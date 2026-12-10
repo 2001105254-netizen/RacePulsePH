@@ -17,6 +17,10 @@ local_rfid_events.ndjson
 local_wave_starts.json
 local_wave_timing_settings.json
 local_wave_timing_settings.ndjson
+local_live_positions.json
+local_live_positions.ndjson
+local_mesh_registry.json
+.lan_beacon.key
 bridge_race_binding.json
 bridge_race_binding.json.*.tmp
 spool_transfer_ack.json
@@ -29,6 +33,7 @@ rfid-bridge/bin/
 rfid-bridge/obj/
 rfid-station/bin/
 rfid-station/obj/
+gpx-studio/target/
 release/
 
 # Scratch files, test artifacts, and evidence screenshots

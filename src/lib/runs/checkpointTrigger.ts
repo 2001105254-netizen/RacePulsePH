@@ -28,6 +28,7 @@ export interface CheckpointTriggerState {
 }
 
 export interface PendingCheckpointPassPayload {
+  shareLive?: boolean;
   requestId: string;
   raceId: string;
   distanceId?: string;
@@ -86,9 +87,12 @@ export function evaluateCheckpointCrossings(
   const triggered: CheckpointPassEvent[] = [];
   let nextTriggeredMap = state.triggeredCheckpointIds;
 
-  if (Number.isFinite(fix.accuracyM) && fix.accuracyM <= 65) {
+  const validCourseFix = fix.onCourse === true && Number.isFinite(fix.accuracyM) && fix.accuracyM > 0 && fix.accuracyM <= 65 && typeof fix.chainageM === 'number' && Number.isFinite(fix.chainageM);
+  if (validCourseFix) {
     for (const marker of markers) {
-      const cpId = marker.timingCheckpointId?.trim();
+      // Start and finish are recorded exclusively by RFID scanners; GPS/GPX triggers intermediate checkpoints only.
+      if (marker.kind === 'start' || marker.kind === 'finish') continue;
+      const cpId = marker.timingCheckpointId?.trim() || (marker.kind === 'timing' ? marker.id : '');
       if (!cpId) continue;
       if (nextTriggeredMap[cpId]) continue;
 
@@ -96,7 +100,8 @@ export function evaluateCheckpointCrossings(
         { latitude: fix.rawLat, longitude: fix.rawLon },
         { latitude: marker.latitude, longitude: marker.longitude },
       );
-      const insideGeofence = distM <= effectiveRadiusM;
+      const insideGeofence = fix.onCourse === true && distM <= effectiveRadiusM &&
+        typeof fix.chainageM === 'number' && Math.abs(fix.chainageM - marker.chainageM) <= effectiveRadiusM;
       const crossedAlongRoute =
         fix.onCourse === true &&
         typeof fix.chainageM === 'number' &&
@@ -105,7 +110,7 @@ export function evaluateCheckpointCrossings(
         state.lastChainageM < marker.chainageM &&
         fix.chainageM >= marker.chainageM &&
         fix.chainageM <= marker.chainageM + CHAINAGE_PASS_AHEAD_TOLERANCE_M &&
-        distM <= MAX_CHECKPOINT_GEOFENCE_M * 1.5;
+        distM <= Math.min(90, Math.max(45, DEFAULT_CHECKPOINT_GEOFENCE_M + fix.accuracyM));
 
       if (insideGeofence || crossedAlongRoute) {
         if (nextTriggeredMap === state.triggeredCheckpointIds) {
@@ -134,9 +139,9 @@ export function evaluateCheckpointCrossings(
     nextState: {
       triggeredCheckpointIds: nextTriggeredMap,
       lastChainageM:
-        typeof fix.chainageM === 'number' && Number.isFinite(fix.chainageM)
+        validCourseFix && typeof fix.chainageM === 'number' && Number.isFinite(fix.chainageM)
           ? fix.chainageM
-          : state.lastChainageM,
+          : null,
     },
     triggered,
   };
@@ -178,7 +183,7 @@ function savePendingCheckpointQueue(
     if (items.length === 0) {
       store.removeItem(`${QUEUE_STORAGE_PREFIX}${uid}`);
     } else {
-      store.setItem(`${QUEUE_STORAGE_PREFIX}${uid}`, JSON.stringify(items.slice(-50)));
+      store.setItem(`${QUEUE_STORAGE_PREFIX}${uid}`, JSON.stringify(items.slice(-500)));
     }
   } catch {
     // Best-effort offline persistence
@@ -192,27 +197,37 @@ export function enqueuePendingCheckpointPass(
 ): PendingCheckpointPassPayload[] {
   const existing = loadPendingCheckpointQueue(uid, storage);
   const deduped = existing.filter(
-    (item) => !(item.raceId === payload.raceId && item.checkpointId === payload.checkpointId),
+    (item) => !(item.raceId === payload.raceId && item.publicationId === payload.publicationId && item.checkpointId === payload.checkpointId),
   );
   const next = [...deduped, payload];
   savePendingCheckpointQueue(uid, next, storage);
   return next;
 }
 
-export async function flushPendingCheckpointQueue(
+const activeFlushes = new Map<string, Promise<{ synced: number; remaining: number }>>();
+
+export function flushPendingCheckpointQueue(
   uid: string,
   sender: (payload: PendingCheckpointPassPayload) => Promise<unknown>,
   storage?: StorageLike | null,
+  onRejected?: (payload: PendingCheckpointPassPayload, error: unknown) => void,
 ): Promise<{ synced: number; remaining: number }> {
+  const running = activeFlushes.get(uid);
+  if (running) return running;
+  const promise = flushQueueOnce(uid, sender, storage, onRejected).finally(() => { activeFlushes.delete(uid); });
+  activeFlushes.set(uid, promise);
+  return promise;
+}
+
+async function flushQueueOnce(uid: string, sender: (payload: PendingCheckpointPassPayload) => Promise<unknown>, storage?: StorageLike | null, onRejected?: (payload: PendingCheckpointPassPayload, error: unknown) => void): Promise<{ synced: number; remaining: number }> {
   const items = loadPendingCheckpointQueue(uid, storage);
   if (items.length === 0) return { synced: 0, remaining: 0 };
-
-  const remaining: PendingCheckpointPassPayload[] = [];
+  const processed = new Set<string>();
   let synced = 0;
-
-  for (const item of items) {
+  for (const item of items.sort((a, b) => Date.parse(a.crossedAt) - Date.parse(b.crossedAt))) {
     try {
       await sender(item);
+      processed.add(item.requestId);
       synced += 1;
     } catch (err) {
       const status =
@@ -220,13 +235,16 @@ export async function flushPendingCheckpointQueue(
           ? Number((err as { status?: unknown }).status)
           : 0;
       // Drop permanently rejected client errors (400/403/404/409); keep network/5xx errors for retry
-      if (status >= 400 && status < 500 && status !== 429) {
+      if (status >= 400 && status < 500 && status !== 429 && status !== 401 && status !== 408) {
+        processed.add(item.requestId);
+        onRejected?.(item, err);
         continue;
       }
-      remaining.push(item);
+      break;
     }
   }
-
+  // Read the latest queue again: fixes captured while the upload was pending must survive.
+  const remaining = loadPendingCheckpointQueue(uid, storage).filter((item) => !processed.has(item.requestId));
   savePendingCheckpointQueue(uid, remaining, storage);
   return { synced, remaining: remaining.length };
 }

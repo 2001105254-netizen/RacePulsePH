@@ -2,16 +2,17 @@ import React, { createContext, useContext, useEffect, useMemo, useState } from '
 import { getSharedRacesSnapshot, subscribeSharedRaces } from './racesStore';
 import { subscribeUserAccess } from './userAccessStore';
 import { auth, signOutUser } from '../firebase';
-import { Race, UserProfile } from '../types';
+import { Race, UserProfile, UserRole } from '../types';
 import { defaults } from './accessPolicy';
 import { getAppCheckHeaders } from './botProtection';
 import { resolveCloudFunctionBaseUrl } from './devFunctionsProxy';
-import { trackLoadingPromise } from './loadingProgress';
+import { trackForegroundPromise } from './loadingProgress';
 import { boundedFetch, parseRetryAfterSeconds } from './resilientFetch';
+import { isTrustedLanApiUrl } from './runs/offlineRaceContext';
 import catalog from './access-presets.json';
 type AccessState = { overrides?: Record<string, boolean>; permissions?: Record<string, boolean>; scope?: string; raceIds?: string[]; status?: string; revision?: number };
-type AccessContextValue = { can: (key: string) => boolean; inScope: (race: Race) => boolean; authority: boolean; ready: boolean; suspended: boolean; state: AccessState; version: string };
-const denied: AccessContextValue = { can: () => false, inScope: () => false, authority: false, ready: false, suspended: false, state: {}, version: '' };
+type AccessContextValue = { can: (key: string) => boolean; inScope: (race: Race) => boolean; authority: boolean; role?: UserRole | null; ready: boolean; suspended: boolean; state: AccessState; version: string };
+const denied: AccessContextValue = { can: () => false, inScope: () => false, authority: false, role: null, ready: false, suspended: false, state: {}, version: '' };
 const Context = createContext(denied);
 export const AccessContext = Context;
 export const useAccess = () => useContext(Context);
@@ -144,7 +145,7 @@ export function AccessProvider({ profile, children, onLoadState }: { profile: Us
     // contain a selected or owned-only scope from before the role was changed;
     // that must never hide races or lock the Super Admin out of Race Setup.
     const scope = profile.role === 'superadmin' ? 'all' : (state.scope || (profile.role === 'admin' ? 'all' : 'owned-assigned'));
-    return { ready, suspended: state.status === 'suspended', can, authority: active && profile.role === 'superadmin', state, version: `${profile.uid}:${profile.role}:${profile.approved}:${state.revision || 0}`,
+    return { ready, suspended: state.status === 'suspended', can, authority: active && profile.role === 'superadmin', role: active ? profile.role : null, state, version: `${profile.uid}:${profile.role}:${profile.approved}:${state.revision || 0}`,
       inScope: race => active && (scope === 'all' || (scope === 'selected' && (state.raceIds || []).includes(race.id)) || (scope === 'owned-assigned' && (race.createdBy === profile.uid || (race.organizerIds || []).includes(profile.uid)))) };
   }, [profile, state, ready]);
   if (error) {
@@ -221,48 +222,33 @@ export function clearStoredLanLease(uid?: string): void {
 }
 
 function resolveLanCircuitKey(url: string): string {
-  const path = url.split('?')[0];
+  const path = url.startsWith('/api/')
+    ? url.split('?')[0]
+    : (() => {
+        try {
+          return new URL(url).pathname;
+        } catch {
+          return url.split('?')[0];
+        }
+      })();
   if (path.startsWith('/api/rfid-events')) return '/api/rfid-events';
   if (path.startsWith('/api/bridge/spool')) return '/api/bridge/spool';
   if (path.startsWith('/api/chip-reads')) return '/api/chip-reads';
   if (path.startsWith('/api/orders')) return '/api/orders';
   if (path.startsWith('/api/wave-starts')) return '/api/wave-starts';
+  if (path.startsWith('/api/live-positions')) return '/api/live-positions';
   if (path.startsWith('/api/lan-session')) return '/api/lan-session';
   return '/api/lan';
 }
 
 let fetchTrackSeq = 0;
 
-function shouldTrackForegroundFetch(url: string, init: RequestInit): boolean {
-  const pathOnly = url.split('?')[0];
-  if (
-    pathOnly === '/api/bridge/spool/summary'
-    || pathOnly === '/api/bridge/spool/events'
-    || pathOnly === '/api/bridge/bind-race'
-    || pathOnly === '/api/bridge/race-summary'
-    || pathOnly === '/api/rfid-events'
-    || pathOnly === '/api/rfid-events/stream'
-    || pathOnly === '/api/rfid-test-events/stream'
-    || pathOnly === '/api/health'
-    || pathOnly === '/api/readyz'
-  ) {
-    return false;
-  }
-  const method = (init.method || 'GET').toUpperCase();
-  if (
-    method === 'GET'
-    && (pathOnly === '/api/wave-starts' || pathOnly === '/api/wave-timing-settings')
-  ) {
-    return false;
-  }
-  return true;
-}
-
-export async function authenticatedFetch(url: string, init: RequestInit = {}) {
+// Background polling, telemetry, and sync must not restart global view loading.
+export async function authenticatedFetch(url: string, init: RequestInit = {}, foregroundLabel?: string) {
   const runFetch = async () => {
     const user = auth.currentUser;
     if (!user) throw new Error('Sign in to continue.');
-    const isLanApi = url.startsWith('/api/');
+    const isLanApi = isTrustedLanApiUrl(url);
     const storedLease = isLanApi ? readStoredLanLease(user.uid) : '';
 
     let token = '';
@@ -316,13 +302,8 @@ export async function authenticatedFetch(url: string, init: RequestInit = {}) {
     return response;
   };
 
-  if (!shouldTrackForegroundFetch(url, init)) {
-    return runFetch();
-  }
-  fetchTrackSeq += 1;
-  return trackLoadingPromise(`fetch:${fetchTrackSeq}`, runFetch(), {
-    label: 'Syncing with server',
-  });
+  if (foregroundLabel) fetchTrackSeq += 1;
+  return trackForegroundPromise(`fetch:${fetchTrackSeq}`, runFetch(), foregroundLabel);
 }
 export async function accessCommand(path: string, body: object) {
   const url = resolveCloudFunctionBaseUrl({
@@ -330,7 +311,8 @@ export async function accessCommand(path: string, body: object) {
     defaultUrl: 'https://asia-southeast1-racepulseph.cloudfunctions.net/accessApi',
     functionName: 'accessApi',
   });
-  const response = await authenticatedFetch(`${url}/${path}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const foregroundLabel = ['save', 'restore', 'remove', 'history'].includes(path) ? 'Updating access settings' : undefined;
+  const response = await authenticatedFetch(`${url}/${path}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }, foregroundLabel);
   const result = await response.json().catch(() => ({}));
   if (!response.ok) {
     const retryAfter = parseRetryAfterSeconds(response, result);

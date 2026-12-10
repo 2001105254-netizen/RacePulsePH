@@ -698,7 +698,7 @@ const RunnerHomePanel = memo(function RunnerHomePanel({
                           )}
                             {isTestRace(featuredEvent) && (
                               <span className="inline-flex items-center px-2 py-0.5 rounded-md border border-amber-500/35 bg-amber-500/10 text-xs font-semibold text-amber-800 dark:text-amber-300">
-                                Test Race
+                                Test Run
                               </span>
                             )}
                           <span className="inline-flex items-center px-2 py-0.5 rounded-md border border-[var(--border-default)] bg-[var(--surface-inset)] text-xs font-semibold text-[var(--text-secondary)]">
@@ -812,7 +812,7 @@ const RunnerHomePanel = memo(function RunnerHomePanel({
                               </span>
                               {isTestRace(race) && (
                                 <span className="inline-flex items-center px-2 py-0.5 rounded-md border border-amber-500/35 bg-amber-500/10 text-xs font-semibold text-amber-800 dark:text-amber-300">
-                                  Test
+                                  Test Run
                                 </span>
                               )}
                               {countdown && (
@@ -1200,7 +1200,7 @@ const RunnerHomePanel = memo(function RunnerHomePanel({
                               )}
                               {testRace && (
                                 <span className="inline-flex items-center px-2 py-0.5 rounded-md border border-amber-500/35 bg-amber-500/10 text-xs font-semibold text-amber-800 dark:text-amber-300">
-                                  Test
+                                  Test Run
                                 </span>
                               )}
                               <span

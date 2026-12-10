@@ -6,6 +6,7 @@ import { AccessContext } from '../../src/lib/access';
 import { defaults } from '../../src/lib/accessPolicy';
 import { WorkspaceHeaderProvider } from '../../src/lib/workspaceHeader';
 import FeedbackProvider from '../../src/components/ui/FeedbackProvider';
+import RunnerRecordPanel from '../../src/components/runner/RunnerRecordPanel';
 import { RecordLiveView, type LiveCheckpointStatusItem } from '../../src/components/runner/RunnerRecordViews';
 import { TimingConsoleForRace } from '../../src/components/TimingConsole';
 import { processCanonicalGeometry } from '../../src/lib/routes/geometry';
@@ -13,7 +14,7 @@ import { createGpsFilterState } from '../../src/lib/routes/gpsFilter';
 import type { RouteMarker, RouteSelectionState } from '../../src/lib/routes/types';
 import type { RunnerLocationProjection } from '../../src/lib/routes/useRunnerGeolocation';
 import type { ActiveRunSession, RunSplitKm } from '../../src/lib/runs/types';
-import type { ChipRead, Race, RunnerProfile } from '../../src/types';
+import type { ChipRead, Race, RunnerProfile, UserProfile } from '../../src/types';
 
 const params = new URLSearchParams(window.location.search);
 const initialTheme: 'light' | 'dark' = params.get('theme') === 'light' ? 'light' : 'dark';
@@ -226,6 +227,16 @@ const timingReads: ChipRead[] = [
   },
 ];
 
+const setupFixtureUser: UserProfile = {
+  uid: 'runner-fixture-1',
+  email: 'runner@racepulse.ph',
+  displayName: 'Juan Dela Cruz',
+  role: 'runner',
+  approved: true,
+  createdAt: '2026-11-01T00:00:00.000Z',
+  weightKg: 65,
+};
+
 function TrailAuditApp() {
   const [theme, setTheme] = useState<'light' | 'dark'>(initialTheme);
   const [headingUpMode, setHeadingUpMode] = useState(false);
@@ -285,6 +296,18 @@ function TrailAuditApp() {
     }),
     [],
   );
+
+  if (view === 'setup') {
+    return (
+      <div className="h-dvh bg-[var(--surface-page)] text-[var(--text-primary)] flex flex-col overflow-hidden">
+        <RunnerRecordPanel
+          profile={setupFixtureUser}
+          theme={theme}
+          onOpenProfile={() => {}}
+        />
+      </div>
+    );
+  }
 
   if (view === 'timing') {
     return (
@@ -351,6 +374,7 @@ function TrailAuditApp() {
           }}
           headingUpMode={headingUpMode}
           onToggleHeadingUp={setHeadingUpMode}
+          locationState={params.get('location') === 'off' ? 'off' : 'active'}
           compassHud={{
             headingDeg: 48,
             source: 'fused',
@@ -361,10 +385,12 @@ function TrailAuditApp() {
           onToggleRouteSnap={setRouteSnapEnabled}
           liveCheckpoints={liveCheckpoints}
           pendingCheckpointCount={1}
+          liveShareStatus="Recording offline · waiting to sync"
           wearConnected
           onRecalibrateLive={() => setRecalCount((c) => c + 1)}
           liveBreadcrumbPoints={TRAIL_POINTS.slice(0, 3).map((p) => ({ lat: p.latitude, lon: p.longitude }))}
           liveTrailSegments={[]}
+          matchedCourseSegments={[TRAIL_POINTS.slice(0, 3).map((point) => [point.longitude, point.latitude] as [number, number])]}
           isAutoFollowing
           is3DEnabled={false}
           onToggle3D={() => {}}

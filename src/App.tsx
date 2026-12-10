@@ -1045,9 +1045,9 @@ function AppContent() {
 
   const isImmediateGuest = isImmediateGuestRoute(guestScreen);
   const holdingPendingRedirect = !activeUtilityForRedirect && shouldHoldForPendingRedirect(pendingRaceId, resolvedRedirectRaceId);
-  const authPending = !isImmediateGuest && authUser === undefined;
-  const profilePending = Boolean(authUser && emailVerified && profile === undefined);
-  useTrackLoadingTask(holdingPendingRedirect, 'app:redirect', 'Checking event registration');
+  const authPending = !authError && !isImmediateGuest && authUser === undefined;
+  const profilePending = Boolean(!profileError && authUser && emailVerified && profile === undefined);
+  useTrackLoadingTask(holdingPendingRedirect && !authError && !profileError, 'app:redirect', 'Checking event registration');
   useTrackLoadingTask(authPending, 'app:auth', 'Checking session');
   useTrackLoadingTask(profilePending, 'app:profile', 'Loading account profile');
   const stillLoading = authPending || profilePending || holdingPendingRedirect;

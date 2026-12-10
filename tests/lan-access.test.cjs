@@ -122,3 +122,36 @@ test('LAN authorizes wave-timing-settings, isolated test-runs, and media normali
  assert.equal(authorize(operator, 'POST', '/api/media/normalize', {}), true);
  assert.equal(authorize(null, 'POST', '/api/media/normalize', {}), false);
 });
+
+test('LAN authorizes /api/live-positions with strict consent, verified bib ownership, and race scope', () => {
+ const runnerWithBib = {
+  uid: 'runner_1',
+  permissions: { 'personal.results': true },
+  scope: 'owned-assigned',
+  allowedRaceIds: [],
+  ownSplits: [{ raceId: 'race_a', bibNumber: '21-001' }],
+ };
+ assert.equal(authorize(null, 'GET', '/api/live-positions', { raceId: 'race_a' }), false);
+ assert.equal(authorize(null, 'POST', '/api/live-positions', { raceId: 'race_a', bibNumber: '21-001', shareLive: true }), false);
+ assert.equal(authorize(runnerWithBib, 'POST', '/api/live-positions', { raceId: 'race_a', bibNumber: '21-001', shareLive: true }), true);
+ assert.equal(authorize(runnerWithBib, 'POST', '/api/live-positions', { raceId: 'race_a', bibNumber: '21-001', shareLive: false }), false);
+ assert.equal(authorize(runnerWithBib, 'POST', '/api/live-positions', { raceId: 'race_a', bibNumber: '21-999', shareLive: true }), false);
+ assert.equal(authorize(runnerWithBib, 'POST', '/api/live-positions', { raceId: 'race_b', bibNumber: '21-001', shareLive: true }), false);
+ assert.equal(authorize(operator, 'GET', '/api/live-positions', { raceId: 'race_a' }), true);
+ assert.equal(authorize(operator, 'GET', '/api/live-positions', { raceId: 'race_b' }), false);
+ assert.equal(authorize(operator, 'GET', '/api/live-positions', {}), false);
+ assert.equal(visible(operator, 'livePositions', { raceId: 'race_a', bibNumber: '21-001', shareLive: true }), true);
+ assert.equal(visible(operator, 'livePositions', { raceId: 'race_a', bibNumber: '21-001', shareLive: false }), false);
+ assert.equal(visible(operator, 'livePositions', { raceId: 'race_b', bibNumber: '21-001', shareLive: true }), false);
+ assert.equal(visible(runnerWithBib, 'livePositions', { raceId: 'race_a', bibNumber: '21-001', shareLive: true }), true);
+ assert.equal(visible(runnerWithBib, 'livePositions', { raceId: 'race_a', bibNumber: '21-999', shareLive: true }), false);
+
+ // Mesh beacon key issuance requires verified runner bib ownership; peer relay allows authenticated carrier/staff
+ assert.equal(authorize(runnerWithBib, 'POST', '/api/live-positions/beacon-key', { raceId: 'race_a', bibNumber: '21-001' }), true);
+ assert.equal(authorize(runnerWithBib, 'POST', '/api/live-positions/beacon-key', { raceId: 'race_a', bibNumber: '21-999' }), false);
+ assert.equal(authorize(null, 'POST', '/api/live-positions/beacon-key', { raceId: 'race_a', bibNumber: '21-001' }), false);
+ assert.equal(authorize(runnerWithBib, 'POST', '/api/live-positions/relay', { raceId: 'race_a' }), true);
+ assert.equal(authorize(operator, 'POST', '/api/live-positions/relay', { raceId: 'race_a' }), true);
+ assert.equal(authorize(operator, 'POST', '/api/live-positions/relay', { raceId: 'race_b' }), false);
+ assert.equal(authorize(null, 'POST', '/api/live-positions/relay', { raceId: 'race_a' }), false);
+});

@@ -1,9 +1,32 @@
-import { useMemo, useRef } from 'react';
+import { useId, useMemo, useRef } from 'react';
 import { Camera, ChevronLeft, ChevronRight } from 'lucide-react';
 import type { GpxRoute } from '../lib/gpxRoute';
 import { locateAtChainage } from '../lib/routes/anchoring';
 import type { ProcessedRoute } from '../lib/routes/geometry';
 import type { RouteAnchorCandidate, RouteMarker } from '../lib/routes/types';
+
+function elevationMarkerColor(kind: RouteMarker['kind']): string {
+  switch (kind) {
+    case 'start':
+      return '#16a34a';
+    case 'finish':
+      return '#dc2626';
+    case 'water':
+      return '#06b6d4';
+    case 'aid':
+      return '#f59e0b';
+    case 'timing':
+      return '#8b5cf6';
+    case 'medical':
+      return '#ef4444';
+    case 'hazard':
+      return '#f97316';
+    case 'landmark':
+      return '#10b981';
+    default:
+      return '#3b82f6';
+  }
+}
 
 interface RouteElevationProfileProps {
   route: GpxRoute | ProcessedRoute;
@@ -55,6 +78,7 @@ export default function RouteElevationProfile({
   const PLOT_H = CHART_HEIGHT - PAD_TOP - PAD_BOTTOM;
   const svgRef = useRef<SVGSVGElement>(null);
   const rafRef = useRef<number>(0);
+  const fillGradId = useId();
 
   const totalDistanceM = Math.max(1, route.distanceM || route.distanceKm * 1000);
   const activeChainageM =
@@ -91,34 +115,51 @@ export default function RouteElevationProfile({
     const yForEle = (ele: number) =>
       PAD_TOP + PLOT_H - ((ele - minEle) / eleRange) * PLOT_H;
 
-    const buildLinePaths = (sourceRoute: ProcessedRoute) => {
+    const buildLineAndAreaPaths = (sourceRoute: ProcessedRoute) => {
       const segPaths: string[] = [];
+      const areaPaths: string[] = [];
       let currentPath = '';
+      let firstX = '';
+      let lastX = '';
       let lastSegIdx = -1;
+      const baseY = (PAD_TOP + PLOT_H).toFixed(1);
+      const flush = () => {
+        if (currentPath && firstX && lastX) {
+          segPaths.push(currentPath);
+          areaPaths.push(`${currentPath} L${lastX},${baseY} L${firstX},${baseY} Z`);
+        }
+        currentPath = '';
+        firstX = '';
+        lastX = '';
+      };
       for (const sample of sourceRoute.profileSamples) {
         if (sample.segmentIndex !== lastSegIdx) {
-          if (currentPath) segPaths.push(currentPath);
-          currentPath = '';
+          flush();
           lastSegIdx = sample.segmentIndex;
         }
         if (sample.elevation === undefined) {
-          if (currentPath) {
-            segPaths.push(currentPath);
-            currentPath = '';
-          }
+          flush();
           continue;
         }
         const cx = xForChainage(sample.chainageM).toFixed(1);
         const cy = yForEle(sample.elevation).toFixed(1);
-        currentPath += currentPath ? ` L${cx},${cy}` : `M${cx},${cy}`;
+        if (!currentPath) {
+          firstX = cx;
+          currentPath = `M${cx},${cy}`;
+        } else {
+          currentPath += ` L${cx},${cy}`;
+        }
+        lastX = cx;
       }
-      if (currentPath) segPaths.push(currentPath);
-      return segPaths;
+      flush();
+      return { segPaths, areaPaths };
     };
 
-    const primaryPaths = hasElevation ? buildLinePaths(route) : [];
+    const primaryBuilt = hasElevation
+      ? buildLineAndAreaPaths(route)
+      : { segPaths: [], areaPaths: [] };
     const compPaths =
-      hasElevation && comparisonRoute ? buildLinePaths(comparisonRoute) : [];
+      hasElevation && comparisonRoute ? buildLineAndAreaPaths(comparisonRoute).segPaths : [];
 
     return {
       hasElevation,
@@ -126,7 +167,8 @@ export default function RouteElevationProfile({
       maxEle: hasElevation ? maxEle : 0,
       xForChainage,
       yForEle,
-      primaryPaths,
+      primaryPaths: primaryBuilt.segPaths,
+      primaryAreaPaths: primaryBuilt.areaPaths,
       compPaths,
     };
   }, [route, comparisonRoute, totalDistanceM]);
@@ -310,6 +352,13 @@ export default function RouteElevationProfile({
               if (event.buttons === 1) handleSvgPointer(event.clientX);
             }}
           >
+            <defs>
+              <linearGradient id={fillGradId} x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stopColor="#f97316" stopOpacity="0.34" />
+                <stop offset="100%" stopColor="#f97316" stopOpacity="0.06" />
+              </linearGradient>
+            </defs>
+
             {/* Horizontal elevation reference lines */}
             {[0, 0.5, 1].map((frac, idx) => {
               const y = PAD_TOP + PLOT_H * (1 - frac);
@@ -371,15 +420,17 @@ export default function RouteElevationProfile({
               />
             ))}
 
-            {/* Primary route elevation curve */}
+            {/* Primary route elevation area fill + crisp curve */}
+            {chartData.primaryAreaPaths.map((d, idx) => (
+              <path key={`area_${idx}`} d={d} fill={`url(#${fillGradId})`} />
+            ))}
             {chartData.primaryPaths.map((d, idx) => (
               <path
                 key={`prim_${idx}`}
                 d={d}
                 fill="none"
-                stroke="currentColor"
-                className="text-red-700 dark:text-red-400"
-                strokeWidth="2.5"
+                stroke="#f97316"
+                strokeWidth="2.4"
                 strokeLinecap="round"
                 strokeLinejoin="round"
               />
@@ -395,6 +446,7 @@ export default function RouteElevationProfile({
                   : PAD_TOP + PLOT_H / 2;
               const isSelected = marker.id === selectedMarkerId;
               const hasPhotos = (marker.photos?.length || 0) > 0;
+              const pinColor = elevationMarkerColor(marker.kind);
               return (
                 <g
                   key={marker.id}
@@ -424,18 +476,19 @@ export default function RouteElevationProfile({
                     x2={mx}
                     y1={PAD_TOP}
                     y2={PAD_TOP + PLOT_H}
-                    stroke={isSelected ? '#dc2626' : 'var(--text-secondary)'}
-                    strokeOpacity={isSelected ? 0.65 : 0.25}
-                    strokeDasharray={isSelected ? undefined : '2 2'}
+                    stroke={pinColor}
+                    strokeOpacity={isSelected ? 0.9 : 0.6}
+                    strokeWidth={isSelected ? 1.8 : 1.15}
                   />
+                  <circle cx={mx} cy={PAD_TOP + 3} r={isSelected ? 4 : 3} fill={pinColor} />
                   <circle cx={mx} cy={my} r={12} fill="transparent" />
                   <circle
                     cx={mx}
                     cy={my}
-                    r={isSelected ? 6 : 4}
-                    fill={isSelected ? '#dc2626' : 'var(--surface-card)'}
-                    stroke="#dc2626"
-                    strokeWidth="2"
+                    r={isSelected ? 5.5 : 3.5}
+                    fill={pinColor}
+                    stroke="#ffffff"
+                    strokeWidth="1.5"
                   />
                   {hasPhotos && (
                     <circle
@@ -481,8 +534,8 @@ export default function RouteElevationProfile({
               x2={cursorX}
               y1={PAD_TOP}
               y2={PAD_TOP + PLOT_H}
-              stroke="#dc2626"
-              strokeWidth="1.5"
+              stroke="#38bdf8"
+              strokeWidth="1.6"
               strokeDasharray="4 3"
             />
             {activePoint.elevation !== undefined && (
@@ -490,7 +543,7 @@ export default function RouteElevationProfile({
                 cx={cursorX}
                 cy={chartData.yForEle(activePoint.elevation)}
                 r={5.5}
-                fill="#dc2626"
+                fill="#38bdf8"
                 stroke="#ffffff"
                 strokeWidth="2"
               />

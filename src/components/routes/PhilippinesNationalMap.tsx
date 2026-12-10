@@ -673,7 +673,9 @@ export default function PhilippinesNationalMap({
         focusCourse(course);
       });
 
-      const marker = new maplibregl.Marker({ element: btn })
+      const pinHost = document.createElement('div');
+      pinHost.appendChild(btn);
+      const marker = new maplibregl.Marker({ element: pinHost, anchor: 'center' })
         .setLngLat([course.centerLon, course.centerLat])
         .addTo(map);
       markerRefs.current.push(marker);

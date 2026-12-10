@@ -15,21 +15,33 @@ export function isTestRace(race: Pick<Race, 'isTestRace'> | null | undefined): b
   return race?.isTestRace === true;
 }
 
+export function resolveAssignedTestRunnerUid(
+  race: Pick<Race, 'isTestRace' | 'createdBy' | 'testRunnerUid'> | null | undefined,
+): string | null {
+  if (!isTestRace(race)) return null;
+  const assigned = race?.testRunnerUid?.trim();
+  if (assigned) return assigned;
+  const creator = race?.createdBy?.trim();
+  return creator || null;
+}
+
 export function canViewTestRace(
-  race: Pick<Race, 'isTestRace' | 'createdBy' | 'organizerIds'> | null | undefined,
+  race: Pick<Race, 'isTestRace' | 'createdBy' | 'organizerIds' | 'testRunnerUid'> | null | undefined,
   viewer?: RaceVisibilityViewer | null,
 ): boolean {
   if (!race) return false;
   if (!isTestRace(race)) return true;
   if (!viewer) return false;
-  if (viewer.isSuperAdmin || viewer.role === 'superadmin') return true;
+  if (viewer.isSuperAdmin || viewer.role === 'superadmin' || viewer.role === 'admin') return true;
   const uid = viewer.uid?.trim();
   if (!uid) return false;
   if (race.createdBy === uid) return true;
-  return Array.isArray(race.organizerIds) && race.organizerIds.includes(uid);
+  if (Array.isArray(race.organizerIds) && race.organizerIds.includes(uid)) return true;
+  const assignedTestRunnerUid = race.testRunnerUid?.trim();
+  return Boolean(assignedTestRunnerUid && assignedTestRunnerUid === uid);
 }
 
-export function filterVisibleRaces<T extends Pick<Race, 'isTestRace' | 'createdBy' | 'organizerIds'>>(
+export function filterVisibleRaces<T extends Pick<Race, 'isTestRace' | 'createdBy' | 'organizerIds' | 'testRunnerUid'>>(
   races: readonly T[],
   viewer?: RaceVisibilityViewer | null,
 ): T[] {
@@ -38,6 +50,46 @@ export function filterVisibleRaces<T extends Pick<Race, 'isTestRace' | 'createdB
 
 export function filterPublicRaces<T extends Pick<Race, 'isTestRace'>>(races: readonly T[]): T[] {
   return races.filter((race) => !isTestRace(race));
+}
+
+export interface TestRaceDeleteActor {
+  uid?: string | null;
+  role?: string | null;
+  isSuperAdmin?: boolean;
+  canEditRace?: boolean;
+  inScope?: boolean;
+}
+
+/**
+ * Mirrors Firestore delete rules for Test Runs (`isTestRace === true`).
+ * Live races always return false here and remain Super-Admin-only.
+ */
+export function canDeleteTestRace(
+  race: Pick<Race, 'isTestRace' | 'createdBy'> | null | undefined,
+  actor?: TestRaceDeleteActor | null,
+): boolean {
+  if (!race || !isTestRace(race) || !actor) return false;
+  if (actor.isSuperAdmin || actor.role === 'superadmin') return true;
+  if (!actor.canEditRace || !actor.inScope) return false;
+  if (actor.role === 'admin') return true;
+  const uid = actor.uid?.trim();
+  return Boolean(uid && race.createdBy === uid);
+}
+
+/**
+ * Splits Firestore document targets into bounded chunks below the 500-op writeBatch cap.
+ */
+export function chunkTestRaceDeleteTargets<T>(
+  items: readonly T[],
+  maxBatchSize = 400,
+): T[][] {
+  if (items.length === 0) return [];
+  const size = Math.max(1, Math.min(450, Math.floor(maxBatchSize) || 400));
+  const chunks: T[][] = [];
+  for (let i = 0; i < items.length; i += size) {
+    chunks.push(items.slice(i, i + size));
+  }
+  return chunks;
 }
 
 export function testRaceCounterId(

@@ -111,6 +111,32 @@ service cloud.firestore {
         || (raceData.get('gunStartTime', null) != null && raceData.get('gunStartTime', '') != '')
         || (raceData.get('waveStartTimes', {}) is map && raceData.get('waveStartTimes', {}).size() > 0);
     }
+    function canDeleteTestRaceWithCaller(raceId, raceData, caller) {
+      let acc = accessForCaller(caller);
+      return acc.status == 'active'
+        && caller.get('accessRemoved', false) != true
+        && (
+          caller.role == 'superadmin'
+          || (
+            permissionForCaller('race.edit', caller, acc)
+            && raceScopeForCaller(raceId, caller, acc)
+            && (raceData.createdBy == request.auth.uid || caller.role == 'admin')
+          )
+        );
+    }
+    function canDeleteTestRaceDoc(raceId, raceData) {
+      return raceData != null
+        && raceData.get('isTestRace', false) == true
+        && request.auth != null
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && canDeleteTestRaceWithCaller(raceId, raceData, callerDoc().data);
+    }
+    function canDeleteTestRace(raceId) {
+      return request.auth != null
+        && isValidId(raceId)
+        && exists(/databases/$(database)/documents/races/$(raceId))
+        && canDeleteTestRaceDoc(raceId, get(/databases/$(database)/documents/races/$(raceId)).data);
+    }
     // ACCESS POLICY GENERATED END
 
     function isValidId(id) {
@@ -512,9 +538,10 @@ service cloud.firestore {
         && (!fields.hasAny(['routeMapUrl']) || request.resource.data.get('routeMapUrl', '') == '' || isSafeHttpUrl(request.resource.data.routeMapUrl))
         && (!fields.hasAny(['registrationRedirectEnabled','registrationRedirectUrl']) || (permBase('race.registration', role, approved, p, o) && isValidRaceRedirect(request.resource.data)))
         && (!fields.hasAny(['routeGpxUrl']) || request.resource.data.get('routeGpxUrl', '') == '' || isSafeStorageOrHttpsUrl(request.resource.data.routeGpxUrl))
-        && fields.hasOnly(['name','date','inclusions','checkpoints','ageCategories','youngestRunnerAwardEnabled','oldestRunnerAwardEnabled','distances','entryCategories','registrationOpen','registrationCloseDate','registrationRedirectEnabled','registrationRedirectUrl','onlinePaymentEnabled','paymentFeeMode','manualPaymentEnabled','manualPaymentInstructions','manualPaymentQrImage','posterImage','inclusionImage','routeGpxUrl','routeGpxFileName','routeGpxUploadedAt','raceBibTemplateImage','raceBibCustomFont','raceBibLayout','raceBibTemplatesByDistance','raceBibTemplatesByEntryCategory','raceBibShowRaffleNumber','raceBibShowQrCode','organizerIds','gunStartTime','waveStartTimes','waveTimingSettings','completedAt','liveBroadcastEnabled','livestreamUrl','routeMapUrl','finishReviewWindowMs','disqualifiedBibs','podiumIneligibleBibs','gearPenalties','penaltyAffectsCutoff','isMysteryRace','isTestRace'])
+        && fields.hasOnly(['name','date','inclusions','checkpoints','ageCategories','youngestRunnerAwardEnabled','oldestRunnerAwardEnabled','distances','entryCategories','registrationOpen','registrationCloseDate','registrationRedirectEnabled','registrationRedirectUrl','onlinePaymentEnabled','paymentFeeMode','manualPaymentEnabled','manualPaymentInstructions','manualPaymentQrImage','posterImage','inclusionImage','routeGpxUrl','routeGpxFileName','routeGpxUploadedAt','raceBibTemplateImage','raceBibCustomFont','raceBibLayout','raceBibTemplatesByDistance','raceBibTemplatesByEntryCategory','raceBibShowRaffleNumber','raceBibShowQrCode','organizerIds','gunStartTime','waveStartTimes','waveTimingSettings','completedAt','liveBroadcastEnabled','livestreamUrl','routeMapUrl','finishReviewWindowMs','disqualifiedBibs','podiumIneligibleBibs','gearPenalties','penaltyAffectsCutoff','isMysteryRace','isTestRace','testRunnerUid'])
         && (!fields.hasAny(['isMysteryRace']) || (permBase('race.edit', role, approved, p, o) && (!('isMysteryRace' in request.resource.data) || request.resource.data.isMysteryRace is bool)))
-        && (!fields.hasAny(['isTestRace']) || (permBase('race.edit', role, approved, p, o) && (!('isTestRace' in request.resource.data) || request.resource.data.isTestRace is bool)))
+        && (!fields.hasAny(['isTestRace']) || (permBase('race.edit', role, approved, p, o) && (!('isTestRace' in request.resource.data) || request.resource.data.isTestRace is bool) && (!('testRunnerUid' in request.resource.data) || request.resource.data.get('isTestRace', false) == true)))
+        && (!fields.hasAny(['testRunnerUid']) || (permBase('race.edit', role, approved, p, o) && (!('testRunnerUid' in request.resource.data) || (request.resource.data.testRunnerUid is string && isValidId(request.resource.data.testRunnerUid) && request.resource.data.get('isTestRace', false) == true))))
         && (!fields.hasAny(['finishReviewWindowMs']) || (permBase('timing.correct', role, approved, p, o) && request.resource.data.finishReviewWindowMs is number && request.resource.data.finishReviewWindowMs >= 0 && request.resource.data.finishReviewWindowMs <= 60000))
         && (!fields.hasAny(['disqualifiedBibs']) || ((permBase('timing.correct', role, approved, p, o) || permBase('timing.scan', role, approved, p, o)) && request.resource.data.disqualifiedBibs is map && request.resource.data.disqualifiedBibs.size() <= 500))
         && (!fields.hasAny(['podiumIneligibleBibs']) || ((permBase('timing.correct', role, approved, p, o) || permBase('timing.scan', role, approved, p, o)) && request.resource.data.podiumIneligibleBibs is map && request.resource.data.podiumIneligibleBibs.size() <= 500))
@@ -548,6 +575,7 @@ service cloud.firestore {
         && (!('penaltyAffectsCutoff' in request.resource.data) || request.resource.data.penaltyAffectsCutoff is bool)
         && (!('isMysteryRace' in request.resource.data) || request.resource.data.isMysteryRace is bool)
         && (!('isTestRace' in request.resource.data) || request.resource.data.isTestRace is bool)
+        && (!('testRunnerUid' in request.resource.data) || (request.resource.data.testRunnerUid is string && isValidId(request.resource.data.testRunnerUid) && request.resource.data.get('isTestRace', false) == true))
         && (!('waveTimingSettings' in request.resource.data) || isValidWaveTimingSettings(request.resource.data.waveTimingSettings))
         && ((!('posterImage' in request.resource.data) && !('inclusionImage' in request.resource.data)) || permission('race.artwork'))
         && ((!('routeGpxUrl' in request.resource.data) && !('routeGpxFileName' in request.resource.data) && !('routeGpxUploadedAt' in request.resource.data)) || permission('race.artwork'))
@@ -555,7 +583,7 @@ service cloud.firestore {
         && (request.resource.data.get('organizerIds', []).size() == 0 || permission('race.team'))
         && (!(request.resource.data.get('onlinePaymentEnabled', false) || request.resource.data.get('manualPaymentEnabled', false)) || permission('payment.configure'));
       allow update: if raceUpdateAllowed(raceId);
-      allow delete: if isSuperAdmin() && raceScope(raceId);
+      allow delete: if (isSuperAdmin() && raceScope(raceId)) || canDeleteTestRaceDoc(raceId, resource.data);
     }
 
     // Protected per-distance fixed-peso discount coupons. Codes never appear on
@@ -634,7 +662,7 @@ service cloud.firestore {
         && request.resource.data.distanceLabel == resource.data.distanceLabel
         && request.resource.data.createdAt == resource.data.createdAt
         && request.resource.data.usedCount == resource.data.usedCount;
-      allow delete: if isValidId(raceId) && isValidId(couponId) && racePermission('payment.configure', raceId);
+      allow delete: if isValidId(raceId) && isValidId(couponId) && (racePermission('payment.configure', raceId) || canDeleteTestRace(raceId));
     }
 
     // ========== RUNNER PROFILES ==========
@@ -901,7 +929,8 @@ service cloud.firestore {
         && (race.get('isTestRace', false) != true
           || race.get('createdBy', '') == request.auth.uid
           || request.auth.uid in race.get('organizerIds', [])
-          || callerRole == 'superadmin')
+          || race.get('testRunnerUid', '') == request.auth.uid
+          || callerRole in ['admin', 'superadmin'])
         && (
           (hasNoPaymentMetadata(data)
             && (raceDistances.size() > 0
@@ -1026,13 +1055,13 @@ service cloud.firestore {
       let o = acc.get('overrides', {});
       return acc.status == 'active' && caller.get('accessRemoved', false) != true && ((permBase('personal.register', role, approved, p, o) && request.resource.data.uid == request.auth.uid && !request.resource.data.get('isFreeSlot', false) && selfRegistrationAllowedWithRole(request.resource.data, role))
           || (((permBase('roster.add', role, approved, p, o) && raceScopeForCaller(request.resource.data.raceId, caller, acc)) || (permBase('roster.import', role, approved, p, o) && raceScopeForCaller(request.resource.data.raceId, caller, acc)) || (request.resource.data.get('isFreeSlot', false) && (permBase('roster.slots', role, approved, p, o) && raceScopeForCaller(request.resource.data.raceId, caller, acc)))) && (hasNoPaymentMetadata(request.resource.data) || createsManualPaymentReservation(request.resource.data)))
-          || (request.resource.data.uid == request.auth.uid && request.resource.data.get('isTestRunner', false) == true && permBase('race.create', role, approved, p, o) && exists(/databases/$(database)/documents/races/$(request.resource.data.raceId)) && get(/databases/$(database)/documents/races/$(request.resource.data.raceId)).data.get('isTestRace', false) == true && get(/databases/$(database)/documents/races/$(request.resource.data.raceId)).data.createdBy == request.auth.uid && hasNoPaymentMetadata(request.resource.data)));
+          || (request.resource.data.get('isTestRunner', false) == true && permBase('race.create', role, approved, p, o) && exists(/databases/$(database)/documents/races/$(request.resource.data.raceId)) && get(/databases/$(database)/documents/races/$(request.resource.data.raceId)).data.get('isTestRace', false) == true && get(/databases/$(database)/documents/races/$(request.resource.data.raceId)).data.createdBy == request.auth.uid && request.resource.data.uid == get(/databases/$(database)/documents/races/$(request.resource.data.raceId)).data.get('testRunnerUid', request.auth.uid) && hasNoPaymentMetadata(request.resource.data)));
     }
     match /runners/{regId} {
       allow read: if racePermission('roster.view', resource.data.raceId) || (isSignedIn() && resource.data.uid == request.auth.uid && (permission('personal.register') || permission('personal.results') || permission('personal.bibs') || permission('personal.certificates')));
       allow create: if runnerCreateAllowed(regId);
       allow update: if runnerUpdateAllowed(regId);
-      allow delete: if (isSuperAdmin() && raceScope(resource.data.raceId)) || racePermission('roster.remove', resource.data.raceId) || (permission('personal.register') && resource.data.uid == request.auth.uid && resource.data.get('paymentStatus', '') != 'paid' && !('chipId' in resource.data) && !('kitClaimedAt' in resource.data));
+      allow delete: if (isSuperAdmin() && raceScope(resource.data.raceId)) || racePermission('roster.remove', resource.data.raceId) || (permission('personal.register') && resource.data.uid == request.auth.uid && resource.data.get('paymentStatus', '') != 'paid' && !('chipId' in resource.data) && !('kitClaimedAt' in resource.data)) || canDeleteTestRace(resource.data.raceId);
     }
 
     // Per race+distance sequence counters, incremented transactionally when a
@@ -1066,6 +1095,8 @@ service cloud.firestore {
       let isBulkStaff = (permissionForCaller('roster.add', caller, acc) || permissionForCaller('roster.slots', caller, acc))
         && raceScopeForCaller(raceId, caller, acc);
       let runnerRegPath = /databases/$(database)/documents/runners/$(request.auth.uid + '_' + raceId);
+      let raceData = get(/databases/$(database)/documents/races/$(raceId)).data;
+      let assignedTestRunnerRegPath = /databases/$(database)/documents/runners/$(raceData.get('testRunnerUid', request.auth.uid) + '_' + raceId);
       return acc.status == 'active'
         && caller.get('accessRemoved', false) != true
         && (
@@ -1077,11 +1108,11 @@ service cloud.firestore {
             && existsAfter(runnerRegPath))
           || (!isBulkStaff
             && permissionForCaller('race.create', caller, acc)
-            && get(/databases/$(database)/documents/races/$(raceId)).data.get('isTestRace', false) == true
-            && get(/databases/$(database)/documents/races/$(raceId)).data.createdBy == request.auth.uid
+            && raceData.get('isTestRace', false) == true
+            && raceData.createdBy == request.auth.uid
             && nextCount == prevCount + 1
-            && !exists(runnerRegPath)
-            && existsAfter(runnerRegPath))
+            && !exists(assignedTestRunnerRegPath)
+            && existsAfter(assignedTestRunnerRegPath))
         );
     }
 
@@ -1094,6 +1125,7 @@ service cloud.firestore {
       allow update: if (!('raceId' in resource.data) || request.resource.data.raceId == resource.data.raceId)
         && resource.data.count is int
         && bibCounterWriteAllowed(counterId, resource.data.count, resource.data.count);
+      allow delete: if ('raceId' in resource.data) && canDeleteTestRace(resource.data.raceId);
     }
 
     // ========== TIMING CHIP READS ==========
@@ -1130,15 +1162,14 @@ service cloud.firestore {
       allow read: if racePermission('timing.view', resource.data.raceId) || (permission('personal.results') && ownsRecordedSplit(resource.data.raceId, resource.data.bibNumber));
       allow create: if isValidChipRead(request.resource.data) && request.resource.data.recordedBy == request.auth.uid && racePermission('timing.scan', request.resource.data.raceId) && !('completedAt' in get(/databases/$(database)/documents/races/$(request.resource.data.raceId)).data);
       allow update: if request.resource.data == resource.data && racePermission('timing.scan', resource.data.raceId);
-      allow delete: if (isSuperAdmin() && raceScope(resource.data.raceId)) || racePermission('timing.correct', resource.data.raceId);
+      allow delete: if (isSuperAdmin() && raceScope(resource.data.raceId)) || racePermission('timing.correct', resource.data.raceId) || canDeleteTestRace(resource.data.raceId);
     }
 
     // Server-maintained live runner checkpoint/position presence for Timing Console
     // and future Public Live Race Hub live runner names. Clients never write directly.
     match /liveRunnerPresence/{presenceId} {
-      allow read: if isStaff()
-        || managesRace(resource.data.raceId)
-        || (exists(/databases/$(database)/documents/races/$(resource.data.raceId))
+      allow read: if racePermission('timing.view', resource.data.raceId)
+        || (resource.data.shareLive == true && exists(/databases/$(database)/documents/races/$(resource.data.raceId))
             && get(/databases/$(database)/documents/races/$(resource.data.raceId)).data.get('liveBroadcastEnabled', false) == true);
       allow write: if false;
     }
@@ -1158,11 +1189,16 @@ service cloud.firestore {
     }
 
     match /testRuns/{sessionId} {
-      allow get, delete: if isSignedIn()
+      allow get: if isSignedIn()
         && isValidId(sessionId)
         && resource.data.raceId is string
         && isValidId(resource.data.raceId)
         && racePermission('timing.scan', resource.data.raceId);
+      allow delete: if isSignedIn()
+        && isValidId(sessionId)
+        && resource.data.raceId is string
+        && isValidId(resource.data.raceId)
+        && (racePermission('timing.scan', resource.data.raceId) || canDeleteTestRace(resource.data.raceId));
       allow list: if isSignedIn()
         && resource.data.raceId is string
         && isValidId(resource.data.raceId)
@@ -1268,7 +1304,7 @@ service cloud.firestore {
     match /liveResults/{raceId} {
       allow read: if true;
       allow create, update: if liveResultsWriteAllowed(raceId);
-      allow delete: if isSuperAdmin() && raceScope(raceId);
+      allow delete: if (isSuperAdmin() && raceScope(raceId)) || canDeleteTestRace(raceId);
     }
 
     // ========== MEDAL ENGRAVING ORDERS ==========
@@ -1473,7 +1509,7 @@ service cloud.firestore {
     match /races/{raceId}/routeBindings/{distanceId} {
       allow read: if true;
       allow create, update: if isValidId(distanceId) && racePermission('routes.assign', raceId);
-      allow delete: if isSuperAdmin() && raceScope(raceId);
+      allow delete: if (isSuperAdmin() && raceScope(raceId)) || canDeleteTestRace(raceId);
     }
 
     match /publishedRaceRoutes/{publicationId} {
@@ -1524,6 +1560,19 @@ service cloud.firestore {
       );
     }
 
+    function isBuiltInFrameId(frameId) {
+      return frameId is string && frameId.matches('^builtin_[a-z0-9_]{1,60}$');
+    }
+
+    function isValidFrameKnockout(k) {
+      return k == null || (
+        k is map
+        && k.keys().hasOnly(['threshold', 'feather'])
+        && k.threshold is int && k.threshold >= 0 && k.threshold <= 255
+        && k.feather is int && k.feather >= 0 && k.feather <= 100
+      );
+    }
+
     function isValidFrameTemplate(data) {
       return data.keys().hasAll([
           'id', 'name', 'imageUrl', 'storagePath', 'width', 'height', 'window',
@@ -1536,16 +1585,24 @@ service cloud.firestore {
         && isValidId(data.id)
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
         && data.imageUrl is string && data.imageUrl.size() <= 2048
-        && data.imageUrl.matches('^https://firebasestorage\\.googleapis\\.com/.*')
-        && data.storagePath is string && data.storagePath.size() <= 256
-        && data.storagePath.matches('^frame-assets/[^/]+/[a-zA-Z0-9_-]{1,80}\\.(png|webp)$')
+        && (
+          (isBuiltInFrameId(data.id)
+            && data.imageUrl.matches('^/frames/[a-zA-Z0-9_-]{1,80}\\.(png|jpe?g|webp)$')
+            && data.storagePath == null
+            && isValidFrameKnockout(data.knockout))
+          ||
+          (!isBuiltInFrameId(data.id)
+            && data.imageUrl.matches('^https://firebasestorage\\.googleapis\\.com/.*')
+            && data.storagePath is string && data.storagePath.size() <= 256
+            && data.storagePath.matches('^frame-assets/[^/]+/[a-zA-Z0-9_-]{1,80}\\.(png|webp)$')
+            && data.knockout == null)
+        )
         && data.width is int && data.width >= 1 && data.width <= 8192
         && data.height is int && data.height >= 1 && data.height <= 8192
         && isValidFrameWindow(data.window)
         && (data.raceId == null || (data.raceId is string && data.raceId.size() >= 1 && data.raceId.size() <= 64))
         && data.visibility is string && data.visibility in ['staff', 'runners']
         && data.archived is bool
-        && data.knockout == null
         && data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 128
         && data.createdAt is string && data.createdAt.size() >= 1 && data.createdAt.size() <= 64
         && data.updatedAt is string && data.updatedAt.size() >= 1 && data.updatedAt.size() <= 64;
@@ -1553,14 +1610,20 @@ service cloud.firestore {
 
     match /frameTemplates/{frameId} {
       allow read: if (resource.data.visibility == 'runners' && resource.data.archived == false)
+        || isBuiltInFrameId(frameId)
         || permission('race.artwork');
       allow create: if isValidId(frameId)
         && permission('race.artwork')
         && isValidFrameTemplate(request.resource.data)
         && request.resource.data.createdBy == request.auth.uid
         && request.resource.data.id == frameId
-        && request.resource.data.archived == false
-        && request.resource.data.storagePath.matches('^frame-assets/' + request.auth.uid + '/[a-zA-Z0-9_-]{1,80}\\.(png|webp)$');
+        && (
+          isBuiltInFrameId(frameId)
+          || (
+            request.resource.data.archived == false
+            && request.resource.data.storagePath.matches('^frame-assets/' + request.auth.uid + '/[a-zA-Z0-9_-]{1,80}\\.(png|webp)$')
+          )
+        );
       allow update: if permission('race.artwork')
         && isValidFrameTemplate(request.resource.data)
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly([

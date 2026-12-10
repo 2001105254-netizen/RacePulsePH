@@ -1,0 +1,96 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" fill="none">
+  <defs>
+    <linearGradient id="tc-bg" x1="44" y1="24" x2="468" y2="488" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1e1820" />
+      <stop offset="52%" stop-color="#14141a" />
+      <stop offset="100%" stop-color="#0b0b0f" />
+    </linearGradient>
+    <linearGradient id="tc-border" x1="60" y1="28" x2="452" y2="484" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ef4444" stop-opacity="0.82" />
+      <stop offset="50%" stop-color="#3f3f46" stop-opacity="0.72" />
+      <stop offset="100%" stop-color="#dc2626" stop-opacity="0.58" />
+    </linearGradient>
+    <linearGradient id="tc-ring" x1="120" y1="128" x2="392" y2="432" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fca5a5" />
+      <stop offset="28%" stop-color="#ef4444" />
+      <stop offset="100%" stop-color="#991b1b" />
+    </linearGradient>
+    <linearGradient id="tc-pulse" x1="112" y1="280" x2="400" y2="280" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ef4444" />
+      <stop offset="48%" stop-color="#ffffff" />
+      <stop offset="100%" stop-color="#38bdf8" />
+    </linearGradient>
+    <radialGradient id="tc-glow" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(256 276) rotate(90) scale(176)">
+      <stop offset="0%" stop-color="#dc2626" stop-opacity="0.30" />
+      <stop offset="100%" stop-color="#dc2626" stop-opacity="0" />
+    </radialGradient>
+    <clipPath id="tc-clip">
+      <rect x="20" y="20" width="472" height="472" rx="108" />
+    </clipPath>
+  </defs>
+
+  <!-- Squircle Badge Base -->
+  <rect x="20" y="20" width="472" height="472" rx="108" fill="url(#tc-bg)" />
+
+  <g clip-path="url(#tc-clip)">
+    <circle cx="256" cy="276" r="176" fill="url(#tc-glow)" />
+    <!-- Precision subtle finish-lane grid lines -->
+    <line x1="256" y1="20" x2="256" y2="492" stroke="#ffffff" stroke-opacity="0.04" stroke-width="2" />
+    <line x1="20" y1="276" x2="492" y2="276" stroke="#ffffff" stroke-opacity="0.04" stroke-width="2" />
+  </g>
+
+  <!-- Crisp Outer Squircle Border -->
+  <rect x="24" y="24" width="464" height="464" rx="104" stroke="url(#tc-border)" stroke-width="8" />
+
+  <!-- Chronometer Top Crown Button -->
+  <rect x="210" y="64" width="92" height="28" rx="12" fill="#e4e4e7" />
+  <rect x="240" y="88" width="32" height="32" rx="6" fill="#a1a1aa" />
+
+  <!-- Angled Split-Lap Side Pusher (Upper-Left) -->
+  <path d="M126 116 L158 148" stroke="#ef4444" stroke-width="22" stroke-linecap="round" />
+  <path d="M118 108 L138 128" stroke="#ffffff" stroke-width="18" stroke-linecap="round" />
+
+  <!-- UHF RFID Signal Arcs (Upper-Right) -->
+  <path d="M364 98 A 82 82 0 0 1 420 154" stroke="#38bdf8" stroke-width="12" stroke-linecap="round" />
+  <path d="M380 68 A 118 118 0 0 1 448 136" stroke="#38bdf8" stroke-opacity="0.62" stroke-width="11" stroke-linecap="round" />
+
+  <!-- Outer Chronometer Bezel -->
+  <circle cx="256" cy="280" r="158" fill="#0d0e14" stroke="url(#tc-ring)" stroke-width="24" />
+  <circle cx="256" cy="280" r="134" stroke="#ffffff" stroke-opacity="0.16" stroke-width="4" />
+
+  <!-- Quarter Precision Dial Ticks (12 and 6 o'clock + subtle diagonal index markers) -->
+  <line x1="256" y1="154" x2="256" y2="178" stroke="#f8fafc" stroke-width="10" stroke-linecap="round" />
+  <line x1="256" y1="382" x2="256" y2="406" stroke="#f8fafc" stroke-width="10" stroke-linecap="round" />
+  <line x1="168" y1="192" x2="180" y2="204" stroke="#71717a" stroke-width="7" stroke-linecap="round" />
+  <line x1="344" y1="192" x2="332" y2="204" stroke="#71717a" stroke-width="7" stroke-linecap="round" />
+  <line x1="168" y1="368" x2="180" y2="356" stroke="#71717a" stroke-width="7" stroke-linecap="round" />
+
+  <!-- Active Timing Progress Arc (Crimson Sweep from 12 o'clock to 4 o'clock) -->
+  <path
+    d="M256 150 A 130 130 0 0 1 378 326"
+    stroke="#ef4444"
+    stroke-opacity="0.42"
+    stroke-width="14"
+    stroke-linecap="round"
+  />
+
+  <!-- Sharp RacePulse Timing Split / Heartbeat Waveform across Dial -->
+  <path
+    d="M148 286 L194 286 L218 226 L248 340 L282 198 L312 310 L332 286 L364 286"
+    stroke="#09090d"
+    stroke-width="34"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+  <path
+    d="M148 286 L194 286 L218 226 L248 340 L282 198 L312 310 L332 286 L364 286"
+    stroke="url(#tc-pulse)"
+    stroke-width="20"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+
+  <!-- Live Armed Gate Status Beacon (Emerald Dot) -->
+  <circle cx="384" cy="390" r="28" fill="#0b0b0f" />
+  <circle cx="384" cy="390" r="19" fill="#22c55e" stroke="#ffffff" stroke-width="5" />
+</svg>

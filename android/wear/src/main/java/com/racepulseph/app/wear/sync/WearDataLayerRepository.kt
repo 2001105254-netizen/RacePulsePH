@@ -7,6 +7,7 @@ import com.racepulseph.app.wear.domain.GpsRouteMatcher
 import com.racepulseph.app.wear.domain.WearCheckpoint
 import com.racepulseph.app.wear.domain.WearCheckpointPass
 import com.racepulseph.app.wear.domain.WearCourseContext
+import com.racepulseph.app.wear.domain.WearWatchBeacon
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -34,10 +35,12 @@ object WearDataLayerRepository {
     const val PATH_LIVE_STATE = "/racepulse/live_state"
     const val PATH_WATCH_COMMAND = "/racepulse/watch_command"
     const val PATH_WATCH_CHECKPOINT_PASS = "/racepulse/checkpoint_pass"
+    const val PATH_WATCH_BEACON = "/racepulse/watch_beacon"
 
     private const val PREFS_NAME = "racepulse_wear_sync"
     private const val KEY_COURSE_JSON = "synced_course_json"
     private const val KEY_PENDING_CHECKPOINTS = "pending_checkpoint_passes"
+    private const val KEY_PENDING_WATCH_BEACON = "pending_watch_beacon"
 
     private val _course = MutableStateFlow<WearCourseContext?>(null)
     val course: StateFlow<WearCourseContext?> = _course.asStateFlow()
@@ -134,8 +137,55 @@ object WearDataLayerRepository {
         flushPendingCheckpoints(appCtx)
     }
 
+    fun sendWatchBeacon(context: Context, beacon: WearWatchBeacon) {
+        val appCtx = context.applicationContext
+        val payloadObj = JSONObject().apply {
+            put("raceId", beacon.raceId)
+            if (!beacon.publicationId.isNullOrBlank()) put("publicationId", beacon.publicationId)
+            put("lat", beacon.lat)
+            put("lon", beacon.lon)
+            put("accuracyM", beacon.accuracyM)
+            put("fixAtMs", beacon.fixAtMs)
+            put("onCourse", beacon.onCourse)
+            if (beacon.chainageM != null && beacon.chainageM.isFinite() && beacon.chainageM >= 0.0) {
+                put("chainageM", beacon.chainageM)
+            }
+            if (beacon.batteryPct != null && beacon.batteryPct in 0..100) {
+                put("batteryPct", beacon.batteryPct)
+            }
+        }
+        val payloadJson = payloadObj.toString()
+        appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_PENDING_WATCH_BEACON, payloadJson)
+            .apply()
+        flushPendingWatchBeacon(appCtx)
+    }
+
+    fun flushPendingWatchBeacon(context: Context) {
+        val appCtx = context.applicationContext
+        val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val pendingJson = prefs.getString(KEY_PENDING_WATCH_BEACON, null) ?: return
+        if (pendingJson.isBlank()) return
+        val bytes = pendingJson.toByteArray(StandardCharsets.UTF_8)
+
+        Wearable.getNodeClient(appCtx)
+            .connectedNodes
+            .addOnSuccessListener { nodes ->
+                val targetNode = nodes.firstOrNull() ?: return@addOnSuccessListener
+                Wearable.getMessageClient(appCtx)
+                    .sendMessage(targetNode.id, PATH_WATCH_BEACON, bytes)
+                    .addOnSuccessListener {
+                        if (prefs.getString(KEY_PENDING_WATCH_BEACON, null) == pendingJson) {
+                            prefs.edit().remove(KEY_PENDING_WATCH_BEACON).apply()
+                        }
+                    }
+            }
+    }
+
     fun flushPendingCheckpoints(context: Context) {
         val appCtx = context.applicationContext
+        flushPendingWatchBeacon(appCtx)
         val queue = loadPendingQueue(appCtx)
         if (queue.length() == 0) {
             _pendingCheckpointCount.value = 0
@@ -210,6 +260,7 @@ object WearDataLayerRepository {
                     lon = lon,
                     chainageM = cp.optDouble("chainageM", 0.0),
                     mandatory = cp.optBoolean("mandatory", true),
+                    kind = cp.optString("kind", "checkpoint").ifBlank { "checkpoint" },
                 ),
             )
         }

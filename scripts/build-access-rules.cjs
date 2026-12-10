@@ -120,6 +120,32 @@ const helpers = `${markerStart}
         || (raceData.get('gunStartTime', null) != null && raceData.get('gunStartTime', '') != '')
         || (raceData.get('waveStartTimes', {}) is map && raceData.get('waveStartTimes', {}).size() > 0);
     }
+    function canDeleteTestRaceWithCaller(raceId, raceData, caller) {
+      let acc = accessForCaller(caller);
+      return acc.status == 'active'
+        && caller.get('accessRemoved', false) != true
+        && (
+          caller.role == 'superadmin'
+          || (
+            permissionForCaller('race.edit', caller, acc)
+            && raceScopeForCaller(raceId, caller, acc)
+            && (raceData.createdBy == request.auth.uid || caller.role == 'admin')
+          )
+        );
+    }
+    function canDeleteTestRaceDoc(raceId, raceData) {
+      return raceData != null
+        && raceData.get('isTestRace', false) == true
+        && request.auth != null
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && canDeleteTestRaceWithCaller(raceId, raceData, callerDoc().data);
+    }
+    function canDeleteTestRace(raceId) {
+      return request.auth != null
+        && isValidId(raceId)
+        && exists(/databases/$(database)/documents/races/$(raceId))
+        && canDeleteTestRaceDoc(raceId, get(/databases/$(database)/documents/races/$(raceId)).data);
+    }
 ${markerEnd}`;
 source=source.replace('    function isValidId(id)',helpers+'\n\n    function isValidId(id)');
 block('function isSuperAdmin()',`function isSuperAdmin() {
@@ -177,6 +203,7 @@ block('match /races/{raceId}',`function isValidWaveTimingSettings(settings) {
         && (!('penaltyAffectsCutoff' in request.resource.data) || request.resource.data.penaltyAffectsCutoff is bool)
         && (!('isMysteryRace' in request.resource.data) || request.resource.data.isMysteryRace is bool)
         && (!('isTestRace' in request.resource.data) || request.resource.data.isTestRace is bool)
+        && (!('testRunnerUid' in request.resource.data) || (request.resource.data.testRunnerUid is string && isValidId(request.resource.data.testRunnerUid) && request.resource.data.get('isTestRace', false) == true))
         && (!('waveTimingSettings' in request.resource.data) || isValidWaveTimingSettings(request.resource.data.waveTimingSettings))
         && ((!('posterImage' in request.resource.data) && !('inclusionImage' in request.resource.data)) || permission('race.artwork'))
         && ((!('routeGpxUrl' in request.resource.data) && !('routeGpxFileName' in request.resource.data) && !('routeGpxUploadedAt' in request.resource.data)) || permission('race.artwork'))
@@ -188,9 +215,10 @@ block('match /races/{raceId}',`function isValidWaveTimingSettings(settings) {
         && (!changed(['routeMapUrl']) || request.resource.data.get('routeMapUrl', '') == '' || isSafeHttpUrl(request.resource.data.routeMapUrl))
         && (!changed(['registrationRedirectEnabled','registrationRedirectUrl']) || (permission('race.registration') && isValidRaceRedirect(request.resource.data)))
         && (!changed(['routeGpxUrl']) || request.resource.data.get('routeGpxUrl', '') == '' || isSafeStorageOrHttpsUrl(request.resource.data.routeGpxUrl))
-        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name','date','inclusions','checkpoints','ageCategories','youngestRunnerAwardEnabled','oldestRunnerAwardEnabled','distances','entryCategories','registrationOpen','registrationCloseDate','registrationRedirectEnabled','registrationRedirectUrl','onlinePaymentEnabled','paymentFeeMode','manualPaymentEnabled','manualPaymentInstructions','manualPaymentQrImage','posterImage','inclusionImage','routeGpxUrl','routeGpxFileName','routeGpxUploadedAt','raceBibTemplateImage','raceBibCustomFont','raceBibLayout','raceBibTemplatesByDistance','raceBibTemplatesByEntryCategory','raceBibShowRaffleNumber','raceBibShowQrCode','organizerIds','gunStartTime','waveStartTimes','waveTimingSettings','completedAt','liveBroadcastEnabled','livestreamUrl','routeMapUrl','finishReviewWindowMs','disqualifiedBibs','podiumIneligibleBibs','gearPenalties','penaltyAffectsCutoff','isMysteryRace','isTestRace'])
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name','date','inclusions','checkpoints','ageCategories','youngestRunnerAwardEnabled','oldestRunnerAwardEnabled','distances','entryCategories','registrationOpen','registrationCloseDate','registrationRedirectEnabled','registrationRedirectUrl','onlinePaymentEnabled','paymentFeeMode','manualPaymentEnabled','manualPaymentInstructions','manualPaymentQrImage','posterImage','inclusionImage','routeGpxUrl','routeGpxFileName','routeGpxUploadedAt','raceBibTemplateImage','raceBibCustomFont','raceBibLayout','raceBibTemplatesByDistance','raceBibTemplatesByEntryCategory','raceBibShowRaffleNumber','raceBibShowQrCode','organizerIds','gunStartTime','waveStartTimes','waveTimingSettings','completedAt','liveBroadcastEnabled','livestreamUrl','routeMapUrl','finishReviewWindowMs','disqualifiedBibs','podiumIneligibleBibs','gearPenalties','penaltyAffectsCutoff','isMysteryRace','isTestRace','testRunnerUid'])
         && (!changed(['isMysteryRace']) || (permission('race.edit') && (!('isMysteryRace' in request.resource.data) || request.resource.data.isMysteryRace is bool)))
-        && (!changed(['isTestRace']) || (permission('race.edit') && (!('isTestRace' in request.resource.data) || request.resource.data.isTestRace is bool)))
+        && (!changed(['isTestRace']) || (permission('race.edit') && (!('isTestRace' in request.resource.data) || request.resource.data.isTestRace is bool) && (!('testRunnerUid' in request.resource.data) || request.resource.data.get('isTestRace', false) == true)))
+        && (!changed(['testRunnerUid']) || (permission('race.edit') && (!('testRunnerUid' in request.resource.data) || (request.resource.data.testRunnerUid is string && isValidId(request.resource.data.testRunnerUid) && request.resource.data.get('isTestRace', false) == true))))
         && (!changed(['finishReviewWindowMs']) || (permission('timing.correct') && request.resource.data.finishReviewWindowMs is number && request.resource.data.finishReviewWindowMs >= 0 && request.resource.data.finishReviewWindowMs <= 60000))
         && (!changed(['disqualifiedBibs']) || ((permission('timing.correct') || permission('timing.scan')) && request.resource.data.disqualifiedBibs is map && request.resource.data.disqualifiedBibs.size() <= 500))
         && (!changed(['podiumIneligibleBibs']) || ((permission('timing.correct') || permission('timing.scan')) && request.resource.data.podiumIneligibleBibs is map && request.resource.data.podiumIneligibleBibs.size() <= 500))
@@ -209,7 +237,7 @@ block('match /races/{raceId}',`function isValidWaveTimingSettings(settings) {
         && (!changed(['livestreamUrl','routeMapUrl']) || permission('hub.manage'))
         && (!changed(['completedAt']) || (request.resource.data.get('completedAt', null) == null ? permission('timing.reopen') : permission('timing.finish') && getAfter(/databases/$(database)/documents/liveResults/$(raceId)).data.updatedAt == request.resource.data.completedAt))
         && (!changed(['gunStartTime','waveStartTimes']) || permission('timing.reset') || (permission('timing.start') && !resource.data.get('waveStartTimes', {}).diff(request.resource.data.get('waveStartTimes', {})).affectedKeys().hasAny(resource.data.get('waveStartTimes', {}).keys()) && (!changed(['gunStartTime']) || resource.data.get('gunStartTime', null) == null || resource.data.get('gunStartTime', '') == '')));
-      allow delete: if isSuperAdmin() && raceScope(raceId);
+      allow delete: if (isSuperAdmin() && raceScope(raceId)) || canDeleteTestRaceDoc(raceId, resource.data);
     }`);
 block('match /races/{raceId}/coupons/{couponId}',`function canReadRaceCoupons(raceId) {
       let callerSnap = request.auth != null ? get(/databases/$(database)/documents/users/$(request.auth.uid)) : null;
@@ -243,7 +271,7 @@ block('match /races/{raceId}/coupons/{couponId}',`function canReadRaceCoupons(ra
         && request.resource.data.distanceLabel == resource.data.distanceLabel
         && request.resource.data.createdAt == resource.data.createdAt
         && request.resource.data.usedCount == resource.data.usedCount;
-      allow delete: if isValidId(raceId) && isValidId(couponId) && racePermission('payment.configure', raceId);
+      allow delete: if isValidId(raceId) && isValidId(couponId) && (racePermission('payment.configure', raceId) || canDeleteTestRace(raceId));
     }`);
 source=source.replace("return organizerConfirmsManualPaymentWithPerm(managesRace(resource.data.raceId));", "return organizerConfirmsManualPaymentWithPerm(racePermission('payment.confirm', resource.data.raceId));");
 block('match /runners/{regId}',`match /runners/{regId} {
@@ -252,7 +280,7 @@ block('match /runners/{regId}',`match /runners/{regId} {
         && !('kitClaimedAt' in request.resource.data) && !('chipId' in request.resource.data) && !('startsAfterBib' in request.resource.data)
         && ((permission('personal.register') && request.resource.data.uid == request.auth.uid && !request.resource.data.get('isFreeSlot', false) && selfRegistrationAllowedWithRole(request.resource.data, role))
           || ((racePermission('roster.add', request.resource.data.raceId) || racePermission('roster.import', request.resource.data.raceId) || (request.resource.data.get('isFreeSlot', false) && racePermission('roster.slots', request.resource.data.raceId))) && (hasNoPaymentMetadata(request.resource.data) || createsManualPaymentReservation(request.resource.data)))
-          || (request.resource.data.uid == request.auth.uid && request.resource.data.get('isTestRunner', false) == true && permission('race.create') && exists(/databases/$(database)/documents/races/$(request.resource.data.raceId)) && get(/databases/$(database)/documents/races/$(request.resource.data.raceId)).data.get('isTestRace', false) == true && get(/databases/$(database)/documents/races/$(request.resource.data.raceId)).data.createdBy == request.auth.uid && hasNoPaymentMetadata(request.resource.data)));
+          || (request.resource.data.get('isTestRunner', false) == true && permission('race.create') && exists(/databases/$(database)/documents/races/$(request.resource.data.raceId)) && get(/databases/$(database)/documents/races/$(request.resource.data.raceId)).data.get('isTestRace', false) == true && get(/databases/$(database)/documents/races/$(request.resource.data.raceId)).data.createdBy == request.auth.uid && request.resource.data.uid == get(/databases/$(database)/documents/races/$(request.resource.data.raceId)).data.get('testRunnerUid', request.auth.uid) && hasNoPaymentMetadata(request.resource.data)));
       allow update: if isValidRunnerCore(request.resource.data) && hasValidRegistrationId(regId, request.resource.data)
         && request.resource.data.uid == resource.data.uid && request.resource.data.raceId == resource.data.raceId && request.resource.data.createdAt == resource.data.createdAt
         && ((resource.data.get('paymentStatus', '') == 'pending' && request.resource.data.get('paymentStatus', '') == 'paid' && hasValidPaymentMetadata(request.resource.data) && organizerConfirmsManualPaymentWithFields(racePermission('payment.confirm', resource.data.raceId), fields)) || (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['fullName','firstName','middleInitial','lastName','gender','age','ageNotProvided','shirtSize','emergencyContactName','emergencyContactPhone','entryCategory','teamName','teamMembers','distance','bibNumber','chipId','startsAfterBib','kitClaimedAt'])
@@ -266,7 +294,7 @@ block('match /runners/{regId}',`match /runners/{regId} {
               && (fields.hasOnly(['shirtSize','emergencyContactName','emergencyContactPhone','chipId','bibNumber','startsAfterBib','kitClaimedAt'])
                 || (!('kitClaimedAt' in resource.data) && !('chipId' in resource.data) && !raceTimingLocked(resource.data.raceId))))
             || racePermission('roster.edit', resource.data.raceId))));
-      allow delete: if (isSuperAdmin() && raceScope(resource.data.raceId)) || racePermission('roster.remove', resource.data.raceId) || (permission('personal.register') && resource.data.uid == request.auth.uid && resource.data.get('paymentStatus', '') != 'paid' && !('chipId' in resource.data) && !('kitClaimedAt' in resource.data));
+      allow delete: if (isSuperAdmin() && raceScope(resource.data.raceId)) || racePermission('roster.remove', resource.data.raceId) || (permission('personal.register') && resource.data.uid == request.auth.uid && resource.data.get('paymentStatus', '') != 'paid' && !('chipId' in resource.data) && !('kitClaimedAt' in resource.data)) || canDeleteTestRace(resource.data.raceId);
     }`);
 source=source.replace('    match /bibCounters/{counterId} {',`    // A server-side QR claim lets a Google Form/imported runner attach their
     // own physical bib to their personal account without exposing the roster.
@@ -296,6 +324,8 @@ source=source.replace('    match /bibCounters/{counterId} {',`    // A server-si
       let isBulkStaff = (permissionForCaller('roster.add', caller, acc) || permissionForCaller('roster.slots', caller, acc))
         && raceScopeForCaller(raceId, caller, acc);
       let runnerRegPath = /databases/$(database)/documents/runners/$(request.auth.uid + '_' + raceId);
+      let raceData = get(/databases/$(database)/documents/races/$(raceId)).data;
+      let assignedTestRunnerRegPath = /databases/$(database)/documents/runners/$(raceData.get('testRunnerUid', request.auth.uid) + '_' + raceId);
       return acc.status == 'active'
         && caller.get('accessRemoved', false) != true
         && (
@@ -307,11 +337,11 @@ source=source.replace('    match /bibCounters/{counterId} {',`    // A server-si
             && existsAfter(runnerRegPath))
           || (!isBulkStaff
             && permissionForCaller('race.create', caller, acc)
-            && get(/databases/$(database)/documents/races/$(raceId)).data.get('isTestRace', false) == true
-            && get(/databases/$(database)/documents/races/$(raceId)).data.createdBy == request.auth.uid
+            && raceData.get('isTestRace', false) == true
+            && raceData.createdBy == request.auth.uid
             && nextCount == prevCount + 1
-            && !exists(runnerRegPath)
-            && existsAfter(runnerRegPath))
+            && !exists(assignedTestRunnerRegPath)
+            && existsAfter(assignedTestRunnerRegPath))
         );
     }
 
@@ -325,12 +355,19 @@ block('match /bibCounters/{counterId}',`match /bibCounters/{counterId} {
       allow update: if (!('raceId' in resource.data) || request.resource.data.raceId == resource.data.raceId)
         && resource.data.count is int
         && bibCounterWriteAllowed(counterId, resource.data.count, resource.data.count);
+      allow delete: if ('raceId' in resource.data) && canDeleteTestRace(resource.data.raceId);
     }`);
 block('match /chipReads/{readId}',`match /chipReads/{readId} {
       allow read: if racePermission('timing.view', resource.data.raceId) || (permission('personal.results') && ownsRecordedSplit(resource.data.raceId, resource.data.bibNumber));
       allow create: if isValidChipRead(request.resource.data) && request.resource.data.recordedBy == request.auth.uid && racePermission('timing.scan', request.resource.data.raceId) && !('completedAt' in get(/databases/$(database)/documents/races/$(request.resource.data.raceId)).data);
       allow update: if request.resource.data == resource.data && racePermission('timing.scan', resource.data.raceId);
-      allow delete: if (isSuperAdmin() && raceScope(resource.data.raceId)) || racePermission('timing.correct', resource.data.raceId);
+      allow delete: if (isSuperAdmin() && raceScope(resource.data.raceId)) || racePermission('timing.correct', resource.data.raceId) || canDeleteTestRace(resource.data.raceId);
+    }`);
+block('match /liveRunnerPresence/{presenceId}',`match /liveRunnerPresence/{presenceId} {
+      allow read: if racePermission('timing.view', resource.data.raceId)
+        || (resource.data.shareLive == true && exists(/databases/$(database)/documents/races/$(resource.data.raceId))
+            && get(/databases/$(database)/documents/races/$(resource.data.raceId)).data.get('liveBroadcastEnabled', false) == true);
+      allow write: if false;
     }`);
 block('match /liveResults/{raceId}',`function isRaceCompletedSnap(raceSnap) {
       return raceSnap != null
@@ -383,7 +420,7 @@ block('match /liveResults/{raceId}',`function isRaceCompletedSnap(raceSnap) {
     match /liveResults/{raceId} {
       allow read: if true;
       allow create, update: if liveResultsWriteAllowed(raceId);
-      allow delete: if isSuperAdmin() && raceScope(raceId);
+      allow delete: if (isSuperAdmin() && raceScope(raceId)) || canDeleteTestRace(raceId);
     }`);
 block('match /orders/{orderId}',`match /orders/{orderId} {
       allow read: if permission('engraving.view') || (permission('personal.engraving') && resource.data.get('ownerUid', null) == request.auth.uid);
@@ -509,7 +546,7 @@ block('match /system/highlightsConfig',`match /system/highlightsConfig {
     match /races/{raceId}/routeBindings/{distanceId} {
       allow read: if true;
       allow create, update: if isValidId(distanceId) && racePermission('routes.assign', raceId);
-      allow delete: if isSuperAdmin() && raceScope(raceId);
+      allow delete: if (isSuperAdmin() && raceScope(raceId)) || canDeleteTestRace(raceId);
     }
 
     match /publishedRaceRoutes/{publicationId} {

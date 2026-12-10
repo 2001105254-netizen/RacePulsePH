@@ -31,14 +31,20 @@ function makeRunner(bibNumber: string, distance: string, overrides: Partial<Runn
   };
 }
 
-function makeRead(id: string, bibNumber: string, checkpointId: string, timestamp: string): ChipRead {
+function makeRead(
+  id: string,
+  bibNumber: string,
+  checkpointId: string,
+  timestamp: string,
+  source: ChipRead['source'] = checkpointId === 'cp1' ? 'gps-checkpoint' : 'rfid-bridge',
+): ChipRead {
   return {
     id,
     raceId: 'race_asturias',
     bibNumber,
     checkpointId,
     timestamp,
-    source: 'rfid-bridge',
+    source,
     recordedBy: 'op1',
     createdAt: timestamp,
   };

@@ -160,24 +160,25 @@ export function ingestRunFix(
       route.points.length >= 2 &&
       (options?.routeSnapEnabled ?? session.routeSnapEnabled ?? session.mode === 'course'),
   );
-  const routeProjection = shouldSnap
+  const routeProjection = route && route.points.length >= 2
     ? computeRunnerLocationRelativeToRoute(
-        route!,
-        nextCurrent.lat,
-        nextCurrent.lon,
+        route,
+        nextCurrent.rawLat,
+        nextCurrent.rawLon,
         [],
         undefined,
         {
           accuracyM: nextCurrent.accuracyM,
-          previousChainageM: session.lastSnappedChainageM,
+          previousChainageM: session.lastSnappedChainageM ?? (session.raceArmed ? 0 : undefined),
           headingDeg: nextCurrent.headingDeg,
           wasOnCourse: session.wasOnCourse,
         },
       )
     : null;
-  const snappedToRoute = Boolean(routeProjection?.onCourse);
-  const effectiveLat = snappedToRoute ? routeProjection!.snappedLat : nextCurrent.lat;
-  const effectiveLon = snappedToRoute ? routeProjection!.snappedLon : nextCurrent.lon;
+  const onCourse = Boolean(routeProjection?.onCourse);
+  const snappedToRoute = shouldSnap && onCourse;
+  const effectiveLat = snappedToRoute ? routeProjection!.snappedLat : routeProjection && !onCourse ? nextCurrent.rawLat : nextCurrent.lat;
+  const effectiveLon = snappedToRoute ? routeProjection!.snappedLon : routeProjection && !onCourse ? nextCurrent.rawLon : nextCurrent.lon;
   const effectiveEle =
     nextCurrent.altitudeM !== null
       ? nextCurrent.altitudeM
@@ -201,8 +202,8 @@ export function ingestRunFix(
       lon: effectiveLon,
       ...(shouldSnap
         ? {
-            rawLat: nextCurrent.lat,
-            rawLon: nextCurrent.lon,
+            rawLat: nextCurrent.rawLat,
+            rawLon: nextCurrent.rawLon,
             snappedToRoute,
             ...(routeProjection
               ? {
@@ -223,8 +224,8 @@ export function ingestRunFix(
       points: [refinedStartPoint],
       lastElevationAnchorM: effectiveEle,
       lastAcceptedAtMs: nextCurrent.updatedAtMs,
-      lastSnappedChainageM: snappedToRoute ? routeProjection!.chainageM : session.lastSnappedChainageM,
-      wasOnCourse: shouldSnap ? snappedToRoute : session.wasOnCourse,
+      lastSnappedChainageM: onCourse ? routeProjection!.chainageM : session.lastSnappedChainageM,
+      wasOnCourse: routeProjection ? onCourse : session.wasOnCourse,
       pendingSegmentBreak: false,
       updatedAtMs: nextCurrent.updatedAtMs,
     };
@@ -236,14 +237,14 @@ export function ingestRunFix(
     snappedToRoute &&
     !isResumedBreak &&
     Boolean(lastPoint?.snappedToRoute) &&
-    typeof session.lastSnappedChainageM === 'number' &&
+    typeof lastPoint?.chainageM === 'number' &&
     routeProjection !== null &&
-    Math.abs(routeProjection.chainageM - session.lastSnappedChainageM) <= 500;
+    Math.abs(routeProjection.chainageM - lastPoint.chainageM) <= 500;
 
   const routeSlice = canFollowRouteVertices
     ? extractRouteSliceBetweenChainages(
         route!,
-        session.lastSnappedChainageM!,
+        lastPoint!.chainageM!,
         routeProjection!.chainageM,
         16,
       )
@@ -278,8 +279,8 @@ export function ingestRunFix(
       ...session,
       gpsFilter: nextFilter,
       lastAcceptedAtMs: nextCurrent.updatedAtMs,
-      lastSnappedChainageM: snappedToRoute ? routeProjection!.chainageM : session.lastSnappedChainageM,
-      wasOnCourse: shouldSnap ? snappedToRoute : session.wasOnCourse,
+      lastSnappedChainageM: onCourse ? routeProjection!.chainageM : session.lastSnappedChainageM,
+      wasOnCourse: routeProjection ? onCourse : session.wasOnCourse,
       updatedAtMs: nextCurrent.updatedAtMs,
     };
   }
@@ -287,15 +288,15 @@ export function ingestRunFix(
   const intermediatePoints: RecordedTrackPoint[] = [];
   if (lastPoint && routeSlice.length > 2) {
     const interior = routeSlice.slice(1, -1);
-    const totalSpan = Math.max(1, routeProjection!.chainageM - session.lastSnappedChainageM!);
+    const totalSpan = routeProjection!.chainageM - lastPoint.chainageM!;
     for (const v of interior) {
-      const frac = Math.max(0, Math.min(1, (v.chainageM - session.lastSnappedChainageM!) / totalSpan));
+      const frac = totalSpan ? Math.max(0, Math.min(1, (v.chainageM - lastPoint.chainageM!) / totalSpan)) : 0;
       const interpTs = Math.round(lastPoint.timestampMs + dtMs * frac);
       intermediatePoints.push({
         lat: Number(v.latitude.toFixed(6)),
         lon: Number(v.longitude.toFixed(6)),
-        rawLat: Number((lastPoint.rawLat ?? lastPoint.lat + (nextCurrent.lat - (lastPoint.rawLat ?? lastPoint.lat)) * frac).toFixed(6)),
-        rawLon: Number((lastPoint.rawLon ?? lastPoint.lon + (nextCurrent.lon - (lastPoint.rawLon ?? lastPoint.lon)) * frac).toFixed(6)),
+        rawLat: Number(((lastPoint.rawLat ?? lastPoint.lat) + (nextCurrent.rawLat - (lastPoint.rawLat ?? lastPoint.lat)) * frac).toFixed(6)),
+        rawLon: Number(((lastPoint.rawLon ?? lastPoint.lon) + (nextCurrent.rawLon - (lastPoint.rawLon ?? lastPoint.lon)) * frac).toFixed(6)),
         snappedToRoute: true,
         chainageM: v.chainageM,
         offRouteMeters: routeProjection!.offRouteMeters,
@@ -312,8 +313,8 @@ export function ingestRunFix(
     lon: effectiveLon,
     ...(shouldSnap
       ? {
-          rawLat: nextCurrent.lat,
-          rawLon: nextCurrent.lon,
+          rawLat: nextCurrent.rawLat,
+          rawLon: nextCurrent.rawLon,
           snappedToRoute,
           ...(routeProjection
             ? {
@@ -395,8 +396,8 @@ export function ingestRunFix(
     totalKcal: nextTotalKcal,
     maxSpeedMps: nextMaxSpeedMps,
     lastAcceptedAtMs: nextCurrent.updatedAtMs,
-    lastSnappedChainageM: snappedToRoute ? routeProjection!.chainageM : session.lastSnappedChainageM,
-    wasOnCourse: shouldSnap ? snappedToRoute : session.wasOnCourse,
+    lastSnappedChainageM: onCourse ? routeProjection!.chainageM : session.lastSnappedChainageM,
+    wasOnCourse: routeProjection ? onCourse : session.wasOnCourse,
     pendingSegmentBreak: false,
     updatedAtMs: nextCurrent.updatedAtMs,
   };
@@ -865,16 +866,56 @@ function formatIsoTimestamp(timestampMs: number): string | null {
   return Number.isNaN(date.getTime()) ? null : date.toISOString();
 }
 
+export interface RunGpxWaypointInput {
+  name: string;
+  lat: number;
+  lon: number;
+  ele?: number;
+  description?: string;
+  comment?: string;
+  symbol?: string;
+  type?: string;
+}
+
 export function buildRunGpxXml(input: {
   title: string;
   startedAt: string;
   points: RecordedTrackPoint[];
   privacyTrimApplied?: boolean;
+  description?: string;
+  author?: string;
+  courseName?: string;
+  distanceM?: number;
+  elevationGainM?: number;
+  elevationLossM?: number;
+  activityType?: string;
+  waypoints?: RunGpxWaypointInput[];
 }): string {
   const safeTitle = escapeXml(input.title.trim() || 'RacePulsePH Recorded Run');
   const safeStartedAt = escapeXml(input.startedAt);
-  const trkptsXml = input.points
-    .filter((pt) => Number.isFinite(pt.lat) && Number.isFinite(pt.lon))
+  const validPoints = input.points.filter((pt) => Number.isFinite(pt.lat) && Number.isFinite(pt.lon));
+  const validWaypoints = (input.waypoints || []).filter(
+    (w) => Number.isFinite(w.lat) && Number.isFinite(w.lon),
+  );
+
+  let minLat = Infinity;
+  let maxLat = -Infinity;
+  let minLon = Infinity;
+  let maxLon = -Infinity;
+  for (const pt of validPoints) {
+    minLat = Math.min(minLat, pt.lat);
+    maxLat = Math.max(maxLat, pt.lat);
+    minLon = Math.min(minLon, pt.lon);
+    maxLon = Math.max(maxLon, pt.lon);
+  }
+  for (const w of validWaypoints) {
+    minLat = Math.min(minLat, w.lat);
+    maxLat = Math.max(maxLat, w.lat);
+    minLon = Math.min(minLon, w.lon);
+    maxLon = Math.max(maxLon, w.lon);
+  }
+
+  const trkptsXml = validPoints
     .map((pt) => {
       const eleTag =
         typeof pt.ele === 'number' && Number.isFinite(pt.ele)
@@ -889,9 +930,47 @@ export function buildRunGpxXml(input: {
     })
     .join('\n');
 
-  const descLine = input.privacyTrimApplied
-    ? '    <desc>200m home privacy trim applied on export</desc>'
-    : null;
+  const wptXml = validWaypoints
+    .map((w) => {
+      const eleLine =
+        typeof w.ele === 'number' && Number.isFinite(w.ele)
+          ? `    <ele>${w.ele.toFixed(1)}</ele>`
+          : null;
+      const cmtLine = w.comment?.trim() ? `    <cmt>${escapeXml(w.comment.trim())}</cmt>` : null;
+      const descLineWpt = w.description?.trim() ? `    <desc>${escapeXml(w.description.trim())}</desc>` : null;
+      const symLine = w.symbol?.trim() ? `    <sym>${escapeXml(w.symbol.trim())}</sym>` : null;
+      const typeLine = w.type?.trim() ? `    <type>${escapeXml(w.type.trim())}</type>` : null;
+      return [
+        `  <wpt lat="${w.lat.toFixed(6)}" lon="${w.lon.toFixed(6)}">`,
+        ...(eleLine ? [eleLine] : []),
+        `    <name>${escapeXml(w.name.trim() || 'Checkpoint')}</name>`,
+        ...(cmtLine ? [cmtLine] : []),
+        ...(descLineWpt ? [descLineWpt] : []),
+        ...(symLine ? [symLine] : []),
+        ...(typeLine ? [typeLine] : []),
+        `  </wpt>`,
+      ].join('\n');
+    })
+    .join('\n');
+
+  const descParts = [
+    input.description?.trim(),
+    input.courseName?.trim() ? `Course: ${input.courseName.trim()}` : '',
+    typeof input.distanceM === 'number' && Number.isFinite(input.distanceM) && input.distanceM > 0
+      ? `Distance: ${(input.distanceM / 1000).toFixed(2)} km`
+      : '',
+    typeof input.elevationGainM === 'number' && Number.isFinite(input.elevationGainM) && input.elevationGainM > 0
+      ? `Elevation: +${Math.round(input.elevationGainM)} m / -${Math.round(input.elevationLossM ?? 0)} m`
+      : '',
+    input.privacyTrimApplied ? '200m home privacy trim applied on export' : '',
+  ].filter(Boolean);
+  const descLine = descParts.length > 0 ? `    <desc>${escapeXml(descParts.join(' | '))}</desc>` : null;
+  const authorName = escapeXml(input.author?.trim() || 'RacePulsePH');
+  const trackType = escapeXml(input.activityType?.trim() || 'running');
+  const boundsLine =
+    Number.isFinite(minLat) && Number.isFinite(maxLat) && Number.isFinite(minLon) && Number.isFinite(maxLon)
+      ? `    <bounds minlat="${minLat.toFixed(6)}" minlon="${minLon.toFixed(6)}" maxlat="${maxLat.toFixed(6)}" maxlon="${maxLon.toFixed(6)}" />`
+      : null;
 
   return [
     '<?xml version="1.0" encoding="UTF-8"?>',
@@ -899,10 +978,14 @@ export function buildRunGpxXml(input: {
     '  <metadata>',
     `    <name>${safeTitle}</name>`,
     ...(descLine ? [descLine] : []),
+    `    <author><name>${authorName}</name></author>`,
     ...(safeStartedAt ? [`    <time>${safeStartedAt}</time>`] : []),
+    ...(boundsLine ? [boundsLine] : []),
     '  </metadata>',
+    ...(wptXml ? [wptXml] : []),
     '  <trk>',
     `    <name>${safeTitle}</name>`,
+    `    <type>${trackType}</type>`,
     '    <trkseg>',
     ...(trkptsXml ? [trkptsXml] : []),
     '    </trkseg>',

@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { computeResults } from '../src/lib/timing';
+import { reconcileRouteCheckpoints, sameCheckpointConfiguration } from '../src/lib/routes/checkpointSync';
 import { isRunnerFlagged } from '../src/lib/courseTracking';
 import {
   createCheckpointTriggerState,
@@ -29,6 +30,47 @@ const baseCheckpoints: Checkpoint[] = [
   { id: 'cp_view', label: 'Ridge Viewpoint', order: 3, type: 'intermediate', mandatory: false },
   { id: 'finish', label: 'Finish', order: 4, type: 'finish', mandatory: true },
 ];
+
+test('checkpoint crossing refuses weak fixes and does not infer a crossing across an off-course detour', () => {
+  const marker: RouteMarker = { id: 'm', kind: 'timing', name: 'Gate', description: '', latitude: 14.55, longitude: 121.05, chainageM: 100, segmentIndex: 0, pointIndex: 1, passNumber: 1, offsetMeters: 0, needsReview: false, offCourseBlocked: false, offCourseConfirmed: false, services: [], photos: [], visibility: 'public' };
+  const fix = { lat: 14.55, lon: 121.05, rawLat: 14.55, rawLon: 121.05, accuracyM: 5, chainageM: 100, onCourse: true, timestampMs: 1000 };
+  const weak = evaluateCheckpointCrossings(createCheckpointTriggerState(), [marker], { ...fix, accuracyM: 80 });
+  assert.equal(weak.triggered.length, 0);
+  const away = evaluateCheckpointCrossings({ ...createCheckpointTriggerState(), lastChainageM: 50 }, [marker], { ...fix, onCourse: false });
+  assert.equal(away.nextState.lastChainageM, null);
+  const rejoined = evaluateCheckpointCrossings(away.nextState, [marker], { ...fix, chainageM: 155, rawLon: 121.05045 });
+  assert.equal(rejoined.triggered.length, 0);
+});
+
+test('Route Studio publication reconciles race checkpoints, preserves settings and isolates distance routes', () => {
+  const distances = [{ id: 'd10', label: '10K', km: 10, price: 0 }, { id: 'd21', label: '21K', km: 21, price: 0 }];
+  const marker = (id: string, chainageM: number, name: string): RouteMarker => ({ id, kind: 'timing', name, description: '', latitude: 8, longitude: 125, chainageM, segmentIndex: 0, pointIndex: 0, passNumber: 1, offsetMeters: 0, needsReview: false, offCourseBlocked: false, offCourseConfirmed: false, services: [], photos: [], visibility: 'public' });
+  const race = { distances, checkpoints: baseCheckpoints };
+  const first = reconcileRouteCheckpoints(race, 'd10', [marker('m_b', 7000, 'Ridge'), marker('m_a', 2000, 'River')]);
+  const managed = first.checkpoints.filter((cp) => cp.routeCheckpoint);
+  assert.deepEqual(managed.map((cp) => cp.label), ['River', 'Ridge']);
+  assert.equal(first.markers[0].timingCheckpointId, managed[1].id);
+  const second = reconcileRouteCheckpoints({ ...race, checkpoints: first.checkpoints.map((cp) => cp.id === managed[0].id ? { ...cp, cutoffMinutes: 40, mandatory: false } : cp) }, 'd21', [marker('m_a', 5000, '21K Aid')]);
+  assert.equal(second.checkpoints.filter((cp) => cp.routeCheckpoint).length, 3);
+  const third = reconcileRouteCheckpoints({ ...race, checkpoints: second.checkpoints }, 'd10', [marker('m_a', 8000, 'River renamed')]);
+  const updated = third.checkpoints.find((cp) => cp.id === managed[0].id)!;
+  assert.equal(updated.label, 'River renamed');
+  assert.equal(updated.routeCheckpoint?.chainageM, 8000);
+  assert.equal(updated.cutoffMinutes, 40);
+  assert.equal(updated.mandatory, false);
+  assert.equal(third.checkpoints.some((cp) => cp.id === managed[1].id), false);
+  assert.equal(third.checkpoints.some((cp) => cp.label === '21K Aid'), true);
+  assert.equal(third.checkpoints.some((cp) => cp.id === 'cp_5k'), true);
+  const repeated = reconcileRouteCheckpoints({ ...race, checkpoints: third.checkpoints }, 'd10', third.markers);
+  assert.equal(sameCheckpointConfiguration(repeated.checkpoints, third.checkpoints), true);
+  const withdrawn = reconcileRouteCheckpoints({ ...race, checkpoints: third.checkpoints }, 'd10', []);
+  assert.equal(withdrawn.checkpoints.some((cp) => cp.routeCheckpoint?.distanceId === 'd10'), false);
+  assert.equal(withdrawn.checkpoints.some((cp) => cp.routeCheckpoint?.distanceId === 'd21'), true);
+  const routeOnly = third.checkpoints.find((cp) => cp.label === '21K Aid')!;
+  const reads: ChipRead[] = ['start', 'cp_5k', 'finish'].map((checkpointId, i) => ({ id: `scope_${i}`, raceId: baseRunner.raceId, bibNumber: baseRunner.bibNumber, checkpointId, timestamp: `2026-12-09T06:${String(i * 20).padStart(2, '0')}:00.000Z`, source: 'manual', recordedBy: 'system', createdAt: '2026-12-09T07:00:00.000Z' }));
+  const [otherDistance] = computeResults([...baseCheckpoints, { ...routeOnly, order: 2 }], reads, [baseRunner], [], { gunStartTime: '2026-12-09T06:00:00.000Z' });
+  assert.equal(otherDistance.missingIntermediateLabels, undefined);
+});
 
 test('timing: optional intermediate checkpoints do not flag finisher while mandatory checkpoints do', () => {
   const readsMissingOptionalOnly: ChipRead[] = [
@@ -83,7 +125,7 @@ test('timing: optional intermediate checkpoints do not flag finisher while manda
   assert.equal(isRunnerFlagged(flagged), true);
 });
 
-test('timing: RFID and manual reads always override gps-checkpoint regardless of timestamp order', () => {
+test('timing: RFID strictly controls Start/Finish while GPS/GPX controls intermediate checkpoints', () => {
   const mixedReads: ChipRead[] = [
     {
       id: 's_gps',
@@ -116,13 +158,13 @@ test('timing: RFID and manual reads always override gps-checkpoint regardless of
       createdAt: '2026-12-09T06:24:56.000Z',
     },
     {
-      id: 'cp_manual',
+      id: 'cp_rfid_ignored',
       raceId: 'race_trail_1',
       bibNumber: '10-001',
       checkpointId: 'cp_5k',
       timestamp: '2026-12-09T06:25:03.000Z',
-      source: 'manual',
-      recordedBy: 'uid_timer_1',
+      source: 'rfid-bridge',
+      recordedBy: 'system',
       createdAt: '2026-12-09T06:25:04.000Z',
     },
     {
@@ -156,8 +198,8 @@ test('timing: RFID and manual reads always override gps-checkpoint regardless of
 
   assert.equal(startSplit?.source, 'rfid-bridge');
   assert.equal(startSplit?.timestamp, '2026-12-09T06:00:02.000Z');
-  assert.equal(midSplit?.source, 'manual');
-  assert.equal(midSplit?.timestamp, '2026-12-09T06:25:03.000Z');
+  assert.equal(midSplit?.source, 'gps-checkpoint');
+  assert.equal(midSplit?.timestamp, '2026-12-09T06:24:55.000Z');
   assert.equal(finSplit?.source, 'rfid-bridge');
   assert.equal(finSplit?.timestamp, '2026-12-09T06:52:00.000Z');
 });
@@ -187,6 +229,16 @@ test('checkpointTrigger: detects geofence crossing once, supports chainage pass,
   ];
 
   let state = createCheckpointTriggerState();
+  const incorrectPass = evaluateCheckpointCrossings(state, markers, {
+    lat: 14.55, lon: 121.051, rawLat: 14.55, rawLon: 121.051, accuracyM: 7,
+    chainageM: 900, onCourse: true, timestampMs: 5_000,
+  });
+  assert.equal(incorrectPass.triggered.length, 0);
+  const offRoute = evaluateCheckpointCrossings(state, markers, {
+    lat: 14.55, lon: 121.051, rawLat: 14.55, rawLon: 121.051, accuracyM: 7,
+    chainageM: 110, onCourse: false, timestampMs: 6_000,
+  });
+  assert.equal(offRoute.triggered.length, 0);
   // Far away -> no trigger
   let eval1 = evaluateCheckpointCrossings(state, markers, {
     lat: 14.5500,

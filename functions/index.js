@@ -21,7 +21,8 @@ exports.onStorageObjectDeleted = storageTelemetry.onStorageObjectDeleted;
 
 const paymongoSecretKey = defineSecret('PAYMONGO_SECRET_KEY');
 const paymongoWebhookSecret = defineSecret('PAYMONGO_WEBHOOK_SECRET');
-const appUrl = defineString('PAYMENTS_APP_URL', { default: 'https://racepulseph.web.app' });
+const appUrl = defineString('PAYMENTS_APP_URL', { default: 'https://racepulseph.com' });
+const paymongoPaymentMethods = defineString('PAYMONGO_PAYMENT_METHODS', { default: '' });
 
 let cachedPaymentsHandler = null;
 function getPaymentsHandler() {
@@ -33,6 +34,7 @@ function getPaymentsHandler() {
       getPaymongoSecretKey: () => paymongoSecretKey.value(),
       getPaymongoWebhookSecret: () => paymongoWebhookSecret.value(),
       getAppUrl: () => appUrl.value(),
+      getPaymentMethodTypes: () => paymongoPaymentMethods.value(),
     });
   }
   return cachedPaymentsHandler;

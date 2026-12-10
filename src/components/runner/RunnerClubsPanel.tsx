@@ -98,6 +98,7 @@ import { useFormDraft } from '../../hooks/useFormDraft';
 import BadgeArtwork from '../badges/BadgeArtwork';
 import ClubVerifiedBadge from '../clubs/ClubVerifiedBadge';
 import WeeklySchedulePicker from '../clubs/WeeklySchedulePicker';
+import { DatePicker } from '../ui/DatePicker';
 import DialogSurface from '../ui/DialogSurface';
 import DraftStatusBanner from '../ui/DraftStatusBanner';
 import { useFeedback } from '../ui/FeedbackProvider';
@@ -1601,13 +1602,14 @@ export default function RunnerClubsPanel({
                               required
                               className="min-h-11 rounded-xl border border-[var(--border-control)] bg-[var(--surface-card)] px-3 text-sm text-[var(--text-primary)]"
                             />
-                            <input
-                              aria-label="Meetup start date and time"
-                              type="datetime-local"
-                              value={meetupWhen}
-                              onChange={(e) => setMeetupWhen(e.target.value)}
+                            <DatePicker
+                              mode="datetime"
                               required
-                              className="min-h-11 rounded-xl border border-[var(--border-control)] bg-[var(--surface-card)] px-3 text-sm text-[var(--text-primary)]"
+                              surface="card"
+                              aria-label="Meetup start date and time"
+                              value={meetupWhen}
+                              onChange={setMeetupWhen}
+                              placeholder="Select start date & time"
                             />
                             <input
                               aria-label="Meetup location"

@@ -140,7 +140,7 @@ test('bulk distance corral start starts only eligible corral-fallback runners in
     makeRead('ci-10-203', '10-203', 'cp-checkin', '2026-11-29T21:42:00.000Z'),
     makeRead('st-10-203', '10-203', 'cp-start', '2026-11-29T22:15:05.000Z', 'rfid-bridge'),
     makeRead('ci-10-205', '10-205', 'cp-checkin', '2026-11-29T21:43:00.000Z'),
-    makeRead('mid-10-205', '10-205', 'cp-mid', '2026-11-29T22:45:00.000Z', 'rfid-bridge'),
+    makeRead('mid-10-205', '10-205', 'cp-mid', '2026-11-29T22:45:00.000Z', 'gps-checkpoint'),
     makeRead('ci-10-206', '10-206', 'cp-checkin', '2026-11-29T21:44:00.000Z'),
     makeRead('ci-10-207', '10-207', 'cp-checkin', '2026-11-29T21:45:00.000Z'),
   ];

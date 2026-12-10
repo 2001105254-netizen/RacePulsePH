@@ -799,3 +799,170 @@ test('production server mounts allowlisted /_dev-functions proxy and supports id
   await new Promise((resolve) => mockAuth.close(resolve));
  }
 });
+
+test('LAN /api/live-positions enforces verified bib ownership, consent, ETag polling, and DTN trail merge', async () => {
+ const livePort = 31749;
+ const liveDir = fs.mkdtempSync(path.join(os.tmpdir(), 'racepulse-lan-live-'));
+ const liveRunner = {
+  uid: 'runner_live_1',
+  permissions: { 'personal.results': true },
+  scope: 'owned-assigned',
+  allowedRaceIds: [],
+  ownSplits: [{ raceId: 'race_a', bibNumber: '21-007' }],
+ };
+ const liveOperator = {
+  uid: 'operator_live',
+  permissions: { 'timing.view': true, 'timing.scan': true },
+  scope: 'selected',
+  allowedRaceIds: ['race_a'],
+ };
+ const mockAuth = http.createServer((req, res) => {
+  res.setHeader('Content-Type', 'application/json');
+  const session =
+   req.headers.authorization === 'Bearer runner_live_1'
+    ? liveRunner
+    : req.headers.authorization === 'Bearer operator_live'
+      ? liveOperator
+      : null;
+  res.statusCode = session ? 200 : 401;
+  res.end(JSON.stringify(session || { error: 'Unauthorized' }));
+ });
+ await new Promise((resolve) => mockAuth.listen(0, '127.0.0.1', resolve));
+ const liveChild = spawn(process.execPath, ['dist/server.cjs'], {
+  env: {
+   ...process.env,
+   NODE_ENV: 'production',
+   PORT: String(livePort),
+   RACEPULSE_DATA_DIR: liveDir,
+   RACEPULSE_ACCESS_API_URL: `http://127.0.0.1:${mockAuth.address().port}`,
+  },
+  stdio: ['ignore', 'pipe', 'pipe'],
+ });
+ try {
+  let ready = false;
+  const deadline = Date.now() + 90000;
+  while (Date.now() < deadline) {
+   try {
+    const r = await fetch(`http://127.0.0.1:${livePort}/api/health`);
+    if (r.status === 200) { ready = true; break; }
+   } catch {}
+   await new Promise((r) => setTimeout(r, 100));
+  }
+  assert.equal(ready, true);
+
+  const nowIso = new Date(Date.now() - 10_000).toISOString();
+  const baseBody = {
+   raceId: 'race_a',
+   publicationId: 'pub_21k',
+   bibNumber: '21-007',
+   displayName: 'Maria Santos',
+   distance: '21K',
+   lat: 16.412,
+   lon: 120.595,
+   accuracyM: 6,
+   onCourse: true,
+   chainageM: 4200,
+   shareLive: true,
+   fixAt: nowIso,
+  };
+
+  // Forged bib denied (403)
+  const forged = await fetch(`http://127.0.0.1:${livePort}/api/live-positions`, {
+   method: 'POST',
+   headers: { 'Content-Type': 'application/json', Authorization: 'Bearer runner_live_1' },
+   body: JSON.stringify({ ...baseBody, bibNumber: '21-999' }),
+  });
+  assert.equal(forged.status, 403);
+
+  // Missing consent denied (403 from lan-policy)
+  const noConsent = await fetch(`http://127.0.0.1:${livePort}/api/live-positions`, {
+   method: 'POST',
+   headers: { 'Content-Type': 'application/json', Authorization: 'Bearer runner_live_1' },
+   body: JSON.stringify({ ...baseBody, shareLive: false }),
+  });
+  assert.equal(noConsent.status, 403);
+
+  // Valid runner LAN post succeeds and writes WAL
+  const okPost = await fetch(`http://127.0.0.1:${livePort}/api/live-positions`, {
+   method: 'POST',
+   headers: { 'Content-Type': 'application/json', Authorization: 'Bearer runner_live_1' },
+   body: JSON.stringify(baseBody),
+  });
+  assert.equal(okPost.status, 200);
+  const okJson = await okPost.json();
+  assert.equal(okJson.recorded, true);
+  assert.equal(okJson.transport, 'lan-relay');
+
+  // Operator reads scoped race positions with ETag -> 304 on repeat
+  const get1 = await fetch(`http://127.0.0.1:${livePort}/api/live-positions?raceId=race_a`, {
+   headers: { Authorization: 'Bearer operator_live' },
+  });
+  assert.equal(get1.status, 200);
+  const etag = get1.headers.get('etag');
+  assert.ok(etag);
+  const list1 = await get1.json();
+  assert.equal(list1.positions.length, 1);
+  assert.equal(list1.positions[0].bibNumber, '21-007');
+  assert.equal(list1.positions[0].transport, 'lan-relay');
+
+  const get304 = await fetch(`http://127.0.0.1:${livePort}/api/live-positions?raceId=race_a`, {
+   headers: { Authorization: 'Bearer operator_live', 'If-None-Match': etag },
+  });
+  assert.equal(get304.status, 304);
+
+  // Out-of-scope race denied
+  const outScope = await fetch(`http://127.0.0.1:${livePort}/api/live-positions?raceId=race_b`, {
+   headers: { Authorization: 'Bearer operator_live' },
+  });
+  assert.equal(outScope.status, 403);
+
+  // Runner issues LAN beacon key, signs an offline beacon, and operator/carrier relays it cleanly
+  const keyRes = await fetch(`http://127.0.0.1:${livePort}/api/live-positions/beacon-key`, {
+   method: 'POST',
+   headers: { 'Content-Type': 'application/json', Authorization: 'Bearer runner_live_1' },
+   body: JSON.stringify({ raceId: 'race_a', bibNumber: '21-007', displayName: 'Maria Santos', distance: '21K' }),
+  });
+  assert.equal(keyRes.status, 200);
+  const { beaconKey } = await keyRes.json();
+  assert.ok(typeof beaconKey === 'string' && beaconKey.length >= 32);
+
+  const { signBeaconPayload } = require('../functions/mesh-beacon-crypto');
+  const meshUnsigned = {
+   v: 1,
+   raceId: 'race_a',
+   publicationId: 'pub_21k',
+   bibNumber: '21-007',
+   lat: 16.414,
+   lon: 120.598,
+   accuracyM: 7,
+   fixAtMs: Date.now() - 1_000,
+   onCourse: true,
+   chainageM: 4800,
+   shareLive: true,
+   hopCount: 2,
+   originSource: 'watch-gps',
+  };
+  const validBeacon = { ...meshUnsigned, sig: signBeaconPayload(meshUnsigned, beaconKey) };
+  const tamperedBeacon = { ...validBeacon, lat: 17.5 };
+  const relayRes = await fetch(`http://127.0.0.1:${livePort}/api/live-positions/relay`, {
+   method: 'POST',
+   headers: { 'Content-Type': 'application/json', Authorization: 'Bearer operator_live' },
+   body: JSON.stringify({ raceId: 'race_a', beacons: [validBeacon, tamperedBeacon] }),
+  });
+  assert.equal(relayRes.status, 200);
+  const relayJson = await relayRes.json();
+  assert.equal(relayJson.accepted, 1);
+  assert.equal(relayJson.rejected, 1);
+
+  const afterRelay = await (await fetch(`http://127.0.0.1:${livePort}/api/live-positions?raceId=race_a`, {
+   headers: { Authorization: 'Bearer operator_live' },
+  })).json();
+  const updated = afterRelay.positions.find((p) => p.bibNumber === '21-007');
+  assert.equal(updated.transport, 'peer-mesh-relay');
+  assert.equal(updated.relayHopCount, 2);
+  assert.equal(updated.originSource, 'watch-gps');
+ } finally {
+  await stopChildAndRemoveDir(liveChild, liveDir);
+  await new Promise((resolve) => mockAuth.close(resolve));
+ }
+});

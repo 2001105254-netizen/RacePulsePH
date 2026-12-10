@@ -429,7 +429,8 @@ service cloud.firestore {
           )
         )
       );
-      allow delete: if isSuperAdmin();
+      allow delete: if isSuperAdmin()
+        || (resource.data.get('isTestRace', false) == true && (isAdmin() || resource.data.createdBy == request.auth.uid));
     }
 
     // Protected per-distance fixed-peso discount coupons. Codes never appear on
@@ -761,7 +762,8 @@ service cloud.firestore {
         && (race.get('isTestRace', false) != true
           || race.get('createdBy', '') == request.auth.uid
           || request.auth.uid in race.get('organizerIds', [])
-          || callerRole == 'superadmin')
+          || race.get('testRunnerUid', '') == request.auth.uid
+          || callerRole in ['admin', 'superadmin'])
         && (
           (hasNoPaymentMetadata(data)
             && (raceDistances.size() > 0
@@ -959,11 +961,16 @@ service cloud.firestore {
     }
 
     match /testRuns/{sessionId} {
-      allow get, delete: if isSignedIn()
+      allow get: if isSignedIn()
         && isValidId(sessionId)
         && resource.data.raceId is string
         && isValidId(resource.data.raceId)
         && racePermission('timing.scan', resource.data.raceId);
+      allow delete: if isSignedIn()
+        && isValidId(sessionId)
+        && resource.data.raceId is string
+        && isValidId(resource.data.raceId)
+        && (racePermission('timing.scan', resource.data.raceId) || canDeleteTestRace(resource.data.raceId));
       allow list: if isSignedIn()
         && resource.data.raceId is string
         && isValidId(resource.data.raceId)
@@ -1149,6 +1156,19 @@ service cloud.firestore {
       );
     }
 
+    function isBuiltInFrameId(frameId) {
+      return frameId is string && frameId.matches('^builtin_[a-z0-9_]{1,60}$');
+    }
+
+    function isValidFrameKnockout(k) {
+      return k == null || (
+        k is map
+        && k.keys().hasOnly(['threshold', 'feather'])
+        && k.threshold is int && k.threshold >= 0 && k.threshold <= 255
+        && k.feather is int && k.feather >= 0 && k.feather <= 100
+      );
+    }
+
     function isValidFrameTemplate(data) {
       return data.keys().hasAll([
           'id', 'name', 'imageUrl', 'storagePath', 'width', 'height', 'window',
@@ -1161,16 +1181,24 @@ service cloud.firestore {
         && isValidId(data.id)
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
         && data.imageUrl is string && data.imageUrl.size() <= 2048
-        && data.imageUrl.matches('^https://firebasestorage\\.googleapis\\.com/.*')
-        && data.storagePath is string && data.storagePath.size() <= 256
-        && data.storagePath.matches('^frame-assets/[^/]+/[a-zA-Z0-9_-]{1,80}\\.(png|webp)$')
+        && (
+          (isBuiltInFrameId(data.id)
+            && data.imageUrl.matches('^/frames/[a-zA-Z0-9_-]{1,80}\\.(png|jpe?g|webp)$')
+            && data.storagePath == null
+            && isValidFrameKnockout(data.knockout))
+          ||
+          (!isBuiltInFrameId(data.id)
+            && data.imageUrl.matches('^https://firebasestorage\\.googleapis\\.com/.*')
+            && data.storagePath is string && data.storagePath.size() <= 256
+            && data.storagePath.matches('^frame-assets/[^/]+/[a-zA-Z0-9_-]{1,80}\\.(png|webp)$')
+            && data.knockout == null)
+        )
         && data.width is int && data.width >= 1 && data.width <= 8192
         && data.height is int && data.height >= 1 && data.height <= 8192
         && isValidFrameWindow(data.window)
         && (data.raceId == null || (data.raceId is string && data.raceId.size() >= 1 && data.raceId.size() <= 64))
         && data.visibility is string && data.visibility in ['staff', 'runners']
         && data.archived is bool
-        && data.knockout == null
         && data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 128
         && data.createdAt is string && data.createdAt.size() >= 1 && data.createdAt.size() <= 64
         && data.updatedAt is string && data.updatedAt.size() >= 1 && data.updatedAt.size() <= 64;
@@ -1178,14 +1206,20 @@ service cloud.firestore {
 
     match /frameTemplates/{frameId} {
       allow read: if (resource.data.visibility == 'runners' && resource.data.archived == false)
+        || isBuiltInFrameId(frameId)
         || permission('race.artwork');
       allow create: if isValidId(frameId)
         && permission('race.artwork')
         && isValidFrameTemplate(request.resource.data)
         && request.resource.data.createdBy == request.auth.uid
         && request.resource.data.id == frameId
-        && request.resource.data.archived == false
-        && request.resource.data.storagePath.matches('^frame-assets/' + request.auth.uid + '/[a-zA-Z0-9_-]{1,80}\\.(png|webp)$');
+        && (
+          isBuiltInFrameId(frameId)
+          || (
+            request.resource.data.archived == false
+            && request.resource.data.storagePath.matches('^frame-assets/' + request.auth.uid + '/[a-zA-Z0-9_-]{1,80}\\.(png|webp)$')
+          )
+        );
       allow update: if permission('race.artwork')
         && isValidFrameTemplate(request.resource.data)
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly([

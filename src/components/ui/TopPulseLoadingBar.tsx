@@ -18,12 +18,11 @@ export default function TopPulseLoadingBar({
     : snapshot.percent;
   const label = (overrideLabel || snapshot.label || 'Loading progress').trim();
 
+  if (!visible) return null;
+
   return (
     <div
-      aria-hidden={!visible}
-      className={`fixed top-0 inset-x-0 z-[70] pointer-events-none transition-opacity duration-200 ${
-        visible ? 'opacity-100' : 'opacity-0'
-      }`}
+      className="fixed top-0 inset-x-0 z-[70] pointer-events-none"
     >
       <progress
         className="rp-top-pulse-progress block w-full h-[3px]"

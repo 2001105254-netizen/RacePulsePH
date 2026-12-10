@@ -16,15 +16,20 @@ import {
   Maximize2,
   Plus,
   Radio,
+  RefreshCw,
   Search,
   Settings2,
   Timer,
+  Trash2,
   Tv,
   Users,
   Users2,
   X,
 } from 'lucide-react';
+import { auth } from '../firebase';
 import { useAccess, useScopedRacesState } from '../lib/access';
+import { canDeleteTestRace } from '../lib/raceModes';
+import { deleteTestRace } from '../lib/testRaceSeed';
 import {
   getSharedRaceChipReadsSnapshot,
   getSharedRaceRunnersSnapshot,
@@ -47,6 +52,7 @@ import {
   TableRunnerMicroBar,
 } from './EventTelemetryPrimitives';
 import DialogSurface from './ui/DialogSurface';
+import { useFeedback } from './ui/FeedbackProvider';
 import { AnimatedMetricValue, ValueSkeleton, ViewLoadingSkeleton } from './ui/MotionPrimitives';
 
 const loadEventDataViewer = () => import('./EventDataViewer');
@@ -132,6 +138,7 @@ export function formatCurrencyPH(value: number): string {
 }
 
 export default function MyRaceEventsPanel({
+  uid,
   onManageRace,
   onOpenTiming,
   onPreloadTiming,
@@ -143,10 +150,61 @@ export default function MyRaceEventsPanel({
   onCreateEvent,
   onSimulateRunnerPage,
 }: MyRaceEventsPanelProps) {
-  const { can } = useAccess();
+  const { can, inScope, authority, role } = useAccess();
+  const { confirm, notify } = useFeedback();
+  const actorUid = auth.currentUser?.uid || uid;
+  const isE2e = import.meta.env.DEV && uid.startsWith('e2e-');
   const { races, loading: racesLoading, error: racesError } = useScopedRacesState();
   const headerCtx = useWorkspaceHeader();
   const isDesktop = useIsDesktop();
+  const [deletingTestRaceId, setDeletingTestRaceId] = useState<string | null>(null);
+
+  const canDeleteTest = (race: Race) =>
+    canDeleteTestRace(race, {
+      uid: actorUid,
+      role,
+      isSuperAdmin: authority,
+      canEditRace: can('race.edit'),
+      inScope: inScope(race),
+    });
+
+  const handleDeleteTestRace = async (race: Race) => {
+    if (!canDeleteTest(race) || deletingTestRaceId) return;
+    const confirmed = await confirm({
+      title: 'Delete Test Run?',
+      message: `Permanently delete "${race.name}" along with its seeded test runner, test checkpoint scans, and test live results? This cannot be undone.`,
+      confirmLabel: 'Delete Test Run',
+      cancelLabel: 'Keep Test Run',
+      destructive: true,
+    });
+    if (!confirmed) return;
+    setDeletingTestRaceId(race.id);
+    try {
+      if (!isE2e) {
+        await deleteTestRace(race);
+      }
+      if (selectedRaceId === race.id) {
+        setSelectedRaceId('');
+        if (typeof window !== 'undefined' && localStorage.getItem('racepulse_active_race') === race.id) {
+          localStorage.removeItem('racepulse_active_race');
+        }
+      }
+      notify({
+        tone: 'success',
+        title: 'Test Run deleted',
+        message: `"${race.name}" and its sandbox test data were removed.`,
+      });
+    } catch (err) {
+      console.warn('Failed to delete Test Run:', err);
+      notify({
+        tone: 'error',
+        title: 'Could not delete Test Run',
+        message: err instanceof Error && err.message ? err.message : 'Please try again.',
+      });
+    } finally {
+      setDeletingTestRaceId(null);
+    }
+  };
 
   const canViewAnalytics = can('race.analytics');
   const canViewRoster = can('roster.view');
@@ -843,7 +901,7 @@ export default function MyRaceEventsPanel({
 
     return (
       <div
-        className={`flex items-center ${compactMobile ? 'flex-wrap gap-2' : 'justify-end gap-1.5'}`}
+        className={`flex flex-wrap items-center ${compactMobile ? 'gap-2' : 'justify-end gap-1.5'}`}
       >
         {canViewTiming && (
           <button
@@ -905,6 +963,27 @@ export default function MyRaceEventsPanel({
           >
             <Eye className={iconClass} aria-hidden="true" />
             <span className={labelClass}>Simulate</span>
+          </button>
+        )}
+        {canDeleteTest(race) && (
+          <button
+            type="button"
+            disabled={deletingTestRaceId === race.id}
+            onClick={() => void handleDeleteTestRace(race)}
+            title={`Delete Test Run ${race.name}`}
+            aria-label={`Delete Test Run ${race.name}`}
+            className={
+              compactMobile
+                ? 'min-h-11 px-3 rounded-xl border border-red-600/35 bg-red-600/10 hover:bg-red-700 hover:text-white text-xs font-semibold text-red-700 dark:text-red-300 inline-flex items-center gap-2 transition-colors whitespace-nowrap disabled:opacity-50 cursor-pointer'
+                : 'min-h-11 min-w-11 rounded-lg border border-red-600/35 bg-red-600/10 hover:bg-red-700 hover:text-white text-red-700 dark:text-red-300 inline-flex items-center justify-center shrink-0 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400 disabled:opacity-50 cursor-pointer'
+            }
+          >
+            {deletingTestRaceId === race.id ? (
+              <RefreshCw className={`${iconClass} animate-spin`} aria-hidden="true" />
+            ) : (
+              <Trash2 className={iconClass} aria-hidden="true" />
+            )}
+            <span className={labelClass}>Delete Test Run</span>
           </button>
         )}
       </div>
@@ -1510,7 +1589,7 @@ export default function MyRaceEventsPanel({
                                 )}
                                 {row.race.isTestRace && (
                                   <span className="shrink-0 inline-flex items-center px-1.5 py-0.5 rounded border border-amber-500/35 bg-amber-500/10 text-[10px] font-semibold text-amber-800 dark:text-amber-300">
-                                    Test
+                                    Test Run
                                   </span>
                                 )}
                               </button>
@@ -1637,7 +1716,7 @@ export default function MyRaceEventsPanel({
                     )}
                     {selectedEvent.race.isTestRace && (
                       <span className="inline-flex items-center px-2 py-0.5 rounded-full border border-amber-500/35 bg-amber-500/10 text-xs font-semibold text-amber-800 dark:text-amber-300">
-                        Test Race
+                        Test Run
                       </span>
                     )}
                   </div>
@@ -1899,10 +1978,26 @@ export default function MyRaceEventsPanel({
                     <button
                       type="button"
                       onClick={() => onSimulateRunnerPage(selectedEvent.race)}
-                      className="min-h-11 px-3 rounded-xl border border-amber-500/35 bg-amber-500/10 hover:bg-amber-500/20 text-xs font-semibold text-amber-800 dark:text-amber-300 inline-flex items-center justify-center gap-2 transition-colors col-span-2"
+                      className="min-h-11 px-3 rounded-xl border border-amber-500/35 bg-amber-500/10 hover:bg-amber-500/20 text-xs font-semibold text-amber-800 dark:text-amber-300 inline-flex items-center justify-center gap-2 transition-colors col-span-2 cursor-pointer"
                     >
                       <Eye className="w-4 h-4 shrink-0" aria-hidden="true" />
                       <span>Simulate Runner Page</span>
+                    </button>
+                  )}
+
+                  {canDeleteTest(selectedEvent.race) && (
+                    <button
+                      type="button"
+                      disabled={deletingTestRaceId === selectedEvent.race.id}
+                      onClick={() => void handleDeleteTestRace(selectedEvent.race)}
+                      className="min-h-11 px-3 rounded-xl border border-red-600/35 bg-red-600/10 hover:bg-red-700 hover:text-white text-xs font-semibold text-red-700 dark:text-red-300 inline-flex items-center justify-center gap-2 transition-colors col-span-2 disabled:opacity-50 cursor-pointer"
+                    >
+                      {deletingTestRaceId === selectedEvent.race.id ? (
+                        <RefreshCw className="w-4 h-4 shrink-0 animate-spin" aria-hidden="true" />
+                      ) : (
+                        <Trash2 className="w-4 h-4 shrink-0" aria-hidden="true" />
+                      )}
+                      <span>{deletingTestRaceId === selectedEvent.race.id ? 'Deleting Test Run...' : 'Delete Test Run'}</span>
                     </button>
                   )}
                 </div>

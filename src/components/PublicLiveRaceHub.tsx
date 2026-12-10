@@ -1,6 +1,7 @@
 import { formatClockTime, formatRaceTime } from '../lib/preciseTime';
 import GearPenaltyBadge from './ui/GearPenaltyBadge';
 import { useEffect, useMemo, useState } from 'react';
+import LiveRunnerMap from './routes/LiveRunnerMap';
 import { CirclePlay, ExternalLink, MapPinned, Radio, RefreshCw, Search, Trophy, Users2 } from 'lucide-react';
 import { subscribeLiveResultByRace } from '../lib/liveResultsStore';
 import { embeddableMapUrl, safeExternalUrl, youtubeEmbedUrl } from '../lib/liveBroadcast';
@@ -129,6 +130,7 @@ export default function PublicLiveRaceHub({ races }: PublicLiveRaceHubProps) {
             </div>
           )}
 
+          {activeRace.liveBroadcastEnabled && <LiveRunnerMap race={activeRace} />}
           <h4 className="pt-2 text-sm font-semibold text-[var(--text-primary)] flex items-center gap-2"><MapPinned className="w-4 h-4 text-red-700 dark:text-red-400" aria-hidden="true" /> Course map</h4>
           {activeRace.routeGpxUrl && (
             <a

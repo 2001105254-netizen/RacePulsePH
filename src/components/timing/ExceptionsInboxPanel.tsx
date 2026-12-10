@@ -9,6 +9,7 @@ import { formatClockTime } from '../../lib/preciseTime';
 import { runnerWaveLabel } from '../../lib/raceEntry';
 import { getWaveStartTime } from '../../lib/timing';
 import type { Race, RunnerResult, SequenceAnomalyCode } from '../../types';
+import { DatePicker } from '../ui/DatePicker';
 import { FreeSlotName } from '../ui/FreeSlotName';
 import { toLocalDateTimeInputValue } from './timingConsoleHelpers';
 
@@ -273,12 +274,14 @@ export function ExceptionsInboxPanel({
                   <label className="text-xs font-semibold text-[var(--text-secondary)]">
                     {editingKind === 'checkin' ? 'Check-In timestamp:' : 'Start timestamp:'}
                   </label>
-                  <input
-                    type="datetime-local"
-                    step="1"
+                  <DatePicker
+                    mode="datetime"
+                    includeSeconds
+                    aria-label={editingKind === 'checkin' ? 'Check-In timestamp' : 'Start timestamp'}
                     value={backfillInput}
-                    onChange={(e) => setBackfillInput(e.target.value)}
-                    className="min-h-10 rounded-lg border border-[var(--border-default)] bg-[var(--surface-inset)] px-2.5 text-xs font-mono text-[var(--text-primary)]"
+                    onChange={setBackfillInput}
+                    size="sm"
+                    className="w-56"
                   />
                   <button
                     type="button"

@@ -38,7 +38,7 @@ import { SOCIAL_VISIBILITY_META } from '../../lib/social/mediaValidation';
 import type { RouteSnapPin } from '../../lib/social/types';
 import { subscribeSharedRaces } from '../../lib/racesStore';
 import { filterPublicRaces } from '../../lib/raceModes';
-import { locateAtChainage } from '../../lib/routes/anchoring';
+import { buildRouteMarkersFromGpxWaypoints, locateAtChainage } from '../../lib/routes/anchoring';
 import { buildCourseAnalytics } from '../../lib/routes/courseAnalytics';
 import {
   exportSanitizedGpx,
@@ -352,6 +352,12 @@ export default function RouteExplorerPage({
   const activeMarkers = useMemo<RouteMarker[]>(() => {
     if (publication) return publication.markers;
     if (activeRoute) {
+      if (activeRoute.waypoints.length > 0) {
+        return buildRouteMarkersFromGpxWaypoints(activeRoute, {
+          defaultVisibility: 'public',
+          idPrefix: 'legacy_wpt',
+        });
+      }
       const startPt = activeRoute.points[0];
       const endPt = activeRoute.points[activeRoute.points.length - 1];
       return [
@@ -622,6 +628,17 @@ export default function RouteExplorerPage({
       : `${legacyRace?.name || 'RacePulsePH'} Course`;
     const gpxXml = exportSanitizedGpx(activeRoute.canonicalGeometry, {
       title,
+      raceName: publication?.raceName || legacyRace?.name,
+      raceDate: publication?.raceDate || legacyRace?.date,
+      distanceLabel: publication?.distanceLabel,
+      advertisedKm: publication?.advertisedKm,
+      region: publication?.mapLayerProvenance?.province || activeRoute.metadata?.region,
+      activity: activeRoute.metadata?.activity,
+      distanceM: activeRoute.distanceM,
+      elevationGainM: activeRoute.elevationGainM,
+      elevationLossM: activeRoute.elevationLossM,
+      minElevationM: activeRoute.minElevationM,
+      maxElevationM: activeRoute.maxElevationM,
       markers: activeMarkers,
     });
     const blob = new Blob([gpxXml], { type: 'application/gpx+xml;charset=utf-8' });
@@ -658,6 +675,16 @@ export default function RouteExplorerPage({
       } else {
         const gpxText = exportSanitizedGpx(activeRoute.canonicalGeometry, {
           title: `${publication.raceName} ${publication.distanceLabel}`,
+          raceName: publication.raceName,
+          raceDate: publication.raceDate,
+          distanceLabel: publication.distanceLabel,
+          advertisedKm: publication.advertisedKm,
+          region: publication.mapLayerProvenance?.province,
+          distanceM: activeRoute.distanceM,
+          elevationGainM: activeRoute.elevationGainM,
+          elevationLossM: activeRoute.elevationLossM,
+          minElevationM: activeRoute.minElevationM,
+          maxElevationM: activeRoute.maxElevationM,
           markers: activeMarkers,
         });
         const pack: OfflineCoursePack = {

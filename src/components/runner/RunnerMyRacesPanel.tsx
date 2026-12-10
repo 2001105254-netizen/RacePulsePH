@@ -24,6 +24,7 @@ import { useAndroidBackHandler } from '../../lib/capacitorAndroid';
 import { evaluateCertificateEligibility } from '../../lib/finisherCertificate';
 import { formatClockTime, formatRaceTime } from '../../lib/preciseTime';
 import { formatPenaltyDuration } from '../../lib/penalties';
+import { isTestRace } from '../../lib/raceModes';
 import GearPenaltyBadge from '../ui/GearPenaltyBadge';
 import { raceBibNameLines, resolveRaceBibTemplate } from '../../lib/raceBib';
 import { ensureRaceBibCustomFont, raceBibFontFamily } from '../../lib/raceBibFont';
@@ -36,14 +37,12 @@ import EventCourseRunnerPanel from '../routes/LazyEventCourseRunnerPanel';
 import { TimingChipDot } from '../ui/KineticTelemetry';
 import RaceTimeText from '../ui/RaceTimeText';
 import {
-  RunnerBottomSheetDetent,
   RunnerFilterRail,
   RunnerFloatingStatusPill,
   RunnerQueueRow,
   RunnerQueueSkeleton,
   RunnerTelemetryStrip,
   type QueueStatusTone,
-  type SheetDetent,
 } from './RunnerMobilePrimitives';
 import {
   drawFallbackRaceBibCanvas,
@@ -545,16 +544,18 @@ function ActiveRunMobileView({
 }) {
   const { can } = useAccess();
   const { activeRace, result, orderedCheckpoints, steps } = useLivePassTelemetry(runnerProfile, race);
-  const [detent, setDetent] = useState<SheetDetent>('peek');
+  const qrSectionRef = useRef<HTMLDivElement | null>(null);
   const [downloadingCert, setDownloadingCert] = useState(false);
   const [certError, setCertError] = useState('');
 
-  useAndroidBackHandler(detent !== 'peek', () => {
-    setDetent((curr) => (curr === 'expanded' ? 'half' : 'peek'));
-  });
-
   const completedCount = steps.filter((s) => s.completed).length;
   const currentStep = [...steps].reverse().find((step) => step.completed) || steps[0];
+  const scrollToQr = () => {
+    const target = qrSectionRef.current;
+    if (!target) return;
+    const reduced = typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    target.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'start' });
+  };
   const certEval = useMemo(
     () => (activeRace ? evaluateCertificateEligibility(activeRace, runnerProfile, result) : null),
     [activeRace, result, runnerProfile],
@@ -580,7 +581,7 @@ function ActiveRunMobileView({
         <RunnerFloatingStatusPill
           idBadge={`#${runnerProfile.bibNumber}`}
           title={activeRace?.name || 'Race Pass'}
-          statusLabel={statusLabel}
+          statusLabel={activeRace && isTestRace(activeRace) ? `Test Run · ${statusLabel}` : statusLabel}
           statusTone={statusTone}
           onBack={onBack}
           backLabel="Back to My Passes"
@@ -604,14 +605,14 @@ function ActiveRunMobileView({
       <RunnerFloatingStatusPill
         idBadge={`#${runnerProfile.bibNumber}`}
         title={activeRace?.name || 'Race Pass'}
-        statusLabel={statusLabel}
+        statusLabel={activeRace && isTestRace(activeRace) ? `Test Run · ${statusLabel}` : statusLabel}
         statusTone={statusTone}
         onBack={onBack}
         backLabel="Back to My Passes"
       />
 
-      {/* Upper 60-70% Active Run / Course Canvas */}
-      <div className="flex-1 min-h-0 overflow-y-auto overscroll-y-contain pt-[calc(76px+var(--rp-safe-top))] pb-[184px] px-3 space-y-3">
+      {/* Unified In-View Scrollable Pass, Checkpoint QR, Splits, Course & Digital Bib */}
+      <div className="flex-1 min-h-0 overflow-y-auto overscroll-y-contain pt-[calc(76px+var(--rp-safe-top))] pb-[calc(1.5rem+var(--rp-safe-bottom))] px-3 space-y-3">
         <RunnerTelemetryStrip
           ariaLabel="Live pass summary"
           className="rounded-xl border border-[var(--border-default)]"
@@ -634,51 +635,10 @@ function ActiveRunMobileView({
           ]}
         />
 
-        {/* Active Step Checklist Track */}
-        <section aria-label="Active run checkpoints" className="border-y border-[var(--border-subtle)] bg-[var(--surface-card)] divide-y divide-[var(--border-subtle)] rounded-xl border border-[var(--border-default)]">
-          {steps.map((step, index) => (
-            <div key={step.id} className="px-3 py-2 flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2 min-w-0">
-                <span className={step.completed ? 'text-red-700 dark:text-red-400 shrink-0' : 'text-[var(--text-secondary)] shrink-0'}>
-                  {step.completed ? <CheckCircle2 className="w-4 h-4" aria-hidden="true" /> : <Circle className="w-4 h-4" aria-hidden="true" />}
-                </span>
-                <span className="min-w-0">
-                  <span className="block text-xs font-semibold text-[var(--text-primary)] truncate">
-                    {index + 1}. {step.label}
-                  </span>
-                  <span className="block text-xs text-[var(--text-secondary)] truncate">{step.detail}</span>
-                </span>
-              </div>
-              <span className="font-mono text-xs tabular-nums text-[var(--text-secondary)] shrink-0">
-                {step.completed && step.timestamp ? formatScanTime(step.timestamp) : step.completed ? 'Done' : 'Next'}
-              </span>
-            </div>
-          ))}
-        </section>
-
-        {activeRace && (
-          <>
-            <EventCourseRunnerPanel race={activeRace} preferredDistance={runnerProfile.distance} compact />
-            <RaceFramesCard
-              race={activeRace}
-              uid={runnerProfile.uid}
-              defaultCaption={buildRaceFrameDefaultCaption({
-                raceName: activeRace.name,
-                distance: runnerProfile.distance,
-                finishTime: result?.finishTime ? formatRaceTime(result.finishTime) : undefined,
-              })}
-              compact
-            />
-          </>
-        )}
-      </div>
-
-      {/* 3-Detent Bottom Sheet: Peek 20% / Half 50% / Expanded 90% */}
-      <RunnerBottomSheetDetent
-        detent={detent}
-        onDetentChange={setDetent}
-        ariaLabel="Race pass details and actions"
-        peekSummary={
+        <section
+          aria-label="Race pass status and actions"
+          className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] p-3 space-y-2.5"
+        >
           <div className="min-w-0">
             <p className="text-xs font-semibold text-[var(--text-primary)] truncate">
               {result?.finishTime && !certEval?.isDnf ? (
@@ -712,15 +672,14 @@ function ActiveRunMobileView({
               {runnerProfile.fullName} · {runnerProfile.distance}
             </p>
           </div>
-        }
-        primaryAction={
+
           <div className="flex items-center gap-2">
             {certEval?.eligible && activeRace && can('personal.certificates') ? (
               <button
                 type="button"
                 disabled={downloadingCert}
                 onClick={handleDownloadCertificate}
-                className="min-h-11 flex-1 px-4 rounded-xl bg-red-700 hover:bg-red-600 text-white text-xs font-semibold inline-flex items-center justify-center gap-2 disabled:opacity-60"
+                className="min-h-11 flex-1 px-4 rounded-xl bg-red-700 hover:bg-red-600 text-white text-xs font-semibold inline-flex items-center justify-center gap-2 disabled:opacity-60 cursor-pointer"
               >
                 {downloadingCert ? <RefreshCw className="w-4 h-4 motion-safe:animate-spin" aria-hidden="true" /> : <FileDown className="w-4 h-4" aria-hidden="true" />}
                 <span>
@@ -734,11 +693,11 @@ function ActiveRunMobileView({
             ) : (
               <button
                 type="button"
-                onClick={() => setDetent((curr) => (curr === 'peek' ? 'half' : 'expanded'))}
-                className="min-h-11 flex-1 px-4 rounded-xl bg-red-700 hover:bg-red-600 text-white text-xs font-semibold inline-flex items-center justify-center gap-2"
+                onClick={scrollToQr}
+                className="min-h-11 flex-1 px-4 rounded-xl bg-red-700 hover:bg-red-600 text-white text-xs font-semibold inline-flex items-center justify-center gap-2 cursor-pointer"
               >
                 <QrCode className="w-4 h-4" aria-hidden="true" />
-                <span>{detent === 'peek' ? 'Show Checkpoint QR & Splits' : 'Open Full Manifest'}</span>
+                <span>Checkpoint QR &amp; Splits</span>
               </button>
             )}
             {can('personal.engraving') && onOpenEngraving && (
@@ -746,24 +705,24 @@ function ActiveRunMobileView({
                 type="button"
                 onClick={onOpenEngraving}
                 aria-label="Open medal engraving"
-                className="min-h-11 min-w-11 px-3 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] text-xs font-semibold text-[var(--text-primary)] inline-flex items-center justify-center gap-1.5 shrink-0"
+                className="min-h-11 min-w-11 px-3 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] text-xs font-semibold text-[var(--text-primary)] inline-flex items-center justify-center gap-1.5 shrink-0 cursor-pointer"
               >
                 <Award className="w-4 h-4 text-red-700 dark:text-red-400" aria-hidden="true" />
                 <span className="hidden min-[360px]:inline">Engrave</span>
               </button>
             )}
           </div>
-        }
-      >
-        {certError && (
-          <p role="alert" className="text-xs font-semibold text-red-700 dark:text-red-400 flex items-center gap-1.5">
-            <AlertTriangle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-            <span>{certError}</span>
-          </p>
-        )}
 
-        {/* Half Detent Content: Laminated Checkpoint Bib QR + Splits */}
-        <div className="rp-bib-pass-shell p-3 space-y-2.5">
+          {certError && (
+            <p role="alert" className="text-xs font-semibold text-red-700 dark:text-red-400 flex items-center gap-1.5">
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              <span>{certError}</span>
+            </p>
+          )}
+        </section>
+
+        {/* Laminated Checkpoint Bib QR */}
+        <div ref={qrSectionRef} className="rp-bib-pass-shell p-3 space-y-2.5 scroll-mt-24">
           <div className="flex items-center justify-between gap-3">
             <div className="min-w-0">
               <div className="flex items-center gap-1.5">
@@ -796,69 +755,111 @@ function ActiveRunMobileView({
           </p>
         </div>
 
-        <CheckpointSplitList
-          activeRace={activeRace}
-          runnerProfile={runnerProfile}
-          result={result}
-          orderedCheckpoints={orderedCheckpoints}
-        />
+        {/* Active Step Checklist Track */}
+        <section aria-label="Active run checkpoints" className="border-y border-[var(--border-subtle)] bg-[var(--surface-card)] divide-y divide-[var(--border-subtle)] rounded-xl border border-[var(--border-default)]">
+          {steps.map((step, index) => (
+            <div key={step.id} className="px-3 py-2 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <span className={step.completed ? 'text-red-700 dark:text-red-400 shrink-0' : 'text-[var(--text-secondary)] shrink-0'}>
+                  {step.completed ? <CheckCircle2 className="w-4 h-4" aria-hidden="true" /> : <Circle className="w-4 h-4" aria-hidden="true" />}
+                </span>
+                <span className="min-w-0">
+                  <span className="block text-xs font-semibold text-[var(--text-primary)] truncate">
+                    {index + 1}. {step.label}
+                  </span>
+                  <span className="block text-xs text-[var(--text-secondary)] truncate">{step.detail}</span>
+                </span>
+              </div>
+              <span className="font-mono text-xs tabular-nums text-[var(--text-secondary)] shrink-0">
+                {step.completed && step.timestamp ? formatScanTime(step.timestamp) : step.completed ? 'Done' : 'Next'}
+              </span>
+            </div>
+          ))}
+        </section>
 
-        {certEval?.isDns && (
-          <div className="border-t border-[var(--border-subtle)] pt-3 space-y-1.5">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
-                Did Not Start (DNS)
-              </span>
-              <span className="font-mono text-sm font-semibold tabular-nums text-[var(--text-secondary)]">
-                DNS
-              </span>
-            </div>
-            <p className="text-xs text-[var(--text-secondary)]">
-              {certEval.reason || 'No race-day scan recorded'}
-            </p>
-          </div>
-        )}
-        {certEval?.isDnf && (
-          <div className="border-t border-[var(--border-subtle)] pt-3 space-y-1.5">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-xs font-semibold uppercase tracking-wider text-red-700 dark:text-red-400">
-                Did Not Finish (DNF)
-              </span>
-              <span className="font-mono text-sm font-semibold tabular-nums text-red-700 dark:text-red-400">
-                {certEval.status === 'disqualified' ? 'DQ' : 'DNF'}
-              </span>
-            </div>
-            {certEval.reason && (
-              <p className="text-xs text-[var(--text-secondary)]">{certEval.reason}</p>
-            )}
-          </div>
-        )}
-        {result?.finishTime && !certEval?.isDnf && (
-          <div className="border-t border-[var(--border-subtle)] pt-3 space-y-2">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-xs font-semibold uppercase tracking-wider text-emerald-700 dark:text-emerald-400">
-                Official Finish
-              </span>
-              <span className="font-mono text-lg font-semibold tabular-nums text-emerald-800 dark:text-emerald-300">
-                <RaceTimeText value={result.finishTime} />
-              </span>
-            </div>
-            {result.podiumIneligible ? (
-              <p className="text-xs font-medium text-amber-800 dark:text-amber-300">
-                {result.podiumIneligibleReason || 'Not eligible for podium'}
-              </p>
-            ) : result.overallRank ? (
-              <p className="text-xs text-[var(--text-secondary)] tabular-nums">
-                Overall #{result.overallRank} in {runnerDivisionLabel(runnerProfile)}
-                {result.categoryRank ? ` · ${result.categoryLabel || 'Category'} #${result.categoryRank}` : ''}
-              </p>
-            ) : null}
-          </div>
-        )}
+        {/* Splits & Official Status */}
+        <section
+          aria-label="Checkpoint splits and official status"
+          className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] p-3 space-y-3"
+        >
+          <CheckpointSplitList
+            activeRace={activeRace}
+            runnerProfile={runnerProfile}
+            result={result}
+            orderedCheckpoints={orderedCheckpoints}
+          />
 
-        {/* Expanded Detent Content: Digital Race Bib */}
-        {activeRace && <DigitalRaceBib race={activeRace} runnerProfile={runnerProfile} />}
-      </RunnerBottomSheetDetent>
+          {certEval?.isDns && (
+            <div className="border-t border-[var(--border-subtle)] pt-3 space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
+                  Did Not Start (DNS)
+                </span>
+                <span className="font-mono text-sm font-semibold tabular-nums text-[var(--text-secondary)]">
+                  DNS
+                </span>
+              </div>
+              <p className="text-xs text-[var(--text-secondary)]">
+                {certEval.reason || 'No race-day scan recorded'}
+              </p>
+            </div>
+          )}
+          {certEval?.isDnf && (
+            <div className="border-t border-[var(--border-subtle)] pt-3 space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold uppercase tracking-wider text-red-700 dark:text-red-400">
+                  Did Not Finish (DNF)
+                </span>
+                <span className="font-mono text-sm font-semibold tabular-nums text-red-700 dark:text-red-400">
+                  {certEval.status === 'disqualified' ? 'DQ' : 'DNF'}
+                </span>
+              </div>
+              {certEval.reason && (
+                <p className="text-xs text-[var(--text-secondary)]">{certEval.reason}</p>
+              )}
+            </div>
+          )}
+          {result?.finishTime && !certEval?.isDnf && (
+            <div className="border-t border-[var(--border-subtle)] pt-3 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold uppercase tracking-wider text-emerald-700 dark:text-emerald-400">
+                  Official Finish
+                </span>
+                <span className="font-mono text-lg font-semibold tabular-nums text-emerald-800 dark:text-emerald-300">
+                  <RaceTimeText value={result.finishTime} />
+                </span>
+              </div>
+              {result.podiumIneligible ? (
+                <p className="text-xs font-medium text-amber-800 dark:text-amber-300">
+                  {result.podiumIneligibleReason || 'Not eligible for podium'}
+                </p>
+              ) : result.overallRank ? (
+                <p className="text-xs text-[var(--text-secondary)] tabular-nums">
+                  Overall #{result.overallRank} in {runnerDivisionLabel(runnerProfile)}
+                  {result.categoryRank ? ` · ${result.categoryLabel || 'Category'} #${result.categoryRank}` : ''}
+                </p>
+              ) : null}
+            </div>
+          )}
+        </section>
+
+        {activeRace && (
+          <>
+            <EventCourseRunnerPanel race={activeRace} preferredDistance={runnerProfile.distance} compact />
+            <RaceFramesCard
+              race={activeRace}
+              uid={runnerProfile.uid}
+              defaultCaption={buildRaceFrameDefaultCaption({
+                raceName: activeRace.name,
+                distance: runnerProfile.distance,
+                finishTime: result?.finishTime ? formatRaceTime(result.finishTime) : undefined,
+              })}
+              compact
+            />
+            <DigitalRaceBib race={activeRace} runnerProfile={runnerProfile} />
+          </>
+        )}
+      </div>
     </div>
   );
 }
@@ -1378,7 +1379,7 @@ export default function RunnerMyRacesPanel({
                       deferred={passIdx >= 4}
                       idTag={`#${p.bibNumber}`}
                       title={race?.name || 'Registered Race Event'}
-                      meta={`${race?.date || '--'} · ${p.distance} · ${kitLabel}`}
+                      meta={`${race && isTestRace(race) ? 'Test Run · ' : ''}${race?.date || '--'} · ${p.distance} · ${kitLabel}`}
                       metric={p.distance}
                       metricAccent={isRaceDay ? 'red' : 'default'}
                       statusLabel={isCompleted ? 'Completed' : isRaceDay ? 'Race day' : 'Upcoming'}
@@ -1425,6 +1426,11 @@ export default function RunnerMyRacesPanel({
                       <span className="font-mono text-xs font-semibold text-[var(--text-primary)]">
                         {selectedProfile.distance}
                       </span>
+                      {selectedRace && isTestRace(selectedRace) && (
+                        <span className="inline-flex items-center px-2 py-0.5 rounded-full border border-amber-500/35 bg-amber-500/10 text-xs font-semibold text-amber-800 dark:text-amber-300">
+                          Test Run
+                        </span>
+                      )}
                       {selectedRace?.date && (
                         <span className="inline-flex items-center gap-1 text-xs font-mono tabular-nums text-[var(--text-secondary)]">
                           <Calendar className="w-3.5 h-3.5 text-red-700 dark:text-red-400" aria-hidden="true" />

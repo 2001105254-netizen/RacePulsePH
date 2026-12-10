@@ -24,8 +24,8 @@ public class CompassSensorManager implements SensorEventListener {
         void onHeading(double headingDeg, @NonNull String accuracyLevel, long timestampMs);
     }
 
-    private static final long MIN_EMIT_INTERVAL_MS = 66L; // ~15 Hz cap
-    private static final float MIN_DELTA_DEG = 0.5f;
+    private static final long MIN_EMIT_INTERVAL_MS = 20L; // ~50 Hz cap
+    private static final float MIN_DELTA_DEG = 0.2f;
 
     private final Context appContext;
     @Nullable
@@ -83,7 +83,7 @@ public class CompassSensorManager implements SensorEventListener {
         this.hasGeomagnetic = false;
 
         if (rotationVectorSensor != null) {
-            sensorManager.registerListener(this, rotationVectorSensor, SensorManager.SENSOR_DELAY_UI);
+            sensorManager.registerListener(this, rotationVectorSensor, SensorManager.SENSOR_DELAY_GAME);
             // Also register magnetometer solely to receive live calibration accuracy callbacks.
             if (magneticSensor != null) {
                 sensorManager.registerListener(this, magneticSensor, SensorManager.SENSOR_DELAY_NORMAL);
@@ -93,8 +93,8 @@ public class CompassSensorManager implements SensorEventListener {
         }
 
         if (accelerometerSensor != null && magneticSensor != null) {
-            sensorManager.registerListener(this, accelerometerSensor, SensorManager.SENSOR_DELAY_UI);
-            sensorManager.registerListener(this, magneticSensor, SensorManager.SENSOR_DELAY_UI);
+            sensorManager.registerListener(this, accelerometerSensor, SensorManager.SENSOR_DELAY_GAME);
+            sensorManager.registerListener(this, magneticSensor, SensorManager.SENSOR_DELAY_GAME);
             active = true;
             return true;
         }
@@ -178,8 +178,17 @@ public class CompassSensorManager implements SensorEventListener {
             activeMatrix = remappedMatrix;
         }
 
-        SensorManager.getOrientation(activeMatrix, orientationAngles);
-        float azimuthDeg = (float) Math.toDegrees(orientationAngles[0]);
+        float wFlat = Math.max(0f, activeMatrix[8]);
+        float wUpright = Math.max(0f, activeMatrix[7]);
+        float hE = wFlat * activeMatrix[1] + wUpright * (-activeMatrix[2]);
+        float hN = wFlat * activeMatrix[4] + wUpright * (-activeMatrix[5]);
+        float azimuthDeg;
+        if (hE * hE + hN * hN >= 1e-8f) {
+            azimuthDeg = (float) Math.toDegrees(Math.atan2(hE, hN));
+        } else {
+            SensorManager.getOrientation(activeMatrix, orientationAngles);
+            azimuthDeg = (float) Math.toDegrees(orientationAngles[0]);
+        }
         azimuthDeg = (azimuthDeg + 360f) % 360f;
         if (!Float.isFinite(azimuthDeg)) {
             return;
@@ -188,7 +197,7 @@ public class CompassSensorManager implements SensorEventListener {
         if (!Float.isNaN(lastEmittedHeading)) {
             float diff = Math.abs(azimuthDeg - lastEmittedHeading);
             if (diff > 180f) diff = 360f - diff;
-            if (diff < MIN_DELTA_DEG && nowElapsed - lastEmitElapsedMs < 500L) {
+            if (diff < MIN_DELTA_DEG && nowElapsed - lastEmitElapsedMs < 400L) {
                 return;
             }
         }
@@ -197,7 +206,7 @@ public class CompassSensorManager implements SensorEventListener {
         lastEmittedHeading = azimuthDeg;
         HeadingListener target = listener;
         if (target != null) {
-            target.onHeading(Math.round(azimuthDeg * 10.0) / 10.0, currentAccuracy, System.currentTimeMillis());
+            target.onHeading(Math.round(azimuthDeg * 100.0) / 100.0, currentAccuracy, System.currentTimeMillis());
         }
     }
 

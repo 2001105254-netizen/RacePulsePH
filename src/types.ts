@@ -94,6 +94,8 @@ export interface FriendActivity {
 export type CheckpointType = 'checkin' | 'start' | 'intermediate' | 'finish';
 
 export interface Checkpoint {
+  /** Route-owned intermediate checkpoint; shared manual timing stations omit this. */
+  routeCheckpoint?: { distanceId: string; distanceLabel: string; markerId: string; chainageM: number };
   id: string; // e.g. 'start', '5k', '10k', 'finish'
   label: string;
   order: number;
@@ -333,9 +335,12 @@ export interface Race {
   // Teaser mode: renders as a Mystery Race card with masked poster and hidden
   // distances, inclusions, and route. Registration stays locked until disabled.
   isMysteryRace?: boolean;
-  // Private runner-page simulator mode: visible only to creator, assigned
-  // organizer team, and Super Admins; excluded from public stats and badges.
+  // Private Test Run mode: visible only to creator, assigned organizer team,
+  // admins, superadmins, and the assigned testRunnerUid; excluded from public stats and badges.
   isTestRace?: boolean;
+  // Opaque UID of the single runner/admin/superadmin assigned to test this Test Run.
+  // Stored as UID only (no PII) because races/{raceId} is publicly readable.
+  testRunnerUid?: string;
 }
 
 export interface PublicLeaderboardSplit {
@@ -655,6 +660,13 @@ export interface RunnerSplit {
  * Live runner position and latest checkpoint envelope designed for the future
  * Public Live Race Hub live-runner-names map without requiring schema migrations.
  */
+export type LiveTrackingTransport =
+  | 'cloud'
+  | 'lan-relay'
+  | 'dtn-backfill'
+  | 'peer-mesh-relay'
+  | 'rfid-checkpoint';
+
 export interface LiveRunnerPresence {
   id: string;
   raceId: string;
@@ -663,12 +675,25 @@ export interface LiveRunnerPresence {
   distance: string;
   lat: number;
   lon: number;
-  chainageM?: number;
+  chainageM?: number | null;
   headingDeg?: number | null;
   lastCheckpointId?: string;
   lastCheckpointLabel?: string;
+  lastCheckpointCrossedAt?: string;
   source: ChipReadSource;
+  transport?: LiveTrackingTransport;
+  relayHopCount?: number;
+  relayedByUid?: string;
+  originSource?: 'phone-gps' | 'watch-gps';
   updatedAt: string;
+  fixAt?: string;
+  onCourse?: boolean | null;
+  publicationId?: string;
+  accuracyM?: number;
+  trail?: Array<{ lat: number; lon: number; fixAt?: string }>;
+  shareLive?: boolean;
+  finished?: boolean;
+  passedCheckpointIds?: string[];
 }
 
 export type RunnerCourseStatus = 'finished' | 'disqualified' | 'on-course' | 'in-corral' | 'pending';

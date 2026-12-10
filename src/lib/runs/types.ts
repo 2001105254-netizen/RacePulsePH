@@ -98,6 +98,13 @@ export interface RecordedRunSummary {
 }
 
 export interface ActiveRunSession {
+  raceArmed?: boolean;
+  awaitingGun?: boolean;
+  provisionalOfflineStart?: boolean;
+  officialGunStartAtMs?: number;
+  shareLiveRace?: boolean;
+  liveTrackingSamples?: import('./livePositionSync').LiveTrackingSample[];
+  passedRaceCheckpointIds?: Record<string, number>;
   sessionId: string;
   uid: string;
   mode: RecordedRunMode;

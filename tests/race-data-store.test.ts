@@ -1,6 +1,35 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRaceDataStore, type RaceDataSnapshot } from '../src/lib/raceDataStore';
+import { getLoadingProgressSnapshot, resetLoadingProgressForTests, setCompletionHoldMsForTests } from '../src/lib/loadingProgress';
+
+test('background warmup and live refresh do not restart the global loading indicator', async () => {
+  resetLoadingProgressForTests();
+  setCompletionHoldMsForTests(0);
+  let emit: (items: string[]) => void = () => {};
+  const store = createRaceDataStore<string>((_, next) => {
+    emit = next;
+    return () => {};
+  }, { idleTeardownMs: 10, storeName: 'loading-regression' });
+  try {
+    store.warm('race-1');
+    assert.equal(getLoadingProgressSnapshot().active, false);
+    const unsubscribe = store.subscribe('race-1', () => {});
+    assert.equal(getLoadingProgressSnapshot().active, true);
+    emit(['runner-1']);
+    assert.equal(getLoadingProgressSnapshot().active, false);
+    emit(['runner-1', 'runner-2']);
+    assert.equal(getLoadingProgressSnapshot().active, false);
+    unsubscribe();
+    await new Promise(resolve => setTimeout(resolve, 25));
+    store.warm('race-1');
+    assert.equal(getLoadingProgressSnapshot().active, false);
+    const unsubscribeCold = store.subscribe('race-2', () => {});
+    assert.equal(getLoadingProgressSnapshot().active, true);
+    unsubscribeCold();
+    assert.equal(getLoadingProgressSnapshot().active, false);
+  } finally { store.clear(); resetLoadingProgressForTests(); }
+});
 
 test('createRaceDataStore shares single listener, serves cached frames synchronously, and tears down cleanly after idle', async () => {
   const unsubscribed: string[] = [];

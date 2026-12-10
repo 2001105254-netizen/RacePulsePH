@@ -9,6 +9,7 @@ import {
 import {
   buildLiveTrailGeoJson,
   buildLiveTrailSegments,
+  buildMatchedCourseSegments,
   shouldRefineInitialAnchorPoint,
 } from '../src/lib/runs/liveTrailTrack.ts';
 import { createActiveRunSession, ingestRunFix } from '../src/lib/runs/runRecorderEngine.ts';
@@ -56,6 +57,12 @@ test('buildLiveTrailSegments splits on segmentBreak and connects cleanly to live
   assert.equal(geo.features.length, 2);
   assert.equal(geo.features[0].geometry.type, 'LineString');
   assert.deepEqual(geo.features[0].geometry.coordinates[0], [121.05, 14.55]);
+});
+
+test('matched GPX highlight does not bridge a detour, pause, or unrecorded course segment', () => {
+  const point = (lon: number, snappedToRoute: boolean, segmentBreak = false): RecordedTrackPoint => ({ lat: 14.55, lon, timestampMs: 1000, speedMps: 1, accuracyM: 5, snappedToRoute, segmentBreak });
+  const segments = buildMatchedCourseSegments([point(121.0500, true), point(121.0501, true), point(121.0502, false), point(121.0503, true), point(121.0504, true), point(121.0505, true, true), point(121.0506, true)]);
+  assert.deepEqual(segments, [[[121.05, 14.55], [121.0501, 14.55]], [[121.0503, 14.55], [121.0504, 14.55]], [[121.0505, 14.55], [121.0506, 14.55]]]);
 });
 
 test('buildLiveTrailSegments produces a live segment from first point to moving live position before 2nd point commits', () => {

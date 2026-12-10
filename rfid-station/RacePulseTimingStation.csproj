@@ -6,6 +6,7 @@
     <LangVersion>latest</LangVersion>
     <RootNamespace>RacePulseTimingStation</RootNamespace>
     <AssemblyName>RacePulseTimingStation</AssemblyName>
+    <ApplicationIcon>assets\icon.ico</ApplicationIcon>
   </PropertyGroup>
 
   <!-- The same tested reader service used by RacePulseRfidBridge.exe. -->
@@ -42,7 +43,8 @@
   </ItemGroup>
 
   <ItemGroup>
-    <EmbeddedResource Include="..\public\assets\racepulse-mark-192.png" LogicalName="RacePulseTimingStation.RacePulseMark.png" />
+    <EmbeddedResource Include="assets\icon.png" LogicalName="RacePulseTimingStation.RacePulseMark.png" />
+    <EmbeddedResource Include="assets\icon.ico" LogicalName="RacePulseTimingStation.AppIcon.ico" />
     <None Include="..\rfid-bridge\vendor\rfid.dll" Link="rfid.dll" CopyToOutputDirectory="PreserveNewest" />
     <None Include="..\rfid-bridge\vendor\rfid_core.dll" Link="rfid_core.dll" CopyToOutputDirectory="PreserveNewest" />
     <None Update="timing-station.config.example.json" CopyToOutputDirectory="PreserveNewest" />

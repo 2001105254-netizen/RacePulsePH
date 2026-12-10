@@ -4,7 +4,7 @@ import { Card, CardContent } from './ui/card';
 import { Badge } from './ui/badge';
 import { Button } from './ui/button';
 import { isRaceRegistrationOpen } from '../lib/raceRegistration';
-import { isMysteryRace } from '../lib/raceModes';
+import { isMysteryRace, isTestRace } from '../lib/raceModes';
 import { MysteryRaceArtwork } from './ui/MysteryRaceArtwork';
 
 interface RaceListProps {
@@ -108,6 +108,11 @@ export default function RaceList({
                       {mystery ? (
                         <Badge variant="outline" className="text-xs font-semibold border-violet-500/40 bg-violet-500/10 text-violet-800 dark:text-violet-300">
                           Mystery Race
+                        </Badge>
+                      ) : null}
+                      {isTestRace(race) ? (
+                        <Badge variant="outline" className="text-xs font-semibold border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-300">
+                          Test Run
                         </Badge>
                       ) : null}
                       {isCompleted ? (

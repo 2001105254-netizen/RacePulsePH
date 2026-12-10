@@ -150,6 +150,7 @@ export function createRaceDataStore<T>(
           // Ignore teardown errors during idle cleanup.
         }
         entry.unsubscribeSource = null;
+        finishLoadingTask(loadingTaskId(raceId));
         evictIdleOverflow();
       }
     }, idleTeardownMs);
@@ -157,12 +158,12 @@ export function createRaceDataStore<T>(
 
   const ensureStarted = (raceId: string, entry: CacheEntry<T>) => {
     clearTimer(entry);
-    if (entry.unsubscribeSource) return;
-    if (!entry.loaded) {
+    if (!entry.loaded && !entry.error && entry.listeners.size > 0) {
       startLoadingTask(loadingTaskId(raceId), {
         label: storeName === 'runners' ? 'Loading race runners' : 'Loading timing reads',
       });
     }
+    if (entry.unsubscribeSource) return;
     entry.unsubscribeSource = subscribeSource(
       raceId,
       (items) => {
@@ -211,6 +212,7 @@ export function createRaceDataStore<T>(
       ensureStarted(raceId, entry);
       return () => {
         entry.listeners.delete(listener);
+        if (entry.listeners.size === 0) finishLoadingTask(loadingTaskId(raceId));
         touch(entry);
         scheduleIdleTeardown(raceId, entry);
       };

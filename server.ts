@@ -4,7 +4,7 @@ import { resolveWaveTimingSettings } from './src/lib/rfidAutoArm';
 import { validateScanSequence } from './src/lib/scanSequenceValidator';
 import { normalizeUploadedImageBuffer } from './src/lib/serverImageNormalizer';
 import { filterScopedSpoolEvents } from './src/lib/spoolScope';
-import type { SequenceAnomalyCode, WaveTimingSettings } from './src/types';
+import type { LiveRunnerPresence, SequenceAnomalyCode, WaveTimingSettings } from './src/types';
 import express from "express";
 import path from "path";
 import fs from "fs";
@@ -12,6 +12,7 @@ import crypto from 'crypto';
 import zlib from 'zlib';
 import { promisify } from 'util';
 import * as lanPolicy from './functions/lan-policy.js';
+import * as meshBeaconCrypto from './functions/mesh-beacon-crypto.js';
 import * as requestGuard from './functions/request-guard.js';
 
 const gzipAsync = promisify(zlib.gzip);
@@ -136,6 +137,10 @@ const VALID_ORDER_STATUSES = new Set(['queued', 'inprogress', 'ready', 'complete
 const MAX_LOCAL_ORDERS = 25_000;
 const MAX_LOCAL_CHIP_READS = 100_000;
 const MAX_RFID_EVENTS = 250_000;
+const MAX_LOCAL_LIVE_POSITIONS = 10_000;
+const MAX_LIVE_GPS_ACCURACY_M = 65;
+const MAX_LIVE_TRAIL_POINTS = 500;
+const MAX_LIVE_BACKFILL_AGE_MS = 48 * 60 * 60 * 1000;
 const PRIVATE_LAN_ORIGIN_RE = /^https?:\/\/(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?$/i;
 const DEFAULT_ALLOWED_ORIGINS = new Set([
   'https://racepulseph.web.app',
@@ -220,9 +225,13 @@ const RFID_EVENTS_WAL_FILE = path.join(DATA_DIRECTORY, "local_rfid_events.ndjson
 const WAVE_STARTS_DB_FILE = path.join(DATA_DIRECTORY, "local_wave_starts.json");
 const WAVE_TIMING_SETTINGS_DB_FILE = path.join(DATA_DIRECTORY, "local_wave_timing_settings.json");
 const WAVE_TIMING_SETTINGS_WAL_FILE = path.join(DATA_DIRECTORY, "local_wave_timing_settings.ndjson");
+const LIVE_POSITIONS_DB_FILE = path.join(DATA_DIRECTORY, "local_live_positions.json");
+const LIVE_POSITIONS_WAL_FILE = path.join(DATA_DIRECTORY, "local_live_positions.ndjson");
+const MESH_REGISTRY_DB_FILE = path.join(DATA_DIRECTORY, "local_mesh_registry.json");
 const BRIDGE_RACE_BINDING_FILE = path.join(DATA_DIRECTORY, "bridge_race_binding.json");
 const SPOOL_TRANSFER_ACK_FILE = path.join(DATA_DIRECTORY, "spool_transfer_ack.json");
 const LAN_LEASE_KEY_FILE = path.join(DATA_DIRECTORY, ".lan_lease.key");
+const LAN_BEACON_KEY_FILE = path.join(DATA_DIRECTORY, ".lan_beacon.key");
 
 function loadOrCreateLanLeaseSecret(): Buffer {
   const configured = (process.env.RACEPULSE_LAN_LEASE_SECRET || '').trim();
@@ -249,6 +258,31 @@ function loadOrCreateLanLeaseSecret(): Buffer {
 }
 
 const LAN_LEASE_SECRET = loadOrCreateLanLeaseSecret();
+
+function loadOrCreateLanBeaconSecret(): Buffer {
+  const configured = (process.env.RACEPULSE_BEACON_SECRET || '').trim();
+  if (configured.length >= 16) {
+    return crypto.createHash('sha256').update(configured, 'utf8').digest();
+  }
+  try {
+    if (fs.existsSync(LAN_BEACON_KEY_FILE)) {
+      const hex = fs.readFileSync(LAN_BEACON_KEY_FILE, 'utf8').trim();
+      if (/^[0-9a-f]{64}$/i.test(hex)) {
+        return Buffer.from(hex, 'hex');
+      }
+    }
+  } catch {
+    // Generate fresh local beacon signing key.
+  }
+  const secret = crypto.randomBytes(32);
+  try {
+    fs.writeFileSync(LAN_BEACON_KEY_FILE, secret.toString('hex'), { encoding: 'utf8', mode: 0o600 });
+  } catch {
+    // Process-local key still valid if disk is read-only.
+  }
+  return secret;
+}
+const LAN_BEACON_SECRET = loadOrCreateLanBeaconSecret();
 const OFFLINE_SESSION_GRACE_MS = Math.max(0, Number(process.env.RACEPULSE_OFFLINE_SESSION_GRACE_MS ?? 12 * 60 * 60 * 1000) || 0);
 
 // Load initial orders from a local JSON db file (handles on-site server restarts)
@@ -316,6 +350,104 @@ const withWaveStartsLock = createAsyncMutex();
 const withWaveTimingSettingsLock = createAsyncMutex();
 const withTestRunsLock = createAsyncMutex();
 const withSpoolAckLock = createAsyncMutex();
+const withLivePositionsLock = createAsyncMutex();
+
+let livePositions: Record<string, LiveRunnerPresence> = loadJsonStore<LiveRunnerPresence>(
+  LIVE_POSITIONS_DB_FILE,
+  "[Local Server DB LivePositions]",
+);
+let livePositionsVersion = 1;
+interface MeshRunnerRegistryEntry {
+  uid: string;
+  raceId: string;
+  bibNumber: string;
+  displayName?: string;
+  distance?: string;
+}
+const meshRunnerRegistry: Record<string, MeshRunnerRegistryEntry> = loadJsonStore<MeshRunnerRegistryEntry>(
+  MESH_REGISTRY_DB_FILE,
+  "[Local Server DB MeshRegistry]",
+);
+const persistMeshRegistry = createSerializedStorePersister(
+  MESH_REGISTRY_DB_FILE,
+  () => meshRunnerRegistry,
+  false,
+);
+
+if (fs.existsSync(LIVE_POSITIONS_WAL_FILE)) {
+  try {
+    const walRaw = fs.readFileSync(LIVE_POSITIONS_WAL_FILE, 'utf8');
+    let replayedOps = 0;
+    for (const line of walRaw.split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      try {
+        const parsed = JSON.parse(line) as unknown;
+        if (
+          isPlainRecord(parsed)
+          && parsed.op === 'upsert'
+          && isPlainRecord(parsed.record)
+          && isValidRecordId(parsed.record.id, 128)
+        ) {
+          livePositions[parsed.record.id] = stripPrototypeKeys(parsed.record) as unknown as LiveRunnerPresence;
+          replayedOps += 1;
+        }
+      } catch {
+        // Ignore truncated trailing WAL line after unexpected power loss
+      }
+    }
+    if (replayedOps > 0) {
+      livePositionsVersion += 1;
+      console.log(`[Local Server WAL LivePositions] Replayed ${replayedOps} live position operations.`);
+    }
+  } catch (err) {
+    console.warn('[Local Server WAL LivePositions] Failed to replay WAL:', err);
+  }
+}
+
+const persistLivePositions = createSerializedStorePersister(
+  LIVE_POSITIONS_DB_FILE,
+  () => livePositions,
+  false,
+);
+async function appendLivePositionWalLocked(record: LiveRunnerPresence): Promise<void> {
+  await fs.promises.appendFile(LIVE_POSITIONS_WAL_FILE, `${JSON.stringify({ op: 'upsert', record })}\n`, 'utf8');
+  await persistLivePositions();
+}
+
+function normalizeLiveBibKey(bib: string): string {
+  return bib.trim().toUpperCase().replace(/[^A-Z0-9_-]+/g, '-');
+}
+
+function mergeLanTimedTrail(
+  previous: Array<{ lat: number; lon: number; fixAt?: string }> | undefined,
+  samples: Array<{ lat: number; lon: number; fixAt: string }>,
+): Array<{ lat: number; lon: number; fixAt?: string }> {
+  const original = Array.isArray(previous) ? previous : [];
+  const legacy = original.filter((point) => !point.fixAt);
+  const timed = new Map<number, { lat: number; lon: number; fixAt?: string }>(
+    original
+      .filter((point) => point.fixAt && Number.isFinite(Date.parse(point.fixAt)))
+      .map((point) => [Date.parse(point.fixAt!), point]),
+  );
+  for (const sample of samples) {
+    const ms = Date.parse(sample.fixAt);
+    if (Number.isFinite(ms)) {
+      timed.set(ms, { lat: sample.lat, lon: sample.lon, fixAt: sample.fixAt });
+    }
+  }
+  const merged = [
+    ...legacy,
+    ...Array.from(timed.entries())
+      .sort(([a], [b]) => a - b)
+      .map(([, point]) => point),
+  ];
+  if (merged.length <= MAX_LIVE_TRAIL_POINTS) return merged;
+  const older = merged.slice(0, -250);
+  return [
+    ...Array.from({ length: 250 }, (_, index) => older[Math.floor((index * (older.length - 1)) / 249)]),
+    ...merged.slice(-250),
+  ];
+}
 
 interface RaceSpoolAckEntry {
   raceId: string;
@@ -1466,7 +1598,7 @@ async function startServer() {
           ? ownRecord(waveStarts, queryRaceId || bodyRaceId)
           : route === '/api/wave-timing-settings'
             ? ownRecord(waveTimingSettingsStore, queryRaceId || bodyRaceId)
-            : (route.startsWith('/api/test-runs/') || route === '/api/media/normalize')
+            : (route.startsWith('/api/test-runs/') || route === '/api/media/normalize' || route.startsWith('/api/live-positions'))
               ? undefined
               : ownRecord(chipReads, id) || ownRecord(chipReads, bodyId);
       if (!lanPolicy.authorize(session, req.method, route, { ...(isPlainRecord(req.body) ? req.body : {}), raceId: queryRaceId || req.body?.raceId }, existing)) return res.status(403).json({ error: 'This action is disabled for your account or race.' });
@@ -2483,6 +2615,366 @@ async function startServer() {
       waveStartTimes: outcome.waveStartTimes,
       ...(gunStartTime ? { gunStartTime } : {}),
     });
+  });
+
+  // ========== ON-SITE LOCAL LAN LIVE PARTICIPANT TRACKING RELAY ==========
+  // Enables real-time and DTN-backfilled GPS tracking on local race Wi-Fi with
+  // zero internet connectivity, honoring strict consent and verified bib ownership.
+  app.get('/api/live-positions', (req, res) => {
+    const raceId = typeof req.query.raceId === 'string' ? req.query.raceId.trim() : '';
+    if (!isValidRecordId(raceId, 128)) {
+      res.status(400).json({ error: 'Valid raceId is required.' });
+      return;
+    }
+    const session = res.locals.accessSession as { uid?: unknown; scope?: unknown; authority?: unknown; allowedRaceIds?: unknown } | undefined;
+    const scopeUid = typeof session?.uid === 'string' ? session.uid : 'anon';
+    const scopeKind = session?.authority === true ? 'auth' : (typeof session?.scope === 'string' ? session.scope : 'none');
+    const allowedKey = Array.isArray(session?.allowedRaceIds) ? session.allowedRaceIds.join(',') : '';
+    const scopeHash = crypto.createHash('sha1').update(`${scopeUid}|${scopeKind}|${allowedKey}`).digest('hex').slice(0, 12);
+    const etag = `W/"lp-${livePositionsVersion}-${raceId}-${scopeHash}"`;
+    const ifNoneMatch = req.get('If-None-Match');
+    if (ifNoneMatch && ifNoneMatch.split(',').some((tag) => tag.trim() === etag)) {
+      res.status(304).end();
+      return;
+    }
+    res.setHeader('ETag', etag);
+
+    const visiblePositions: LiveRunnerPresence[] = [];
+    for (const record of Object.values(livePositions)) {
+      if (record.raceId === raceId && lanPolicy.visible(res.locals.accessSession, 'livePositions', record)) {
+        visiblePositions.push(record);
+      }
+    }
+    res.json({ positions: visiblePositions });
+  });
+
+  app.post('/api/live-positions', async (req, res) => {
+    if (isTestModeRequest(req)) {
+      res.status(409).json({ error: 'Blocked: testMode requests cannot write to production live positions.', testModeBlocked: true });
+      return;
+    }
+    const body = isPlainRecord(req.body) ? req.body : {};
+    const raceId = typeof body.raceId === 'string' ? body.raceId.trim() : '';
+    const publicationId = typeof body.publicationId === 'string' ? body.publicationId.trim() : '';
+    const rawBib = typeof body.bibNumber === 'string' ? body.bibNumber.trim() : '';
+    const shareLive = body.shareLive === true;
+    const lat = Number(body.lat);
+    const lon = Number(body.lon);
+    const accuracyM = Number(body.accuracyM);
+
+    if (!isValidRecordId(raceId, 128) || !isValidRecordId(publicationId, 128) || !rawBib || rawBib.length > 32 || !shareLive) {
+      res.status(400).json({ error: 'Valid raceId, publicationId, bibNumber, and shareLive consent are required.' });
+      return;
+    }
+    if (
+      !Number.isFinite(lat)
+      || !Number.isFinite(lon)
+      || Math.abs(lat) > 90
+      || Math.abs(lon) > 180
+      || !Number.isFinite(accuracyM)
+      || accuracyM <= 0
+      || accuracyM > MAX_LIVE_GPS_ACCURACY_M
+    ) {
+      res.status(400).json({ error: `Valid GPS coordinates and accuracy <= ${MAX_LIVE_GPS_ACCURACY_M} m are required.` });
+      return;
+    }
+
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const fixMs = Date.parse(typeof body.fixAt === 'string' ? body.fixAt : nowIso);
+    if (!Number.isFinite(fixMs) || fixMs < nowMs - MAX_LIVE_BACKFILL_AGE_MS || fixMs > nowMs + 5_000) {
+      res.status(400).json({ error: 'GPS fix timestamp is outside the valid race window.' });
+      return;
+    }
+    if (body.history !== undefined && (!Array.isArray(body.history) || body.history.length > 120)) {
+      res.status(400).json({ error: 'Invalid live tracking history batch.' });
+      return;
+    }
+
+    const historySamples: Array<{ lat: number; lon: number; fixAt: string }> = [];
+    for (const rawSample of (Array.isArray(body.history) ? body.history : [])) {
+      if (!isPlainRecord(rawSample)) {
+        res.status(400).json({ error: 'Invalid historical GPS sample.' });
+        return;
+      }
+      const sLat = Number(rawSample.lat);
+      const sLon = Number(rawSample.lon);
+      const sAcc = Number(rawSample.accuracyM);
+      const sAt = Date.parse(typeof rawSample.fixAt === 'string' ? rawSample.fixAt : '');
+      if (
+        !Number.isFinite(sLat)
+        || !Number.isFinite(sLon)
+        || Math.abs(sLat) > 90
+        || Math.abs(sLon) > 180
+        || !Number.isFinite(sAcc)
+        || sAcc <= 0
+        || sAcc > MAX_LIVE_GPS_ACCURACY_M
+        || !Number.isFinite(sAt)
+        || sAt > fixMs
+        || sAt < nowMs - MAX_LIVE_BACKFILL_AGE_MS
+      ) {
+        res.status(400).json({ error: 'Invalid historical GPS sample.' });
+        return;
+      }
+      historySamples.push({ lat: sLat, lon: sLon, fixAt: new Date(sAt).toISOString() });
+    }
+
+    const session = res.locals.accessSession as {
+      uid?: string;
+      permissions?: Record<string, boolean>;
+      ownSplits?: Array<{ raceId: string; bibNumber: string }>;
+    } | undefined;
+    // Derive canonical bib from verified session ownership when caller is a runner
+    const canStaffScan = session?.permissions?.['timing.scan'] === true;
+    const normalizedRequestedBib = normalizeLiveBibKey(rawBib);
+    let verifiedBib = rawBib;
+    if (!canStaffScan) {
+      const owned = (session?.ownSplits || []).find(
+        (item) => item.raceId === raceId && normalizeLiveBibKey(item.bibNumber) === normalizedRequestedBib,
+      );
+      if (!owned) {
+        res.status(403).json({ error: 'Bib ownership could not be confirmed for this race.' });
+        return;
+      }
+      verifiedBib = owned.bibNumber;
+    }
+
+    const id = `${raceId}_${normalizeLiveBibKey(verifiedBib)}`.slice(0, 128);
+    if (!isValidRecordId(id, 128)) {
+      res.status(400).json({ error: 'Invalid live position record key.' });
+      return;
+    }
+
+    const displayName = sanitizeBridgeText(body.displayName, 80) || `Bib ${verifiedBib}`;
+    const distance = sanitizeBridgeText(body.distance, 50) || '';
+    const onCourse = typeof body.onCourse === 'boolean' ? body.onCourse : null;
+    const chainageM = onCourse && typeof body.chainageM === 'number' && Number.isFinite(body.chainageM) && body.chainageM >= 0
+      ? Math.round(body.chainageM)
+      : null;
+    const fixAt = new Date(fixMs).toISOString();
+    const isBackfill = body.backfill === true;
+
+    const outcome = await withLivePositionsLock(async () => {
+      const existing = ownRecord(livePositions, id);
+      if (!existing && Object.keys(livePositions).length >= MAX_LOCAL_LIVE_POSITIONS) {
+        return { ok: false as const, status: 507, error: 'Local live position storage capacity reached.' };
+      }
+      if (existing?.finished === true) {
+        return { ok: true as const, recorded: false, acceptedFixAt: existing.fixAt || nowIso };
+      }
+      const existingFixMs = existing?.fixAt ? Date.parse(existing.fixAt) : NaN;
+      const mergedTrail = mergeLanTimedTrail(existing?.trail, [...historySamples, { lat, lon, fixAt }]);
+      if (Number.isFinite(existingFixMs) && fixMs <= existingFixMs) {
+        if (!isBackfill || mergedTrail.length === (existing?.trail?.length ?? 0)) {
+          return { ok: true as const, recorded: false, acceptedFixAt: existing!.fixAt! };
+        }
+        const trailOnlyUpdate: LiveRunnerPresence = {
+          ...existing!,
+          trail: mergedTrail,
+          updatedAt: nowIso,
+        };
+        livePositions[id] = trailOnlyUpdate;
+        livePositionsVersion += 1;
+        await appendLivePositionWalLocked(trailOnlyUpdate);
+        return { ok: true as const, recorded: true, acceptedFixAt: existing!.fixAt! };
+      }
+
+      const passedCheckpointIds = Array.isArray(body.passedCheckpointIds)
+        ? [...new Set([
+            ...(existing?.passedCheckpointIds || []),
+            ...body.passedCheckpointIds.filter((v): v is string => typeof v === 'string' && isValidRecordId(v, 64)).slice(0, 64),
+          ])]
+        : existing?.passedCheckpointIds;
+      const nextRecord: LiveRunnerPresence = {
+        ...(existing || {}),
+        id,
+        raceId,
+        bibNumber: verifiedBib,
+        displayName: existing?.displayName && displayName === `Bib ${verifiedBib}` ? existing.displayName : displayName,
+        distance: distance || existing?.distance || '',
+        publicationId,
+        lat: Number(lat.toFixed(6)),
+        lon: Number(lon.toFixed(6)),
+        accuracyM: Math.round(accuracyM),
+        onCourse,
+        chainageM,
+        trail: mergedTrail,
+        source: 'gps-checkpoint',
+        transport: 'lan-relay',
+        updatedAt: nowIso,
+        fixAt,
+        shareLive: true,
+        ...(passedCheckpointIds ? { passedCheckpointIds } : {}),
+        ...(typeof body.lastCheckpointId === 'string' && isValidRecordId(body.lastCheckpointId, 64)
+          ? { lastCheckpointId: body.lastCheckpointId }
+          : {}),
+        ...(sanitizeBridgeText(body.lastCheckpointLabel, 80)
+          ? { lastCheckpointLabel: sanitizeBridgeText(body.lastCheckpointLabel, 80) }
+          : {}),
+      };
+      livePositions[id] = nextRecord;
+      livePositionsVersion += 1;
+      try {
+        await appendLivePositionWalLocked(nextRecord);
+      } catch {
+        if (existing) livePositions[id] = existing;
+        else delete livePositions[id];
+        return { ok: false as const, status: 503, error: 'Failed to persist live position locally.' };
+      }
+      return { ok: true as const, recorded: true, acceptedFixAt: fixAt };
+    });
+
+    if (!outcome.ok) {
+      res.status(outcome.status).json({ error: outcome.error });
+      return;
+    }
+    res.json({ recorded: outcome.recorded, acceptedFixAt: outcome.acceptedFixAt, transport: 'lan-relay' });
+  });
+
+  // ========== PEER-TO-PEER BLE / WI-FI DIRECT MESH BEACON KEY & RELAY ==========
+  app.post('/api/live-positions/beacon-key', async (req, res) => {
+    const body = isPlainRecord(req.body) ? req.body : {};
+    const raceId = typeof body.raceId === 'string' ? body.raceId.trim() : '';
+    const rawBib = typeof body.bibNumber === 'string' ? body.bibNumber.trim() : '';
+    const session = res.locals.accessSession as {
+      uid?: string;
+      ownSplits?: Array<{ raceId: string; bibNumber: string }>;
+    } | undefined;
+    if (!isValidRecordId(raceId, 128) || !rawBib || rawBib.length > 32 || !session?.uid) {
+      res.status(400).json({ error: 'Valid raceId and bibNumber are required.' });
+      return;
+    }
+    const targetBibKey = normalizeLiveBibKey(rawBib);
+    const owned = (session.ownSplits || []).find(
+      (item) => item.raceId === raceId && normalizeLiveBibKey(item.bibNumber) === targetBibKey,
+    );
+    if (!owned) {
+      res.status(403).json({ error: 'Bib ownership could not be confirmed for this race.' });
+      return;
+    }
+    const verifiedBib = owned.bibNumber;
+    const registryKey = `${raceId}_${normalizeLiveBibKey(verifiedBib)}`.slice(0, 128);
+    const displayName = sanitizeBridgeText(body.displayName, 80);
+    const distance = sanitizeBridgeText(body.distance, 50);
+    await withLivePositionsLock(async () => {
+      meshRunnerRegistry[registryKey] = {
+        uid: session.uid!,
+        raceId,
+        bibNumber: verifiedBib,
+        ...(displayName ? { displayName } : {}),
+        ...(distance ? { distance } : {}),
+      };
+      await persistMeshRegistry().catch(() => undefined);
+    });
+    const beaconKey = meshBeaconCrypto.deriveRunnerBeaconKey(
+      LAN_BEACON_SECRET,
+      raceId,
+      verifiedBib,
+      session.uid,
+    );
+    res.json({ raceId, bibNumber: verifiedBib, beaconKey });
+  });
+
+  app.post('/api/live-positions/relay', async (req, res) => {
+    if (isTestModeRequest(req)) {
+      res.status(409).json({ error: 'Blocked: testMode requests cannot write relayed beacons.', testModeBlocked: true });
+      return;
+    }
+    const body = isPlainRecord(req.body) ? req.body : {};
+    const raceId = typeof body.raceId === 'string' ? body.raceId.trim() : '';
+    const beacons = Array.isArray(body.beacons) ? body.beacons : null;
+    if (!isValidRecordId(raceId, 128) || !beacons || beacons.length === 0 || beacons.length > 100) {
+      res.status(400).json({ error: 'Valid raceId and 1 to 100 signed beacons are required.' });
+      return;
+    }
+    const session = res.locals.accessSession as { uid?: string } | undefined;
+    const carrierUid = typeof session?.uid === 'string' ? session.uid : 'lan-carrier';
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+
+    const outcome = await withLivePositionsLock(async () => {
+      let accepted = 0;
+      let rejected = 0;
+      for (const rawBeacon of beacons) {
+        if (!meshBeaconCrypto.validateBeaconShape(rawBeacon, nowMs) || rawBeacon.raceId.trim() !== raceId) {
+          rejected += 1;
+          continue;
+        }
+        const bibKey = normalizeLiveBibKey(rawBeacon.bibNumber);
+        const registryKey = `${raceId}_${bibKey}`.slice(0, 128);
+        const registered = ownRecord(meshRunnerRegistry, registryKey);
+        if (!registered) {
+          rejected += 1;
+          continue;
+        }
+        const expectedKey = meshBeaconCrypto.deriveRunnerBeaconKey(
+          LAN_BEACON_SECRET,
+          raceId,
+          registered.bibNumber,
+          registered.uid,
+        );
+        if (!meshBeaconCrypto.verifyBeaconSignature(rawBeacon, expectedKey)) {
+          rejected += 1;
+          continue;
+        }
+        const id = registryKey;
+        const existing = ownRecord(livePositions, id);
+        if (!existing && Object.keys(livePositions).length >= MAX_LOCAL_LIVE_POSITIONS) {
+          rejected += 1;
+          continue;
+        }
+        if (existing?.finished === true) {
+          rejected += 1;
+          continue;
+        }
+        const fixAt = new Date(rawBeacon.fixAtMs).toISOString();
+        const existingFixMs = existing?.fixAt ? Date.parse(existing.fixAt) : NaN;
+        const mergedTrail = mergeLanTimedTrail(existing?.trail, [{ lat: rawBeacon.lat, lon: rawBeacon.lon, fixAt }]);
+        if (Number.isFinite(existingFixMs) && rawBeacon.fixAtMs <= existingFixMs) {
+          if (mergedTrail.length > (existing?.trail?.length ?? 0)) {
+            const trailOnly: LiveRunnerPresence = { ...existing!, trail: mergedTrail, updatedAt: nowIso };
+            livePositions[id] = trailOnly;
+            livePositionsVersion += 1;
+            await appendLivePositionWalLocked(trailOnly);
+            accepted += 1;
+          } else {
+            rejected += 1;
+          }
+          continue;
+        }
+        const originSource = rawBeacon.originSource === 'watch-gps' ? 'watch-gps' : 'phone-gps';
+        const nextRecord: LiveRunnerPresence = {
+          ...(existing || {}),
+          id,
+          raceId,
+          bibNumber: registered.bibNumber,
+          displayName: existing?.displayName || registered.displayName || `Bib ${registered.bibNumber}`,
+          distance: existing?.distance || registered.distance || '',
+          publicationId: rawBeacon.publicationId.trim(),
+          lat: Number(rawBeacon.lat.toFixed(6)),
+          lon: Number(rawBeacon.lon.toFixed(6)),
+          accuracyM: Math.round(rawBeacon.accuracyM),
+          onCourse: rawBeacon.onCourse !== false,
+          chainageM: typeof rawBeacon.chainageM === 'number' && Number.isFinite(rawBeacon.chainageM) ? Math.round(rawBeacon.chainageM) : null,
+          trail: mergedTrail,
+          source: 'gps-checkpoint',
+          transport: 'peer-mesh-relay',
+          relayHopCount: rawBeacon.hopCount,
+          relayedByUid: carrierUid,
+          originSource,
+          updatedAt: nowIso,
+          fixAt,
+          shareLive: true,
+        };
+        livePositions[id] = nextRecord;
+        livePositionsVersion += 1;
+        await appendLivePositionWalLocked(nextRecord);
+        accepted += 1;
+      }
+      return { accepted, rejected };
+    });
+
+    res.json({ accepted: outcome.accepted, rejected: outcome.rejected, transport: 'peer-mesh-relay' });
   });
 
   // ========== LOCAL PER-WAVE TIMING SETTINGS (OFFLINE LAN & WAL DURABILITY) ==========

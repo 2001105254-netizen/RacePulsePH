@@ -18,6 +18,288 @@ import {
 
 export type MapThemeMode = 'light' | 'dark';
 export type MapProviderId = 'openfreemap' | 'local-fallback';
+export type MapBasemapStyle =
+  | 'dark-osm'
+  | 'osm'
+  | 'esri-streets'
+  | 'satellite'
+  | 'topo'
+  | 'vector';
+
+export interface MapBasemapOption {
+  id: MapBasemapStyle;
+  label: string;
+  attribution: string;
+  isDark: boolean;
+  maxZoom: number;
+}
+
+export const MAP_BASEMAP_OPTIONS: readonly MapBasemapOption[] = [
+  {
+    id: 'dark-osm',
+    label: 'Dark Streets',
+    attribution: '© OpenStreetMap contributors',
+    isDark: true,
+    maxZoom: 19,
+  },
+  {
+    id: 'osm',
+    label: 'OSM Streets',
+    attribution: '© OpenStreetMap contributors',
+    isDark: false,
+    maxZoom: 19,
+  },
+  {
+    id: 'esri-streets',
+    label: 'Esri Streets',
+    attribution: 'Tiles © Esri Street Map',
+    isDark: false,
+    maxZoom: 18,
+  },
+  {
+    id: 'satellite',
+    label: 'Satellite',
+    attribution: 'Tiles © Esri World Imagery',
+    isDark: true,
+    maxZoom: 18,
+  },
+  {
+    id: 'topo',
+    label: 'Topo Trail',
+    attribution: '© OpenStreetMap · © OpenTopoMap (CC-BY-SA)',
+    isDark: false,
+    maxZoom: 17,
+  },
+  {
+    id: 'vector',
+    label: 'Vector Terrain',
+    attribution: RACEPULSE_MAP_ATTRIBUTION,
+    isDark: true,
+    maxZoom: 19,
+  },
+] as const;
+
+export function defaultBasemapForTheme(theme: MapThemeMode): MapBasemapStyle {
+  return theme === 'dark' ? 'dark-osm' : 'osm';
+}
+
+export function getBasemapOption(id: MapBasemapStyle): MapBasemapOption {
+  return MAP_BASEMAP_OPTIONS.find((opt) => opt.id === id) ?? MAP_BASEMAP_OPTIONS[0];
+}
+
+export function applyDarkCartographyRgba(data: Uint8ClampedArray): void {
+  for (let i = 0; i < data.length; i += 4) {
+    const r = 1 - data[i] / 255;
+    const g = 1 - data[i + 1] / 255;
+    const b = 1 - data[i + 2] / 255;
+    const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+    const hr = Math.max(0, Math.min(1, 2 * lum - r));
+    const hg = Math.max(0, Math.min(1, 2 * lum - g));
+    const hb = Math.max(0, Math.min(1, 2 * lum - b));
+    const mix = 0.65;
+    const nr = (lum * (1 - mix) + hr * mix) * 0.9 + 0.03;
+    const ng = (lum * (1 - mix) + hg * mix) * 0.94 + 0.04;
+    const nb = (lum * (1 - mix) + hb * mix) * 1.05 + 0.06;
+    data[i] = Math.round(Math.max(0, Math.min(1, nr)) * 255);
+    data[i + 1] = Math.round(Math.max(0, Math.min(1, ng)) * 255);
+    data[i + 2] = Math.round(Math.max(0, Math.min(1, nb)) * 255);
+  }
+}
+
+export function resolveRasterBasemapTileUrl(
+  basemap: Exclude<MapBasemapStyle, 'vector'>,
+  z: number,
+  x: number,
+  y: number,
+): string {
+  const sub = ['a', 'b', 'c'][Math.abs(x + y) % 3];
+  switch (basemap) {
+    case 'dark-osm':
+    case 'osm':
+      return `https://tile.openstreetmap.org/${z}/${x}/${y}.png`;
+    case 'esri-streets':
+      return `https://services.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/${z}/${y}/${x}`;
+    case 'satellite':
+      return `https://services.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/${z}/${y}/${x}`;
+    case 'topo':
+      return `https://${sub}.tile.opentopomap.org/${z}/${x}/${y}.png`;
+  }
+}
+
+export function buildRasterBasemapStyle(
+  basemap: Exclude<MapBasemapStyle, 'vector'>,
+  theme: MapThemeMode,
+): StyleSpecification {
+  const option = getBasemapOption(basemap);
+  const darkSurface = basemap === 'dark-osm' || basemap === 'satellite' || theme === 'dark';
+  const bg = darkSurface ? '#0d1117' : '#ecf0f5';
+  const maskColor = darkSurface ? '#0c2640' : '#a5cdf0';
+
+  return {
+    version: 8,
+    name: `RacePulsePH ${option.label}`,
+    sources: {
+      'rp-basemap-raster': {
+        type: 'raster',
+        tiles: [`rp-basemap://${basemap}/{z}/{x}/{y}`],
+        tileSize: 256,
+        bounds: [...PHILIPPINES_SOURCE_BOUNDS],
+        minzoom: 4,
+        maxzoom: option.maxZoom,
+        attribution: option.attribution,
+      },
+      'rp-ph-world-mask': {
+        type: 'geojson',
+        data: buildPhilippinesWorldMaskGeoJson(),
+      },
+    },
+    layers: [
+      {
+        id: 'background',
+        type: 'background',
+        paint: { 'background-color': bg },
+      },
+      {
+        id: 'rp-basemap-raster-layer',
+        type: 'raster',
+        source: 'rp-basemap-raster',
+        paint: {
+          'raster-opacity': 1,
+          'raster-fade-duration': 140,
+        },
+      },
+      {
+        id: 'rp-ph-world-mask-layer',
+        type: 'fill',
+        source: 'rp-ph-world-mask',
+        paint: {
+          'fill-color': maskColor,
+          'fill-opacity': 1,
+        },
+      },
+    ],
+  };
+}
+
+const TRANSPARENT_1X1_PNG_BYTES = Uint8Array.from([
+  137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0,
+  0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99, 96, 0, 0, 0, 2, 0, 1, 226, 33,
+  188, 51, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+]);
+
+const RASTER_TILE_MEM_CACHE = new Map<string, ArrayBuffer>();
+const RASTER_TILE_INFLIGHT = new Map<string, Promise<ArrayBuffer>>();
+const MAX_RASTER_TILE_CACHE = 360;
+
+async function transformTileBlobToDarkPng(blob: Blob): Promise<ArrayBuffer> {
+  if (typeof createImageBitmap !== 'function') {
+    return blob.arrayBuffer();
+  }
+  const bitmap = await createImageBitmap(blob);
+  try {
+    const w = bitmap.width || 256;
+    const h = bitmap.height || 256;
+    if (typeof OffscreenCanvas !== 'undefined') {
+      const canvas = new OffscreenCanvas(w, h);
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      if (!ctx) return blob.arrayBuffer();
+      ctx.drawImage(bitmap, 0, 0, w, h);
+      const imgData = ctx.getImageData(0, 0, w, h);
+      applyDarkCartographyRgba(imgData.data);
+      ctx.putImageData(imgData, 0, 0);
+      const outBlob = await canvas.convertToBlob({ type: 'image/png' });
+      return outBlob.arrayBuffer();
+    }
+    if (typeof document !== 'undefined') {
+      const canvas = document.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      if (!ctx) return blob.arrayBuffer();
+      ctx.drawImage(bitmap, 0, 0, w, h);
+      const imgData = ctx.getImageData(0, 0, w, h);
+      applyDarkCartographyRgba(imgData.data);
+      ctx.putImageData(imgData, 0, 0);
+      const outBlob = await new Promise<Blob | null>((resolve) =>
+        canvas.toBlob((res) => resolve(res), 'image/png'),
+      );
+      if (outBlob) return outBlob.arrayBuffer();
+    }
+    return blob.arrayBuffer();
+  } finally {
+    bitmap.close();
+  }
+}
+
+let registeredBasemapLib: {
+  addProtocol: (scheme: string, handler: maplibregl.AddProtocolAction) => void;
+} | null = null;
+
+export function ensureRasterBasemapProtocolRegistered(maplibreMod: {
+  addProtocol: (scheme: string, handler: maplibregl.AddProtocolAction) => void;
+}): void {
+  if (registeredBasemapLib === maplibreMod) return;
+  registeredBasemapLib = maplibreMod;
+
+  maplibreMod.addProtocol('rp-basemap', async (params, abortController) => {
+    if (abortController.signal.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
+    const match = /^rp-basemap:\/\/(dark-osm|osm|esri-streets|satellite|topo)\/(\d+)\/(\d+)\/(\d+)/.exec(
+      params.url,
+    );
+    if (!match) {
+      throw new Error(`Invalid basemap tile URL: ${params.url}`);
+    }
+    const basemap = match[1] as Exclude<MapBasemapStyle, 'vector'>;
+    const z = Number(match[2]);
+    const x = Number(match[3]);
+    const y = Number(match[4]);
+
+    if (!isTileInPhilippines(z, x, y)) {
+      return { data: TRANSPARENT_1X1_PNG_BYTES.slice().buffer };
+    }
+
+    const cacheKey = `${basemap}:${z}:${x}:${y}`;
+    const cached = RASTER_TILE_MEM_CACHE.get(cacheKey);
+    if (cached) {
+      return { data: cached.slice(0) };
+    }
+
+    let pending = RASTER_TILE_INFLIGHT.get(cacheKey);
+    if (!pending) {
+      const upstreamUrl = resolveRasterBasemapTileUrl(basemap, z, x, y);
+      pending = (async () => {
+        const res = await fetch(upstreamUrl, {
+          mode: 'cors',
+          credentials: 'omit',
+          referrerPolicy: 'strict-origin-when-cross-origin',
+        });
+        if (!res.ok) {
+          throw new Error(`Basemap tile HTTP ${res.status}`);
+        }
+        const blob = await res.blob();
+        const bytes =
+          basemap === 'dark-osm' ? await transformTileBlobToDarkPng(blob) : await blob.arrayBuffer();
+        if (RASTER_TILE_MEM_CACHE.size >= MAX_RASTER_TILE_CACHE) {
+          const oldest = RASTER_TILE_MEM_CACHE.keys().next().value;
+          if (oldest) RASTER_TILE_MEM_CACHE.delete(oldest);
+        }
+        RASTER_TILE_MEM_CACHE.set(cacheKey, bytes);
+        return bytes;
+      })().finally(() => {
+        RASTER_TILE_INFLIGHT.delete(cacheKey);
+      });
+      RASTER_TILE_INFLIGHT.set(cacheKey, pending);
+    }
+
+    const bytes = await pending;
+    if (abortController.signal.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
+    return { data: bytes.slice(0) };
+  });
+}
 
 export const COPERNICUS_ATTRIBUTION = RACEPULSE_MAP_ATTRIBUTION;
 
@@ -35,6 +317,8 @@ export interface MapProviderConfig {
 
 export const OPENFREEMAP_HOSTS = [
   'https://tiles.openfreemap.org',
+  'https://tile.openstreetmap.org',
+  'https://a.tile.opentopomap.org',
   'https://services.arcgisonline.com',
   'https://server.arcgisonline.com',
   'https://tiles.maps.eox.at',
@@ -208,7 +492,12 @@ const TRANSPARENT_PNG_DATA_URL =
 
 export function createPhilippinesTransformRequest(): maplibregl.RequestTransformFunction {
   return (url, resourceType) => {
-    if (resourceType === 'Tile' && !url.startsWith('rp-geo://') && !url.startsWith('data:')) {
+    if (
+      resourceType === 'Tile' &&
+      !url.startsWith('rp-geo://') &&
+      !url.startsWith('rp-basemap://') &&
+      !url.startsWith('data:')
+    ) {
       const zxy = /\/(\d+)\/(\d+)\/(\d+)(?:\.[a-zA-Z0-9]+)?(?:\?.*)?$/.exec(url);
       if (zxy) {
         const z = Number(zxy[1]);
@@ -510,6 +799,8 @@ export function enhanceBasemapStyleForOceanAndHybrid(
     if (layer.type === 'fill-extrusion') {
       const extrusionLayout = ((layer as { layout?: Record<string, unknown> }).layout ??= {});
       extrusionLayout.visibility = 'none';
+      const typedLayer = layer as { minzoom?: number };
+      typedLayer.minzoom = Math.max(typeof typedLayer.minzoom === 'number' ? typedLayer.minzoom : 0, 15.5);
       continue;
     }
 

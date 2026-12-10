@@ -9,6 +9,7 @@ import {
   Globe,
   Layers,
   LocateFixed,
+  LocateOff,
   Lock,
   Maximize2,
   Minimize2,
@@ -24,14 +25,22 @@ import {
 } from 'lucide-react';
 import type { ProcessedRoute } from '../../lib/routes/geometry';
 import { projectCoordinateToRoute } from '../../lib/routes/anchoring';
+import type { CourseCoordinate } from '../../lib/routes/courseEditing';
+import { distanceBetween } from '../../lib/routes/courseEditing';
+import { clampMapPopoverPosition, computeMarkerScreenOffset } from '../../lib/routes/markerActions';
 import {
   applyMap2D3DBuildingVisibility,
   applySatelliteHybridRoadStyling,
+  buildRasterBasemapStyle,
   createPhilippinesTransformRequest,
+  defaultBasemapForTheme,
+  ensureRasterBasemapProtocolRegistered,
   findFirstVectorOverlayLayerId,
+  getBasemapOption,
   getMapProviderConfig,
   resolveAndClipPhilippinesVectorStyle,
   supportsWebGL,
+  type MapBasemapStyle,
   type MapProviderId,
   type MapThemeMode,
 } from '../../lib/routes/mapProviders';
@@ -40,8 +49,15 @@ import {
 } from '../../lib/routes/gpsFilter';
 import {
   normalizeAngleDeg,
+  shortestAngleDeltaDeg,
   type FusedHeadingSource,
 } from '../../lib/routes/compassFusion';
+import {
+  stepAngularSpring,
+  type AngularSpringState,
+  type MapLocationButtonState,
+} from '../../lib/routes/compassSmoothing';
+import type { HeadingStream } from '../../lib/routes/headingStream';
 import CompassHud from './CompassHud';
 import { buildLiveTrailGeoJson, type LiveTrailSegment } from '../../lib/runs/liveTrailTrack';
 import {
@@ -71,10 +87,63 @@ if (typeof window !== 'undefined') {
   maplibregl.setWorkerUrl(maplibreWorkerUrl);
   ensurePhilippinesMapProtocolRegistered(maplibregl);
   ensureOfflineVectorProtocolRegistered(maplibregl);
+  ensureRasterBasemapProtocolRegistered(maplibregl);
+}
+
+const ROUTE_CHEVRON_IMAGE_ID = 'rp-route-chevron';
+
+function buildRouteChevronImageData(): { width: number; height: number; data: Uint8Array } {
+  const size = 16;
+  const data = new Uint8Array(size * size * 4);
+  const putPixel = (x: number, y: number, alpha: number) => {
+    if (x < 0 || y < 0 || x >= size || y >= size) return;
+    const idx = (y * size + x) * 4;
+    const nextA = Math.min(255, Math.max(data[idx + 3], Math.round(alpha * 255)));
+    data[idx] = 255;
+    data[idx + 1] = 255;
+    data[idx + 2] = 255;
+    data[idx + 3] = nextA;
+  };
+  for (let t = 0; t <= 5; t += 0.35) {
+    const x = 5 + t;
+    const yTop = 3 + t;
+    const yBot = 13 - t;
+    for (let dx = -1; dx <= 1; dx += 1) {
+      putPixel(Math.round(x + dx * 0.5), Math.round(yTop), dx === 0 ? 1 : 0.65);
+      putPixel(Math.round(x + dx * 0.5), Math.round(yBot), dx === 0 ? 1 : 0.65);
+    }
+  }
+  return { width: size, height: size, data };
+}
+
+function pickNiceScaleMeters(targetM: number): number {
+  const steps = [10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000, 50000, 100000, 200000];
+  for (const s of steps) {
+    if (s >= targetM) return s;
+  }
+  return 200000;
 }
 
 export type MapDrawMode = 'view' | 'set-start' | 'paint' | 'draw' | 'erase' | 'edit' | 'place-marker';
 export type MapColorMode = 'default' | 'gradient' | 'surface';
+
+function visibleRoadLines(map: maplibregl.Map): CourseCoordinate[][] {
+  try {
+    const layers = (map.getStyle()?.layers || []).filter(layer => layer.type === 'line' && 'source-layer' in layer && layer['source-layer'] === 'transportation').map(layer => layer.id);
+    if (!layers.length) return [];
+    const lines: CourseCoordinate[][] = [];
+    for (const feature of map.queryRenderedFeatures(undefined, { layers })) {
+      if (['rail', 'transit', 'motorway', 'aerialway', 'ferry'].includes(String(feature.properties?.class))) continue;
+      const shape = feature.geometry;
+      const parts = shape.type === 'LineString' ? [shape.coordinates] : shape.type === 'MultiLineString' ? shape.coordinates : [];
+      for (const part of parts) {
+        if (part.length >= 2 && part.length <= 5000) lines.push(part.map(([lon, lat]) => ({ lat, lon })));
+        if (lines.length >= 1000) return lines;
+      }
+    }
+    return lines;
+  } catch { return []; }
+}
 
 const PAINT_CURSOR =
   `url("data:image/svg+xml,${encodeURIComponent(
@@ -86,7 +155,28 @@ const ERASE_CURSOR =
     '<svg xmlns="http://www.w3.org/2000/svg" width="28" height="28" viewBox="0 0 28 28"><path d="M16 4l8 8-10 10H6l-2-2 12-16z" fill="#fca5a5" stroke="#991b1b" stroke-width="1.8"/><circle cx="14" cy="14" r="2" fill="#dc2626"/></svg>',
   )}") 10 20, cell`;
 
+export interface LiveParticipantPin {
+  id: string;
+  lat: number;
+  lon: number;
+  status: 'live' | 'last-known' | 'off-course' | 'rfid-checkpoint' | 'finished';
+  selected?: boolean;
+}
+
+function participantPinColor(status: LiveParticipantPin['status']) {
+  return status === 'live'
+    ? '#059669'
+    : status === 'rfid-checkpoint'
+      ? '#2563eb'
+      : status === 'last-known'
+        ? '#a16207'
+        : status === 'off-course'
+          ? '#ea580c'
+          : '#64748b';
+}
+
 interface RouteMapCanvasProps {
+  passedCheckpointIds?: string[];
   route: ProcessedRoute;
   routeIdentityKey?: string;
   comparisonRoute?: ProcessedRoute | null;
@@ -97,6 +187,9 @@ interface RouteMapCanvasProps {
   activePass?: number;
   theme: MapThemeMode;
   onToggleMapTheme?: (next: MapThemeMode) => void;
+  basemapStyle?: MapBasemapStyle;
+  onBasemapStyleChange?: (next: MapBasemapStyle) => void;
+  showMarkerLabels?: boolean;
   colorMode?: MapColorMode;
   heightClassName?: string;
   editable?: boolean;
@@ -105,6 +198,7 @@ interface RouteMapCanvasProps {
   paintSpacingM?: number;
   mapPanLocked?: boolean;
   isFullscreen?: boolean;
+  fullscreenContainerManaged?: boolean;
   onToggleFullscreen?: () => void;
   studioOverlaySlot?: React.ReactNode;
   topLeftOverlay?: React.ReactNode;
@@ -120,6 +214,7 @@ interface RouteMapCanvasProps {
   } | null;
   headingUpMode?: boolean;
   onToggleHeadingUp?: (next: boolean) => void;
+  headingStream?: HeadingStream | null;
   compassHud?: {
     headingDeg: number | null;
     source?: FusedHeadingSource;
@@ -129,10 +224,16 @@ interface RouteMapCanvasProps {
   } | null;
   gpsBreadcrumbPoints?: Array<{ lat: number; lon: number }>;
   gpsBreadcrumbSegments?: LiveTrailSegment[];
+  gpsMatchedCourseSegments?: LiveTrailSegment[];
+  liveParticipantPins?: LiveParticipantPin[];
+  onSelectParticipant?: (id: string) => void;
+  fitParticipantPinsNonce?: number;
   locateStatus?: 'idle' | 'locating' | 'active' | 'denied' | 'unavailable' | 'error';
+  locationState?: MapLocationButtonState;
   onLocateMe?: () => void;
   onCenterOnUser?: () => void;
   onUserPanMap?: () => void;
+  onMapCanvasTap?: () => void;
   selectedMarkerOverlay?: React.ReactNode;
   routeSnaps?: RouteSnapPin[];
   selectedSnapId?: string;
@@ -150,6 +251,23 @@ interface RouteMapCanvasProps {
   simulateTileError?: boolean;
   onSelectChainage?: (chainageM: number, passNumber?: number) => void;
   onSelectMarker?: (marker: RouteMarker) => void;
+  onMarkerContextMenu?: (marker: RouteMarker) => void;
+  onRouteLineClick?: (hit: {
+    latitude: number;
+    longitude: number;
+    chainageM: number;
+    passNumber: number;
+    candidates: RouteAnchorCandidate[];
+  }) => void;
+  onEmptyMapClick?: () => void;
+  anchoredOverlay?: {
+    lat: number;
+    lon: number;
+    width?: number;
+    height?: number;
+    content: React.ReactNode;
+  } | null;
+  moveMarkerTargetName?: string | null;
   onMapClickCoordinate?: (
     lat: number,
     lon: number,
@@ -157,6 +275,8 @@ interface RouteMapCanvasProps {
       chainageM: number;
       passNumber: number;
       candidates: RouteAnchorCandidate[];
+      roadLines?: CourseCoordinate[][];
+      roadSnapToleranceM?: number;
     },
   ) => void;
   onDrawnSegmentsChange?: (segments: CanonicalSegmentInput[]) => void;
@@ -173,21 +293,21 @@ interface RouteMapCanvasProps {
 function markerColorForKind(kind: RouteMarker['kind']): { bg: string; label: string } {
   switch (kind) {
     case 'start':
-      return { bg: '#15803d', label: 'S' };
+      return { bg: '#16a34a', label: 'S' };
     case 'finish':
-      return { bg: '#b91c1c', label: 'F' };
+      return { bg: '#dc2626', label: 'F' };
     case 'timing':
-      return { bg: '#1d4ed8', label: 'T' };
+      return { bg: '#7c3aed', label: 'T' };
     case 'aid':
-      return { bg: '#c2410c', label: 'A' };
+      return { bg: '#d97706', label: 'A' };
     case 'water':
-      return { bg: '#0369a1', label: 'W' };
+      return { bg: '#0891b2', label: 'W' };
     case 'medical':
-      return { bg: '#be123c', label: '+' };
+      return { bg: '#ef4444', label: '+' };
     case 'hazard':
-      return { bg: '#a16207', label: '!' };
+      return { bg: '#ea580c', label: '!' };
     case 'landmark':
-      return { bg: '#7c2d12', label: 'P' };
+      return { bg: '#059669', label: 'L' };
   }
 }
 
@@ -320,6 +440,8 @@ function SchematicMapFallback({
   editable = false,
   drawMode = 'view',
   gpsLivePosition,
+  liveParticipantPins = [],
+  onSelectParticipant,
   locateStatus = 'idle',
   onLocateMe,
   onCenterOnUser,
@@ -338,6 +460,8 @@ function SchematicMapFallback({
   editable?: boolean;
   drawMode?: MapDrawMode;
   gpsLivePosition?: { lat: number; lon: number; accuracyM: number } | null;
+  liveParticipantPins?: LiveParticipantPin[];
+  onSelectParticipant?: (id: string) => void;
   locateStatus?: 'idle' | 'locating' | 'active' | 'denied' | 'unavailable' | 'error';
   onLocateMe?: () => void;
   onCenterOnUser?: () => void;
@@ -349,13 +473,17 @@ function SchematicMapFallback({
   const width = 800;
   const height = 420;
   const pad = 36;
-  const lonSpan = Math.max(0.0001, route.bounds.east - route.bounds.west);
-  const latSpan = Math.max(0.0001, route.bounds.north - route.bounds.south);
+  const west = liveParticipantPins.reduce((bound, pin) => Math.min(bound, pin.lon), route.bounds.west);
+  const south = liveParticipantPins.reduce((bound, pin) => Math.min(bound, pin.lat), route.bounds.south);
+  const east = liveParticipantPins.reduce((bound, pin) => Math.max(bound, pin.lon), route.bounds.east);
+  const north = liveParticipantPins.reduce((bound, pin) => Math.max(bound, pin.lat), route.bounds.north);
+  const lonSpan = Math.max(0.0001, east - west);
+  const latSpan = Math.max(0.0001, north - south);
   const scale = Math.min((width - pad * 2) / lonSpan, (height - pad * 2) / latSpan);
 
   const project = (lat: number, lon: number) => ({
-    x: pad + (lon - route.bounds.west) * scale,
-    y: height - pad - (lat - route.bounds.south) * scale,
+    x: pad + (lon - west) * scale,
+    y: height - pad - (lat - south) * scale,
   });
 
   const selPt = project(selection.latitude, selection.longitude);
@@ -430,6 +558,7 @@ function SchematicMapFallback({
             />
           );
         })}
+        {liveParticipantPins.map((pin) => { const p = project(pin.lat, pin.lon); return <circle key={pin.id} cx={p.x} cy={p.y} r={pin.selected ? 10 : 7} fill={participantPinColor(pin.status)} stroke="#fff" strokeWidth={2} onClick={(event) => { event.stopPropagation(); onSelectParticipant?.(pin.id); }} />; })}
         {markers.map((marker) => {
           const p = project(marker.latitude, marker.longitude);
           const color = markerColorForKind(marker.kind);
@@ -497,6 +626,7 @@ function SchematicMapFallback({
 }
 
 export default function RouteMapCanvas({
+  passedCheckpointIds,
   route,
   routeIdentityKey,
   comparisonRoute,
@@ -507,6 +637,9 @@ export default function RouteMapCanvas({
   activePass = 1,
   theme,
   onToggleMapTheme,
+  basemapStyle,
+  onBasemapStyleChange,
+  showMarkerLabels,
   colorMode = 'default',
   heightClassName = 'h-[360px] lg:h-[460px]',
   editable = false,
@@ -515,19 +648,27 @@ export default function RouteMapCanvas({
   paintSpacingM = 12,
   mapPanLocked = false,
   isFullscreen,
+  fullscreenContainerManaged = false,
   onToggleFullscreen,
   studioOverlaySlot,
   topLeftOverlay,
   gpsLivePosition,
   headingUpMode = false,
   onToggleHeadingUp,
+  headingStream = null,
   compassHud = null,
   gpsBreadcrumbPoints,
   gpsBreadcrumbSegments,
+  gpsMatchedCourseSegments,
+  liveParticipantPins,
+  onSelectParticipant,
+  fitParticipantPinsNonce,
   locateStatus = 'idle',
+  locationState,
   onLocateMe,
   onCenterOnUser,
   onUserPanMap,
+  onMapCanvasTap,
   selectedMarkerOverlay,
   routeSnaps = [],
   selectedSnapId,
@@ -545,6 +686,11 @@ export default function RouteMapCanvas({
   simulateTileError = false,
   onSelectChainage,
   onSelectMarker,
+  onMarkerContextMenu,
+  onRouteLineClick,
+  onEmptyMapClick,
+  anchoredOverlay = null,
+  moveMarkerTargetName = null,
   onMapClickCoordinate,
   onDrawnSegmentsChange,
   onPaintStrokeCommit,
@@ -557,8 +703,31 @@ export default function RouteMapCanvas({
   onCameraMove,
 }: RouteMapCanvasProps) {
   const [toolsExpanded, setToolsExpanded] = useState(false);
-  const [mapBearingDeg, setMapBearingDeg] = useState(0);
-  const lastHeadingUpAppliedRef = useRef<number | null>(null);
+  const mapBearingRef = useRef(0);
+  const bearingListenersRef = useRef<Set<(bearingDeg: number) => void>>(new Set());
+  const subscribeMapBearing = useCallback((listener: (bearingDeg: number) => void) => {
+    bearingListenersRef.current.add(listener);
+    return () => {
+      bearingListenersRef.current.delete(listener);
+    };
+  }, []);
+  const getMapBearingDeg = useCallback(() => mapBearingRef.current, []);
+  const springRef = useRef<AngularSpringState>({ angleDeg: 0, velocityDegPerSec: 0 });
+  const springRafRef = useRef<number | null>(null);
+  const springLastFrameMsRef = useRef<number>(0);
+  const targetHeadingRef = useRef<number | null>(null);
+  const pausedByUserGestureRef = useRef(false);
+  const prevHeadingUpModeRef = useRef(headingUpMode);
+  const headingUpModeRef = useRef(headingUpMode);
+  headingUpModeRef.current = headingUpMode;
+  const onToggleHeadingUpRef = useRef(onToggleHeadingUp);
+  onToggleHeadingUpRef.current = onToggleHeadingUp;
+  const gpsMarkerDomRef = useRef<{
+    puckEl: SVGElement | null;
+    haloEl: SVGElement | null;
+    chevronEl: SVGElement | null;
+    arrowEl: SVGElement | null;
+  } | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const mapRef = useRef<maplibregl.Map | null>(null);
   const mountStartMsRef = useRef<number>(typeof performance !== 'undefined' ? performance.now() : 0);
@@ -589,7 +758,15 @@ export default function RouteMapCanvas({
   const [tileErrorNotice, setTileErrorNotice] = useState<string>('');
   const [styleLoadedNonce, setStyleLoadedNonce] = useState(0);
   const [internalImagery, setInternalImagery] = useState(false);
-  const [internal3D, setInternal3D] = useState(true);
+  const [internal3D, setInternal3D] = useState(false);
+  const [mapScaleBar, setMapScaleBar] = useState<{ label: string; widthPx: number }>({
+    label: '500 m',
+    widthPx: 96,
+  });
+  const [liveMapZoom, setLiveMapZoom] = useState<number>(13);
+  const [lastNonSatBasemap, setLastNonSatBasemap] = useState<MapBasemapStyle>(() =>
+    basemapStyle && basemapStyle !== 'satellite' ? basemapStyle : defaultBasemapForTheme(theme),
+  );
   const [terrainNotice, setTerrainNotice] = useState('');
   const [isPlayingPreview, setIsPlayingPreview] = useState(false);
   const [mapFatalError, setMapFatalError] = useState(false);
@@ -598,6 +775,7 @@ export default function RouteMapCanvas({
   const [isPointerDown, setIsPointerDown] = useState(false);
   const [startMenuOpen, setStartMenuOpen] = useState(false);
   const [startMenuCoords, setStartMenuCoords] = useState<{ x: number; y: number } | null>(null);
+  const [anchoredCoords, setAnchoredCoords] = useState<{ x: number; y: number } | null>(null);
   const [srAnnouncement, setSrAnnouncement] = useState('');
   const [hoverReticle, setHoverReticle] = useState<{
     x: number;
@@ -605,15 +783,39 @@ export default function RouteMapCanvas({
     pixelDiameter: number;
   } | null>(null);
 
-  const activeImagery = imageryEnabled ?? internalImagery;
+  const requestedBasemap: MapBasemapStyle = basemapStyle ?? defaultBasemapForTheme(theme);
+  const activeImagery = imageryEnabled ?? (requestedBasemap === 'satellite' || internalImagery);
+  const effectiveBasemap: MapBasemapStyle =
+    requestedBasemap === 'vector'
+      ? 'vector'
+      : activeImagery
+        ? 'satellite'
+        : requestedBasemap;
+  const activeBasemapMeta = useMemo(() => getBasemapOption(effectiveBasemap), [effectiveBasemap]);
+  const showCheckpointPills = showMarkerLabels ?? editable;
   const active3D = is3DEnabled ?? internal3D;
   const effectiveScopeId = courseScopeId || routeIdentityKey || 'course';
 
+  useEffect(() => {
+    if (basemapStyle && basemapStyle !== 'satellite') {
+      setLastNonSatBasemap(basemapStyle);
+    }
+  }, [basemapStyle]);
+
   const toggleImagery = useCallback(() => {
     const next = !activeImagery;
+    if (onBasemapStyleChange && requestedBasemap !== 'vector') {
+      if (next) {
+        if (requestedBasemap !== 'satellite') setLastNonSatBasemap(requestedBasemap);
+        onBasemapStyleChange('satellite');
+      } else {
+        onBasemapStyleChange(lastNonSatBasemap === 'satellite' ? defaultBasemapForTheme(theme) : lastNonSatBasemap);
+      }
+      return;
+    }
     if (onToggleImagery) onToggleImagery(next);
     else setInternalImagery(next);
-  }, [activeImagery, onToggleImagery]);
+  }, [activeImagery, lastNonSatBasemap, onBasemapStyleChange, onToggleImagery, requestedBasemap, theme]);
 
   const toggle3D = useCallback(() => {
     const next = !active3D;
@@ -636,6 +838,7 @@ export default function RouteMapCanvas({
   }, [simulateTileError]);
 
   const fullscreenActive = isFullscreen ?? internalFullscreen;
+  const selfManagedFullscreen = fullscreenActive && !fullscreenContainerManaged;
   const toggleFullscreen = useCallback(() => {
     if (onToggleFullscreen) {
       onToggleFullscreen();
@@ -666,6 +869,10 @@ export default function RouteMapCanvas({
     startMenuOpen,
     onSelectChainage,
     onSelectMarker,
+    onMarkerContextMenu,
+    onRouteLineClick,
+    onEmptyMapClick,
+    moveMarkerTargetName,
     onSelectSnap,
     onMapClickCoordinate,
     onDrawnSegmentsChange,
@@ -675,6 +882,7 @@ export default function RouteMapCanvas({
     onRemoveStartPoint,
     onRequestStartPointMode,
     onUserPanMap,
+    onMapCanvasTap,
   });
   latestCallbacksRef.current = {
     route,
@@ -686,6 +894,10 @@ export default function RouteMapCanvas({
     startMenuOpen,
     onSelectChainage,
     onSelectMarker,
+    onMarkerContextMenu,
+    onRouteLineClick,
+    onEmptyMapClick,
+    moveMarkerTargetName,
     onSelectSnap,
     onMapClickCoordinate,
     onDrawnSegmentsChange,
@@ -695,6 +907,7 @@ export default function RouteMapCanvas({
     onRemoveStartPoint,
     onRequestStartPointMode,
     onUserPanMap,
+    onMapCanvasTap,
   };
 
   const providerConfig = useMemo(
@@ -793,6 +1006,9 @@ export default function RouteMapCanvas({
         data: { type: 'FeatureCollection', features: [] },
       });
     }
+    if (!map.getSource('rp-gps-course-match')) {
+      map.addSource('rp-gps-course-match', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
+    }
 
     if (!map.getLayer('rp-gps-accuracy-fill')) {
       map.addLayer({
@@ -849,6 +1065,22 @@ export default function RouteMapCanvas({
       map.setPaintProperty('rp-route-outer-halo', 'line-opacity', activeImagery ? 0.94 : 0);
     }
 
+    const isDarkSurface = activeBasemapMeta.isDark || theme === 'dark';
+    const routeCasingColor = activeImagery
+      ? '#090d14'
+      : isDarkSurface
+        ? '#090d14'
+        : '#ffffff';
+    const routeCoreColor = activeImagery ? '#facc15' : '#f97316';
+
+    if (!map.hasImage(ROUTE_CHEVRON_IMAGE_ID)) {
+      try {
+        map.addImage(ROUTE_CHEVRON_IMAGE_ID, buildRouteChevronImageData(), { pixelRatio: 2 });
+      } catch {
+        // Ignore if style is transitioning
+      }
+    }
+
     if (!map.getLayer('rp-route-casing')) {
       map.addLayer({
         id: 'rp-route-casing',
@@ -856,14 +1088,14 @@ export default function RouteMapCanvas({
         source: 'rp-route-gpx',
         layout: { 'line-join': 'round', 'line-cap': 'round' },
         paint: {
-          'line-color': activeImagery ? '#ffffff' : theme === 'dark' ? '#09090b' : '#ffffff',
-          'line-width': activeImagery ? 7 : 8,
-          'line-opacity': activeImagery ? 0.98 : 0.92,
+          'line-color': routeCasingColor,
+          'line-width': 7.5,
+          'line-opacity': 0.94,
         },
       });
     } else {
-      map.setPaintProperty('rp-route-casing', 'line-color', activeImagery ? '#ffffff' : theme === 'dark' ? '#09090b' : '#ffffff');
-      map.setPaintProperty('rp-route-casing', 'line-width', activeImagery ? 7 : 8);
+      map.setPaintProperty('rp-route-casing', 'line-color', routeCasingColor);
+      map.setPaintProperty('rp-route-casing', 'line-width', 7.5);
     }
 
     if (!map.getLayer('rp-route-line')) {
@@ -873,16 +1105,12 @@ export default function RouteMapCanvas({
         source: 'rp-route-gpx',
         layout: { 'line-join': 'round', 'line-cap': 'round' },
         paint: {
-          'line-color': activeImagery ? '#ffde59' : theme === 'dark' ? '#ff453a' : '#dc2626',
-          'line-width': 4.5,
+          'line-color': routeCoreColor,
+          'line-width': 4.4,
         },
       });
     } else {
-      map.setPaintProperty(
-        'rp-route-line',
-        'line-color',
-        activeImagery ? '#ffde59' : theme === 'dark' ? '#ff453a' : '#dc2626',
-      );
+      map.setPaintProperty('rp-route-line', 'line-color', routeCoreColor);
     }
 
     if (!map.getLayer('rp-route-drawn-casing')) {
@@ -892,11 +1120,13 @@ export default function RouteMapCanvas({
         source: 'rp-route-drawn',
         layout: { 'line-join': 'round', 'line-cap': 'round' },
         paint: {
-          'line-color': theme === 'dark' ? '#09090b' : '#ffffff',
-          'line-width': 8,
-          'line-opacity': 0.92,
+          'line-color': routeCasingColor,
+          'line-width': 7.5,
+          'line-opacity': 0.94,
         },
       });
+    } else {
+      map.setPaintProperty('rp-route-drawn-casing', 'line-color', routeCasingColor);
     }
 
     if (!map.getLayer('rp-route-drawn-line')) {
@@ -906,11 +1136,12 @@ export default function RouteMapCanvas({
         source: 'rp-route-drawn',
         layout: { 'line-join': 'round', 'line-cap': 'round' },
         paint: {
-          'line-color': '#ea580c',
-          'line-width': 4.5,
-          'line-dasharray': [2, 1.5],
+          'line-color': routeCoreColor,
+          'line-width': 4.4,
         },
       });
+    } else {
+      map.setPaintProperty('rp-route-drawn-line', 'line-color', routeCoreColor);
     }
 
     if (!map.getLayer('rp-route-colored-line')) {
@@ -921,11 +1152,51 @@ export default function RouteMapCanvas({
         layout: { 'line-join': 'round', 'line-cap': 'round', visibility: colorMode === 'default' ? 'none' : 'visible' },
         paint: {
           'line-color': ['get', 'color'],
-          'line-width': 5,
+          'line-width': 4.8,
         },
       });
     } else {
       map.setLayoutProperty('rp-route-colored-line', 'visibility', colorMode === 'default' ? 'none' : 'visible');
+    }
+
+    if (!map.getLayer('rp-route-arrows')) {
+      map.addLayer({
+        id: 'rp-route-arrows',
+        type: 'symbol',
+        source: 'rp-route-gpx',
+        layout: {
+          'symbol-placement': 'line',
+          'symbol-spacing': 92,
+          'icon-image': ROUTE_CHEVRON_IMAGE_ID,
+          'icon-size': 0.95,
+          'icon-allow-overlap': true,
+          'icon-ignore-placement': true,
+          'icon-rotation-alignment': 'map',
+        },
+        paint: {
+          'icon-opacity': 0.94,
+        },
+      });
+    }
+
+    if (!map.getLayer('rp-route-drawn-arrows')) {
+      map.addLayer({
+        id: 'rp-route-drawn-arrows',
+        type: 'symbol',
+        source: 'rp-route-drawn',
+        layout: {
+          'symbol-placement': 'line',
+          'symbol-spacing': 92,
+          'icon-image': ROUTE_CHEVRON_IMAGE_ID,
+          'icon-size': 0.95,
+          'icon-allow-overlap': true,
+          'icon-ignore-placement': true,
+          'icon-rotation-alignment': 'map',
+        },
+        paint: {
+          'icon-opacity': 0.94,
+        },
+      });
     }
 
     const stdVis = colorMode === 'default' ? 'visible' : 'none';
@@ -978,6 +1249,13 @@ export default function RouteMapCanvas({
       map.setPaintProperty('rp-gps-survey-line', 'line-color', theme === 'dark' ? '#38bdf8' : '#0284c7');
     }
 
+    if (!map.getLayer('rp-gps-course-match')) {
+      map.addLayer({
+        id: 'rp-gps-course-match', type: 'line', source: 'rp-gps-course-match',
+        layout: { 'line-join': 'round', 'line-cap': 'round' },
+        paint: { 'line-color': '#10b981', 'line-width': 5, 'line-opacity': 1 },
+      });
+    }
     if (!map.getLayer('rp-gps-survey-start-dot')) {
       map.addLayer({
         id: 'rp-gps-survey-start-dot',
@@ -991,7 +1269,7 @@ export default function RouteMapCanvas({
         },
       });
     }
-  }, [route, comparisonRoute, theme, colorMode, activeImagery]);
+  }, [route, comparisonRoute, theme, colorMode, activeImagery, activeBasemapMeta.isDark]);
 
   const syncRouteLayersRef = useRef(syncRouteLayers);
   syncRouteLayersRef.current = syncRouteLayers;
@@ -1008,10 +1286,25 @@ export default function RouteMapCanvas({
     let cancelled = false;
     let map: maplibregl.Map | null = null;
 
+    const isCompactMobile =
+      typeof window !== 'undefined' &&
+      (window.innerWidth < 768 || (navigator.maxTouchPoints ?? 0) > 0);
+    const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
+    const mapPixelRatio = isCompactMobile ? Math.min(dpr, 1.75) : Math.min(dpr, 2);
+
+    const initialStyle =
+      effectiveBasemap !== 'vector'
+        ? buildRasterBasemapStyle(effectiveBasemap, theme)
+        : providerConfig.fallbackStyle;
+    const initialStyleKey =
+      effectiveBasemap !== 'vector'
+        ? `raster:${effectiveBasemap}:${theme}`
+        : `local-fallback:${theme}`;
+
     try {
       map = new maplibregl.Map({
         container: el,
-        style: providerConfig.fallbackStyle,
+        style: initialStyle,
         center: isEmptyCanvas
           ? [121.8, 12.6]
           : [
@@ -1020,11 +1313,16 @@ export default function RouteMapCanvas({
             ],
         zoom: isEmptyCanvas ? 5.2 : 13,
         pitch: active3D ? 45 : 0,
+        maxPitch: 60,
         bearing: 0,
         minZoom: 4.4,
         maxZoom: 19,
         maxBounds: PHILIPPINES_MAX_BOUNDS,
         renderWorldCopies: false,
+        pixelRatio: mapPixelRatio,
+        fadeDuration: 150,
+        maxTileCacheSize: isCompactMobile ? 48 : null,
+        touchPitch: true,
         transformRequest: createPhilippinesTransformRequest(),
         attributionControl: false,
         cooperativeGestures: false,
@@ -1035,20 +1333,37 @@ export default function RouteMapCanvas({
     }
 
     mapRef.current = map;
-    appliedStyleKeyRef.current = `local-fallback:${theme}`;
+    appliedStyleKeyRef.current = initialStyleKey;
 
     map.on('rotate', () => {
       if (cancelled || !map) return;
-      setMapBearingDeg(Math.round(normalizeAngleDeg(map.getBearing())));
+      const nextBearing = normalizeAngleDeg(map.getBearing());
+      mapBearingRef.current = nextBearing;
+      for (const listener of bearingListenersRef.current) {
+        listener(nextBearing);
+      }
     });
+
+    const handleManualOrientationGesture = (ev: { originalEvent?: unknown }) => {
+      if (cancelled || !ev?.originalEvent) return;
+      if (headingUpModeRef.current) {
+        if (springRafRef.current !== null) {
+          window.cancelAnimationFrame(springRafRef.current);
+          springRafRef.current = null;
+        }
+        pausedByUserGestureRef.current = true;
+        onToggleHeadingUpRef.current?.(false);
+      }
+    };
+    map.on('rotatestart', handleManualOrientationGesture);
+    map.on('pitchstart', handleManualOrientationGesture);
 
     map.on('error', (ev) => {
       if (cancelled || !map) return;
       const sourceId = (ev as { sourceId?: string })?.sourceId;
       if (
         sourceId === 'rp-sat-imagery' ||
-        sourceId === 'rp-relief-dem' ||
-        sourceId === 'rp-relief-hillshade-dem'
+        sourceId === 'rp-relief-dem'
       ) {
         setTileErrorNotice('Satellite or terrain tiles failed to load. GPX course and elevation profile remain usable.');
         return;
@@ -1079,12 +1394,28 @@ export default function RouteMapCanvas({
     const notifyCamera = () => {
       if (!map || cancelled) return;
       const c = map.getCenter();
-      onCameraMove?.(c.lat, c.lng, map.getZoom());
+      const z = map.getZoom();
+      setLiveMapZoom(z);
+      const mpp = (156543.03392 * Math.max(0.05, Math.cos((c.lat * Math.PI) / 180))) / Math.pow(2, z);
+      const mapWidth = containerRef.current?.clientWidth ?? 600;
+      const targetBarPx = mapWidth < 460 ? 64 : 100;
+      const niceM = pickNiceScaleMeters(mpp * targetBarPx);
+      const maxBarPx = mapWidth < 460 ? 84 : 132;
+      const widthPx = Math.max(40, Math.min(maxBarPx, Math.round(niceM / mpp)));
+      setMapScaleBar({
+        label: niceM >= 1000 ? `${Math.round(niceM / 1000)} km` : `${Math.round(niceM)} m`,
+        widthPx,
+      });
+      onCameraMove?.(c.lat, c.lng, z);
     };
     map.on('moveend', notifyCamera);
-    map.on('dragstart', () => {
+    map.on('zoomend', notifyCamera);
+    map.on('dragstart', (ev) => {
       if (cancelled) return;
-      latestCallbacksRef.current.onUserPanMap?.();
+      if ((ev as { originalEvent?: unknown })?.originalEvent) {
+        latestCallbacksRef.current.onUserPanMap?.();
+        handleManualOrientationGesture(ev as { originalEvent?: unknown });
+      }
     });
 
     map.on('load', () => {
@@ -1105,9 +1436,12 @@ export default function RouteMapCanvas({
         drawMode: currentDrawMode,
         editable: isEditable,
         startMenuOpen: isStartMenuOpen,
+        moveMarkerTargetName: activeMoveTarget,
         onSelectChainage: selectChainageCb,
         onMapClickCoordinate: clickCb,
         onPlaceStartPoint: placeStartCb,
+        onRouteLineClick: routeLineClickCb,
+        onEmptyMapClick: emptyMapClickCb,
       } = latestCallbacksRef.current;
 
       if (isStartMenuOpen) {
@@ -1115,9 +1449,32 @@ export default function RouteMapCanvas({
         return;
       }
 
+      if (activeMoveTarget && isEditable && clickCb) {
+        const projected = projectCoordinateToRoute(
+          currentRoute,
+          ev.lngLat.lat,
+          ev.lngLat.lng,
+          currentPass,
+        );
+        clickCb(ev.lngLat.lat, ev.lngLat.lng, {
+          chainageM: projected.best.chainageM,
+          passNumber: projected.best.passNumber,
+          candidates: projected.candidates,
+        });
+        return;
+      }
+
       if (currentDrawMode === 'set-start' && isEditable && placeStartCb) {
         void placeStartCb(ev.lngLat.lat, ev.lngLat.lng);
         setSrAnnouncement('Starting point placed on map.');
+        return;
+      }
+
+      if (currentDrawMode === 'draw' && isEditable && clickCb) {
+        const nearby = map.unproject([ev.point.x + 6, ev.point.y]);
+        const pixelToleranceM = distanceBetween({ lat: ev.lngLat.lat, lon: ev.lngLat.lng }, { lat: nearby.lat, lon: nearby.lng });
+        const roadSnapToleranceM = Number.isFinite(pixelToleranceM) ? Math.max(25, Math.min(100, pixelToleranceM)) : 25;
+        clickCb(ev.lngLat.lat, ev.lngLat.lng, { chainageM: currentRoute.distanceM, passNumber: 1, candidates: [], roadLines: visibleRoadLines(map), roadSnapToleranceM });
         return;
       }
 
@@ -1136,6 +1493,55 @@ export default function RouteMapCanvas({
         ev.lngLat.lng,
         currentPass,
       );
+
+      if (
+        isEditable &&
+        currentDrawMode === 'view' &&
+        routeLineClickCb &&
+        !currentRoute.canonicalGeometry.isCanvasCleared &&
+        currentRoute.points.length >= 2
+      ) {
+        const routeLayers = [
+          'rp-route-line',
+          'rp-route-drawn-line',
+          'rp-route-colored-line',
+          'rp-route-casing',
+          'rp-route-drawn-casing',
+        ].filter((id) => Boolean(map.getLayer(id)));
+        let hitRouteFeature = false;
+        if (routeLayers.length > 0) {
+          try {
+            const hits = map.queryRenderedFeatures(
+              [
+                [ev.point.x - 10, ev.point.y - 10],
+                [ev.point.x + 10, ev.point.y + 10],
+              ],
+              { layers: routeLayers },
+            );
+            hitRouteFeature = hits.length > 0;
+          } catch {
+            hitRouteFeature = false;
+          }
+        }
+        const projectedScreen = map.project([projected.best.longitude, projected.best.latitude]);
+        const pixelDist = Math.hypot(
+          projectedScreen.x - ev.point.x,
+          projectedScreen.y - ev.point.y,
+        );
+        if (hitRouteFeature || pixelDist <= 18) {
+          selectChainageCb?.(projected.best.chainageM, projected.best.passNumber);
+          routeLineClickCb({
+            latitude: projected.best.latitude,
+            longitude: projected.best.longitude,
+            chainageM: projected.best.chainageM,
+            passNumber: projected.best.passNumber,
+            candidates: projected.candidates,
+          });
+          return;
+        }
+        emptyMapClickCb?.();
+      }
+
       if (clickCb) {
         clickCb(ev.lngLat.lat, ev.lngLat.lng, {
           chainageM: projected.best.chainageM,
@@ -1145,6 +1551,9 @@ export default function RouteMapCanvas({
       }
       if (currentDrawMode === 'view' && projected.best.offsetMeters <= 450 && selectChainageCb) {
         selectChainageCb(projected.best.chainageM, projected.best.passNumber);
+      }
+      if (!isEditable && currentDrawMode === 'view') {
+        latestCallbacksRef.current.onMapCanvasTap?.();
       }
     });
 
@@ -1172,8 +1581,13 @@ export default function RouteMapCanvas({
       cursorMarkerRef.current = null;
       cursorButtonRef.current = null;
       cursorModeRef.current = null;
+      if (springRafRef.current !== null) {
+        window.cancelAnimationFrame(springRafRef.current);
+        springRafRef.current = null;
+      }
       gpsLiveMarkerRef.current?.remove();
       gpsLiveMarkerRef.current = null;
+      gpsMarkerDomRef.current = null;
       try {
         map?.setTerrain(null);
       } catch {
@@ -1185,7 +1599,7 @@ export default function RouteMapCanvas({
     };
   }, [webglReady]);
 
-  // Switch map style on theme or provider change without recreating map instance
+  // Switch map style on theme, basemap, or provider change without recreating map instance
   useEffect(() => {
     const map = mapRef.current;
     if (!map) return;
@@ -1198,6 +1612,15 @@ export default function RouteMapCanvas({
       }
     };
     const applyStyle = async () => {
+      if (effectiveBasemap !== 'vector') {
+        const nextKey = `raster:${effectiveBasemap}:${theme}`;
+        if (appliedStyleKeyRef.current === nextKey || cancelled || mapRef.current !== map) return;
+        setBasemapNotice('');
+        appliedStyleKeyRef.current = nextKey;
+        clearTerrainBeforeStyleSwap();
+        map.setStyle(buildRasterBasemapStyle(effectiveBasemap, theme), { diff: false });
+        return;
+      }
       if (providerId === 'local-fallback' || !providerConfig.styleUrl) {
         const nextKey = `local-fallback:${theme}`;
         if (appliedStyleKeyRef.current === nextKey || cancelled || mapRef.current !== map) return;
@@ -1206,6 +1629,8 @@ export default function RouteMapCanvas({
         map.setStyle(providerConfig.fallbackStyle, { diff: false });
         return;
       }
+      const nextVectorKey = `${providerId}:${theme}`;
+      if (appliedStyleKeyRef.current === nextVectorKey) return;
       try {
         const json = await resolveAndClipPhilippinesVectorStyle(
           providerConfig.styleUrl,
@@ -1214,7 +1639,7 @@ export default function RouteMapCanvas({
         );
         if (!cancelled && mapRef.current === map) {
           setBasemapNotice('');
-          appliedStyleKeyRef.current = `${providerId}:${theme}`;
+          appliedStyleKeyRef.current = nextVectorKey;
           clearTerrainBeforeStyleSwap();
           map.setStyle(json, { diff: false });
         }
@@ -1232,7 +1657,7 @@ export default function RouteMapCanvas({
     return () => {
       cancelled = true;
     };
-  }, [theme, providerId]);
+  }, [theme, providerId, effectiveBasemap]);
 
   // Sync route GeoJSON layers whenever route or comparison changes
   useEffect(() => {
@@ -1284,10 +1709,22 @@ export default function RouteMapCanvas({
   useEffect(() => {
     const onKeyDown = (ev: KeyboardEvent) => {
       if (ev.key === 'Escape') {
+        if (ev.defaultPrevented) return;
         if (startMenuOpen) {
+          ev.preventDefault();
           setStartMenuOpen(false);
           return;
         }
+        if (fullscreenContainerManaged) return;
+        let hasTopOverlay = false;
+        try {
+          hasTopOverlay = Boolean(
+            document.querySelector('dialog[open], [popover]:popover-open'),
+          );
+        } catch {
+          hasTopOverlay = Boolean(document.querySelector('dialog[open]'));
+        }
+        if (hasTopOverlay) return;
         if (fullscreenActive) {
           if (onToggleFullscreen) onToggleFullscreen();
           else setInternalFullscreen(false);
@@ -1312,7 +1749,7 @@ export default function RouteMapCanvas({
       window.removeEventListener('keyup', onKeyUp);
       window.removeEventListener('blur', onBlur);
     };
-  }, [editable, fullscreenActive, onToggleFullscreen, startMenuOpen]);
+  }, [editable, fullscreenActive, fullscreenContainerManaged, onToggleFullscreen, startMenuOpen]);
 
   // Fly/jump to triggered chapter or marker
   useEffect(() => {
@@ -1325,16 +1762,18 @@ export default function RouteMapCanvas({
     });
   }, [flyToTrigger, reducedMotion]);
 
-  // On-demand High-Res Satellite imagery overlay + hybrid roads/labels (0 requests until enabled)
+  // On-demand High-Res Satellite imagery overlay + hybrid roads/labels (vector basemap mode)
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !map.getStyle()) return;
 
-    if (!activeImagery || !providerConfig.imageryTiles) {
+    if (effectiveBasemap !== 'vector' || !activeImagery || !providerConfig.imageryTiles) {
       try {
         if (map.getLayer('rp-sat-layer')) map.removeLayer('rp-sat-layer');
         if (map.getSource('rp-sat-imagery')) map.removeSource('rp-sat-imagery');
-        applySatelliteHybridRoadStyling(map, false, theme, styleLoadedNonce);
+        if (effectiveBasemap === 'vector') {
+          applySatelliteHybridRoadStyling(map, false, theme, styleLoadedNonce);
+        }
       } catch {
         // Safe cleanup if style swapping
       }
@@ -1371,7 +1810,7 @@ export default function RouteMapCanvas({
     } catch {
       setTileErrorNotice('Satellite tiles could not initialize. GPX course and elevation profile remain usable.');
     }
-  }, [activeImagery, providerConfig.imageryTiles, styleLoadedNonce, theme]);
+  }, [activeImagery, effectiveBasemap, providerConfig.imageryTiles, styleLoadedNonce, theme]);
 
   // 2D / 3D Terrain Relief toggle (0 DEM requests until enabled)
   useEffect(() => {
@@ -1382,7 +1821,6 @@ export default function RouteMapCanvas({
       try {
         if (map.getTerrain()) map.setTerrain(null);
         if (map.getLayer('rp-relief-hillshade')) map.removeLayer('rp-relief-hillshade');
-        if (map.getSource('rp-relief-hillshade-dem')) map.removeSource('rp-relief-hillshade-dem');
         if (map.getSource('rp-relief-dem')) map.removeSource('rp-relief-dem');
       } catch {
         // ignore
@@ -1412,16 +1850,13 @@ export default function RouteMapCanvas({
       if (!map.getSource('rp-relief-dem')) {
         map.addSource('rp-relief-dem', demSpec);
       }
-      if (!map.getSource('rp-relief-hillshade-dem')) {
-        map.addSource('rp-relief-hillshade-dem', demSpec);
-      }
       if (!map.getLayer('rp-relief-hillshade')) {
         const beforeLayer = findFirstVectorOverlayLayerId(map, 'rp-route-comp-line');
         map.addLayer(
           {
             id: 'rp-relief-hillshade',
             type: 'hillshade',
-            source: 'rp-relief-hillshade-dem',
+            source: 'rp-relief-dem',
             paint: {
               'hillshade-exaggeration': activeImagery ? 0.22 : 0.42,
               'hillshade-shadow-color': theme === 'dark' ? '#09090b' : '#27272a',
@@ -1458,27 +1893,40 @@ export default function RouteMapCanvas({
 
     markers.forEach((marker) => {
       const style = markerColorForKind(marker.kind);
+      const passed = Boolean(passedCheckpointIds?.includes(marker.timingCheckpointId || marker.id));
       const isSelected = marker.id === selectedMarkerId;
       const photoCount = marker.photos?.length || 0;
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'rp-map-marker';
+      btn.dataset.markerId = marker.id;
+      btn.dataset.markerKind = marker.kind;
+      const passthroughPointers =
+        editable &&
+        (drawMode === 'erase' ||
+          drawMode === 'paint' ||
+          drawMode === 'place-marker' ||
+          Boolean(moveMarkerTargetName));
       btn.style.cssText = [
         `position: relative`,
+        `display: inline-flex`,
+        `align-items: center`,
+        `justify-content: center`,
         `min-width: 28px`,
         `height: 28px`,
         `padding: 0 7px`,
         `border-radius: 9999px`,
         `border: ${isSelected ? '3px solid #ffffff' : '2px solid #ffffff'}`,
-        `background: ${style.bg}`,
+        `background: ${passed ? '#15803d' : style.bg}`,
         `color: #ffffff`,
         `font: 600 11px/1 system-ui, sans-serif`,
-        `box-shadow: 0 2px 8px rgba(0,0,0,0.35)`,
-        `cursor: pointer`,
+        `box-shadow: ${passed ? '0 0 0 4px rgba(34,197,94,0.45)' : '0 2px 8px rgba(0,0,0,0.35)'}`,
+        `cursor: ${passthroughPointers ? 'inherit' : 'pointer'}`,
+        `pointer-events: ${passthroughPointers ? 'none' : 'auto'}`,
         `transform: ${isSelected ? 'scale(1.18)' : 'scale(1)'}`,
       ].join(';');
       btn.textContent =
-        marker.passNumber > 1 ? `${style.label}${marker.passNumber}` : style.label;
+        passed ? '✓' : marker.passNumber > 1 ? `${style.label}${marker.passNumber}` : style.label;
       if (photoCount > 0) {
         const badge = document.createElement('span');
         badge.setAttribute('aria-hidden', 'true');
@@ -1500,23 +1948,99 @@ export default function RouteMapCanvas({
         btn.appendChild(badge);
       }
       const photoLabel = photoCount > 0 ? `, ${photoCount} snapshot${photoCount > 1 ? 's' : ''}` : '';
-      btn.title = `${marker.name} (${(marker.chainageM / 1000).toFixed(2)} km${photoLabel})`;
+      btn.title = editable
+        ? `${marker.name} (${(marker.chainageM / 1000).toFixed(2)} km${photoLabel}) · Right-click for options`
+        : `${marker.name} (${(marker.chainageM / 1000).toFixed(2)} km${photoLabel})`;
       btn.setAttribute(
         'aria-label',
         `${marker.name} (${marker.kind}, ${(marker.chainageM / 1000).toFixed(2)} km, Pass ${marker.passNumber}${photoLabel})`,
       );
       btn.addEventListener('click', (event) => {
         event.stopPropagation();
+        if (latestCallbacksRef.current.drawMode === 'draw' && marker.kind === 'start') {
+          latestCallbacksRef.current.onMapClickCoordinate?.(marker.latitude, marker.longitude, { chainageM: 0, passNumber: 1, candidates: [], roadLines: visibleRoadLines(map) });
+          return;
+        }
         latestCallbacksRef.current.onSelectMarker?.(marker);
         latestCallbacksRef.current.onSelectChainage?.(marker.chainageM, marker.passNumber);
       });
+      btn.addEventListener('contextmenu', (event) => {
+        if (!latestCallbacksRef.current.editable) return;
+        event.preventDefault();
+        event.stopPropagation();
+        latestCallbacksRef.current.onSelectMarker?.(marker);
+        latestCallbacksRef.current.onMarkerContextMenu?.(marker);
+      });
+      btn.addEventListener('keydown', (event) => {
+        if (!latestCallbacksRef.current.editable) return;
+        if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
+          event.preventDefault();
+          event.stopPropagation();
+          latestCallbacksRef.current.onSelectMarker?.(marker);
+          latestCallbacksRef.current.onMarkerContextMenu?.(marker);
+        }
+      });
 
-      const instance = new maplibregl.Marker({ element: btn })
+      const isCompactViewport = (containerRef.current?.clientWidth ?? 800) < 520;
+      const isAutoSplit =
+        marker.id.startsWith('split_') || /^KM\s+\d+(?:\.\d+)?$/i.test(marker.name.trim());
+      const showPill =
+        marker.kind !== 'start' &&
+        marker.kind !== 'finish' &&
+        (isSelected || (showCheckpointPills && !isAutoSplit && !isCompactViewport));
+
+      const markerHost = document.createElement('div');
+      markerHost.style.pointerEvents = passthroughPointers ? 'none' : 'auto';
+
+      const markerInner = document.createElement('div');
+      markerInner.style.cssText = [
+        'position: relative',
+        'display: inline-flex',
+        'align-items: center',
+        'justify-content: center',
+      ].join(';');
+
+      if (showPill) {
+        const pill = document.createElement('span');
+        pill.setAttribute('aria-hidden', 'true');
+        const passSuffix = marker.passNumber > 1 ? ` · P${marker.passNumber}` : '';
+        pill.textContent = `${marker.name} · ${(marker.chainageM / 1000).toFixed(2)} km${passSuffix}`;
+        const darkPill = activeBasemapMeta.isDark || theme === 'dark';
+        pill.style.cssText = [
+          'position: absolute',
+          'bottom: calc(100% + 5px)',
+          'left: 50%',
+          'transform: translateX(-50%)',
+          'white-space: nowrap',
+          'max-width: 210px',
+          'overflow: hidden',
+          'text-overflow: ellipsis',
+          'padding: 2px 7px',
+          'border-radius: 6px',
+          `background: ${darkPill ? 'rgba(15, 23, 42, 0.92)' : 'rgba(255, 255, 255, 0.95)'}`,
+          `color: ${darkPill ? '#f1f5f9' : '#0f172a'}`,
+          `border: 1px solid ${isSelected ? '#f97316' : darkPill ? 'rgba(148, 163, 184, 0.35)' : 'rgba(15, 23, 42, 0.16)'}`,
+          'font: 600 10.5px/1.3 system-ui, sans-serif',
+          'box-shadow: 0 2px 8px rgba(0, 0, 0, 0.32)',
+          'pointer-events: none',
+        ].join(';');
+        markerInner.appendChild(pill);
+      }
+
+      markerInner.appendChild(btn);
+      markerHost.appendChild(markerInner);
+
+      const markerOffset = computeMarkerScreenOffset(markers, marker);
+      const instance = new maplibregl.Marker({
+        element: markerHost,
+        anchor: 'center',
+        offset: markerOffset,
+      })
         .setLngLat([marker.longitude, marker.latitude])
         .addTo(map);
       markerInstancesRef.current.push(instance);
     });
-  }, [markers, selectedMarkerId, styleLoadedNonce]);
+  }, [markers, selectedMarkerId, styleLoadedNonce, passedCheckpointIds, drawMode, editable, moveMarkerTargetName, showCheckpointPills, activeBasemapMeta.isDark, theme]);
 
   // Render Route Snap DOM pins with high-chroma figure-ground halo and vector camera icon
   useEffect(() => {
@@ -1529,6 +2053,7 @@ export default function RouteMapCanvas({
     routeSnaps.forEach((snap) => {
       const isSelected = snap.snapId === selectedSnapId;
       const pinColor = snapPinColorForVisibility(snap.visibility);
+      const snapHost = document.createElement('div');
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'rp-route-snap-marker';
@@ -1555,8 +2080,9 @@ export default function RouteMapCanvas({
         event.stopPropagation();
         latestCallbacksRef.current.onSelectSnap?.(snap);
       });
+      snapHost.appendChild(btn);
 
-      const instance = new maplibregl.Marker({ element: btn })
+      const instance = new maplibregl.Marker({ element: snapHost, anchor: 'center' })
         .setLngLat([snap.lon, snap.lat])
         .addTo(map);
       snapMarkerInstancesRef.current.push(instance);
@@ -1799,7 +2325,71 @@ export default function RouteMapCanvas({
     };
   }, [startMenuOpen, editable, cursorVisible, selection.latitude, selection.longitude, styleLoadedNonce]);
 
+  // Keep studio anchored route-line or checkpoint context menus clamped inside the map viewport
+  useEffect(() => {
+    const map = mapRef.current;
+    const container = containerRef.current;
+    if (!map || !container || !anchoredOverlay) {
+      setAnchoredCoords(null);
+      return;
+    }
+    const updateAnchoredPos = () => {
+      const pt = map.project([anchoredOverlay.lon, anchoredOverlay.lat]);
+      const clamped = clampMapPopoverPosition(
+        { x: pt.x, y: pt.y },
+        { width: container.clientWidth || 320, height: container.clientHeight || 360 },
+        { width: anchoredOverlay.width ?? 252, height: anchoredOverlay.height ?? 240 },
+      );
+      setAnchoredCoords(clamped);
+    };
+    updateAnchoredPos();
+    map.on('move', updateAnchoredPos);
+    map.on('zoom', updateAnchoredPos);
+    return () => {
+      map.off('move', updateAnchoredPos);
+      map.off('zoom', updateAnchoredPos);
+    };
+  }, [anchoredOverlay?.lat, anchoredOverlay?.lon, anchoredOverlay?.width, anchoredOverlay?.height, Boolean(anchoredOverlay), styleLoadedNonce]);
+
   // Render live GPS indicator, meter-scaled accuracy ring, heading indicator, and survey trail
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !styleLoadedNonce || !map.getStyle()) return;
+    const sourceId = 'rp-live-participant-pins';
+    const data: GeoJSON.FeatureCollection<GeoJSON.Point> = {
+      type: 'FeatureCollection',
+      features: (liveParticipantPins ?? []).map((pin) => ({ type: 'Feature', properties: { id: pin.id, color: participantPinColor(pin.status), selected: pin.selected === true }, geometry: { type: 'Point', coordinates: [pin.lon, pin.lat] } })),
+    };
+    const source = map.getSource(sourceId) as maplibregl.GeoJSONSource | undefined;
+    if (source) source.setData(data);
+    else if (liveParticipantPins) {
+      map.addSource(sourceId, { type: 'geojson', data });
+      map.addLayer({ id: sourceId, type: 'circle', source: sourceId, paint: { 'circle-radius': ['case', ['get', 'selected'], 10, 7], 'circle-color': ['get', 'color'], 'circle-stroke-width': 2, 'circle-stroke-color': '#ffffff', 'circle-opacity': 0.95 } });
+    }
+  }, [liveParticipantPins, styleLoadedNonce]);
+
+  const lastParticipantFitRef = useRef('');
+  useEffect(() => {
+    const map = mapRef.current;
+    const fitKey = `${fitParticipantPinsNonce}:${styleLoadedNonce}:${routeIdentityKey || ''}`;
+    if (!map || !styleLoadedNonce || !fitParticipantPinsNonce || fitKey === lastParticipantFitRef.current || !liveParticipantPins?.length) return;
+    lastParticipantFitRef.current = fitKey;
+    const bounds = new maplibregl.LngLatBounds();
+    for (const pin of liveParticipantPins) bounds.extend([pin.lon, pin.lat]);
+    map.fitBounds(bounds, { padding: 48, maxZoom: 16, duration: reducedMotion ? 0 : 240 });
+  }, [fitParticipantPinsNonce, liveParticipantPins, styleLoadedNonce, routeIdentityKey, reducedMotion]);
+
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !onSelectParticipant || !map.getLayer('rp-live-participant-pins')) return;
+    const onClick = (event: maplibregl.MapLayerMouseEvent) => {
+      const id = event.features?.[0]?.properties?.id;
+      if (typeof id === 'string') onSelectParticipant(id);
+    };
+    map.on('click', 'rp-live-participant-pins', onClick);
+    return () => { map.off('click', 'rp-live-participant-pins', onClick); };
+  }, [onSelectParticipant, styleLoadedNonce, Boolean(liveParticipantPins)]);
+
   useEffect(() => {
     const map = mapRef.current;
     if (!map) return;
@@ -1830,6 +2420,8 @@ export default function RouteMapCanvas({
     if (trailSource) {
       trailSource.setData(buildLiveTrailGeoJson(resolvedSegments));
     }
+    const matchedSource = map.getSource('rp-gps-course-match') as maplibregl.GeoJSONSource | undefined;
+    matchedSource?.setData(buildLiveTrailGeoJson(gpsMatchedCourseSegments ?? []));
 
     const startDotSource = map.getSource('rp-gps-survey-start') as maplibregl.GeoJSONSource | undefined;
     if (startDotSource) {
@@ -1856,6 +2448,7 @@ export default function RouteMapCanvas({
     if (!gpsLivePosition) {
       gpsLiveMarkerRef.current?.remove();
       gpsLiveMarkerRef.current = null;
+      gpsMarkerDomRef.current = null;
       return;
     }
 
@@ -1863,7 +2456,6 @@ export default function RouteMapCanvas({
       const gpsNode = document.createElement('div');
       gpsNode.className = 'rp-gps-live-marker';
       gpsNode.style.cssText = [
-        'position: relative',
         'width: 64px',
         'height: 64px',
         'display: grid',
@@ -1949,6 +2541,12 @@ export default function RouteMapCanvas({
       svg.appendChild(centerDot);
 
       gpsNode.appendChild(svg);
+      gpsMarkerDomRef.current = {
+        puckEl: puck,
+        haloEl: halo,
+        chevronEl: chevron,
+        arrowEl: coneGroup,
+      };
       gpsLiveMarkerRef.current = new maplibregl.Marker({
         element: gpsNode,
         anchor: 'center',
@@ -1984,20 +2582,19 @@ export default function RouteMapCanvas({
         ? 'rgba(5, 150, 105, 0.28)'
         : 'rgba(220, 38, 38, 0.24)';
 
-    const puckEl = el.querySelector('[data-gps-puck="1"]') as SVGElement | null;
-    const haloEl = el.querySelector('[data-gps-halo="1"]') as SVGElement | null;
-    const chevronEl = el.querySelector('[data-gps-chevron="1"]') as SVGElement | null;
+    const domCache = gpsMarkerDomRef.current;
+    const puckEl = domCache?.puckEl ?? (el.querySelector('[data-gps-puck="1"]') as SVGElement | null);
+    const haloEl = domCache?.haloEl ?? (el.querySelector('[data-gps-halo="1"]') as SVGElement | null);
+    const chevronEl = domCache?.chevronEl ?? (el.querySelector('[data-gps-chevron="1"]') as SVGElement | null);
+    const arrowEl = domCache?.arrowEl ?? (el.querySelector('[data-gps-arrow="1"]') as SVGElement | null);
     if (puckEl) puckEl.setAttribute('fill', accentColor);
     if (haloEl) haloEl.setAttribute('fill', haloColor);
     if (chevronEl) chevronEl.setAttribute('fill', accentColor);
 
-    const arrowEl = el.querySelector('[data-gps-arrow="1"]') as SVGElement | null;
+    const liveStreamHeading = headingStream?.getSnapshot().headingDeg ?? gpsLivePosition.headingDeg;
     if (arrowEl) {
-      if (
-        typeof gpsLivePosition.headingDeg === 'number' &&
-        Number.isFinite(gpsLivePosition.headingDeg)
-      ) {
-        const normalizedHeading = normalizeAngleDeg(gpsLivePosition.headingDeg);
+      if (typeof liveStreamHeading === 'number' && Number.isFinite(liveStreamHeading)) {
+        const normalizedHeading = normalizeAngleDeg(liveStreamHeading);
         arrowEl.style.display = 'inline';
         gpsLiveMarkerRef.current.setRotation(normalizedHeading);
       } else {
@@ -2005,41 +2602,139 @@ export default function RouteMapCanvas({
         gpsLiveMarkerRef.current.setRotation(0);
       }
     }
-  }, [gpsLivePosition, gpsBreadcrumbPoints, gpsBreadcrumbSegments, styleLoadedNonce]);
+  }, [gpsLivePosition, gpsBreadcrumbPoints, gpsBreadcrumbSegments, gpsMatchedCourseSegments, styleLoadedNonce, headingStream]);
 
-  // Smooth Heading-Up camera orientation when enabled by runner
-  useEffect(() => {
-    const map = mapRef.current;
-    if (!map) return;
-    if (!headingUpMode) {
-      if (lastHeadingUpAppliedRef.current !== null) {
-        lastHeadingUpAppliedRef.current = null;
+  const scheduleBearingSpring = useCallback(
+    (targetDeg: number) => {
+      const map = mapRef.current;
+      if (!map || !headingUpModeRef.current) return;
+      const normalized = normalizeAngleDeg(targetDeg);
+      targetHeadingRef.current = normalized;
+
+      if (reducedMotion) {
         try {
-          map.easeTo({ bearing: 0, duration: reducedMotion ? 0 : 220 });
+          map.setBearing(normalized);
         } catch {
           // Ignore if map torn down
         }
+        return;
       }
+
+      if (springRafRef.current !== null) return;
+      springLastFrameMsRef.current =
+        typeof performance !== 'undefined' ? performance.now() : Date.now();
+      springRef.current = {
+        angleDeg: mapBearingRef.current,
+        velocityDegPerSec: springRef.current.velocityDegPerSec,
+      };
+
+      const tick = (nowMs: number) => {
+        if (!headingUpModeRef.current || targetHeadingRef.current === null) {
+          springRafRef.current = null;
+          return;
+        }
+        const activeMap = mapRef.current;
+        if (!activeMap) {
+          springRafRef.current = null;
+          return;
+        }
+        const dtSec = Math.max(0.001, (nowMs - springLastFrameMsRef.current) / 1000);
+        springLastFrameMsRef.current = nowMs;
+        const next = stepAngularSpring(springRef.current, targetHeadingRef.current, dtSec, 12);
+        springRef.current = { angleDeg: next.angleDeg, velocityDegPerSec: next.velocityDegPerSec };
+        try {
+          activeMap.setBearing(next.angleDeg);
+        } catch {
+          springRafRef.current = null;
+          return;
+        }
+        if (next.settled) {
+          springRafRef.current = null;
+          return;
+        }
+        springRafRef.current = window.requestAnimationFrame(tick);
+      };
+
+      springRafRef.current = window.requestAnimationFrame(tick);
+    },
+    [reducedMotion],
+  );
+
+  // Imperative 60fps Heading-Up camera + marker orientation via HeadingStream
+  useEffect(() => {
+    if (!headingStream) return undefined;
+
+    const applyHeadingSample = (heading: number | null) => {
+      const marker = gpsLiveMarkerRef.current;
+      const arrowEl = gpsMarkerDomRef.current?.arrowEl;
+      if (marker) {
+        if (typeof heading === 'number' && Number.isFinite(heading)) {
+          if (arrowEl && arrowEl.style.display !== 'inline') {
+            arrowEl.style.display = 'inline';
+          }
+          marker.setRotation(normalizeAngleDeg(heading));
+        } else {
+          if (arrowEl && arrowEl.style.display !== 'none') {
+            arrowEl.style.display = 'none';
+          }
+          marker.setRotation(0);
+        }
+      }
+      if (headingUpModeRef.current && typeof heading === 'number' && Number.isFinite(heading)) {
+        scheduleBearingSpring(heading);
+      }
+    };
+
+    applyHeadingSample(headingStream.getSnapshot().headingDeg);
+    return headingStream.subscribe((snapshot) => {
+      applyHeadingSample(snapshot.headingDeg);
+    });
+  }, [headingStream, scheduleBearingSpring]);
+
+  // Handle Track-Up <-> North-Up transitions & fallback headingDeg prop when headingStream is omitted
+  useEffect(() => {
+    const map = mapRef.current;
+    const wasHeadingUp = prevHeadingUpModeRef.current;
+    prevHeadingUpModeRef.current = headingUpMode;
+    if (!map) return;
+
+    if (!headingUpMode) {
+      if (springRafRef.current !== null) {
+        window.cancelAnimationFrame(springRafRef.current);
+        springRafRef.current = null;
+      }
+      targetHeadingRef.current = null;
+      springRef.current.velocityDegPerSec = 0;
+
+      if (wasHeadingUp && !pausedByUserGestureRef.current) {
+        const offNorth = Math.abs(shortestAngleDeltaDeg(0, mapBearingRef.current)) > 0.5;
+        if (offNorth) {
+          try {
+            map.easeTo({ bearing: 0, duration: reducedMotion ? 0 : 220 });
+          } catch {
+            // Ignore if map torn down
+          }
+        }
+      }
+      pausedByUserGestureRef.current = false;
       return;
     }
-    const heading = gpsLivePosition?.headingDeg;
-    if (typeof heading !== 'number' || !Number.isFinite(heading)) return;
-    const normalized = normalizeAngleDeg(heading);
-    const prev = lastHeadingUpAppliedRef.current;
-    if (prev !== null) {
-      const diff = Math.abs(((normalized - prev + 540) % 360) - 180);
-      if (diff < 3) return; // Ignore sub-3-degree sensor noise
+
+    pausedByUserGestureRef.current = false;
+    if (!wasHeadingUp) {
+      springRef.current = {
+        angleDeg: mapBearingRef.current,
+        velocityDegPerSec: 0,
+      };
     }
-    lastHeadingUpAppliedRef.current = normalized;
-    try {
-      map.easeTo({
-        bearing: normalized,
-        duration: reducedMotion ? 0 : 200,
-      });
-    } catch {
-      // Ignore if map torn down
+
+    const heading = headingStream
+      ? headingStream.getSnapshot().headingDeg
+      : gpsLivePosition?.headingDeg;
+    if (typeof heading === 'number' && Number.isFinite(heading)) {
+      scheduleBearingSpring(heading);
     }
-  }, [headingUpMode, gpsLivePosition?.headingDeg, reducedMotion]);
+  }, [headingUpMode, headingStream, gpsLivePosition?.headingDeg, reducedMotion, scheduleBearingSpring]);
 
   // Lock map pan/rotate & enforce tool-appropriate cursor + live brush/eraser pointer capture
   const lockCamera =
@@ -2048,17 +2743,19 @@ export default function RouteMapCanvas({
     (mapPanLocked || (drawMode !== 'view' && drawMode !== 'set-start'));
   const activeCursor = !editable
     ? 'grab'
-    : spacePanActive || (drawMode === 'view' && !mapPanLocked)
-      ? (isPointerDown ? 'grabbing' : 'grab')
-      : drawMode === 'paint'
-        ? PAINT_CURSOR
-        : drawMode === 'erase'
-          ? ERASE_CURSOR
-          : drawMode === 'draw' || drawMode === 'place-marker' || drawMode === 'set-start'
-            ? 'crosshair'
-            : drawMode === 'edit'
-              ? 'pointer'
-              : 'not-allowed';
+    : moveMarkerTargetName
+      ? 'crosshair'
+      : spacePanActive || (drawMode === 'view' && !mapPanLocked)
+        ? (isPointerDown ? 'grabbing' : 'grab')
+        : drawMode === 'paint'
+          ? PAINT_CURSOR
+          : drawMode === 'erase'
+            ? ERASE_CURSOR
+            : drawMode === 'draw' || drawMode === 'place-marker' || drawMode === 'set-start'
+              ? 'crosshair'
+              : drawMode === 'edit'
+                ? 'pointer'
+                : 'not-allowed';
 
   useEffect(() => {
     const map = mapRef.current;
@@ -2221,7 +2918,7 @@ export default function RouteMapCanvas({
     };
   }, [editable, drawMode, mapPanLocked, spacePanActive, eraseRadiusM, activeCursor, isPointerDown, lockCamera, styleLoadedNonce]);
 
-  // Lazy-load Terra Draw ONLY when draw/edit mode is entered, and re-bind cleanly after MapLibre style swaps
+  // Lazy-load Terra Draw for vertex editing, and re-bind after MapLibre style swaps.
   useEffect(() => {
     const map = mapRef.current;
     if (!editable || !map || !styleLoadedNonce) return;
@@ -2237,7 +2934,7 @@ export default function RouteMapCanvas({
         terraDrawRef.current = null;
       }
 
-      if (!terraDrawRef.current && drawMode !== 'draw' && drawMode !== 'edit') {
+      if (!terraDrawRef.current && drawMode !== 'edit') {
         return;
       }
 
@@ -2306,7 +3003,7 @@ export default function RouteMapCanvas({
       const td = terraDrawRef.current;
       if (!td) return;
       try {
-        if (drawMode === 'draw' || drawMode === 'edit') {
+        if (drawMode === 'edit') {
           td.clear();
           const drawnFeatures = route.canonicalGeometry.isCanvasCleared
             ? []
@@ -2323,7 +3020,7 @@ export default function RouteMapCanvas({
           if (drawnFeatures.length > 0) {
             td.addFeatures(drawnFeatures as unknown as Parameters<typeof td.addFeatures>[0]);
           }
-          td.setMode(drawMode === 'draw' ? 'linestring' : 'select');
+          td.setMode('select');
         } else {
           td.clear();
           td.setMode('render');
@@ -2399,6 +3096,8 @@ export default function RouteMapCanvas({
           editable={editable}
           drawMode={drawMode}
           gpsLivePosition={gpsLivePosition}
+          liveParticipantPins={liveParticipantPins}
+          onSelectParticipant={onSelectParticipant}
           locateStatus={locateStatus}
           onLocateMe={onLocateMe}
           onCenterOnUser={onCenterOnUser}
@@ -2418,18 +3117,18 @@ export default function RouteMapCanvas({
       data-draw-mode={drawMode}
       data-pan-locked={lockCamera ? 'true' : 'false'}
       className={
-        fullscreenActive
+        selfManagedFullscreen
           ? 'fixed inset-0 z-50 flex flex-col gap-2 bg-[var(--surface-page)] p-3 sm:p-4'
           : heightClassName.includes('h-full')
             ? 'h-full w-full'
             : 'space-y-2'
       }
     >
-      {fullscreenActive && studioOverlaySlot}
+      {selfManagedFullscreen && studioOverlaySlot}
 
       <div
         className={`relative w-full overflow-hidden rounded-2xl border border-[var(--border-default)] bg-[var(--surface-inset)] ${
-          fullscreenActive ? 'min-h-0 flex-1' : heightClassName
+          selfManagedFullscreen ? 'min-h-0 flex-1' : heightClassName
         }`}
       >
         <div
@@ -2445,6 +3144,22 @@ export default function RouteMapCanvas({
         <div className="sr-only" aria-live="polite">
           {srAnnouncement}
         </div>
+
+        {/* Anchored Route Line / Checkpoint Context Menu Popover */}
+        {anchoredOverlay && anchoredCoords && (
+          <div
+            style={{
+              left: `${anchoredCoords.x}px`,
+              top: `${anchoredCoords.y}px`,
+              width: `${anchoredOverlay.width ?? 252}px`,
+            }}
+            onClick={(ev) => ev.stopPropagation()}
+            onContextMenu={(ev) => ev.stopPropagation()}
+            className="pointer-events-auto absolute z-30"
+          >
+            {anchoredOverlay.content}
+          </div>
+        )}
 
         {/* Starting Point Quick Action Popover */}
         {startMenuOpen && editable && cursorVisible && startMenuCoords && (
@@ -2542,14 +3257,19 @@ export default function RouteMapCanvas({
             {compassHud && (
               <CompassHud
                 headingDeg={compassHud.headingDeg}
-                mapBearingDeg={mapBearingDeg}
+                mapBearingDeg={mapBearingRef.current}
                 source={compassHud.source}
                 needsCalibration={compassHud.needsCalibration}
                 headingUpMode={headingUpMode}
+                compact={compactControls}
+                headingStream={headingStream}
+                subscribeMapBearing={subscribeMapBearing}
+                getMapBearingDeg={getMapBearingDeg}
                 onToggleHeadingUp={
                   onToggleHeadingUp ? () => onToggleHeadingUp(!headingUpMode) : undefined
                 }
                 onResetNorth={() => {
+                  pausedByUserGestureRef.current = false;
                   onToggleHeadingUp?.(false);
                   mapRef.current?.easeTo({ bearing: 0, duration: reducedMotion ? 0 : 220 });
                 }}
@@ -2594,7 +3314,7 @@ export default function RouteMapCanvas({
               aria-label={toolsExpanded ? 'Hide map tools' : 'More map tools'}
               title={toolsExpanded ? 'Hide map tools' : 'Map tools'}
               onClick={() => setToolsExpanded((open) => !open)}
-              className={`grid size-11 place-items-center rounded-xl border shadow-sm transition-colors ${
+              className={`grid min-h-11 min-w-11 lg:min-h-9 lg:min-w-9 place-items-center rounded-xl border shadow-sm transition-colors ${
                 toolsExpanded
                   ? 'border-red-600 bg-red-700 text-white'
                   : 'border-[var(--border-default)] bg-[var(--surface-card)]/95 text-[var(--text-primary)] hover:border-red-600/60'
@@ -2635,34 +3355,50 @@ export default function RouteMapCanvas({
               type="button"
               data-quick-control
               onClick={() => {
-                if (gpsLivePosition && onCenterOnUser) {
+                if (locationState === 'off') {
+                  onLocateMe();
+                } else if (gpsLivePosition && onCenterOnUser) {
                   onCenterOnUser();
                 } else {
                   onLocateMe();
                 }
               }}
-              aria-pressed={locateStatus === 'active'}
+              aria-pressed={locationState ? locationState === 'active' : locateStatus === 'active'}
               aria-label={
-                locateStatus === 'locating'
-                  ? 'Finding your location on the map'
-                  : gpsLivePosition
-                    ? 'Center map on your live location'
-                    : 'Show my location on the map'
+                locationState === 'off'
+                  ? 'Location is off. Tap to turn on location'
+                  : locationState === 'locating' || locateStatus === 'locating'
+                    ? 'Finding your location on the map'
+                    : locationState === 'active' || gpsLivePosition
+                      ? 'Location active. Tap to center map on your live location'
+                      : 'Show my location on the map'
               }
               title={
-                locateStatus === 'locating'
-                  ? 'Finding your location...'
-                  : gpsLivePosition
-                    ? 'Center on me'
-                    : 'My location'
+                locationState === 'off'
+                  ? 'Location off (tap to turn on)'
+                  : locationState === 'locating' || locateStatus === 'locating'
+                    ? 'Finding your location...'
+                    : locationState === 'active' || gpsLivePosition
+                      ? 'Location on (tap to center on me)'
+                      : 'My location'
               }
-              className={`flex min-h-11 min-w-11 lg:min-h-9 lg:min-w-9 items-center justify-center rounded-xl border text-xs font-semibold shadow-sm ${
-                locateStatus === 'active'
-                  ? 'border-red-600 bg-red-700 text-white hover:bg-red-600'
-                  : 'border-[var(--border-default)] bg-[var(--surface-card)]/95 text-[var(--text-primary)] hover:border-red-600/60 hover:text-red-700 dark:hover:text-red-400'
+              className={`flex min-h-11 min-w-11 lg:min-h-9 lg:min-w-9 items-center justify-center rounded-xl border text-xs font-semibold shadow-sm transition-colors cursor-pointer ${
+                locationState === 'off'
+                  ? 'border-orange-500 bg-orange-600 text-white hover:bg-orange-500'
+                  : locationState === 'locating'
+                    ? 'border-amber-500 bg-amber-500 text-zinc-950 motion-safe:animate-pulse'
+                    : locationState === 'active'
+                      ? 'border-emerald-500 bg-emerald-600 text-white hover:bg-emerald-500'
+                      : locateStatus === 'active'
+                        ? 'border-red-600 bg-red-700 text-white hover:bg-red-600'
+                        : 'border-[var(--border-default)] bg-[var(--surface-card)]/95 text-[var(--text-primary)] hover:border-red-600/60 hover:text-red-700 dark:hover:text-red-400'
               }`}
             >
-              <LocateFixed className="h-4 w-4" aria-hidden="true" />
+              {locationState === 'off' ? (
+                <LocateOff className="h-4 w-4" aria-hidden="true" />
+              ) : (
+                <LocateFixed className="h-4 w-4" aria-hidden="true" />
+              )}
             </button>
           )}
           <button
@@ -2819,6 +3555,28 @@ export default function RouteMapCanvas({
               </span>
             )}
           </div>
+        )}
+        {/* Studio-style metric scale bar (bottom-left) & basemap attribution (bottom-right) */}
+        {hideHud && (
+          <>
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute bottom-2.5 left-2.5 z-10 rounded-md border border-slate-500/30 bg-slate-950/80 px-2 py-1 text-[10.5px] font-mono font-semibold text-white shadow-sm"
+            >
+              <div className="text-center leading-none mb-1">{mapScaleBar.label}</div>
+              <div
+                className="h-1.5 border-b-2 border-l-2 border-r-2 border-white"
+                style={{ width: `${mapScaleBar.widthPx}px` }}
+              />
+            </div>
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute bottom-2.5 right-2.5 z-10 rounded-md border border-slate-500/30 bg-slate-950/80 px-2 py-0.5 text-[10px] font-medium text-slate-200 shadow-sm"
+            >
+              {activeBasemapMeta.attribution}
+              <span className="hidden sm:inline"> · Z{liveMapZoom.toFixed(1)}</span>
+            </div>
+          </>
         )}
         {selectedMarkerOverlay}
         {snapOverlay}

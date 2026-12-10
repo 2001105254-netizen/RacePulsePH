@@ -15,6 +15,7 @@ import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.location.Location
+import android.os.BatteryManager
 import android.os.Build
 import android.os.IBinder
 import android.os.Looper
@@ -43,6 +44,8 @@ import com.racepulseph.app.wear.domain.FusedHeadingState
 import com.racepulseph.app.wear.domain.GeoPoint
 import com.racepulseph.app.wear.domain.GpsRouteMatcher
 import com.racepulseph.app.wear.domain.RouteProjection
+import com.racepulseph.app.wear.domain.WatchBeaconCadence
+import com.racepulseph.app.wear.domain.WearWatchBeacon
 import com.racepulseph.app.wear.sync.WearDataLayerRepository
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -109,6 +112,7 @@ class WearRunTrackingService : Service(), SensorEventListener {
     private var accumulatedPausedMs = 0L
     private var lastSnappedPoint: GeoPoint? = null
     private var lastChainageM: Double? = null
+    private var lastWatchBeaconEmitMs: Long = 0L
     private var wasOnCourse = false
     private var locationActive = false
 
@@ -185,6 +189,7 @@ class WearRunTrackingService : Service(), SensorEventListener {
         checkpointEngine.reset()
         lastSnappedPoint = null
         lastChainageM = null
+        lastWatchBeaconEmitMs = 0L
         wasOnCourse = _uiState.value.calibration.routeAligned
         runStartedElapsedMs = SystemClock.elapsedRealtime()
         accumulatedPausedMs = 0L
@@ -344,6 +349,29 @@ class WearRunTrackingService : Service(), SensorEventListener {
             }
         }
 
+        if (course != null) {
+            val batteryPct = readBatteryPercent()
+            val lowPowerMode = isLowPowerMode()
+            val isOnCourse = projection?.onCourse != false
+            if (WatchBeaconCadence.shouldEmitBeacon(lastWatchBeaconEmitMs, nowMs, isOnCourse, batteryPct, lowPowerMode)) {
+                lastWatchBeaconEmitMs = nowMs
+                WearDataLayerRepository.sendWatchBeacon(
+                    this,
+                    WearWatchBeacon(
+                        raceId = course.raceId,
+                        publicationId = course.publicationId,
+                        lat = effLat,
+                        lon = effLon,
+                        accuracyM = accuracyM,
+                        fixAtMs = nowMs,
+                        onCourse = isOnCourse,
+                        chainageM = projection?.chainageM,
+                        batteryPct = batteryPct,
+                    ),
+                )
+            }
+        }
+
         _uiState.value = state.copy(
             heading = nextHeading,
             currentPosition = effPoint,
@@ -429,6 +457,17 @@ class WearRunTrackingService : Service(), SensorEventListener {
             vibrator?.vibrate(VibrationEffect.createWaveform(longArrayOf(0, 120, 80, 180), -1))
         }
     }
+
+    private fun readBatteryPercent(): Int? = runCatching {
+        val bm = getSystemService(Context.BATTERY_SERVICE) as? BatteryManager ?: return null
+        val pct = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+        if (pct in 0..100) pct else null
+    }.getOrNull()
+
+    private fun isLowPowerMode(): Boolean = runCatching {
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        pm?.isPowerSaveMode == true
+    }.getOrDefault(false)
 
     private fun hasFineLocationPermission(): Boolean =
         ActivityCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) ==

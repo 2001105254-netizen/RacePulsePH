@@ -28,6 +28,7 @@ import {
 } from '../../lib/spoolImport';
 import { checkpointType } from '../../lib/timing';
 import type { Checkpoint, ChipRead, Race, RunnerProfile } from '../../types';
+import { DatePicker } from '../ui/DatePicker';
 import DialogSurface from '../ui/DialogSurface';
 import { toLocalDateTimeInputValue } from './timingConsoleHelpers';
 import type { UnmatchedRfidEntry } from './UnmatchedChipsPanel';
@@ -896,24 +897,30 @@ export default function SpoolImportModal({
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                 <div className="space-y-1">
                   <label htmlFor="spool-after-dt" className="block text-xs text-[var(--text-secondary)]">From (local time)</label>
-                  <input
+                  <DatePicker
                     id="spool-after-dt"
-                    type="datetime-local"
-                    step="1"
+                    mode="datetime"
+                    includeSeconds
+                    clearable
+                    surface="card"
                     value={afterLocalInput}
-                    onChange={(e) => setAfterLocalInput(e.target.value)}
-                    className="min-h-11 w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] px-3 py-2 text-xs font-mono text-[var(--text-primary)]"
+                    onChange={setAfterLocalInput}
+                    placeholder="No start filter"
+                    triggerClassName="text-xs"
                   />
                 </div>
                 <div className="space-y-1">
                   <label htmlFor="spool-before-dt" className="block text-xs text-[var(--text-secondary)]">To (local time)</label>
-                  <input
+                  <DatePicker
                     id="spool-before-dt"
-                    type="datetime-local"
-                    step="1"
+                    mode="datetime"
+                    includeSeconds
+                    clearable
+                    surface="card"
                     value={beforeLocalInput}
-                    onChange={(e) => setBeforeLocalInput(e.target.value)}
-                    className="min-h-11 w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] px-3 py-2 text-xs font-mono text-[var(--text-primary)]"
+                    onChange={setBeforeLocalInput}
+                    placeholder="No end filter"
+                    triggerClassName="text-xs"
                   />
                 </div>
               </div>

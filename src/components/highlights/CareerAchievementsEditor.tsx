@@ -12,6 +12,7 @@ import {
 } from '../../lib/highlights';
 import { HighlightParticipatedEvent, RunnerHighlight } from '../../types';
 import { Button } from '../ui/button';
+import { DatePicker } from '../ui/DatePicker';
 import { Input } from '../ui/input';
 import HighlightCustomSelect from './HighlightCustomSelect';
 
@@ -326,12 +327,13 @@ export default function CareerAchievementsEditor({
                 onChange={(e) => setCustomRaceName(e.target.value)}
                 className="h-10 text-xs"
               />
-              <Input
-                type="date"
+              <DatePicker
                 value={customRaceDate}
                 aria-label="Participated event date"
-                onChange={(e) => setCustomRaceDate(e.target.value)}
-                className="h-10 font-mono text-xs"
+                onChange={setCustomRaceDate}
+                clearable
+                size="sm"
+                placeholder="Event date"
               />
             </div>
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">

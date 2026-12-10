@@ -11,6 +11,7 @@ import {
   Compass,
   Copy,
   Crosshair,
+  Download,
   Eraser,
   Flag,
   Hand,
@@ -19,13 +20,14 @@ import {
   LocateFixed,
   Lock,
   MapPin,
-  MapPinned,
   Maximize2,
   Minimize2,
   Mountain,
+  Move,
   Navigation,
   Paintbrush,
   PenTool,
+  Pencil,
   Play,
   Plus,
   Redo2,
@@ -44,15 +46,27 @@ import {
 import { fetchGpxText, parseGpxRoute } from '../../lib/gpxRoute';
 import { useAccess, useScopedRaces } from '../../lib/access';
 import { useFormDraft } from '../../hooks/useFormDraft';
-import { locateAtChainage, projectCoordinateToRoute, reanchorMarkersForRoute } from '../../lib/routes/anchoring';
+import {
+  buildRouteMarkersFromGpxWaypoints,
+  locateAtChainage,
+  projectCoordinateToRoute,
+  reanchorMarkersForRoute,
+} from '../../lib/routes/anchoring';
 import { buildCourseAnalytics } from '../../lib/routes/courseAnalytics';
+import { reconcileRouteCheckpoints, routeCheckpointId, sameCheckpointConfiguration } from '../../lib/routes/checkpointSync';
 import {
   createEmptyRouteGeometry,
+  exportSanitizedGpx,
   geodesicDistanceM,
   processCanonicalGeometry,
   reverseCanonicalGeometry,
 } from '../../lib/routes/geometry';
-import type { MapThemeMode } from '../../lib/routes/mapProviders';
+import {
+  defaultBasemapForTheme,
+  MAP_BASEMAP_OPTIONS,
+  type MapBasemapStyle,
+  type MapThemeMode,
+} from '../../lib/routes/mapProviders';
 import {
   prepareCourseMapLayerManifest,
   RACEPULSE_TERRAIN_LABEL,
@@ -89,7 +103,6 @@ import {
   appendPaintedStrokeToGeometry,
   applyTerrainScenarioToRange,
   clearRouteCanvas,
-  closeRouteLoopToStart,
   commitGpsTrackToGeometry,
   createGpsTrailState,
   densifyAndElevateDrawnSegments,
@@ -110,8 +123,23 @@ import {
   type GpsTrailState,
 } from '../../lib/routes/trailTools';
 import { buildRaceCoursePath } from '../../lib/routes/routing';
+import {
+  hasOpenTopLayerOverlay,
+  resolveFullscreenEscapeAction,
+  selectStudioTabInFullscreen,
+  toggleStudioFullscreen,
+  type RouteStudioTab,
+} from '../../lib/routes/fullscreenStudio';
+import {
+  deleteRouteMarker,
+  moveRouteMarker,
+  relocateEndpointVertex,
+  renameRouteMarker,
+} from '../../lib/routes/markerActions';
+import { appendCourseLeg, distanceBetween, nearestMappedRoad, repeatFirstCourseLap, resolveRoadLeg, syncCourseEndpoints, type CourseCoordinate } from '../../lib/routes/courseEditing';
 import type {
   CanonicalRouteGeometry,
+  RouteAnchorCandidate,
   RouteMarker,
   RouteMarkerKind,
   RouteSelectionState,
@@ -131,7 +159,7 @@ import { Select } from '../ui/Select';
 import DraftStatusBanner from '../ui/DraftStatusBanner';
 import { useFeedback } from '../ui/FeedbackProvider';
 
-type StudioTab = 'course' | 'markers' | 'photos' | 'analytics' | 'versions' | 'publish';
+type StudioTab = RouteStudioTab;
 type TrailEditOption = 'draw' | 'gps';
 
 const SERVICE_OPTIONS = [
@@ -203,11 +231,22 @@ export default function RouteStudioPanel({
 
   // Interactive Map + Draw + Paintbrush + Terrain Scenario + Color Layer State
   const [drawMode, setDrawMode] = useState<MapDrawMode>('view');
+  const [roadBusy, setRoadBusy] = useState(false);
+  const roadBusyRef = useRef(false);
+  const editContextRef = useRef({ geometry, drawMode, markers });
+  editContextRef.current = { geometry, drawMode, markers };
+  const roadLinesRef = useRef<CourseCoordinate[][]>([]);
   const [colorMode, setColorMode] = useState<MapColorMode>('default');
   const [paintSpacingM, setPaintSpacingM] = useState<number>(12);
   const [eraseRadiusM, setEraseRadiusM] = useState<number>(50);
   const [mapPanLocked, setMapPanLocked] = useState<boolean>(false);
   const [studioFullscreen, setStudioFullscreen] = useState<boolean>(false);
+  const [fullscreenInspectorOpen, setFullscreenInspectorOpen] = useState<boolean>(false);
+  const [fullscreenElevationOpen, setFullscreenElevationOpen] = useState<boolean>(false);
+  const [desktopInspectorOpen, setDesktopInspectorOpen] = useState<boolean>(true);
+  const [desktopElevationOpen, setDesktopElevationOpen] = useState<boolean>(true);
+  const [showMarkerLabels, setShowMarkerLabels] = useState<boolean>(true);
+  const [customBasemap, setCustomBasemap] = useState<MapBasemapStyle | null>(null);
   const [importFitNonce, setImportFitNonce] = useState<number>(0);
   const justCreatedPresetIdRef = useRef<string | null>(null);
   const [activeSurfaceType, setActiveSurfaceType] = useState<RouteSurfaceType>('singletrack');
@@ -216,6 +255,27 @@ export default function RouteStudioPanel({
   const [rangeToKm, setRangeToKm] = useState('');
   const [selection, setSelection] = useState<RouteSelectionState | null>(null);
   const [selectedMarkerId, setSelectedMarkerId] = useState<string>('');
+  const [routeLineMenu, setRouteLineMenu] = useState<{
+    latitude: number;
+    longitude: number;
+    chainageM: number;
+    passNumber: number;
+    candidates: RouteAnchorCandidate[];
+  } | null>(null);
+  const [pendingPassChoice, setPendingPassChoice] = useState<{
+    mode: 'add' | 'move';
+    latitude: number;
+    longitude: number;
+    kind?: RouteMarkerKind;
+    markerId?: string;
+    candidates: RouteAnchorCandidate[];
+  } | null>(null);
+  const [markerContextMenu, setMarkerContextMenu] = useState<{
+    markerId: string;
+    mode: 'actions' | 'rename';
+    draftName: string;
+  } | null>(null);
+  const [movingMarkerId, setMovingMarkerId] = useState<string | null>(null);
   const [coordLat, setCoordLat] = useState('');
   const [coordLon, setCoordLon] = useState('');
   const [coordEle, setCoordEle] = useState('');
@@ -294,12 +354,83 @@ export default function RouteStudioPanel({
 
   const gpxInputRef = useRef<HTMLInputElement>(null);
   const photoInputRef = useRef<HTMLInputElement>(null);
+  const toolRailRef = useRef<HTMLElement>(null);
 
   const detectedTheme: MapThemeMode =
     propTheme ||
     (typeof document !== 'undefined' && document.documentElement.classList.contains('dark')
       ? 'dark'
       : 'light');
+  const activeBasemapStyle: MapBasemapStyle = customBasemap ?? defaultBasemapForTheme(detectedTheme);
+
+  const handleExportCourseGpx = () => {
+    if (!hasRoutePath) {
+      setErrorNotice('Draw or import a route with at least 2 points before exporting GPX.');
+      return;
+    }
+    const title = (draftTitle || activePreset?.title || targetRace?.name || 'racepulse-route').trim();
+    const targetDistance = targetRace?.distances?.find((d) => d.id === targetDistanceId);
+    const xml = exportSanitizedGpx(geometry, {
+      title,
+      description: editSummary.trim() || reviewNotes.trim() || undefined,
+      region: (draftRegion || activePreset?.region || '').trim() || undefined,
+      activity: activePreset?.activity,
+      raceName: targetRace?.name,
+      raceDate: targetRace?.date,
+      distanceLabel: targetDistance?.label,
+      advertisedKm: targetDistance?.km,
+      distanceM: processedRoute.distanceM,
+      elevationGainM: processedRoute.elevationGainM,
+      elevationLossM: processedRoute.elevationLossM,
+      minElevationM: processedRoute.minElevationM,
+      maxElevationM: processedRoute.maxElevationM,
+      markers,
+      includeDraftMarkers: true,
+    });
+    const slug = title
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 64) || 'racepulse-route';
+    const blob = new Blob([xml], { type: 'application/gpx+xml;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${slug}.gpx`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    setErrorNotice('');
+    setStatusNotice(`Exported ${slug}.gpx (${processedRoute.validationReport.pointCount} pts, ${markers.length} checkpoints).`);
+  };
+
+  const handleJumpToPhilippineVenue = (label: string, lat: number, lon: number, zoom = 14.5) => {
+    setFlyToTrigger({ lat, lon, zoom, nonce: Date.now() });
+    setStatusNotice(`Centered map on ${label}.`);
+  };
+
+  const handleToolbarKeyDown = (ev: React.KeyboardEvent<HTMLElement>, orientation: 'horizontal' | 'vertical') => {
+    if (typeof HTMLElement !== 'undefined' && 'focusGroup' in HTMLElement.prototype) return;
+    const prevKey = orientation === 'vertical' ? 'ArrowUp' : 'ArrowLeft';
+    const nextKey = orientation === 'vertical' ? 'ArrowDown' : 'ArrowRight';
+    if (![prevKey, nextKey, 'Home', 'End'].includes(ev.key)) return;
+    const container = ev.currentTarget;
+    const items = Array.from(
+      container.querySelectorAll<HTMLElement>('button:not([hidden]), [role="combobox"]:not([hidden])'),
+    ).filter((el) => el.offsetParent !== null);
+    if (items.length === 0) return;
+    const activeEl = document.activeElement as HTMLElement | null;
+    const idx = items.indexOf(activeEl as HTMLElement);
+    if (idx === -1) return;
+    ev.preventDefault();
+    let nextIdx = idx;
+    if (ev.key === nextKey) nextIdx = (idx + 1) % items.length;
+    else if (ev.key === prevKey) nextIdx = (idx - 1 + items.length) % items.length;
+    else if (ev.key === 'Home') nextIdx = 0;
+    else if (ev.key === 'End') nextIdx = items.length - 1;
+    items[nextIdx]?.focus();
+  };
 
   useEffect(() => {
     if (demoMode) {
@@ -319,9 +450,105 @@ export default function RouteStudioPanel({
     };
   }, []);
 
-  // Photoshop-style quick keyboard tool switching (V/B/P/E/A/M) and Undo/Redo (Ctrl+Z/Y)
+  const applyFullscreenState = (next: ReturnType<typeof toggleStudioFullscreen>) => {
+    const entering = !studioFullscreen && next.studioFullscreen;
+    setStudioFullscreen(next.studioFullscreen);
+    setFullscreenInspectorOpen(next.fullscreenInspectorOpen);
+    setFullscreenElevationOpen(next.fullscreenElevationOpen);
+    setMobileInspectorOpen(next.mobileInspectorOpen);
+    setMobileControlsOpen(next.mobileControlsOpen);
+    setActiveTab(next.activeTab);
+    if (entering) {
+      window.requestAnimationFrame(() => {
+        toolRailRef.current?.scrollTo({ left: 0, top: 0 });
+      });
+    }
+  };
+
+  const handleToggleFullscreen = (forceNext?: boolean) => {
+    applyFullscreenState(
+      toggleStudioFullscreen(
+        {
+          studioFullscreen,
+          fullscreenInspectorOpen,
+          fullscreenElevationOpen,
+          mobileInspectorOpen,
+          mobileControlsOpen,
+          activeTab,
+        },
+        forceNext,
+      ),
+    );
+  };
+
+  const handleSelectInspectorTab = (nextTab: StudioTab) => {
+    if (studioFullscreen) {
+      applyFullscreenState(
+        selectStudioTabInFullscreen(
+          {
+            studioFullscreen,
+            fullscreenInspectorOpen,
+            fullscreenElevationOpen,
+            mobileInspectorOpen,
+            mobileControlsOpen,
+            activeTab,
+          },
+          nextTab,
+        ),
+      );
+      return;
+    }
+    setActiveTab(nextTab);
+    if (nextTab === 'versions' || nextTab === 'publish') {
+      setMobileInspectorOpen(false);
+    }
+  };
+
+  useEffect(() => {
+    if (drawMode !== 'view') {
+      setRouteLineMenu(null);
+      setMarkerContextMenu(null);
+      setMovingMarkerId(null);
+    }
+    if (drawMode !== 'place-marker' && drawMode !== 'view') {
+      setPendingPassChoice(null);
+    }
+  }, [drawMode]);
+
+  // Photoshop-style quick keyboard tool switching (V/B/P/E/A/M), Undo/Redo (Ctrl+Z/Y), and layered Escape
   useEffect(() => {
     const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') {
+        const escapeAction = resolveFullscreenEscapeAction({
+          defaultPrevented: ev.defaultPrevented,
+          hasBlockingTopOverlay: hasOpenTopLayerOverlay(document),
+          movingMarkerActive: Boolean(movingMarkerId),
+          mapMenuOpen: Boolean(routeLineMenu || markerContextMenu || pendingPassChoice),
+          studioFullscreen,
+          fullscreenInspectorOpen,
+          mobileInspectorOpen,
+        });
+        if (escapeAction === 'cancel-move-marker') {
+          ev.preventDefault();
+          setMovingMarkerId(null);
+          setPendingPassChoice(null);
+        } else if (escapeAction === 'close-map-menu') {
+          ev.preventDefault();
+          setRouteLineMenu(null);
+          setMarkerContextMenu(null);
+          setPendingPassChoice(null);
+        } else if (escapeAction === 'close-inspector') {
+          ev.preventDefault();
+          setFullscreenInspectorOpen(false);
+        } else if (escapeAction === 'exit-fullscreen') {
+          ev.preventDefault();
+          handleToggleFullscreen(false);
+        } else if (escapeAction === 'close-mobile-inspector') {
+          ev.preventDefault();
+          setMobileInspectorOpen(false);
+        }
+        return;
+      }
       const targetTag = (document.activeElement?.tagName || '').toUpperCase();
       if (targetTag === 'INPUT' || targetTag === 'TEXTAREA' || targetTag === 'SELECT') return;
       if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'z') {
@@ -384,13 +611,28 @@ export default function RouteStudioPanel({
           setDrawMode('place-marker');
           break;
         case 'f':
-          setStudioFullscreen((v) => !v);
+          handleToggleFullscreen();
           break;
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [undoStack, redoStack, geometry, markers]);
+  }, [
+    undoStack,
+    redoStack,
+    geometry,
+    markers,
+    movingMarkerId,
+    routeLineMenu,
+    pendingPassChoice,
+    markerContextMenu,
+    studioFullscreen,
+    fullscreenInspectorOpen,
+    fullscreenElevationOpen,
+    mobileInspectorOpen,
+    mobileControlsOpen,
+    activeTab,
+  ]);
 
   const allRaces = useMemo(() => {
     if (racesOverride) return racesOverride;
@@ -544,7 +786,7 @@ export default function RouteStudioPanel({
       hydratedGeom.segments = densifyAndElevateDrawnSegments(hydratedGeom.segments);
     }
     setGeometry(hydratedGeom);
-    setMarkers(structuredClone(activeDraft.markers));
+    setMarkers(syncCourseEndpoints(hydratedGeom, structuredClone(activeDraft.markers)));
     setExpectedRevision(activeDraft.revision);
     setUndoStack([]);
     setRedoStack([]);
@@ -596,6 +838,17 @@ export default function RouteStudioPanel({
   const currentPublication = currentBinding?.currentPublicationId
     ? store.publications[currentBinding.currentPublicationId]
     : undefined;
+  const checkpointBackfillAttempts = useRef(new Set<string>());
+  const canSyncRaceCheckpoints = can('race.categories');
+  useEffect(() => {
+    if (demoMode || racesOverride || !canPublishRoute || !canAssignRoute || !canSyncRaceCheckpoints || !targetRace || !currentPublication || currentPublication.status !== 'published') return;
+    if (targetRace.gunStartTime || targetRace.completedAt || Object.keys(targetRace.waveStartTimes || {}).length) return;
+    if (cloudSyncByPubId[currentPublication.id]?.state === 'pending' || checkpointBackfillAttempts.current.has(currentPublication.id)) return;
+    const needsSync = currentPublication.markers.some((marker) => marker.kind === 'timing' && (!marker.timingCheckpointId || !targetRace.checkpoints.some((cp) => cp.id === marker.timingCheckpointId)));
+    if (!needsSync) return;
+    checkpointBackfillAttempts.current.add(currentPublication.id);
+    void retryPublicationCloudSync(currentPublication.id);
+  }, [demoMode, racesOverride, canPublishRoute, canAssignRoute, canSyncRaceCheckpoints, targetRace, currentPublication, cloudSyncByPubId]);
   const priorPublications = useMemo(
     () =>
       targetRace
@@ -617,20 +870,31 @@ export default function RouteStudioPanel({
       ...m,
       timingCheckpointId: checkpointLinks[m.id] || m.timingCheckpointId,
     }));
-    return validatePublicationReadiness({
+    let reconciled;
+    try {
+      reconciled = targetRace && targetDistanceId ? reconcileRouteCheckpoints(targetRace, targetDistanceId, checkMarkers) : undefined;
+    } catch (error) {
+      const result = validatePublicationReadiness({ title: selectedVersion?.title || draftTitle, geometry: checkGeom, markers: checkMarkers, race: targetRace, distanceId: targetDistanceId });
+      return { ...result, ready: false, issues: [...result.issues, { code: 'checkpoint_sync', severity: 'error' as const, message: error instanceof Error ? error.message : 'Unable to synchronize checkpoints.' }] };
+    }
+    const result = validatePublicationReadiness({
       title: selectedVersion?.title || draftTitle,
       geometry: checkGeom,
-      markers: checkMarkers,
-      race: targetRace,
+      markers: reconciled?.markers || checkMarkers,
+      race: targetRace && reconciled ? { ...targetRace, checkpoints: reconciled.checkpoints } : targetRace,
       distanceId: targetDistanceId,
     });
-  }, [selectedVersion, geometry, markers, checkpointLinks, draftTitle, targetRace, targetDistanceId]);
+    if (targetRace && reconciled && !canSyncRaceCheckpoints && !sameCheckpointConfiguration(targetRace.checkpoints, reconciled.checkpoints)) {
+      return { ...result, ready: false, issues: [...result.issues, { code: 'checkpoint_permission', severity: 'error' as const, message: 'Race category permission is required to sync timing checkpoints.' }] };
+    }
+    return result;
+  }, [selectedVersion, geometry, markers, checkpointLinks, draftTitle, targetRace, targetDistanceId, canSyncRaceCheckpoints]);
 
   const pushHistory = (nextGeom: CanonicalRouteGeometry, nextMarkers: RouteMarker[]) => {
     setUndoStack((prev) => [...prev.slice(-24), { geometry: structuredClone(geometry), markers: structuredClone(markers) }]);
     setRedoStack([]);
     setGeometry(nextGeom);
-    setMarkers(nextMarkers);
+    setMarkers(syncCourseEndpoints(nextGeom, nextMarkers));
     setDirty(true);
   };
 
@@ -660,7 +924,7 @@ export default function RouteStudioPanel({
       setDraftRegion(restored.draftRegion ?? '');
       setEditSummary(restored.editSummary ?? '');
       if (restored.geometry) setGeometry(restored.geometry);
-      if (Array.isArray(restored.markers)) setMarkers(restored.markers);
+      if (Array.isArray(restored.markers)) setMarkers(syncCourseEndpoints(restored.geometry || geometry, restored.markers));
       if (restored.checkpointLinks) setCheckpointLinks(restored.checkpointLinks);
       setDirty(true);
     },
@@ -694,53 +958,92 @@ export default function RouteStudioPanel({
       setRawGpxText(text);
       setSourceFileName(fileLabel);
       setSelectedTracks(parsed.validationReport.selectedTrackIndices);
-      const reanchored =
-        markers.length > 0
-          ? reanchorMarkersForRoute(parsed, markers)
-          : [
-              {
-                id: `m_start_${Date.now().toString(36)}`,
-                kind: 'start' as const,
-                name: 'Start',
-                description: 'Imported start point',
-                latitude: parsed.points[0].latitude,
-                longitude: parsed.points[0].longitude,
-                chainageM: 0,
-                segmentIndex: 0,
-                pointIndex: 0,
-                passNumber: 1,
-                offsetMeters: 0,
-                needsReview: false,
-                offCourseBlocked: false,
-                offCourseConfirmed: false,
-                services: [],
-                photos: [],
-                visibility: 'draft' as const,
-              },
-              {
-                id: `m_finish_${Date.now().toString(36)}`,
-                kind: 'finish' as const,
-                name: 'Finish',
-                description: 'Imported finish point',
-                latitude: parsed.points[parsed.points.length - 1].latitude,
-                longitude: parsed.points[parsed.points.length - 1].longitude,
-                chainageM: parsed.distanceM,
-                segmentIndex: parsed.canonicalSegments.length - 1,
-                pointIndex: parsed.canonicalSegments[parsed.canonicalSegments.length - 1].length - 1,
-                passNumber: 1,
-                offsetMeters: 0,
-                needsReview: false,
-                offCourseBlocked: false,
-                offCourseConfirmed: false,
-                services: [],
-                photos: [],
-                visibility: 'draft' as const,
-              },
-            ];
+      const stamp = Date.now().toString(36);
+      const hasCustomExisting = markers.some((m) => m.kind !== 'start' && m.kind !== 'finish');
+      let reanchored: RouteMarker[];
+      if (parsed.waypoints.length > 0) {
+        const importedMarkers = buildRouteMarkersFromGpxWaypoints(parsed, {
+          defaultVisibility: 'public',
+          idPrefix: `m_imp_${stamp}`,
+        });
+        if (!hasCustomExisting) {
+          reanchored = importedMarkers;
+        } else {
+          const anchoredExisting = reanchorMarkersForRoute(parsed, markers);
+          const merged = [...anchoredExisting];
+          for (const imp of importedMarkers) {
+            if (imp.kind === 'start' && merged.some((m) => m.kind === 'start')) continue;
+            if (imp.kind === 'finish' && merged.some((m) => m.kind === 'finish')) continue;
+            const duplicate = merged.some(
+              (m) =>
+                m.name.trim().toLowerCase() === imp.name.trim().toLowerCase() &&
+                geodesicDistanceM(
+                  { latitude: m.latitude, longitude: m.longitude },
+                  { latitude: imp.latitude, longitude: imp.longitude },
+                ) <= 25,
+            );
+            if (!duplicate) merged.push(imp);
+          }
+          reanchored = merged.sort((a, b) => a.chainageM - b.chainageM || (a.passNumber || 1) - (b.passNumber || 1));
+        }
+      } else {
+        reanchored =
+          markers.length > 0
+            ? reanchorMarkersForRoute(parsed, markers)
+            : [
+                {
+                  id: `m_start_${stamp}`,
+                  kind: 'start' as const,
+                  name: 'Start',
+                  description: 'Imported start point',
+                  latitude: parsed.points[0].latitude,
+                  longitude: parsed.points[0].longitude,
+                  chainageM: 0,
+                  segmentIndex: 0,
+                  pointIndex: 0,
+                  passNumber: 1,
+                  offsetMeters: 0,
+                  needsReview: false,
+                  offCourseBlocked: false,
+                  offCourseConfirmed: false,
+                  services: [],
+                  photos: [],
+                  visibility: 'public' as const,
+                },
+                {
+                  id: `m_finish_${stamp}`,
+                  kind: 'finish' as const,
+                  name: 'Finish',
+                  description: 'Imported finish point',
+                  latitude: parsed.points[parsed.points.length - 1].latitude,
+                  longitude: parsed.points[parsed.points.length - 1].longitude,
+                  chainageM: parsed.distanceM,
+                  segmentIndex: parsed.canonicalSegments.length - 1,
+                  pointIndex: parsed.canonicalSegments[parsed.canonicalSegments.length - 1].length - 1,
+                  passNumber: 1,
+                  offsetMeters: 0,
+                  needsReview: false,
+                  offCourseBlocked: false,
+                  offCourseConfirmed: false,
+                  services: [],
+                  photos: [],
+                  visibility: 'public' as const,
+                },
+              ];
+      }
+      if (parsed.metadata?.title && (!draftTitle.trim() || /^(untitled|new\s+course|new\s+route)/i.test(draftTitle.trim()))) {
+        setDraftTitle(parsed.metadata.title);
+      }
+      if (parsed.metadata?.region && !draftRegion.trim()) {
+        setDraftRegion(parsed.metadata.region);
+      }
+      if (parsed.metadata?.description && !editSummary.trim()) {
+        setEditSummary(parsed.metadata.description);
+      }
       pushHistory(parsed.canonicalGeometry, reanchored);
       setImportFitNonce((n) => n + 1);
       setStatusNotice(
-        `Imported ${fileLabel}: ${parsed.distanceKm.toFixed(2)} km across ${parsed.canonicalSegments.length} segment(s), ${parsed.points.length} points.`,
+        `Imported ${fileLabel}: ${parsed.distanceKm.toFixed(2)} km across ${parsed.canonicalSegments.length} segment(s), ${parsed.points.length} points, ${reanchored.length} checkpoint(s).`,
       );
     } catch (err) {
       setErrorNotice(err instanceof Error ? err.message : 'GPX import failed.');
@@ -1093,6 +1396,9 @@ export default function RouteStudioPanel({
 
   const handleClearCanvas = () => {
     setErrorNotice('');
+    setRouteLineMenu(null);
+    setMarkerContextMenu(null);
+    setMovingMarkerId(null);
     const cleared = clearRouteCanvas(geometry);
     pushHistory(cleared, []);
     setSelectedMarkerId('');
@@ -1233,10 +1539,58 @@ export default function RouteStudioPanel({
       setErrorNotice('Draw, paint, record GPS, or import a route before closing a loop.');
       return;
     }
-    const nextGeom = closeRouteLoopToStart(geometry);
-    const reprocessed = processCanonicalGeometry(nextGeom);
-    pushHistory(nextGeom, reanchorMarkersForRoute(reprocessed, markers));
-    setStatusNotice('Closed course loop back to the start coordinate.');
+    const start = geometry.segments[0]?.points[0];
+    if (start) void handleDrawRoadPoint(start.lat, start.lon, true);
+  };
+
+  const handleDrawRoadPoint = async (lat: number, lon: number, closeLoop = false, roadLines = roadLinesRef.current, snapToleranceM = 25) => {
+    if (!canEditRoute || roadBusyRef.current) return;
+    const clicked = { lat, lon };
+    const mappedDestination = nearestMappedRoad(clicked, roadLines, snapToleranceM);
+    const destination = closeLoop ? clicked : mappedDestination || clicked;
+    const base = geometry;
+    const anchor = base.segments.at(-1)?.points.at(-1);
+    if (!anchor) {
+      pushHistory(appendCourseLeg(base, [destination]), markers);
+      setStatusNotice('Start placed. Click the next point to follow the road.');
+      return;
+    }
+    if (distanceBetween(anchor, destination) < 1) return;
+    roadBusyRef.current = true;
+    setRoadBusy(true);
+    setErrorNotice('');
+    try {
+      const result = await resolveRoadLeg(anchor, clicked, roadLines, closeLoop, snapToleranceM);
+      if (editContextRef.current.geometry !== base || (!closeLoop && editContextRef.current.drawMode !== 'draw')) return;
+      let leg: CourseCoordinate[] | undefined = 'points' in result ? result.points : undefined;
+      if (result.kind === 'divergence') {
+        const ok = await confirm({ title: 'Diverge from the road?', message: 'The selected point is more than 40 m from the pedestrian routing network. Add a direct off-road section instead?', confirmLabel: 'Add off-road section' });
+        if (!ok) return;
+        leg = [anchor, destination];
+      }
+      if (!leg) {
+        setErrorNotice('Road routing is unavailable for this section. Your route is unchanged. Retry, zoom in on the road, or use Paint Trail for manual drawing.');
+        return;
+      }
+      if (editContextRef.current.geometry !== base || (!closeLoop && editContextRef.current.drawMode !== 'draw')) return;
+      const start = base.segments[0]?.points[0];
+      if (start && distanceBetween(start, clicked) < 1 && distanceBetween(leg[leg.length - 1], start) > 0.5) leg.push(start);
+      const next = appendCourseLeg(base, leg);
+      pushHistory(next, reanchorMarkersForRoute(processCanonicalGeometry(next), editContextRef.current.markers));
+      setStatusNotice(closeLoop ? 'Course closed at the starting line.' : result.kind === 'mapped' ? 'Mapped road section added. Click another point to continue.' : result.kind === 'divergence' ? 'Off-road section added.' : 'Road section added. Click another point to continue.');
+    } finally {
+      roadBusyRef.current = false;
+      setRoadBusy(false);
+    }
+  };
+
+  const handleRepeatLoop = () => {
+    const first = geometry.segments[0]?.points[0];
+    const last = geometry.segments.at(-1)?.points.at(-1);
+    if (!first || !last || distanceBetween(first, last) > 5 || !hasRoutePath) return;
+    const next = repeatFirstCourseLap(geometry);
+    pushHistory(next, reanchorMarkersForRoute(processCanonicalGeometry(next), markers));
+    setStatusNotice('Added another lap of the closed course. Finish moved to the last pass.');
   };
 
   const handleGenerateSplitMarkers = () => {
@@ -1442,7 +1796,7 @@ export default function RouteStudioPanel({
       hydratedGeom.segments = densifyAndElevateDrawnSegments(hydratedGeom.segments);
     }
     setGeometry(hydratedGeom);
-    setMarkers(structuredClone(activeDraft.markers));
+    setMarkers(syncCourseEndpoints(hydratedGeom, structuredClone(activeDraft.markers)));
     setExpectedRevision(activeDraft.revision);
     setDirty(false);
     setErrorNotice('');
@@ -1503,28 +1857,29 @@ export default function RouteStudioPanel({
   const handleAddMarkerAtSelection = (
     lat = selection?.latitude ?? processedRoute.points[0]?.latitude,
     lon = selection?.longitude ?? processedRoute.points[0]?.longitude,
-    kind: RouteMarkerKind = 'aid',
+    kind: RouteMarkerKind = 'timing',
+    preferredPass?: number,
   ) => {
     if (!hasRoutePath || lat === undefined || lon === undefined) {
       setErrorNotice('Draw, paint, record GPS, or import a route before adding checkpoints.');
       return;
     }
-    const projected = projectCoordinateToRoute(processedRoute, lat, lon);
+    const projected = projectCoordinateToRoute(processedRoute, lat, lon, preferredPass);
     const id = `m_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`;
     const newMarker: RouteMarker = {
       id,
       kind,
-      name: `${kind.charAt(0).toUpperCase() + kind.slice(1)} Station ${markers.length + 1}`,
+      name: kind === 'timing' ? `Checkpoint ${markers.filter((marker) => marker.kind === 'timing').length + 1}` : `${kind.charAt(0).toUpperCase() + kind.slice(1)} Station ${markers.length + 1}`,
       description: '',
-      latitude: Number(lat.toFixed(6)),
-      longitude: Number(lon.toFixed(6)),
+      latitude: Number((kind === 'timing' ? projected.best.latitude : lat).toFixed(6)),
+      longitude: Number((kind === 'timing' ? projected.best.longitude : lon).toFixed(6)),
       chainageM: projected.best.chainageM,
       segmentIndex: projected.best.segmentIndex,
       pointIndex: projected.best.pointIndex,
       passNumber: projected.best.passNumber,
-      offsetMeters: projected.best.offsetMeters,
-      needsReview: projected.best.offsetMeters > 30,
-      offCourseBlocked: projected.best.offsetMeters > 100,
+      offsetMeters: kind === 'timing' ? 0 : projected.best.offsetMeters,
+      needsReview: kind !== 'timing' && projected.best.offsetMeters > 30,
+      offCourseBlocked: kind !== 'timing' && projected.best.offsetMeters > 100,
       offCourseConfirmed: false,
       services: kind === 'aid' ? ['Water'] : [],
       photos: [],
@@ -1533,11 +1888,89 @@ export default function RouteStudioPanel({
     const nextMarkers = [...markers, newMarker];
     pushHistory(geometry, nextMarkers);
     setSelectedMarkerId(id);
-    setDrawMode('view');
-    setStatusNotice(`Added ${newMarker.name} at ${(newMarker.chainageM / 1000).toFixed(2)} km.`);
+    if (kind !== 'timing') setDrawMode('view');
+    setStatusNotice(`Added ${newMarker.name} at ${(newMarker.chainageM / 1000).toFixed(2)} km.${kind === 'timing' ? ' Publish the route to sync this checkpoint to Race Setup.' : ''}`);
+  };
+
+  const handleRenameMarker = (markerId: string, nextName: string) => {
+    const trimmed = nextName.trim();
+    if (!trimmed) {
+      setErrorNotice('Checkpoint name cannot be empty.');
+      return;
+    }
+    setErrorNotice('');
+    const updated = renameRouteMarker(markers, markerId, trimmed);
+    pushHistory(geometry, updated);
+    setMarkerContextMenu(null);
+    setStatusNotice(`Renamed checkpoint to "${trimmed}".`);
+  };
+
+  const handleDeleteMarker = (markerId: string) => {
+    setErrorNotice('');
+    const target = markers.find((m) => m.id === markerId);
+    if (!target) {
+      setMarkerContextMenu(null);
+      return;
+    }
+    if (target.kind === 'start' || target.kind === 'finish') {
+      handleClearCanvas();
+      setStatusNotice('Cleared course route and start/finish gates. Press Ctrl+Z to undo.');
+      return;
+    }
+    const res = deleteRouteMarker(markers, markerId);
+    if (!res.deleted) return;
+    pushHistory(geometry, res.markers);
+    if (selectedMarkerId === markerId) {
+      setSelectedMarkerId(res.markers[0]?.id || '');
+    }
+    if (movingMarkerId === markerId) {
+      setMovingMarkerId(null);
+    }
+    setMarkerContextMenu(null);
+    setStatusNotice(`Deleted ${res.deleted.name}. Press Ctrl+Z to undo.`);
+  };
+
+  const handleMoveMarkerToCoordinate = (
+    markerId: string,
+    lat: number,
+    lon: number,
+    preferredPass?: number,
+  ) => {
+    setErrorNotice('');
+    const target = markers.find((m) => m.id === markerId);
+    if (!target) {
+      setMovingMarkerId(null);
+      return;
+    }
+    if (target.kind === 'start' || target.kind === 'finish') {
+      const nextGeom = relocateEndpointVertex(geometry, target.kind, lat, lon);
+      const reprocessed = processCanonicalGeometry(nextGeom);
+      const reanchored = reanchorMarkersForRoute(reprocessed, markers);
+      pushHistory(nextGeom, reanchored);
+      setMovingMarkerId(null);
+      setStatusNotice(`Moved ${target.name} endpoint to new location.`);
+      return;
+    }
+    const movedMarkers = moveRouteMarker(
+      processedRoute,
+      markers,
+      markerId,
+      lat,
+      lon,
+      preferredPass,
+    );
+    const moved = movedMarkers.find((m) => m.id === markerId);
+    pushHistory(geometry, movedMarkers);
+    setSelectedMarkerId(markerId);
+    if (moved) {
+      handleSelectChainageWithCursor(moved.chainageM, moved.passNumber);
+      setStatusNotice(`Moved ${moved.name} to ${(moved.chainageM / 1000).toFixed(2)} km.`);
+    }
+    setMovingMarkerId(null);
   };
 
   const selectedMarker = markers.find((m) => m.id === selectedMarkerId) || markers[0];
+  const selectedMarkerIsEndpoint = selectedMarker?.kind === 'start' || selectedMarker?.kind === 'finish';
 
   const updateSelectedMarker = (patch: Partial<RouteMarker>) => {
     if (!selectedMarker) return;
@@ -1651,7 +2084,7 @@ export default function RouteStudioPanel({
       setOverrideFreeze(false);
       routeBufferDraft.clearCurrentDraft();
       setStatusNotice(
-        `Published ${res.publication.raceName} ${res.publication.distanceLabel} (v${res.publication.versionNumber}) locally. Syncing to runners...`,
+        `Published ${res.publication.raceName} ${res.publication.distanceLabel} (v${res.publication.versionNumber}) locally. Syncing route and Race Setup checkpoints...`,
       );
     } catch (err) {
       setErrorNotice(err instanceof Error ? err.message : 'Could not publish course binding.');
@@ -1784,7 +2217,7 @@ export default function RouteStudioPanel({
       setOverrideFreeze(false);
       routeBufferDraft.clearCurrentDraft();
       setStatusNotice(
-        `Attached and published to ${res.publication.raceName} (${res.publication.distanceLabel} v${res.publication.versionNumber}) locally. Syncing to runners...`,
+        `Attached and published to ${res.publication.raceName} (${res.publication.distanceLabel} v${res.publication.versionNumber}) locally. Syncing route and Race Setup checkpoints...`,
       );
     } catch (err) {
       setErrorNotice(err instanceof Error ? err.message : 'Could not attach and publish route.');
@@ -2001,79 +2434,154 @@ export default function RouteStudioPanel({
     !geometry.isStartPointRemoved &&
     !(geometry.isCanvasCleared && geometry.segments.length === 0);
   const isPanCurrentlyLocked = mapPanLocked || (drawMode !== 'view' && drawMode !== 'set-start');
+  const effectiveElevationOpen = studioFullscreen ? fullscreenElevationOpen : desktopElevationOpen;
+  const effectiveInspectorOpen = studioFullscreen ? fullscreenInspectorOpen : desktopInspectorOpen;
+  const handleToggleElevationPanel = () => {
+    if (studioFullscreen) setFullscreenElevationOpen((v) => !v);
+    else setDesktopElevationOpen((v) => !v);
+  };
+  const handleToggleInspectorPanel = () => {
+    if (studioFullscreen) setFullscreenInspectorOpen((v) => !v);
+    else setDesktopInspectorOpen((v) => !v);
+  };
 
   const studioContextualBar = (
-    <div className="shrink-0 rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] px-2 py-1.5 flex flex-col sm:flex-row sm:flex-wrap sm:items-center sm:justify-between gap-1.5 text-xs">
-      <div className="flex flex-wrap items-center gap-2 font-mono tabular-nums min-w-0">
-        <span className="font-semibold text-[var(--text-primary)]">
-          {isCanvasEmpty
-            ? '0.00 km (Empty)'
-            : processedRoute.canonicalGeometry.isCanvasCleared
-              ? '0.00 km (Start placed)'
-              : `${processedRoute.distanceKm.toFixed(2)} km`}
-        </span>
-        <span className="text-[var(--text-secondary)]">
-          +{Math.round(processedRoute.elevationGainM)}m / -{Math.round(processedRoute.elevationLossM)}m
-        </span>
-        <span className="hidden sm:inline text-[var(--text-secondary)]">
-          Max {maxGradePct.toFixed(1)}% · {processedRoute.validationReport.pointCount} pts · {markers.length} CPs
-        </span>
+    <div
+      role="toolbar"
+      aria-label="Route Studio controls"
+      {...({ focusgroup: 'toolbar wrap' } as Record<string, string>)}
+      onKeyDown={(ev) => handleToolbarKeyDown(ev, 'horizontal')}
+      className="shrink-0 rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] px-2 py-1.5 flex flex-col gap-1.5 text-xs sm:flex-row sm:flex-nowrap sm:items-center sm:justify-between"
+    >
+      <div className="flex items-center justify-between gap-1.5 min-w-0">
+        <div
+          className="inline-flex items-center gap-x-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--surface-inset)] px-2 py-1 font-mono tabular-nums min-w-0"
+          aria-label="Course telemetry summary"
+        >
+          <span className="font-semibold text-orange-600 dark:text-orange-400 whitespace-nowrap">
+            {isCanvasEmpty
+              ? '0.00 km'
+              : processedRoute.canonicalGeometry.isCanvasCleared
+                ? '0.00 km'
+                : `${processedRoute.distanceKm.toFixed(2)} km`}
+          </span>
+          <span className="text-[var(--text-secondary)] whitespace-nowrap">
+            +{Math.round(processedRoute.elevationGainM)}m/-{Math.round(processedRoute.elevationLossM)}m
+          </span>
+          <span className={`${studioFullscreen ? 'hidden xl:inline' : 'hidden 2xl:inline'} text-[var(--text-secondary)] whitespace-nowrap`}>
+            · Max {maxGradePct.toFixed(1)}% · {processedRoute.validationReport.pointCount} pts · {markers.length} CPs
+          </span>
+        </div>
+
+        {studioFullscreen && (
+          <div className="flex sm:hidden items-center gap-1 shrink-0">
+            <button
+              type="button"
+              aria-label="Open studio tools panel"
+              aria-pressed={fullscreenInspectorOpen}
+              aria-expanded={fullscreenInspectorOpen}
+              onClick={() => setFullscreenInspectorOpen((v) => !v)}
+              className={`inline-flex min-h-11 items-center gap-1 rounded-lg border px-2 font-semibold transition shrink-0 ${
+                fullscreenInspectorOpen
+                  ? 'border-orange-500 bg-orange-600 text-white'
+                  : 'border-[var(--border-default)] bg-[var(--surface-inset)] text-[var(--text-primary)]'
+              }`}
+            >
+              <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Inspector</span>
+            </button>
+            <button
+              type="button"
+              disabled={!canEditRoute}
+              onClick={handleSaveDraft}
+              aria-label="Save draft"
+              className="inline-flex min-h-11 items-center gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--surface-inset)] px-2 font-semibold text-[var(--text-primary)] disabled:opacity-45 shrink-0"
+            >
+              <Save className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Save{dirty ? '*' : ''}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => handleToggleFullscreen(false)}
+              aria-label="Close fullscreen"
+              className="inline-flex min-h-11 items-center gap-1 rounded-lg border border-red-600 bg-red-700 px-2 font-semibold text-white shrink-0"
+            >
+              <Minimize2 className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Exit</span>
+            </button>
+          </div>
+        )}
       </div>
 
-      <div className="flex items-center gap-1 overflow-x-auto max-w-full racepulse-horizontal-scroll sm:flex-wrap sm:overflow-visible">
-        {drawMode === 'erase' && (
-          <div className="flex items-center gap-1 shrink-0" role="group" aria-label="Eraser radius presets">
-            {[15, 25, 50, 100].map((r) => (
-              <button
-                key={r}
-                type="button"
-                onClick={() => setEraseRadiusM(r)}
-                className={`min-h-11 lg:min-h-9 rounded-lg border px-2 font-mono font-semibold shrink-0 ${
-                  eraseRadiusM === r
-                    ? 'border-red-600 bg-red-700 text-white'
-                    : 'border-[var(--border-default)] bg-[var(--surface-inset)] text-[var(--text-primary)]'
-                }`}
-              >
-                {r}m
-              </button>
-            ))}
-          </div>
-        )}
-
-        {(drawMode === 'paint' || drawMode === 'draw') && (
-          <div className="flex items-center gap-1 shrink-0" role="group" aria-label="Paint step presets">
-            {[5, 12, 25].map((s) => (
-              <button
-                key={s}
-                type="button"
-                onClick={() => setPaintSpacingM(s)}
-                className={`min-h-11 lg:min-h-9 rounded-lg border px-2 font-mono font-semibold shrink-0 ${
-                  paintSpacingM === s
-                    ? 'border-red-600 bg-red-700 text-white'
-                    : 'border-[var(--border-default)] bg-[var(--surface-inset)] text-[var(--text-primary)]'
-                }`}
-              >
-                {s}m
-              </button>
-            ))}
-            <span className="hidden xl:inline rounded-lg bg-[var(--surface-inset)] px-2 py-1 text-[var(--text-secondary)]">
-              {SURFACE_LABELS[activeSurfaceType]}
-            </span>
-          </div>
-        )}
-
-        {(drawMode === 'set-start' || geometry.isCanvasCleared) && startDotVisible && (
+      <div className="flex items-center gap-1 overflow-x-auto max-w-full min-w-0 racepulse-horizontal-scroll xl:overflow-visible">
+        <div className="inline-flex items-center gap-1 shrink-0" role="group" aria-label="GPX file actions">
           <button
             type="button"
-            onClick={handleRemoveStartPoint}
-            className="inline-flex min-h-11 lg:min-h-9 items-center gap-1 rounded-lg border border-red-500/40 bg-red-500/10 px-2 font-semibold text-red-700 hover:bg-red-500/20 dark:text-red-300 shrink-0"
+            disabled={!canEditRoute}
+            onClick={() => gpxInputRef.current?.click()}
+            title="Import a GPX 1.1 route file"
+            className="inline-flex min-h-10 lg:min-h-8 items-center gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--surface-inset)] px-2 font-semibold text-[var(--text-primary)] hover:border-orange-500/60 disabled:opacity-45 shrink-0 whitespace-nowrap"
           >
-            <Trash2 className="h-3 w-3" aria-hidden="true" />
-            Remove start dot
+            <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>Open GPX</span>
           </button>
-        )}
+          <button
+            type="button"
+            disabled={!hasRoutePath}
+            onClick={handleExportCourseGpx}
+            title="Download sanitized GPX 1.1 file with checkpoints"
+            className="inline-flex min-h-10 lg:min-h-8 items-center gap-1 rounded-lg border border-orange-500 bg-orange-600 px-2 font-semibold text-white hover:bg-orange-500 disabled:opacity-45 disabled:cursor-not-allowed shrink-0 whitespace-nowrap"
+          >
+            <Download className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>Export GPX</span>
+          </button>
+        </div>
 
-        <div className="inline-flex items-center shrink-0">
+        <span role="separator" aria-orientation="vertical" className="hidden sm:block h-5 w-px border-l border-[var(--border-default)] shrink-0" />
+
+        <div className="inline-flex items-center gap-1 shrink-0" role="group" aria-label="Edit history">
+          <button
+            type="button"
+            onClick={handleUndo}
+            disabled={undoStack.length === 0}
+            aria-label="Undo course edit"
+            title="Undo (Ctrl+Z)"
+            className="inline-flex min-h-10 min-w-10 lg:min-h-8 lg:min-w-8 justify-center items-center gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--surface-inset)] px-1.5 font-semibold text-[var(--text-primary)] hover:border-orange-500/60 disabled:opacity-40 shrink-0"
+          >
+            <Undo2 className="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            onClick={handleRedo}
+            disabled={redoStack.length === 0}
+            aria-label="Redo course edit"
+            title="Redo (Ctrl+Y)"
+            className="inline-flex min-h-10 min-w-10 lg:min-h-8 lg:min-w-8 justify-center items-center gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--surface-inset)] px-1.5 font-semibold text-[var(--text-primary)] hover:border-orange-500/60 disabled:opacity-40 shrink-0"
+          >
+            <Redo2 className="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
+        </div>
+
+        <span role="separator" aria-orientation="vertical" className="hidden sm:block h-5 w-px border-l border-[var(--border-default)] shrink-0" />
+
+        <div className="inline-flex items-center gap-1 shrink-0" role="group" aria-label="Map style and layer controls">
+          <label htmlFor="route-studio-basemap-select" className="sr-only">
+            Map basemap style
+          </label>
+          <Select
+            id="route-studio-basemap-select"
+            aria-label="Map basemap style"
+            value={activeBasemapStyle}
+            onChange={(val) => setCustomBasemap(val as MapBasemapStyle)}
+            surface="inset"
+            size="sm"
+            className="w-auto min-w-[106px]"
+            triggerClassName="min-h-10 lg:min-h-8 rounded-lg text-xs"
+            options={MAP_BASEMAP_OPTIONS.map((opt) => ({
+              value: opt.id,
+              label: opt.label,
+            }))}
+          />
           <label htmlFor="route-studio-color-mode" className="sr-only">
             Map color layer
           </label>
@@ -2084,85 +2592,135 @@ export default function RouteStudioPanel({
             onChange={(val) => setColorMode(val as MapColorMode)}
             surface="inset"
             size="sm"
-            className="w-auto min-w-[126px]"
-            triggerClassName="min-h-11 lg:min-h-9 rounded-lg text-xs"
+            className="w-auto min-w-[114px]"
+            triggerClassName="min-h-10 lg:min-h-8 rounded-lg text-xs"
             options={[
               { value: 'default', label: 'Standard Route' },
               { value: 'gradient', label: 'Slope Heatmap' },
               { value: 'surface', label: 'Surface & Terrain' },
             ]}
           />
+          <button
+            type="button"
+            aria-label={isPanCurrentlyLocked ? 'Unlock map pan' : 'Lock map pan'}
+            aria-pressed={isPanCurrentlyLocked}
+            onClick={() => setMapPanLocked((v) => !v)}
+            title={isPanCurrentlyLocked ? 'Pan locked (hold Space to pan)' : 'Pan free'}
+            className={`hidden md:inline-flex min-h-8 min-w-8 justify-center items-center gap-1 rounded-lg border px-1.5 font-semibold transition shrink-0 ${
+              isPanCurrentlyLocked
+                ? 'border-amber-500/60 bg-amber-500/15 text-amber-800 dark:text-amber-300'
+                : 'border-[var(--border-default)] bg-[var(--surface-inset)] text-[var(--text-primary)] hover:border-orange-500/60'
+            }`}
+          >
+            {isPanCurrentlyLocked ? (
+              <Lock className="h-3.5 w-3.5" aria-hidden="true" />
+            ) : (
+              <Unlock className="h-3.5 w-3.5" aria-hidden="true" />
+            )}
+            <span className="hidden 2xl:inline">{isPanCurrentlyLocked ? 'Pan lock' : 'Pan free'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={handleCenterOnGps}
+            aria-label={latestGpsFix ? 'Center map on live GPS position' : 'Acquire and center on live GPS position'}
+            title={
+              latestGpsFix
+                ? `Center on GPS (${latestGpsFix.latitude.toFixed(5)}, ${latestGpsFix.longitude.toFixed(5)} · ±${Math.round(latestGpsFix.accuracyM)}m)`
+                : 'Acquire live GPS lock and center map'
+            }
+            className={`inline-flex min-h-10 min-w-10 lg:min-h-8 lg:min-w-8 justify-center items-center gap-1 rounded-lg border px-1.5 font-semibold shrink-0 ${
+              latestGpsFix
+                ? 'border-cyan-600/60 bg-cyan-600/15 text-cyan-800 dark:text-cyan-300'
+                : 'border-[var(--border-default)] bg-[var(--surface-inset)] text-[var(--text-primary)] hover:border-orange-500/60'
+            }`}
+          >
+            <LocateFixed className="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
         </div>
 
-        <button
-          type="button"
-          onClick={handleUndo}
-          disabled={undoStack.length === 0}
-          aria-label="Undo course edit"
-          title="Undo (Ctrl+Z)"
-          className="inline-flex min-h-11 min-w-11 lg:min-h-9 lg:min-w-9 justify-center items-center gap-1 rounded-lg border border-[var(--border-default)] px-2 font-semibold disabled:opacity-40 shrink-0"
-        >
-          <Undo2 className="h-3.5 w-3.5" aria-hidden="true" />
-          <span className="hidden xl:inline">Undo</span>
-        </button>
-        <button
-          type="button"
-          onClick={handleRedo}
-          disabled={redoStack.length === 0}
-          aria-label="Redo course edit"
-          title="Redo (Ctrl+Y)"
-          className="inline-flex min-h-11 min-w-11 lg:min-h-9 lg:min-w-9 justify-center items-center gap-1 rounded-lg border border-[var(--border-default)] px-2 font-semibold disabled:opacity-40 shrink-0"
-        >
-          <Redo2 className="h-3.5 w-3.5" aria-hidden="true" />
-          <span className="hidden xl:inline">Redo</span>
-        </button>
-        <button
-          type="button"
-          disabled={!hasRoutePath}
-          onClick={handleReverseCourse}
-          aria-label="Reverse direction"
-          title="Reverse direction"
-          className="inline-flex min-h-11 min-w-11 lg:min-h-9 lg:min-w-9 justify-center items-center gap-1 rounded-lg border border-[var(--border-default)] px-2 font-semibold hover:border-red-600/50 disabled:opacity-40 disabled:cursor-not-allowed shrink-0"
-        >
-          <ArrowLeftRight className="h-3.5 w-3.5" aria-hidden="true" />
-          <span className="hidden xl:inline">Reverse</span>
-        </button>
-        <button
-          type="button"
-          aria-pressed={isPanCurrentlyLocked}
-          onClick={() => setMapPanLocked((v) => !v)}
-          className="hidden sm:inline-flex min-h-11 lg:min-h-9 items-center gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--surface-inset)] px-2 font-semibold text-[var(--text-primary)] hover:border-red-600/50 shrink-0"
-        >
-          {isPanCurrentlyLocked ? (
-            <Lock className="h-3 w-3 text-amber-600 dark:text-amber-400" aria-hidden="true" />
-          ) : (
-            <Unlock className="h-3 w-3" aria-hidden="true" />
-          )}
-          {isPanCurrentlyLocked ? 'Pan lock' : 'Pan free'}
-        </button>
-        {latestGpsFix ? (
+        {(drawMode === 'set-start' || geometry.isCanvasCleared) && startDotVisible && (
           <button
             type="button"
-            onClick={handleCenterOnGps}
-            aria-label="Center map on live GPS position"
-            title={`Center on GPS (${latestGpsFix.latitude.toFixed(5)}, ${latestGpsFix.longitude.toFixed(5)} · ±${Math.round(latestGpsFix.accuracyM)}m)`}
-            className="inline-flex min-h-11 min-w-11 lg:min-h-9 lg:min-w-9 justify-center items-center gap-1 rounded-lg border border-red-500/50 bg-red-500/10 px-2 font-semibold text-red-700 hover:bg-red-500/20 dark:text-red-300 shrink-0"
+            onClick={handleRemoveStartPoint}
+            className="inline-flex min-h-10 lg:min-h-8 items-center gap-1 rounded-lg border border-red-500/40 bg-red-500/10 px-2 font-semibold text-red-700 hover:bg-red-500/20 dark:text-red-300 shrink-0"
           >
-            <LocateFixed className="h-3 w-3" aria-hidden="true" />
-            <span className="hidden xl:inline">Center GPS</span>
-          </button>
-        ) : (
-          <button
-            type="button"
-            onClick={handleCenterOnGps}
-            aria-label="Acquire and center on live GPS position"
-            title="Acquire live GPS lock and center map"
-            className="inline-flex min-h-11 min-w-11 lg:min-h-9 lg:min-w-9 justify-center items-center gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--surface-inset)] px-2 font-semibold text-[var(--text-primary)] hover:border-red-600/50 shrink-0"
-          >
-            <LocateFixed className="h-3 w-3" aria-hidden="true" />
-            <span className="hidden xl:inline">Center GPS</span>
+            <Trash2 className="h-3 w-3" aria-hidden="true" />
+            Remove start dot
           </button>
         )}
+
+        <span role="separator" aria-orientation="vertical" className="hidden sm:block h-5 w-px border-l border-[var(--border-default)] shrink-0" />
+
+        <div className="inline-flex items-center gap-1 shrink-0" role="group" aria-label="Workspace panels">
+          <button
+            type="button"
+            aria-label="Toggle elevation profile"
+            aria-pressed={effectiveElevationOpen}
+            aria-expanded={effectiveElevationOpen}
+            title={effectiveElevationOpen ? 'Hide elevation profile' : 'Show elevation profile'}
+            onClick={handleToggleElevationPanel}
+            className={`inline-flex min-h-10 lg:min-h-8 items-center gap-1 rounded-lg border px-2 font-semibold transition shrink-0 whitespace-nowrap ${
+              effectiveElevationOpen
+                ? 'border-orange-500 bg-orange-600 text-white'
+                : 'border-[var(--border-default)] bg-[var(--surface-inset)] text-[var(--text-primary)] hover:border-orange-500/60'
+            }`}
+          >
+            <Mountain className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>Elevation</span>
+          </button>
+          <button
+            type="button"
+            aria-label="Toggle studio tools panel"
+            aria-pressed={effectiveInspectorOpen}
+            aria-expanded={effectiveInspectorOpen}
+            title={effectiveInspectorOpen ? 'Hide right inspector panel' : 'Show right inspector panel'}
+            onClick={handleToggleInspectorPanel}
+            className={`hidden lg:inline-flex min-h-8 items-center gap-1 rounded-lg border px-2 font-semibold transition shrink-0 whitespace-nowrap ${
+              effectiveInspectorOpen
+                ? 'border-orange-500 bg-orange-600 text-white'
+                : 'border-[var(--border-default)] bg-[var(--surface-inset)] text-[var(--text-primary)] hover:border-orange-500/60'
+            }`}
+          >
+            <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>Inspector</span>
+          </button>
+          {studioFullscreen && (
+            <button
+              type="button"
+              disabled={!canEditRoute}
+              onClick={handleSaveDraft}
+              aria-label="Save route draft"
+              title="Save route draft"
+              className="hidden sm:inline-flex min-h-10 lg:min-h-8 items-center gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--surface-inset)] px-2.5 font-semibold text-[var(--text-primary)] hover:border-orange-500/60 disabled:opacity-45 disabled:cursor-not-allowed shrink-0"
+            >
+              <Save className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Save{dirty ? ' *' : ''}</span>
+            </button>
+          )}
+          {studioFullscreen ? (
+            <button
+              type="button"
+              onClick={() => handleToggleFullscreen(false)}
+              aria-label="Exit fullscreen editor"
+              title="Exit fullscreen (Esc / F)"
+              className="hidden sm:inline-flex min-h-10 lg:min-h-8 items-center gap-1 rounded-lg border border-red-600 bg-red-700 px-2.5 font-semibold text-white hover:bg-red-600 shrink-0"
+            >
+              <Minimize2 className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Exit</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => handleToggleFullscreen(true)}
+              aria-label="Enter fullscreen editor"
+              title="Fullscreen studio (F)"
+              className="hidden sm:inline-flex min-h-10 min-w-10 lg:min-h-8 lg:min-w-8 justify-center items-center gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--surface-inset)] px-2 font-semibold text-[var(--text-primary)] hover:border-orange-500/60 shrink-0"
+            >
+              <Maximize2 className="h-3.5 w-3.5" aria-hidden="true" />
+              <span className="hidden 2xl:inline">Fullscreen</span>
+            </button>
+          )}
+        </div>
       </div>
     </div>
   );
@@ -2221,13 +2779,588 @@ export default function RouteStudioPanel({
       </button>
     );
 
+  const activeContextMarker = markerContextMenu
+    ? markers.find((m) => m.id === markerContextMenu.markerId) || null
+    : null;
+  const activeMovingMarker = movingMarkerId
+    ? markers.find((m) => m.id === movingMarkerId) || null
+    : null;
+
+  const activeMapAnchoredOverlay = (() => {
+    if (!canEditRoute) return null;
+    if (pendingPassChoice && hasRoutePath && pendingPassChoice.candidates.length > 1) {
+      const targetMarker =
+        pendingPassChoice.mode === 'move' && pendingPassChoice.markerId
+          ? markers.find((m) => m.id === pendingPassChoice.markerId)
+          : null;
+      return {
+        lat: pendingPassChoice.latitude,
+        lon: pendingPassChoice.longitude,
+        width: 276,
+        height: 112 + pendingPassChoice.candidates.length * 46,
+        content: (
+          <div
+            role="menu"
+            aria-label="Choose overlapping route pass"
+            className="rounded-xl border border-sky-500/50 bg-[var(--surface-card)] p-2.5 shadow-xl space-y-2 text-xs text-[var(--text-primary)]"
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0">
+                <p className="font-semibold text-[var(--text-primary)]">
+                  {pendingPassChoice.mode === 'move'
+                    ? `Move ${targetMarker?.name || 'checkpoint'} to pass`
+                    : 'Choose route pass'}
+                </p>
+                <p className="text-[11px] text-[var(--text-secondary)]">
+                  Routes overlap here. Pick outbound or return:
+                </p>
+              </div>
+              <button
+                type="button"
+                aria-label="Close pass picker"
+                onClick={() => setPendingPassChoice(null)}
+                className="flex min-h-9 min-w-9 shrink-0 items-center justify-center rounded-lg border border-[var(--border-default)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+              >
+                <X className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            </div>
+            <div className="flex flex-col gap-1.5">
+              {pendingPassChoice.candidates.map((cand) => (
+                <button
+                  key={`${cand.passNumber}_${cand.chainageM}`}
+                  type="button"
+                  role="menuitem"
+                  onMouseEnter={() =>
+                    handleSelectChainageWithCursor(cand.chainageM, cand.passNumber)
+                  }
+                  onClick={() => {
+                    if (pendingPassChoice.mode === 'move' && pendingPassChoice.markerId) {
+                      handleMoveMarkerToCoordinate(
+                        pendingPassChoice.markerId,
+                        cand.latitude,
+                        cand.longitude,
+                        cand.passNumber,
+                      );
+                    } else {
+                      handleAddMarkerAtSelection(
+                        cand.latitude,
+                        cand.longitude,
+                        pendingPassChoice.kind || 'timing',
+                        cand.passNumber,
+                      );
+                    }
+                    setPendingPassChoice(null);
+                  }}
+                  className="inline-flex min-h-10 w-full items-center justify-between gap-2 rounded-lg border border-[var(--border-default)] bg-[var(--surface-inset)] px-2.5 text-left font-semibold text-[var(--text-primary)] hover:border-sky-500 hover:bg-sky-500/10"
+                >
+                  <span className="truncate">{cand.passLabel || `Pass ${cand.passNumber}`}</span>
+                  <span className="shrink-0 font-mono text-[11px] text-[var(--text-secondary)]">
+                    {(cand.chainageM / 1000).toFixed(2)} km
+                  </span>
+                </button>
+              ))}
+            </div>
+          </div>
+        ),
+      };
+    }
+
+    if (markerContextMenu && activeContextMarker) {
+      const isEndpoint =
+        activeContextMarker.kind === 'start' || activeContextMarker.kind === 'finish';
+      const contextPassCandidates = !isEndpoint
+        ? projectCoordinateToRoute(
+            processedRoute,
+            activeContextMarker.latitude,
+            activeContextMarker.longitude,
+          ).candidates
+        : [];
+      const hasMultiPass = contextPassCandidates.length > 1;
+      return {
+        lat: activeContextMarker.latitude,
+        lon: activeContextMarker.longitude,
+        width: 268,
+        height:
+          markerContextMenu.mode === 'rename'
+            ? 196
+            : hasMultiPass
+              ? 282 + contextPassCandidates.length * 40
+              : 252,
+        content: (
+          <div
+            role="menu"
+            aria-label="Checkpoint actions"
+            className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] p-2.5 shadow-xl space-y-2 text-xs text-[var(--text-primary)]"
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0">
+                <p className="truncate font-semibold text-[var(--text-primary)]">
+                  {activeContextMarker.name}
+                </p>
+                <p className="truncate font-mono text-[11px] text-[var(--text-secondary)]">
+                  {(activeContextMarker.chainageM / 1000).toFixed(2)} km · {activeContextMarker.kind}
+                  {activeContextMarker.passNumber > 1 ? ` · P${activeContextMarker.passNumber}` : ''}
+                </p>
+              </div>
+              <button
+                type="button"
+                aria-label="Close checkpoint menu"
+                onClick={() => setMarkerContextMenu(null)}
+                className="flex min-h-9 min-w-9 shrink-0 items-center justify-center rounded-lg border border-[var(--border-default)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+              >
+                <X className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            </div>
+
+            {markerContextMenu.mode !== 'rename' && hasMultiPass && (
+              <div className="space-y-1 border-b border-[var(--border-default)] pb-2">
+                <p className="text-[11px] font-semibold text-sky-700 dark:text-sky-300">
+                  Overlapping route pass
+                </p>
+                <div className="flex flex-col gap-1">
+                  {contextPassCandidates.map((cand) => {
+                    const isCurrent = (activeContextMarker.passNumber || 1) === cand.passNumber;
+                    return (
+                      <button
+                        key={`${cand.passNumber}_${cand.chainageM}`}
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={isCurrent}
+                        onClick={() => {
+                          handleMoveMarkerToCoordinate(
+                            activeContextMarker.id,
+                            cand.latitude,
+                            cand.longitude,
+                            cand.passNumber,
+                          );
+                          setMarkerContextMenu(null);
+                        }}
+                        className={`inline-flex min-h-9 w-full items-center justify-between gap-2 rounded-lg border px-2.5 text-left font-semibold ${
+                          isCurrent
+                            ? 'border-sky-600 bg-sky-600 text-white'
+                            : 'border-[var(--border-default)] bg-[var(--surface-inset)] text-[var(--text-primary)] hover:border-sky-500'
+                        }`}
+                      >
+                        <span className="truncate">
+                          {cand.passLabel || `Pass ${cand.passNumber}`}
+                        </span>
+                        <span
+                          className={`shrink-0 font-mono text-[11px] ${
+                            isCurrent ? 'text-sky-100' : 'text-[var(--text-secondary)]'
+                          }`}
+                        >
+                          {(cand.chainageM / 1000).toFixed(2)} km
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {markerContextMenu.mode === 'rename' ? (
+              <form
+                className="space-y-2"
+                onSubmit={(ev) => {
+                  ev.preventDefault();
+                  handleRenameMarker(activeContextMarker.id, markerContextMenu.draftName);
+                }}
+              >
+                <label className="block text-[11px] font-semibold text-[var(--text-secondary)]">
+                  Checkpoint name
+                  <input
+                    type="text"
+                    autoFocus
+                    aria-label="Edit checkpoint name input"
+                    value={markerContextMenu.draftName}
+                    onChange={(ev) =>
+                      setMarkerContextMenu((prev) =>
+                        prev ? { ...prev, draftName: ev.target.value } : null,
+                      )
+                    }
+                    onKeyDown={(ev) => {
+                      if (ev.key === 'Escape') {
+                        ev.preventDefault();
+                        ev.stopPropagation();
+                        setMarkerContextMenu((prev) =>
+                          prev ? { ...prev, mode: 'actions' } : null,
+                        );
+                      }
+                    }}
+                    className="mt-1 min-h-10 w-full rounded-lg border border-[var(--border-default)] bg-[var(--surface-inset)] px-2.5 text-xs text-[var(--text-primary)]"
+                  />
+                </label>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="submit"
+                    className="min-h-10 flex-1 rounded-lg bg-red-700 px-2.5 font-semibold text-white hover:bg-red-600"
+                  >
+                    Save name
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setMarkerContextMenu((prev) =>
+                        prev ? { ...prev, mode: 'actions' } : null,
+                      )
+                    }
+                    className="min-h-10 rounded-lg border border-[var(--border-default)] bg-[var(--surface-inset)] px-2.5 font-semibold text-[var(--text-primary)]"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </form>
+            ) : (
+              <div className="flex flex-col gap-1.5">
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() =>
+                    setMarkerContextMenu({
+                      markerId: activeContextMarker.id,
+                      mode: 'rename',
+                      draftName: activeContextMarker.name,
+                    })
+                  }
+                  className="inline-flex min-h-10 w-full items-center gap-2 rounded-lg border border-[var(--border-default)] bg-[var(--surface-inset)] px-2.5 text-left font-semibold text-[var(--text-primary)] hover:border-red-600/50"
+                >
+                  <Pencil className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span>Edit checkpoint name</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setMarkerContextMenu(null);
+                    setRouteLineMenu(null);
+                    setDrawMode('view');
+                    setMovingMarkerId(activeContextMarker.id);
+                    setStatusNotice(
+                      `Click anywhere on the route or map to move ${activeContextMarker.name}. Press Esc to cancel.`,
+                    );
+                  }}
+                  className="inline-flex min-h-10 w-full items-center gap-2 rounded-lg border border-[var(--border-default)] bg-[var(--surface-inset)] px-2.5 text-left font-semibold text-[var(--text-primary)] hover:border-red-600/50"
+                >
+                  <Move className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span>Move checkpoint</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => handleDeleteMarker(activeContextMarker.id)}
+                  className="inline-flex min-h-10 w-full items-center gap-2 rounded-lg border border-red-500/40 bg-red-500/10 px-2.5 text-left font-semibold text-red-700 hover:bg-red-500/20 dark:text-red-300"
+                >
+                  <Trash2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span>{isEndpoint ? 'Clear route & gates' : 'Delete checkpoint'}</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setSelectedMarkerId(activeContextMarker.id);
+                    setActiveTab('markers');
+                    setMarkerContextMenu(null);
+                    if (studioFullscreen) setFullscreenInspectorOpen(true);
+                    else setMobileInspectorOpen(true);
+                  }}
+                  className="inline-flex min-h-9 w-full items-center gap-2 rounded-lg border border-[var(--border-default)] bg-[var(--surface-card)] px-2.5 text-left font-semibold text-[var(--text-secondary)] hover:border-red-600/50 hover:text-[var(--text-primary)]"
+                >
+                  <SlidersHorizontal className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span>Open checkpoint details</span>
+                </button>
+              </div>
+            )}
+          </div>
+        ),
+      };
+    }
+
+    if (routeLineMenu && hasRoutePath) {
+      const hasMultiPass = routeLineMenu.candidates.length > 1;
+      const activeCand =
+        routeLineMenu.candidates.find((c) => c.passNumber === routeLineMenu.passNumber) ||
+        routeLineMenu.candidates[0];
+      return {
+        lat: routeLineMenu.latitude,
+        lon: routeLineMenu.longitude,
+        width: 276,
+        height: hasMultiPass ? 304 + routeLineMenu.candidates.length * 40 : 274,
+        content: (
+          <div
+            role="menu"
+            aria-label="Route line actions"
+            className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] p-2.5 shadow-xl space-y-2 text-xs text-[var(--text-primary)]"
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0">
+                <p className="font-semibold text-[var(--text-primary)]">
+                  Route at {(routeLineMenu.chainageM / 1000).toFixed(2)} km
+                </p>
+                <p className="truncate font-mono text-[11px] text-[var(--text-secondary)]">
+                  {activeCand?.passLabel && hasMultiPass
+                    ? activeCand.passLabel
+                    : `${routeLineMenu.latitude.toFixed(5)}, ${routeLineMenu.longitude.toFixed(5)}${
+                        routeLineMenu.passNumber > 1 ? ` · Pass ${routeLineMenu.passNumber}` : ''
+                      }`}
+                </p>
+              </div>
+              <button
+                type="button"
+                aria-label="Close route actions menu"
+                onClick={() => setRouteLineMenu(null)}
+                className="flex min-h-9 min-w-9 shrink-0 items-center justify-center rounded-lg border border-[var(--border-default)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+              >
+                <X className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            </div>
+
+            {hasMultiPass && (
+              <div className="space-y-1 rounded-lg border border-sky-500/35 bg-sky-500/5 p-1.5">
+                <p className="px-1 text-[11px] font-semibold text-sky-700 dark:text-sky-300">
+                  Overlapping route: choose pass
+                </p>
+                <div className="flex flex-col gap-1">
+                  {routeLineMenu.candidates.map((cand) => {
+                    const isActive = cand.passNumber === routeLineMenu.passNumber;
+                    return (
+                      <button
+                        key={`${cand.passNumber}_${cand.chainageM}`}
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={isActive}
+                        onClick={() => {
+                          setRouteLineMenu((prev) =>
+                            prev
+                              ? {
+                                  ...prev,
+                                  latitude: cand.latitude,
+                                  longitude: cand.longitude,
+                                  chainageM: cand.chainageM,
+                                  passNumber: cand.passNumber,
+                                }
+                              : null,
+                          );
+                          handleSelectChainageWithCursor(cand.chainageM, cand.passNumber);
+                        }}
+                        className={`inline-flex min-h-9 w-full items-center justify-between gap-2 rounded-lg border px-2 text-left font-semibold ${
+                          isActive
+                            ? 'border-sky-600 bg-sky-600 text-white'
+                            : 'border-[var(--border-default)] bg-[var(--surface-card)] text-[var(--text-primary)] hover:border-sky-500'
+                        }`}
+                      >
+                        <span className="truncate">
+                          {cand.passLabel || `Pass ${cand.passNumber}`}
+                        </span>
+                        <span
+                          className={`shrink-0 font-mono text-[11px] ${
+                            isActive ? 'text-sky-100' : 'text-[var(--text-secondary)]'
+                          }`}
+                        >
+                          {(cand.chainageM / 1000).toFixed(2)} km
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                handleAddMarkerAtSelection(
+                  routeLineMenu.latitude,
+                  routeLineMenu.longitude,
+                  'timing',
+                  routeLineMenu.passNumber,
+                );
+                setRouteLineMenu(null);
+              }}
+              className="inline-flex min-h-10 w-full items-center justify-center gap-1.5 rounded-lg bg-red-700 px-3 font-semibold text-white hover:bg-red-600"
+            >
+              <MapPin className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Add checkpoint here</span>
+            </button>
+
+            <div className="grid grid-cols-3 gap-1">
+              {(
+                [
+                  ['aid', 'Aid'],
+                  ['water', 'Water'],
+                  ['medical', 'Medical'],
+                  ['hazard', 'Hazard'],
+                  ['landmark', 'Landmark'],
+                ] as const
+              ).map(([kind, label]) => (
+                <button
+                  key={kind}
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    handleAddMarkerAtSelection(
+                      routeLineMenu.latitude,
+                      routeLineMenu.longitude,
+                      kind,
+                      routeLineMenu.passNumber,
+                    );
+                    setRouteLineMenu(null);
+                  }}
+                  className={`min-h-9 rounded-lg border border-[var(--border-default)] bg-[var(--surface-inset)] px-2 font-semibold whitespace-nowrap text-[var(--text-primary)] hover:border-red-600/50 ${
+                    kind === 'landmark' ? 'col-span-2' : ''
+                  }`}
+                >
+                  + {label}
+                </button>
+              ))}
+            </div>
+
+            <div className="border-t border-[var(--border-default)] pt-1.5 flex flex-col gap-1">
+              <div className="grid grid-cols-2 gap-1">
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={roadBusy}
+                  onClick={() => {
+                    setRouteLineMenu(null);
+                    setDrawMode('draw');
+                  }}
+                  className="inline-flex min-h-9 items-center justify-center gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--surface-inset)] px-2 font-semibold text-[var(--text-primary)] hover:border-red-600/50 disabled:opacity-45"
+                >
+                  <PenTool className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Extend</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={roadBusy}
+                  onClick={() => {
+                    setRouteLineMenu(null);
+                    setDrawMode('edit');
+                  }}
+                  className="inline-flex min-h-9 items-center justify-center gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--surface-inset)] px-2 font-semibold text-[var(--text-primary)] hover:border-red-600/50 disabled:opacity-45"
+                >
+                  <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Edit vertices</span>
+                </button>
+              </div>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  const target = routeLineMenu;
+                  setRouteLineMenu(null);
+                  handleEraseAtCoordinate(target.latitude, target.longitude);
+                }}
+                className="inline-flex min-h-9 w-full items-center justify-center gap-1.5 rounded-lg border border-red-500/40 bg-red-500/10 px-2.5 font-semibold text-red-700 hover:bg-red-500/20 dark:text-red-300"
+              >
+                <Eraser className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Erase route here ({eraseRadiusM}m)</span>
+              </button>
+            </div>
+          </div>
+        ),
+      };
+    }
+
+    return null;
+  })();
+
+  const movingMarkerTopLeftOverlay = activeMovingMarker ? (
+    <div
+      role="status"
+      aria-live="polite"
+      className="flex flex-wrap items-center gap-2 rounded-xl border border-amber-500/50 bg-[var(--surface-card)]/95 px-3 py-2 text-xs font-semibold text-[var(--text-primary)] shadow-md"
+    >
+      <Move className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" aria-hidden="true" />
+      <span>Move "{activeMovingMarker.name}": click on the route or map to place it.</span>
+      <button
+        type="button"
+        onClick={() => setMovingMarkerId(null)}
+        className="min-h-8 rounded-lg border border-[var(--border-default)] bg-[var(--surface-inset)] px-2 font-semibold text-[var(--text-primary)] hover:border-red-600/50"
+      >
+        Cancel
+      </button>
+    </div>
+  ) : undefined;
+
+  const studioFeedbackBanners = (
+    <>
+      {canEditRoute && (routeBufferDraft.pendingRecovery || (!routeBufferDraft.isOnline && dirty)) && (
+        <div className={studioFullscreen ? 'shrink-0' : 'shrink-0 mx-2 mt-1.5'}>
+          <DraftStatusBanner
+            isOnline={routeBufferDraft.isOnline}
+            isDirty={dirty}
+            lastSavedAt={routeBufferDraft.lastSavedAt}
+            hadOmittedLocalBinary={routeBufferDraft.hadOmittedLocalBinary}
+            pendingRecovery={routeBufferDraft.pendingRecovery}
+            serverNewerConflict={routeBufferDraft.serverNewerConflict}
+            otherSavedDrafts={routeBufferDraft.otherSavedDrafts}
+            onRestore={(key) => {
+              routeBufferDraft.restoreDraft(key);
+            }}
+            onDiscard={(key) => {
+              routeBufferDraft.discardDraft(key);
+            }}
+            entityNoun="route"
+          />
+        </div>
+      )}
+
+      {statusNotice && (
+        <div
+          role="status"
+          className={`${studioFullscreen ? 'shrink-0' : 'shrink-0 mx-2 mt-1.5'} flex items-center gap-2 rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-3 py-1.5 text-xs font-semibold text-emerald-800 dark:text-emerald-300`}
+        >
+          <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
+          <span className="truncate">{statusNotice}</span>
+        </div>
+      )}
+
+      {errorNotice && (
+        <div
+          role="alert"
+          className={`${studioFullscreen ? 'shrink-0' : 'shrink-0 mx-2 mt-1.5'} flex flex-wrap items-center justify-between gap-2 rounded-xl border border-red-500/40 bg-red-500/10 px-3 py-1.5 text-xs font-semibold text-red-700 dark:text-red-300`}
+        >
+          <span className="flex items-center gap-2">
+            <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
+            {errorNotice}
+          </span>
+          <button
+            type="button"
+            onClick={handleReloadLatestDraft}
+            className="min-h-11 rounded-lg border border-red-500/40 px-2.5 font-semibold hover:bg-red-500/10"
+          >
+            Reload latest draft
+          </button>
+        </div>
+      )}
+    </>
+  );
+
   return (
     <div className="flex flex-1 min-h-0 flex-col overflow-hidden bg-[var(--surface-page)]">
+      {/* Always-mounted GPX upload input so Upload GPX works from fullscreen and any studio tab */}
+      <input
+        ref={gpxInputRef}
+        type="file"
+        accept=".gpx,application/gpx+xml,application/xml,text/xml"
+        onChange={(e) => void handleGpxFileChange(e)}
+        className="hidden"
+      />
       {/* Portal concise Route Studio context into App.tsx header when rendered standalone */}
       {onBackHome &&
         headerCtx?.leftSlotEl &&
         createPortal(
           <div className="flex min-w-0 items-center gap-2">
+            <img
+              src="/assets/racepulse-gpx-mark-192.png"
+              alt=""
+              aria-hidden="true"
+              width={28}
+              height={28}
+              className="w-7 h-7 rounded-lg object-contain shrink-0"
+            />
             <h1 className="truncate text-sm sm:text-base font-semibold tracking-tight text-white">
               Route Studio
             </h1>
@@ -2263,12 +3396,14 @@ export default function RouteStudioPanel({
             <div className="flex flex-wrap items-center gap-1.5 min-w-0">
               {!onBackHome && (
                 <div className="inline-flex items-center gap-2 mr-1">
-                  <span
+                  <img
+                    src="/assets/racepulse-gpx-mark-192.png"
+                    alt=""
                     aria-hidden="true"
-                    className="w-8 h-8 rounded-lg border border-red-600/25 bg-red-600/10 text-red-700 dark:text-red-400 inline-flex items-center justify-center shrink-0"
-                  >
-                    <MapPinned className="w-4 h-4" />
-                  </span>
+                    width={32}
+                    height={32}
+                    className="w-8 h-8 rounded-lg object-contain shrink-0"
+                  />
                   <h1 className="text-sm sm:text-base font-semibold font-display text-[var(--text-primary)] tracking-tight">
                     Route Studio
                   </h1>
@@ -2428,14 +3563,14 @@ export default function RouteStudioPanel({
             <div
               role="tablist"
               aria-label="Route Studio sections"
-              className="flex items-center gap-1.5 overflow-x-auto"
+              className="flex flex-nowrap items-center gap-1 overflow-x-auto racepulse-horizontal-scroll"
             >
               {(
                 [
                   ['course', 'Course, GPS & Paint', Layers],
-                  ['markers', 'Checkpoints', MapPin],
+                  ['markers', `Checkpoints (${markers.length})`, MapPin],
                   ['photos', 'Photo Landmarks', Camera],
-                  ['analytics', 'Race Intelligence', Activity],
+                  ['analytics', 'Intel', Activity],
                   ['versions', 'Versions', History],
                   ['publish', 'Publish & Bind', Flag],
                 ] as const
@@ -2446,14 +3581,10 @@ export default function RouteStudioPanel({
                   role="tab"
                   aria-selected={activeTab === id}
                   onClick={() => setActiveTab(id)}
-                  className={`inline-flex min-h-9 shrink-0 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-semibold transition ${
-                    activeTab === id
-                      ? 'border-red-600 bg-red-700 text-white'
-                      : 'border-[var(--border-default)] bg-[var(--surface-inset)] text-[var(--text-primary)] hover:border-red-600/50'
-                  }`}
+                  className="relative inline-flex min-h-9 shrink-0 items-center gap-1.5 rounded-t-lg border border-transparent px-2.5 text-xs font-semibold text-[var(--text-secondary)] transition hover:text-[var(--text-primary)] aria-selected:bg-orange-600/15 aria-selected:text-orange-700 dark:aria-selected:text-orange-400 aria-selected:after:content-[''] aria-selected:after:absolute aria-selected:after:inset-x-0 aria-selected:after:bottom-0 aria-selected:after:border-b-2 aria-selected:after:border-orange-500"
                 >
                   <Icon className="h-3.5 w-3.5" aria-hidden="true" />
-                  {label}
+                  <span>{label}</span>
                 </button>
               ))}
             </div>
@@ -2639,136 +3770,298 @@ export default function RouteStudioPanel({
         </div>
       </div>
 
-      {canEditRoute && (routeBufferDraft.pendingRecovery || (!routeBufferDraft.isOnline && dirty)) && (
-        <div className="shrink-0 mx-2 mt-1.5">
-          <DraftStatusBanner
-            isOnline={routeBufferDraft.isOnline}
-            isDirty={dirty}
-            lastSavedAt={routeBufferDraft.lastSavedAt}
-            hadOmittedLocalBinary={routeBufferDraft.hadOmittedLocalBinary}
-            pendingRecovery={routeBufferDraft.pendingRecovery}
-            serverNewerConflict={routeBufferDraft.serverNewerConflict}
-            otherSavedDrafts={routeBufferDraft.otherSavedDrafts}
-            onRestore={(key) => {
-              routeBufferDraft.restoreDraft(key);
-            }}
-            onDiscard={(key) => {
-              routeBufferDraft.discardDraft(key);
-            }}
-            entityNoun="route"
-          />
-        </div>
-      )}
-
-      {statusNotice && (
-        <div
-          role="status"
-          className="shrink-0 mx-2 mt-1.5 flex items-center gap-2 rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-3 py-1.5 text-xs font-semibold text-emerald-800 dark:text-emerald-300"
-        >
-          <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
-          <span className="truncate">{statusNotice}</span>
-        </div>
-      )}
-
-      {errorNotice && (
-        <div
-          role="alert"
-          className="shrink-0 mx-2 mt-1.5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-red-500/40 bg-red-500/10 px-3 py-1.5 text-xs font-semibold text-red-700 dark:text-red-300"
-        >
-          <span className="flex items-center gap-2">
-            <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
-            {errorNotice}
-          </span>
-          <button
-            type="button"
-            onClick={handleReloadLatestDraft}
-            className="min-h-11 rounded-lg border border-red-500/40 px-2.5 font-semibold hover:bg-red-500/10"
-          >
-            Reload latest draft
-          </button>
-        </div>
-      )}
+      {!studioFullscreen && studioFeedbackBanners}
 
       {/* Synchronized Workspace visible in Course, Checkpoints, Photos, Intelligence tabs */}
       {activeTab !== 'versions' && activeTab !== 'publish' && selection && (
-        <div className="flex flex-1 min-h-0 flex-col overflow-y-auto overflow-x-hidden overscroll-y-contain lg:grid lg:grid-cols-[minmax(0,64%)_36%] lg:overflow-hidden">
-          <div className="flex flex-1 min-h-fit lg:min-h-0 flex-col gap-1.5 p-2 lg:overflow-hidden">
+        <div
+          data-studio-fullscreen={studioFullscreen ? 'true' : 'false'}
+          className={
+            studioFullscreen
+              ? `fixed inset-0 z-50 h-screen h-dvh w-full overflow-hidden overscroll-contain bg-[var(--surface-page)] flex flex-col pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)] pr-[env(safe-area-inset-right)] ${
+                  fullscreenInspectorOpen
+                    ? 'lg:grid lg:grid-cols-[minmax(0,1fr)_364px] lg:grid-rows-[minmax(0,1fr)]'
+                    : ''
+                }`
+              : `flex flex-1 min-h-0 flex-col overflow-y-auto overflow-x-hidden overscroll-y-contain ${
+                  desktopInspectorOpen
+                    ? 'lg:grid lg:grid-cols-[minmax(0,1fr)_356px] lg:grid-rows-[minmax(0,1fr)]'
+                    : 'lg:grid lg:grid-cols-[minmax(0,1fr)] lg:grid-rows-[minmax(0,1fr)]'
+                }`
+          }
+        >
+          <div
+            className={
+              studioFullscreen
+                ? 'flex flex-1 min-h-0 min-w-0 flex-col gap-2 p-2 sm:p-2.5 overflow-hidden'
+                : 'flex flex-1 min-h-fit lg:min-h-0 flex-col gap-2 p-2 lg:overflow-hidden'
+            }
+          >
             {studioContextualBar}
+            {studioFullscreen && studioFeedbackBanners}
+            {(drawMode === 'draw' ||
+              (hasRoutePath &&
+                geometry.segments[0]?.points[0] &&
+                geometry.segments.at(-1)?.points.at(-1) &&
+                distanceBetween(
+                  geometry.segments[0].points[0],
+                  geometry.segments.at(-1)!.points.at(-1)!,
+                ) <= 5)) && (
+              <div className="shrink-0 flex flex-wrap items-center gap-2 rounded-lg border border-[var(--border-default)] bg-[var(--surface-card)] px-2.5 py-1.5 text-xs">
+                {drawMode === 'draw' && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setDrawMode('view')}
+                      className="min-h-8 rounded-lg bg-orange-600 px-2.5 font-semibold text-white hover:bg-orange-500 shrink-0"
+                    >
+                      Done drawing
+                    </button>
+                    <span role="status" className="text-[var(--text-secondary)]">
+                      {roadBusy
+                        ? 'Finding pedestrian route...'
+                        : 'Click map points to extend along roads/trails. Press Esc when finished.'}
+                    </span>
+                  </>
+                )}
+                {hasRoutePath &&
+                  geometry.segments[0]?.points[0] &&
+                  geometry.segments.at(-1)?.points.at(-1) &&
+                  distanceBetween(
+                    geometry.segments[0].points[0],
+                    geometry.segments.at(-1)!.points.at(-1)!,
+                  ) <= 5 && (
+                    <button
+                      type="button"
+                      disabled={!canEditRoute || roadBusy}
+                      onClick={handleRepeatLoop}
+                      className="min-h-8 rounded-lg border border-[var(--border-default)] bg-[var(--surface-inset)] px-2.5 font-semibold text-[var(--text-primary)] hover:border-orange-500/60 disabled:opacity-50 shrink-0"
+                    >
+                      Repeat closed course
+                    </button>
+                  )}
+              </div>
+            )}
 
-            <div className="flex flex-1 min-h-0 flex-col gap-1.5 sm:flex-row">
-              {/* Vertical Quick Trail Tool Rail */}
+            <div
+              className={
+                studioFullscreen
+                  ? 'flex flex-1 min-h-0 min-w-0 flex-col gap-2 lg:flex-row'
+                  : 'flex flex-1 min-h-[360px] lg:min-h-0 min-w-0 flex-col gap-2 lg:flex-row'
+              }
+            >
+              {/* Labeled Vertical Tool & Course Ops Dock (desktop) / Compact Scrollable Dock (mobile) */}
               <aside
+                ref={toolRailRef}
+                role="toolbar"
+                aria-orientation="vertical"
                 aria-label="Quick trail tool dock"
-                className="flex flex-row sm:w-12 shrink-0 items-center justify-start gap-1 overflow-x-auto racepulse-horizontal-scroll sm:flex-col sm:overflow-y-auto rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] p-1"
+                {...({ focusgroup: 'toolbar wrap block' } as Record<string, string>)}
+                onKeyDown={(ev) => handleToolbarKeyDown(ev, 'vertical')}
+                className="rp-route-tool-rail flex min-h-0 min-w-0 shrink-0 flex-row items-center gap-1 overflow-x-auto racepulse-horizontal-scroll rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] p-1.5 lg:w-[152px] lg:flex-col lg:items-stretch lg:overflow-x-hidden lg:overflow-y-auto"
               >
+                <span className="hidden lg:block px-1 pt-0.5 pb-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
+                  Tools
+                </span>
                 {(
                   [
-                    ['view', Hand, 'Inspect (V)'],
-                    ['set-start', Crosshair, 'Start Point (S)'],
-                    ['paint', Paintbrush, 'Paint Trail (B)'],
-                    ['draw', PenTool, 'Draw Points (P)'],
-                    ['erase', Eraser, 'Erase (E)'],
-                    ['edit', SlidersHorizontal, 'Edit Vertices (A)'],
-                    ['place-marker', MapPin, 'Place Marker (M)'],
+                    ['view', Hand, 'V', 'Select / Pan', 'Inspect (V)'],
+                    ['draw', PenTool, 'P', 'Draw Route', 'Follow Road (P)'],
+                    ['paint', Paintbrush, 'B', 'Paint Trail', 'Paint Trail (B)'],
+                    ['edit', SlidersHorizontal, 'A', 'Edit Vertices', 'Edit Vertices (A)'],
+                    ['erase', Eraser, 'E', 'Erase Route', 'Erase (E)'],
+                    ['place-marker', MapPin, 'M', 'Checkpoint', 'Add Checkpoint (M)'],
+                    ['set-start', Crosshair, 'S', 'Start Point', 'Start Point (S)'],
                   ] as const
-                ).map(([mode, Icon, label]) => (
-                  <button
-                    key={mode}
-                    type="button"
-                    aria-label={`Tool shortcut: ${label}`}
-                    title={label}
-                    aria-pressed={drawMode === mode}
-                    onClick={() => {
-                      setDrawMode(mode);
-                      if (mode === 'paint' || mode === 'draw' || mode === 'erase') {
-                        setTrailOption('draw');
-                      }
-                    }}
-                    className={`flex min-h-11 min-w-11 lg:min-h-9 lg:min-w-9 shrink-0 items-center justify-center rounded-lg border transition ${
-                      drawMode === mode
-                        ? 'border-red-600 bg-red-700 text-white'
-                        : 'border-[var(--border-default)] bg-[var(--surface-inset)] text-[var(--text-primary)] hover:border-red-600/50'
-                    }`}
+                ).map(([mode, Icon, keyHint, shortLabel, fullTitle]) => {
+                  const isActive = drawMode === mode;
+                  const isErase = mode === 'erase';
+                  return (
+                    <button
+                      key={mode}
+                      type="button"
+                      aria-label={`Tool shortcut: ${fullTitle}`}
+                      title={fullTitle}
+                      aria-pressed={isActive}
+                      disabled={mode !== 'view' && !canEditRoute}
+                      onClick={() => {
+                        setDrawMode(mode === 'place-marker' && drawMode === mode ? 'view' : mode);
+                        if (mode === 'paint' || mode === 'draw' || mode === 'erase') {
+                          setTrailOption('draw');
+                        }
+                      }}
+                      className={`inline-flex min-h-10 lg:min-h-8 shrink-0 items-center justify-center lg:justify-start gap-1.5 rounded-lg border px-2.5 lg:px-2 text-xs font-semibold whitespace-nowrap transition disabled:opacity-45 ${
+                        isActive
+                          ? isErase
+                            ? 'border-red-600 bg-red-700 text-white'
+                            : 'border-orange-500 bg-orange-600 text-white'
+                          : 'border-[var(--border-default)] bg-[var(--surface-inset)] text-[var(--text-primary)] hover:border-orange-500/60'
+                      }`}
+                    >
+                      <Icon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                      <span className="hidden lg:inline font-mono text-[10px] opacity-80">[{keyHint}]</span>
+                      <span className="truncate">{shortLabel}</span>
+                    </button>
+                  );
+                })}
+
+                {drawMode === 'erase' && (
+                  <div
+                    role="group"
+                    aria-label="Eraser radius presets"
+                    className="flex shrink-0 items-center gap-1 lg:grid lg:grid-cols-2 lg:pt-1"
                   >
-                    <Icon className="h-4 w-4" aria-hidden="true" />
-                  </button>
-                ))}
+                    {[15, 25, 50, 100].map((r) => (
+                      <button
+                        key={r}
+                        type="button"
+                        aria-pressed={eraseRadiusM === r}
+                        onClick={() => setEraseRadiusM(r)}
+                        className={`min-h-9 lg:min-h-7 rounded-md border px-1.5 font-mono text-[11px] font-semibold shrink-0 ${
+                          eraseRadiusM === r
+                            ? 'border-red-600 bg-red-700 text-white'
+                            : 'border-[var(--border-default)] bg-[var(--surface-inset)] text-[var(--text-primary)] hover:border-red-500/60'
+                        }`}
+                      >
+                        {r}m
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                {(drawMode === 'paint' || drawMode === 'draw') && (
+                  <div
+                    role="group"
+                    aria-label="Paint step presets"
+                    className="flex shrink-0 items-center gap-1 lg:grid lg:grid-cols-3 lg:pt-1"
+                  >
+                    {[5, 12, 25].map((s) => (
+                      <button
+                        key={s}
+                        type="button"
+                        aria-pressed={paintSpacingM === s}
+                        onClick={() => setPaintSpacingM(s)}
+                        className={`min-h-9 lg:min-h-7 rounded-md border px-1 font-mono text-[11px] font-semibold shrink-0 ${
+                          paintSpacingM === s
+                            ? 'border-orange-500 bg-orange-600 text-white'
+                            : 'border-[var(--border-default)] bg-[var(--surface-inset)] text-[var(--text-primary)] hover:border-orange-500/60'
+                        }`}
+                      >
+                        {s}m
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                <div
+                  role="separator"
+                  aria-orientation="horizontal"
+                  className="hidden lg:block my-1 h-px w-full border-t border-[var(--border-default)]"
+                />
+                <span className="hidden lg:block px-1 pb-0.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
+                  Course Ops
+                </span>
+
                 <button
                   type="button"
-                  aria-label="Tool shortcut: Center map on GPS"
-                  title={latestGpsFix ? `Center on GPS (${latestGpsFix.latitude.toFixed(5)}, ${latestGpsFix.longitude.toFixed(5)})` : 'Center on GPS (Start GPS first)'}
-                  onClick={handleCenterOnGps}
-                  className={`flex min-h-11 min-w-11 lg:min-h-9 lg:min-w-9 shrink-0 items-center justify-center rounded-lg border transition ${
-                    latestGpsFix
-                      ? 'border-red-600 bg-red-700 text-white hover:bg-red-600'
-                      : 'border-[var(--border-default)] bg-[var(--surface-inset)] text-[var(--text-primary)] hover:border-red-600/50'
-                  }`}
+                  disabled={!canEditRoute || !hasRoutePath}
+                  onClick={() => void handleSampleElevation()}
+                  title="Sample terrain elevation for route points"
+                  className="inline-flex min-h-10 lg:min-h-8 shrink-0 items-center justify-center lg:justify-start gap-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--surface-inset)] px-2.5 lg:px-2 text-xs font-semibold text-[var(--text-primary)] hover:border-orange-500/60 disabled:opacity-40 whitespace-nowrap"
                 >
-                  <LocateFixed className="h-4 w-4" aria-hidden="true" />
+                  <Mountain className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span>Fill DEM</span>
                 </button>
-                <div className="hidden sm:block my-0.5 h-px w-7 bg-[var(--border-default)]" />
+                <button
+                  type="button"
+                  disabled={!canEditRoute || !hasRoutePath}
+                  onClick={handleSmoothTrail}
+                  title="Smooth route corners (Chaikin)"
+                  className="inline-flex min-h-10 lg:min-h-8 shrink-0 items-center justify-center lg:justify-start gap-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--surface-inset)] px-2.5 lg:px-2 text-xs font-semibold text-[var(--text-primary)] hover:border-orange-500/60 disabled:opacity-40 whitespace-nowrap"
+                >
+                  <span>Smooth</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={!hasRoutePath}
+                  onClick={handleReverseCourse}
+                  title="Reverse route direction"
+                  className="inline-flex min-h-10 lg:min-h-8 shrink-0 items-center justify-center lg:justify-start gap-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--surface-inset)] px-2.5 lg:px-2 text-xs font-semibold text-[var(--text-primary)] hover:border-orange-500/60 disabled:opacity-40 whitespace-nowrap"
+                >
+                  <ArrowLeftRight className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span>Reverse</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={!canEditRoute || !hasRoutePath}
+                  onClick={handleMirrorOutAndBack}
+                  title="Mirror course into Out & Back"
+                  className="inline-flex min-h-10 lg:min-h-8 shrink-0 items-center justify-center lg:justify-start gap-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--surface-inset)] px-2.5 lg:px-2 text-xs font-semibold text-[var(--text-primary)] hover:border-orange-500/60 disabled:opacity-40 whitespace-nowrap"
+                >
+                  <span>Out &amp; Back</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={!canEditRoute || roadBusy || !hasRoutePath}
+                  onClick={handleCloseLoop}
+                  title="Close route loop back to Start"
+                  className="inline-flex min-h-10 lg:min-h-8 shrink-0 items-center justify-center lg:justify-start gap-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--surface-inset)] px-2.5 lg:px-2 text-xs font-semibold text-[var(--text-primary)] hover:border-orange-500/60 disabled:opacity-40 whitespace-nowrap"
+                >
+                  <span>Close Loop</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={!canEditRoute || !hasRoutePath}
+                  onClick={handleGenerateSplitMarkers}
+                  title="Generate automatic 1 km split checkpoints"
+                  className="inline-flex min-h-10 lg:min-h-8 shrink-0 items-center justify-center lg:justify-start gap-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--surface-inset)] px-2.5 lg:px-2 text-xs font-semibold text-[var(--text-primary)] hover:border-orange-500/60 disabled:opacity-40 whitespace-nowrap"
+                >
+                  <span>Auto 1K</span>
+                </button>
+                {gpsState.status !== 'tracking' ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTrailOption('gps');
+                      handleStartGpsTracking();
+                    }}
+                    title="Start live GPS trail recording"
+                    className="inline-flex min-h-10 lg:min-h-8 shrink-0 items-center justify-center lg:justify-start gap-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--surface-inset)] px-2.5 lg:px-2 text-xs font-semibold text-[var(--text-primary)] hover:border-orange-500/60 whitespace-nowrap"
+                  >
+                    <Play className="h-3.5 w-3.5 shrink-0 text-orange-500" aria-hidden="true" />
+                    <span>Track GPS</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={handleStopGpsTracking}
+                    title="Pause live GPS recording"
+                    className="inline-flex min-h-10 lg:min-h-8 shrink-0 items-center justify-center lg:justify-start gap-1.5 rounded-lg border border-amber-500/60 bg-amber-500/15 px-2.5 lg:px-2 text-xs font-semibold text-amber-800 dark:text-amber-300 whitespace-nowrap"
+                  >
+                    <Square className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    <span>Pause GPS</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   aria-label="Tool shortcut: Clear canvas"
                   title="Clear course canvas"
-                  disabled={isCanvasEmpty && markers.length === 0 && Boolean(geometry.isStartPointRemoved)}
+                  disabled={!canEditRoute || (isCanvasEmpty && markers.length === 0 && Boolean(geometry.isStartPointRemoved))}
                   onClick={handleClearCanvas}
-                  className="flex min-h-11 min-w-11 lg:min-h-9 lg:min-w-9 shrink-0 items-center justify-center rounded-lg border border-[var(--border-default)] bg-[var(--surface-inset)] text-red-700 hover:border-red-600/50 dark:text-red-300 disabled:opacity-40 disabled:cursor-not-allowed"
+                  className="inline-flex min-h-10 lg:min-h-8 shrink-0 items-center justify-center lg:justify-start gap-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--surface-inset)] px-2.5 lg:px-2 text-xs font-semibold text-red-700 hover:border-red-500/60 dark:text-red-400 disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap"
                 >
-                  <Trash2 className="h-4 w-4" aria-hidden="true" />
-                </button>
-                <button
-                  type="button"
-                  aria-label="Tool shortcut: Fullscreen editor"
-                  title="Fullscreen editor (F)"
-                  onClick={() => setStudioFullscreen((v) => !v)}
-                  className="flex min-h-11 min-w-11 lg:min-h-9 lg:min-w-9 shrink-0 items-center justify-center rounded-lg border border-[var(--border-default)] bg-[var(--surface-inset)] text-[var(--text-primary)] hover:border-red-600/50"
-                >
-                  <Maximize2 className="h-4 w-4" aria-hidden="true" />
+                  <Trash2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span>Clear</span>
                 </button>
               </aside>
 
-              <div className="relative min-w-0 flex-1 min-h-[240px] lg:min-h-0 overflow-hidden rounded-xl">
+              <div
+                className={
+                  studioFullscreen
+                    ? 'relative min-w-0 flex-1 min-h-0 overflow-hidden rounded-xl border border-[var(--border-default)]'
+                    : 'relative min-w-0 flex-1 min-h-[300px] lg:min-h-0 overflow-hidden rounded-xl border border-[var(--border-default)]'
+                }
+              >
                 <div className="absolute inset-0">
                   <RouteMapCanvas
                   route={processedRoute}
@@ -2777,16 +4070,19 @@ export default function RouteStudioPanel({
                   selection={selection}
                   selectedMarkerId={selectedMarkerId}
                   theme={detectedTheme}
+                  basemapStyle={activeBasemapStyle}
+                  onBasemapStyleChange={(nextStyle) => setCustomBasemap(nextStyle)}
+                  showMarkerLabels={showMarkerLabels}
                   colorMode={colorMode}
-                  editable
+                  editable={canEditRoute}
                   drawMode={drawMode}
                   eraseRadiusM={eraseRadiusM}
                   paintSpacingM={paintSpacingM}
                   mapPanLocked={mapPanLocked}
                   cursorVisible={startDotVisible}
                   isFullscreen={studioFullscreen}
-                  onToggleFullscreen={() => setStudioFullscreen((v) => !v)}
-                  studioOverlaySlot={studioContextualBar}
+                  fullscreenContainerManaged
+                  onToggleFullscreen={() => handleToggleFullscreen()}
                   hideHud
                   flyToTrigger={flyToTrigger}
                   locateStatus={gpsState.status === 'tracking' ? 'active' : 'idle'}
@@ -2810,14 +4106,83 @@ export default function RouteStudioPanel({
                     lon: pt.lon,
                   }))}
                   heightClassName="h-full"
+                  topLeftOverlay={movingMarkerTopLeftOverlay}
+                  anchoredOverlay={activeMapAnchoredOverlay}
+                  moveMarkerTargetName={activeMovingMarker?.name ?? null}
                   onSelectChainage={handleSelectChainageWithCursor}
                   onSelectMarker={(m) => {
+                    setRouteLineMenu(null);
+                    setPendingPassChoice(null);
                     setSelectedMarkerId(m.id);
                     handleSelectChainageWithCursor(m.chainageM, m.passNumber);
                   }}
+                  onMarkerContextMenu={(m) => {
+                    if (!canEditRoute) return;
+                    setMovingMarkerId(null);
+                    setRouteLineMenu(null);
+                    setPendingPassChoice(null);
+                    setSelectedMarkerId(m.id);
+                    setMarkerContextMenu({
+                      markerId: m.id,
+                      mode: 'actions',
+                      draftName: m.name,
+                    });
+                  }}
+                  onRouteLineClick={(hit) => {
+                    if (!canEditRoute) return;
+                    setMarkerContextMenu(null);
+                    setPendingPassChoice(null);
+                    setRouteLineMenu({
+                      latitude: hit.latitude,
+                      longitude: hit.longitude,
+                      chainageM: hit.chainageM,
+                      passNumber: hit.passNumber,
+                      candidates: hit.candidates,
+                    });
+                  }}
+                  onEmptyMapClick={() => {
+                    setRouteLineMenu(null);
+                    setMarkerContextMenu(null);
+                    setPendingPassChoice(null);
+                  }}
                   onMapClickCoordinate={(lat, lon, proj) => {
-                    if (drawMode === 'place-marker') {
-                      handleAddMarkerAtSelection(lat, lon, activeTab === 'photos' ? 'landmark' : 'aid');
+                    if (movingMarkerId && canEditRoute) {
+                      const targetMarker = markers.find((m) => m.id === movingMarkerId);
+                      const isEndpoint =
+                        targetMarker?.kind === 'start' || targetMarker?.kind === 'finish';
+                      if (!isEndpoint && proj.candidates.length > 1) {
+                        setRouteLineMenu(null);
+                        setMarkerContextMenu(null);
+                        setPendingPassChoice({
+                          mode: 'move',
+                          latitude: lat,
+                          longitude: lon,
+                          markerId: movingMarkerId,
+                          candidates: proj.candidates,
+                        });
+                        return;
+                      }
+                      handleMoveMarkerToCoordinate(movingMarkerId, lat, lon, proj.passNumber);
+                      return;
+                    }
+                    if (drawMode === 'draw') {
+                      roadLinesRef.current = proj.roadLines || [];
+                      void handleDrawRoadPoint(lat, lon, false, roadLinesRef.current, proj.roadSnapToleranceM);
+                    } else if (drawMode === 'place-marker') {
+                      const nextKind: RouteMarkerKind = activeTab === 'photos' ? 'landmark' : 'timing';
+                      if (proj.candidates.length > 1) {
+                        setRouteLineMenu(null);
+                        setMarkerContextMenu(null);
+                        setPendingPassChoice({
+                          mode: 'add',
+                          latitude: lat,
+                          longitude: lon,
+                          kind: nextKind,
+                          candidates: proj.candidates,
+                        });
+                        return;
+                      }
+                      handleAddMarkerAtSelection(lat, lon, nextKind, proj.passNumber);
                     } else if (trailOption === 'gps' && gpsState.status === 'tracking') {
                       handleSetGpsLocation(lat, lon);
                     } else if (hasRoutePath) {
@@ -2850,47 +4215,79 @@ export default function RouteStudioPanel({
               </div>
             </div>
 
-            <div className="hidden sm:block shrink-0">
-              <RouteElevationProfile
-                route={processedRoute}
-                selectedChainageM={selection.chainageM}
-                onSelectChainage={handleSelectChainageWithCursor}
-                markers={markers}
-                selectedMarkerId={selectedMarkerId}
-                onSelectMarker={(m) => setSelectedMarkerId(m.id)}
-                compact
-              />
-            </div>
+            {effectiveElevationOpen && (
+              <div className={studioFullscreen ? 'shrink-0' : 'hidden sm:block shrink-0'}>
+                <RouteElevationProfile
+                  route={processedRoute}
+                  selectedChainageM={selection.chainageM}
+                  onSelectChainage={handleSelectChainageWithCursor}
+                  markers={markers}
+                  selectedMarkerId={selectedMarkerId}
+                  onSelectMarker={(m) => setSelectedMarkerId(m.id)}
+                  compact
+                />
+              </div>
+            )}
           </div>
 
-          {/* Right Inspector Rail (Desktop docked side pane; Mobile overlay sheet when toggled) */}
+          {/* Right Inspector Rail (Desktop collapsible docked pane; Mobile/Fullscreen toggleable tools panel) */}
           <aside
             aria-label="Route Studio inspector"
             className={
-              mobileInspectorOpen
-                ? 'fixed inset-0 z-50 flex flex-col bg-[var(--surface-card)] p-3 lg:static lg:inset-auto lg:z-auto lg:min-h-0 lg:border-l lg:border-[var(--border-default)] lg:p-0'
-                : 'hidden lg:flex lg:min-h-0 lg:flex-col lg:border-l lg:border-[var(--border-default)] lg:bg-[var(--surface-card)]'
+              studioFullscreen
+                ? fullscreenInspectorOpen
+                  ? 'fixed inset-0 z-[60] flex flex-col bg-[var(--surface-card)] p-3 pt-[max(0.75rem,env(safe-area-inset-top))] pb-[max(0.75rem,env(safe-area-inset-bottom))] overscroll-contain lg:static lg:inset-auto lg:z-auto lg:min-h-0 lg:border-l lg:border-[var(--border-default)] lg:p-0'
+                  : 'hidden'
+                : mobileInspectorOpen
+                  ? 'fixed inset-0 z-50 flex flex-col bg-[var(--surface-card)] p-3 lg:static lg:inset-auto lg:z-auto lg:min-h-0 lg:border-l lg:border-[var(--border-default)] lg:p-0'
+                  : desktopInspectorOpen
+                    ? 'hidden lg:flex lg:min-h-0 lg:flex-col lg:border-l lg:border-[var(--border-default)] lg:bg-[var(--surface-card)]'
+                    : 'hidden'
             }
           >
-            <div className="lg:hidden shrink-0 mb-2 space-y-2 border-b border-[var(--border-default)] pb-2">
+            <div
+              className={`${
+                studioFullscreen ? 'shrink-0 border-b border-[var(--border-default)] pb-2 space-y-2 lg:px-3 lg:pt-3' : 'lg:hidden shrink-0 mb-2 space-y-2 border-b border-[var(--border-default)] pb-2'
+              }`}
+            >
               <div className="flex items-center justify-between gap-2">
                 <h2 className="text-base font-semibold text-[var(--text-primary)]">
-                  Studio Inspector
+                  {studioFullscreen ? 'Studio Tools' : 'Studio Inspector'}
                 </h2>
-                <button
-                  type="button"
-                  onClick={() => setMobileInspectorOpen(false)}
-                  aria-label="Close studio inspector"
-                  className="flex min-h-11 min-w-11 items-center justify-center rounded-xl border border-[var(--border-default)]"
-                >
-                  <X className="h-4 w-4" aria-hidden="true" />
-                </button>
+                <div className="flex items-center gap-1.5">
+                  {studioFullscreen && (
+                    <button
+                      type="button"
+                      disabled={!canPublishRoute || !canAssignRoute}
+                      onClick={handleQuickAttachAndPublish}
+                      className="inline-flex min-h-11 lg:min-h-9 items-center gap-1 rounded-xl bg-red-700 px-2.5 text-xs font-semibold text-white hover:bg-red-600 disabled:opacity-45 disabled:cursor-not-allowed"
+                    >
+                      <Flag className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Attach &amp; Publish</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (studioFullscreen) setFullscreenInspectorOpen(false);
+                      else setMobileInspectorOpen(false);
+                    }}
+                    aria-label={studioFullscreen ? 'Close studio tools panel' : 'Close studio inspector'}
+                    className="flex min-h-11 min-w-11 lg:min-h-9 lg:min-w-9 items-center justify-center rounded-xl border border-[var(--border-default)] text-[var(--text-primary)] hover:border-red-600/50"
+                  >
+                    <X className="h-4 w-4" aria-hidden="true" />
+                  </button>
+                </div>
               </div>
-              <div className="flex flex-wrap gap-1.5" role="tablist" aria-label="Mobile studio tabs">
+              <div
+                className="flex flex-nowrap gap-1 overflow-x-auto racepulse-horizontal-scroll"
+                role="tablist"
+                aria-label={studioFullscreen ? 'Fullscreen studio tool tabs' : 'Mobile studio tabs'}
+              >
                 {(
                   [
                     ['course', 'Course & GPS'],
-                    ['markers', 'Checkpoints'],
+                    ['markers', `Checkpoints (${markers.length})`],
                     ['photos', 'Photos'],
                     ['analytics', 'Intel'],
                     ['versions', 'Versions'],
@@ -2902,17 +4299,8 @@ export default function RouteStudioPanel({
                     type="button"
                     role="tab"
                     aria-selected={activeTab === id}
-                    onClick={() => {
-                      setActiveTab(id);
-                      if (id === 'versions' || id === 'publish') {
-                        setMobileInspectorOpen(false);
-                      }
-                    }}
-                    className={`min-h-10 rounded-lg border px-2.5 text-xs font-semibold ${
-                      activeTab === id
-                        ? 'border-red-600 bg-red-700 text-white'
-                        : 'border-[var(--border-default)] bg-[var(--surface-inset)] text-[var(--text-primary)]'
-                    }`}
+                    onClick={() => handleSelectInspectorTab(id)}
+                    className="relative min-h-10 lg:min-h-8 shrink-0 rounded-t-lg border border-transparent px-2.5 text-xs font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)] aria-selected:bg-orange-600/15 aria-selected:text-orange-700 dark:aria-selected:text-orange-400 aria-selected:after:content-[''] aria-selected:after:absolute aria-selected:after:inset-x-0 aria-selected:after:bottom-0 aria-selected:after:border-b-2 aria-selected:after:border-orange-500"
                   >
                     {label}
                   </button>
@@ -2959,18 +4347,50 @@ export default function RouteStudioPanel({
                   </label>
                 </div>
 
+                {/* Quick Map Display & Philippine Venue Jump */}
+                <div className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] p-3 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-xs font-semibold text-[var(--text-primary)]">
+                      Map Display &amp; Quick Jump
+                    </p>
+                    <label className="inline-flex items-center gap-1.5 text-xs font-medium text-[var(--text-secondary)] cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={showMarkerLabels}
+                        onChange={(e) => setShowMarkerLabels(e.target.checked)}
+                        className="rounded border-[var(--border-default)] accent-orange-600"
+                      />
+                      Always show checkpoint labels
+                    </label>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {(
+                      [
+                        ['Baguio Burnham', 16.412, 120.593, 14.5],
+                        ['Cebu IT Park', 10.3304, 123.9064, 14.0],
+                        ['Bukidnon Malaybalay', 8.1575, 125.1277, 13.5],
+                        ['BGC Taguig', 14.5507, 121.0504, 14.5],
+                        ['Clark Parade Grounds', 15.1846, 120.5256, 14.0],
+                        ['Davao Coastal', 7.051, 125.596, 13.5],
+                      ] as const
+                    ).map(([label, lat, lon, zoom]) => (
+                      <button
+                        key={label}
+                        type="button"
+                        onClick={() => handleJumpToPhilippineVenue(label, lat, lon, zoom)}
+                        className="min-h-8 rounded-lg border border-[var(--border-default)] bg-[var(--surface-card)] px-2 text-[11px] font-semibold text-[var(--text-primary)] hover:border-orange-500/60"
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
                 {/* GPX Import */}
                 <div className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] p-3 space-y-2">
                   <p className="text-xs font-semibold text-[var(--text-primary)]">
                     Import GPX Track or Route (max 50 MB, 100,000 points)
                   </p>
-                  <input
-                    ref={gpxInputRef}
-                    type="file"
-                    accept=".gpx,application/gpx+xml,application/xml,text/xml"
-                    onChange={(e) => void handleGpxFileChange(e)}
-                    className="hidden"
-                  />
                   <div className="flex flex-wrap gap-2">
                     <button
                       type="button"
@@ -3372,6 +4792,7 @@ export default function RouteStudioPanel({
                         <button
                           type="button"
                           onClick={handleCloseLoop}
+                          disabled={roadBusy || !hasRoutePath}
                           className="min-h-11 lg:min-h-9 rounded-lg border border-[var(--border-default)] bg-[var(--surface-card)] px-2.5 text-xs font-semibold text-[var(--text-primary)] hover:border-red-600/50"
                         >
                           Close Loop
@@ -3536,12 +4957,13 @@ export default function RouteStudioPanel({
                         <label htmlFor="route-marker-kind" className="block">Kind</label>
                         <Select
                           id="route-marker-kind"
+                          disabled={selectedMarkerIsEndpoint}
                           value={selectedMarker.kind}
                           onChange={(value) => updateSelectedMarker({ kind: value as RouteMarkerKind })}
                           surface="inset"
                           size="sm"
                           triggerClassName="font-normal"
-                          options={MARKER_KINDS.map((k) => ({ value: k, label: k }))}
+                          options={MARKER_KINDS.filter(k => selectedMarkerIsEndpoint || (k !== 'start' && k !== 'finish')).map((k) => ({ value: k, label: k }))}
                         />
                       </div>
                     </div>
@@ -3553,6 +4975,7 @@ export default function RouteStudioPanel({
                           type="number"
                           step="0.0001"
                           value={selectedMarker.latitude}
+                          readOnly={selectedMarkerIsEndpoint}
                           onChange={(e) =>
                             updateSelectedMarker({ latitude: Number(e.target.value) || 0 })
                           }
@@ -3565,6 +4988,7 @@ export default function RouteStudioPanel({
                           type="number"
                           step="0.0001"
                           value={selectedMarker.longitude}
+                          readOnly={selectedMarkerIsEndpoint}
                           onChange={(e) =>
                             updateSelectedMarker({ longitude: Number(e.target.value) || 0 })
                           }
@@ -3578,6 +5002,7 @@ export default function RouteStudioPanel({
                           min={1}
                           max={10}
                           value={selectedMarker.passNumber}
+                          readOnly={selectedMarkerIsEndpoint}
                           onChange={(e) =>
                             updateSelectedMarker({
                               passNumber: Math.max(1, Number(e.target.value) || 1),
@@ -3587,6 +5012,49 @@ export default function RouteStudioPanel({
                         />
                       </label>
                     </div>
+
+                    {!selectedMarkerIsEndpoint && (() => {
+                      const inspectorCandidates = projectCoordinateToRoute(
+                        processedRoute,
+                        selectedMarker.latitude,
+                        selectedMarker.longitude,
+                      ).candidates;
+                      if (inspectorCandidates.length <= 1) return null;
+                      return (
+                        <div className="rounded-xl border border-sky-500/35 bg-sky-500/5 p-2 space-y-1.5">
+                          <p className="text-[11px] font-semibold text-sky-700 dark:text-sky-300">
+                            Overlapping route passes at this point
+                          </p>
+                          <div className="flex flex-wrap gap-1.5">
+                            {inspectorCandidates.map((cand) => {
+                              const isCurrent = (selectedMarker.passNumber || 1) === cand.passNumber;
+                              return (
+                                <button
+                                  key={`${cand.passNumber}_${cand.chainageM}`}
+                                  type="button"
+                                  aria-pressed={isCurrent}
+                                  onClick={() =>
+                                    updateSelectedMarker({
+                                      passNumber: cand.passNumber,
+                                      latitude: cand.latitude,
+                                      longitude: cand.longitude,
+                                    })
+                                  }
+                                  className={`min-h-9 rounded-lg border px-2.5 text-xs font-semibold ${
+                                    isCurrent
+                                      ? 'border-sky-600 bg-sky-600 text-white'
+                                      : 'border-[var(--border-default)] bg-[var(--surface-card)] text-[var(--text-primary)] hover:border-sky-500'
+                                  }`}
+                                >
+                                  {cand.passLabel || `Pass ${cand.passNumber}`} ·{' '}
+                                  {(cand.chainageM / 1000).toFixed(2)} km
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      );
+                    })()}
 
                     <p className="text-[var(--text-secondary)]">
                       Anchored at <strong>{(selectedMarker.chainageM / 1000).toFixed(2)} km</strong> ·
@@ -3629,8 +5097,8 @@ export default function RouteStudioPanel({
                           size="sm"
                           triggerClassName="font-normal"
                           options={[
-                            { value: '', label: 'Informational only' },
-                            ...targetRace.checkpoints.map((cp) => ({
+                            { value: '', label: selectedMarker.kind === 'timing' ? 'Auto-create in Race Setup' : 'Informational only' },
+                            ...targetRace.checkpoints.filter((cp) => !cp.routeCheckpoint || (cp.routeCheckpoint.distanceId === targetDistanceId && cp.routeCheckpoint.markerId === selectedMarker.id)).map((cp) => ({
                               value: cp.id,
                               label: `#${cp.order + 1} ${cp.label}`,
                             })),
@@ -3642,7 +5110,8 @@ export default function RouteStudioPanel({
                         <input
                           type="number"
                           min={0}
-                          value={selectedMarker.cutoffMinutes ?? ''}
+                          disabled={targetRace.checkpoints.some((cp) => cp.id === (selectedMarker.timingCheckpointId || routeCheckpointId(targetDistanceId, selectedMarker.id)))}
+                          value={targetRace.checkpoints.find((cp) => cp.id === (selectedMarker.timingCheckpointId || routeCheckpointId(targetDistanceId, selectedMarker.id)))?.cutoffMinutes ?? (targetRace.checkpoints.some((cp) => cp.id === (selectedMarker.timingCheckpointId || routeCheckpointId(targetDistanceId, selectedMarker.id))) ? '' : selectedMarker.cutoffMinutes ?? '')}
                           onChange={(e) =>
                             updateSelectedMarker({
                               cutoffMinutes: e.target.value ? Number(e.target.value) : undefined,
@@ -3685,18 +5154,48 @@ export default function RouteStudioPanel({
                       </div>
                     </div>
 
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const filtered = markers.filter((m) => m.id !== selectedMarker.id);
-                        pushHistory(geometry, filtered);
-                        setSelectedMarkerId(filtered[0]?.id || '');
-                      }}
-                      className="inline-flex min-h-10 items-center gap-1.5 rounded-xl border border-red-500/40 px-3 text-xs font-semibold text-red-700 hover:bg-red-500/10 dark:text-red-300"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                      Remove marker
-                    </button>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={!canEditRoute}
+                        onClick={() => {
+                          setMarkerContextMenu(null);
+                          setRouteLineMenu(null);
+                          setDrawMode('view');
+                          setMovingMarkerId(selectedMarker.id);
+                          if (studioFullscreen) setFullscreenInspectorOpen(false);
+                          setMobileInspectorOpen(false);
+                          setStatusNotice(
+                            `Click anywhere on the route or map to move ${selectedMarker.name}. Press Esc to cancel.`,
+                          );
+                        }}
+                        className="inline-flex min-h-10 items-center gap-1.5 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] px-3 text-xs font-semibold text-[var(--text-primary)] hover:border-red-600/50 disabled:opacity-45"
+                      >
+                        <Move className="h-3.5 w-3.5" aria-hidden="true" />
+                        Move on map
+                      </button>
+                      {selectedMarkerIsEndpoint ? (
+                        <button
+                          type="button"
+                          disabled={!canEditRoute}
+                          onClick={() => handleDeleteMarker(selectedMarker.id)}
+                          className="inline-flex min-h-10 items-center gap-1.5 rounded-xl border border-red-500/40 px-3 text-xs font-semibold text-red-700 hover:bg-red-500/10 dark:text-red-300 disabled:opacity-45"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                          Clear route &amp; gates
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={!canEditRoute}
+                          onClick={() => handleDeleteMarker(selectedMarker.id)}
+                          className="inline-flex min-h-10 items-center gap-1.5 rounded-xl border border-red-500/40 px-3 text-xs font-semibold text-red-700 hover:bg-red-500/10 dark:text-red-300 disabled:opacity-45"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                          Remove marker
+                        </button>
+                      )}
+                    </div>
                   </div>
                 )}
               </section>
@@ -4415,14 +5914,14 @@ export default function RouteStudioPanel({
                     if (syncEntry.state === 'pending') {
                       return (
                         <span role="status" className="font-semibold text-[var(--text-secondary)]">
-                          Syncing course to runners...
+                          Syncing course and timing checkpoints...
                         </span>
                       );
                     }
                     if (syncEntry.state === 'synced') {
                       return (
                         <span role="status" className="font-semibold text-emerald-700 dark:text-emerald-400">
-                          Live for runners
+                          Live for runners · Race Setup synced
                         </span>
                       );
                     }

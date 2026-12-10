@@ -73,6 +73,19 @@ Free distances continue using the normal registration flow. A paid runner is
 sent to PayMongo Checkout, then RacePulse waits for the verified webhook before
 showing the registration under **My Races**.
 
+## Optional environment parameters
+
+- `PAYMENTS_APP_URL` defaults to `https://racepulseph.com`. Web checkouts started from `https://racepulseph.com`, `https://www.racepulseph.com`, or `https://racepulseph.web.app` automatically preserve their own return origin so the runner's signed-in session stays intact on return.
+- `PAYMONGO_PAYMENT_METHODS` defaults to `card,gcash,paymaya,qrph`. If a specific channel is still pending activation in your PayMongo live account, set this comma-separated parameter (for example `gcash,qrph,paymaya`) so Checkout sessions only request enabled channels.
+
+## Verify production readiness
+
+```bash
+curl -s https://asia-southeast1-racepulseph.cloudfunctions.net/paymentsApi/health
+```
+
+Expected response when both secrets are bound: `{"ok":true,"configured":true}`.
+
 ## Important operational notes
 
 - Do not mark a runner paid manually in Firestore. Payment fields are locked

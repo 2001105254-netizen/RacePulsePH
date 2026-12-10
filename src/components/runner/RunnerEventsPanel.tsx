@@ -48,6 +48,7 @@ import {
   previewDistanceCoupon,
   type CouponPreviewResponse,
 } from '../../lib/payments';
+import { parsePaymentReturnParams, stripPaymentReturnParamsFromUrl } from '../../lib/paymentReturn';
 import { normalizeCouponCode } from '../../lib/coupons';
 import { buildHumanFormSignals } from '../../lib/botProtection';
 import { computeBackoffMs } from '../../lib/resilientFetch';
@@ -75,14 +76,12 @@ import DialogSurface from '../ui/DialogSurface';
 import { Select } from '../ui/Select';
 import InviteFriendSheet from './InviteFriendSheet';
 import {
-  RunnerBottomSheetDetent,
   RunnerFilterRail,
   RunnerFloatingStatusPill,
   RunnerQueueSkeleton,
   RunnerTelemetryStrip,
   RunnerThumbActionBar,
   type QueueStatusTone,
-  type SheetDetent,
 } from './RunnerMobilePrimitives';
 import {
   computeRegistrationCountdown,
@@ -752,9 +751,10 @@ function OpenEventCanvasView({
   onOpenLightbox: (media: { title: string; subtitle: string; src: string; alt: string }) => void;
   onBack: () => void;
 }) {
-  const [detent, setDetent] = useState<SheetDetent>('peek');
-  const statusLabel = existingForRace ? `Bib #${existingForRace.bibNumber}` : 'Reg Open';
+  const baseStatusLabel = existingForRace ? `Bib #${existingForRace.bibNumber}` : 'Reg Open';
+  const statusLabel = isTestRace(race) ? `Test Run · ${baseStatusLabel}` : baseStatusLabel;
   const statusTone: QueueStatusTone = existingForRace ? 'joined' : 'open';
+  const canvasRedirectUrl = getRaceRegistrationRedirectUrl(race);
 
   return (
     <div
@@ -789,12 +789,8 @@ function OpenEventCanvasView({
         }
       />
 
-      {/* Upper 60-70% Course Map & Event Overview Canvas */}
-      <div
-        className={`flex-1 min-h-0 overflow-y-auto overscroll-y-contain scroll-pt-24 scroll-pb-48 pt-[calc(76px+var(--rp-safe-top))] px-3 space-y-3 ${
-          detent === 'half' ? 'pb-[52dvh]' : 'pb-[184px]'
-        }`}
-      >
+      {/* Unified In-View Scrollable Event Overview, Course, Frames & Full Specifications */}
+      <div className="flex-1 min-h-0 overflow-y-auto overscroll-y-contain scroll-pt-24 pt-[calc(76px+var(--rp-safe-top))] pb-[calc(1.5rem+var(--rp-safe-bottom))] px-3 space-y-3">
         <RunnerTelemetryStrip
           ariaLabel="Event summary metrics"
           className="rounded-xl border border-[var(--border-default)]"
@@ -804,6 +800,48 @@ function OpenEventCanvasView({
             { key: 'fee', label: 'Entry Fee', value: formatFeeRangePH(raceDistances), accent: 'red', wide: true },
           ]}
         />
+
+        <section
+          aria-label="Event registration and actions"
+          className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] p-3 space-y-2.5"
+        >
+          <div className="min-w-0">
+            <p className="text-xs font-semibold text-[var(--text-primary)] truncate">
+              {race.name}{isTestRace(race) ? ' · Test Run' : ''}
+            </p>
+            <p className="text-xs text-[var(--text-secondary)] truncate tabular-nums">
+              {race.date} · {formatFeeRangePH(raceDistances)} · {raceDistances.length || 1} dist
+            </p>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={onStartForm}
+              disabled={!canRegister}
+              className="min-h-11 flex-1 px-4 rounded-xl bg-red-700 hover:bg-red-600 text-white text-xs font-semibold inline-flex items-center justify-center gap-2 transition-colors disabled:opacity-50 cursor-pointer"
+            >
+              <span>{canvasRedirectUrl ? 'Register' : existingForRace ? 'Update Entry' : 'Register Now'}</span>
+              {canvasRedirectUrl ? (
+                <ExternalLink className="w-4 h-4" aria-hidden="true" />
+              ) : (
+                <ArrowRight className="w-4 h-4" aria-hidden="true" />
+              )}
+              {canvasRedirectUrl && (
+                <span className="sr-only"> (opens external registration in a new tab)</span>
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={onBrowseAllRaces}
+              aria-label="View official standings"
+              className="min-h-11 min-w-11 px-3 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] text-xs font-semibold text-[var(--text-primary)] inline-flex items-center justify-center gap-1.5 shrink-0 cursor-pointer"
+            >
+              <Trophy className="w-4 h-4 text-red-700 dark:text-red-400" aria-hidden="true" />
+              <span className="hidden min-[360px]:inline">Standings</span>
+            </button>
+          </div>
+        </section>
 
         {race.posterImage && (
           <button
@@ -839,68 +877,24 @@ function OpenEventCanvasView({
           })}
           compact
         />
-      </div>
 
-      {/* 3-Detent Bottom Sheet: Quick Summary CTA & Full Spec Manifest */}
-      <RunnerBottomSheetDetent
-        detent={detent}
-        onDetentChange={setDetent}
-        ariaLabel="Event registration and specifications"
-        peekSummary={
-          <div className="min-w-0">
-            <p className="text-xs font-semibold text-[var(--text-primary)] truncate">{race.name}</p>
-            <p className="text-xs text-[var(--text-secondary)] truncate tabular-nums">
-              {race.date} · {formatFeeRangePH(raceDistances)} · {raceDistances.length || 1} dist
-            </p>
-          </div>
-        }
-        primaryAction={
-          <div className="flex items-center gap-2">
-            {(() => {
-              const canvasRedirectUrl = getRaceRegistrationRedirectUrl(race);
-              return (
-                <button
-                  type="button"
-                  onClick={onStartForm}
-                  disabled={!canRegister}
-                  className="min-h-11 flex-1 px-4 rounded-xl bg-red-700 hover:bg-red-600 text-white text-xs font-semibold inline-flex items-center justify-center gap-2 transition-colors disabled:opacity-50"
-                >
-                  <span>{canvasRedirectUrl ? 'Register' : existingForRace ? 'Update Entry' : 'Register Now'}</span>
-                  {canvasRedirectUrl ? (
-                    <ExternalLink className="w-4 h-4" aria-hidden="true" />
-                  ) : (
-                    <ArrowRight className="w-4 h-4" aria-hidden="true" />
-                  )}
-                  {canvasRedirectUrl && (
-                    <span className="sr-only"> (opens external registration in a new tab)</span>
-                  )}
-                </button>
-              );
-            })()}
-            <button
-              type="button"
-              onClick={onBrowseAllRaces}
-              aria-label="View official standings"
-              className="min-h-11 min-w-11 px-3 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] text-xs font-semibold text-[var(--text-primary)] inline-flex items-center justify-center gap-1.5 shrink-0"
-            >
-              <Trophy className="w-4 h-4 text-red-700 dark:text-red-400" aria-hidden="true" />
-              <span className="hidden min-[360px]:inline">Standings</span>
-            </button>
-          </div>
-        }
-      >
-        <OpenEventDetailsSections
-          uid={uid}
-          race={race}
-          raceDistances={raceDistances}
-          existingForRace={existingForRace}
-          preferredDistance={preferredDistance}
-          friendIdentity={friendIdentity}
-          sharedFriends={sharedFriends}
-          canInvite={canInvite}
-          onOpenLightbox={onOpenLightbox}
-        />
-      </RunnerBottomSheetDetent>
+        <section
+          aria-label="Event specifications"
+          className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] px-3"
+        >
+          <OpenEventDetailsSections
+            uid={uid}
+            race={race}
+            raceDistances={raceDistances}
+            existingForRace={existingForRace}
+            preferredDistance={preferredDistance}
+            friendIdentity={friendIdentity}
+            sharedFriends={sharedFriends}
+            canInvite={canInvite}
+            onOpenLightbox={onOpenLightbox}
+          />
+        </section>
+      </div>
     </div>
   );
 }
@@ -1023,6 +1017,8 @@ export default function RunnerEventsPanel({
   const [paymentReturn, setPaymentReturn] = useState<PaymentStatusResponse | null>(null);
   const [checkingPayment, setCheckingPayment] = useState(false);
   const [paymentPollTimedOut, setPaymentPollTimedOut] = useState(false);
+  const [paymentReturnCancelled, setPaymentReturnCancelled] = useState(false);
+  const [paymentReturnError, setPaymentReturnError] = useState('');
   const [paymentCheckNonce, setPaymentCheckNonce] = useState(0);
   const [honeypot, setHoneypot] = useState('');
   const [turnstileToken, setTurnstileToken] = useState('');
@@ -1093,10 +1089,23 @@ export default function RunnerEventsPanel({
     return () => onCanvasModeChange?.(false);
   }, [isCompact, mobileInspecting, inFormFlow, onCanvasModeChange]);
 
+  const clearPaymentReturnQuery = () => {
+    if (typeof window === 'undefined') return;
+    window.history.replaceState({}, '', stripPaymentReturnParamsFromUrl(window.location.href));
+  };
+
+  const dismissPaymentReturnNotice = () => {
+    setPaymentReturn(null);
+    setPaymentReturnCancelled(false);
+    setPaymentReturnError('');
+    setPaymentPollTimedOut(false);
+    clearPaymentReturnQuery();
+  };
+
   // Payment-provider return verification (webhook remains the authoritative writer).
   // Bounded to MAX_PAYMENT_POLLS attempts with exponential backoff and hidden-tab pause.
   useEffect(() => {
-    const paymentId = new URLSearchParams(window.location.search).get('payment');
+    const { paymentId, cancelled: returnedCancelled } = parsePaymentReturnParams(window.location.search);
     if (!paymentId) return;
     const MAX_PAYMENT_POLLS = 24;
     let cancelled = false;
@@ -1104,6 +1113,8 @@ export default function RunnerEventsPanel({
     let attempts = 0;
 
     setPaymentPollTimedOut(false);
+    setPaymentReturnError('');
+    setPaymentReturnCancelled(returnedCancelled);
 
     const scheduleCheck = (delayMs: number) => {
       if (cancelled) return;
@@ -1131,7 +1142,12 @@ export default function RunnerEventsPanel({
         setPaymentReturn(payment);
         setSelectedRaceId(payment.raceId);
         if (payment.status === 'paid') {
-          window.history.replaceState({}, '', window.location.pathname);
+          setPaymentReturnCancelled(false);
+          clearPaymentReturnQuery();
+          return;
+        }
+        if (returnedCancelled) {
+          setPaymentReturnCancelled(true);
           return;
         }
         if (payment.status === 'pending' || payment.status === 'creating') {
@@ -1147,11 +1163,13 @@ export default function RunnerEventsPanel({
           scheduleCheck(delayMs);
         }
       } catch (err: any) {
-        if (!cancelled) {
+        if (!cancelled && !returnedCancelled) {
           if (err instanceof PaymentRequestError && err.status === 429) {
             setPaymentPollTimedOut(true);
           }
-          setError(err.message || 'We could not verify your payment yet. Please refresh in a moment.');
+          const msg = err.message || 'We could not verify your payment yet. Please refresh in a moment.';
+          setPaymentReturnError(msg);
+          setError(msg);
         }
       } finally {
         if (!cancelled) setCheckingPayment(false);
@@ -2924,14 +2942,14 @@ export default function RunnerEventsPanel({
                     </div>
                   )}
 
-                  {(checkingPayment || ((paymentReturn?.status === 'pending' || paymentReturn?.status === 'creating') && !paymentPollTimedOut)) && (
+                  {(checkingPayment || (!paymentReturnCancelled && (paymentReturn?.status === 'pending' || paymentReturn?.status === 'creating') && !paymentPollTimedOut)) && (
                     <p className="text-xs text-amber-900 dark:text-amber-300 border border-amber-500/30 bg-amber-500/10 rounded-xl px-3 py-2 flex items-center gap-2">
                       <RefreshCw className="w-3.5 h-3.5 motion-safe:animate-spin shrink-0" aria-hidden="true" />
                       Verifying your PayMongo payment securely...
                     </p>
                   )}
 
-                  {paymentPollTimedOut && (paymentReturn?.status === 'pending' || paymentReturn?.status === 'creating') && (
+                  {paymentPollTimedOut && !paymentReturnCancelled && (paymentReturn?.status === 'pending' || paymentReturn?.status === 'creating') && (
                     <div
                       role="status"
                       className="text-xs text-amber-900 dark:text-amber-300 border border-amber-500/30 bg-amber-500/10 rounded-xl px-3 py-2.5 flex flex-wrap items-center justify-between gap-2"
@@ -2948,12 +2966,14 @@ export default function RunnerEventsPanel({
                     </div>
                   )}
 
-                  {(paymentReturn?.status === 'failed' || paymentReturn?.status === 'expired') && (
+                  {(paymentReturnCancelled || paymentReturn?.status === 'failed' || paymentReturn?.status === 'expired') && (
                     <p
                       role="alert"
                       className="text-xs text-red-700 dark:text-red-400 border border-red-500/30 bg-red-500/10 rounded-xl px-3 py-2"
                     >
-                      Your checkout was not completed. No registration or charge was created; you may retry payment anytime.
+                      {paymentReturnCancelled
+                        ? 'PayMongo checkout was cancelled before payment completed. No registration or charge was created; you may retry checkout anytime.'
+                        : 'Your checkout was not completed. No registration or charge was created; you may retry payment anytime.'}
                     </p>
                   )}
 
@@ -3304,6 +3324,128 @@ export default function RunnerEventsPanel({
         />
       ) : (
         <div id="runner_events_directory_main" className="w-full flex flex-col flex-1 min-h-0 min-[600px]:overflow-hidden">
+          {(checkingPayment ||
+            paymentReturnCancelled ||
+            Boolean(paymentReturnError) ||
+            Boolean(paymentReturn)) && (
+            <div className="shrink-0 mx-3 mt-2 mb-1 space-y-2">
+              {(checkingPayment ||
+                (!paymentReturnCancelled &&
+                  (paymentReturn?.status === 'pending' || paymentReturn?.status === 'creating') &&
+                  !paymentPollTimedOut)) && (
+                <div
+                  role="status"
+                  className="rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2.5 text-xs font-semibold text-amber-900 dark:text-amber-300 flex items-center justify-between gap-2"
+                >
+                  <span className="flex items-center gap-2 min-w-0">
+                    <RefreshCw className="w-4 h-4 motion-safe:animate-spin shrink-0" aria-hidden="true" />
+                    <span>
+                      Verifying your PayMongo payment{paymentReturn?.raceName ? ` for ${paymentReturn.raceName}` : ''} securely...
+                    </span>
+                  </span>
+                </div>
+              )}
+
+              {paymentPollTimedOut &&
+                !paymentReturnCancelled &&
+                (paymentReturn?.status === 'pending' || paymentReturn?.status === 'creating') && (
+                  <div
+                    role="status"
+                    className="rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2.5 text-xs text-amber-900 dark:text-amber-300 flex flex-wrap items-center justify-between gap-2"
+                  >
+                    <span className="font-semibold">
+                      Payment confirmation is taking longer than expected. Refresh once your PayMongo payment completes.
+                    </span>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        disabled={checkingPayment}
+                        onClick={() => setPaymentCheckNonce((n) => n + 1)}
+                        className="min-h-11 lg:min-h-9 px-3 rounded-lg border border-amber-600/40 bg-amber-500/15 font-semibold hover:bg-amber-500/25 transition-colors cursor-pointer"
+                      >
+                        Refresh status
+                      </button>
+                      <button
+                        type="button"
+                        onClick={dismissPaymentReturnNotice}
+                        aria-label="Dismiss payment verification notice"
+                        className="min-h-11 min-w-11 lg:min-h-9 lg:min-w-9 rounded-lg inline-flex items-center justify-center hover:bg-amber-500/15 cursor-pointer"
+                      >
+                        <X className="w-4 h-4" aria-hidden="true" />
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+              {(paymentReturnCancelled || paymentReturn?.status === 'failed' || paymentReturn?.status === 'expired') && (
+                <div
+                  role="alert"
+                  className="rounded-xl border border-red-500/35 bg-red-500/10 px-3 py-2.5 text-xs text-red-700 dark:text-red-300 flex flex-wrap items-center justify-between gap-2"
+                >
+                  <span className="flex items-center gap-2 min-w-0 font-semibold">
+                    <AlertTriangle className="w-4 h-4 shrink-0" aria-hidden="true" />
+                    <span>
+                      {paymentReturnCancelled
+                        ? `PayMongo checkout${paymentReturn?.raceName ? ` for ${paymentReturn.raceName}` : ''} was cancelled. No registration or charge was created.`
+                        : `Your checkout${paymentReturn?.raceName ? ` for ${paymentReturn.raceName}` : ''} was not completed. No registration or charge was created.`}
+                    </span>
+                  </span>
+                  <div className="flex items-center gap-2 shrink-0">
+                    {selectedRace && can('personal.register') && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          dismissPaymentReturnNotice();
+                          handleStartRegistration(selectedRace);
+                        }}
+                        className="min-h-11 lg:min-h-9 px-3 rounded-lg bg-red-700 hover:bg-red-600 text-white font-semibold transition-colors cursor-pointer"
+                      >
+                        Try checkout again
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={dismissPaymentReturnNotice}
+                      aria-label="Dismiss cancelled checkout notice"
+                      className="min-h-11 min-w-11 lg:min-h-9 lg:min-w-9 rounded-lg inline-flex items-center justify-center hover:bg-red-500/15 cursor-pointer"
+                    >
+                      <X className="w-4 h-4" aria-hidden="true" />
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {paymentReturnError && !checkingPayment && !paymentReturnCancelled && (
+                <div
+                  role="alert"
+                  className="rounded-xl border border-red-500/35 bg-red-500/10 px-3 py-2.5 text-xs text-red-700 dark:text-red-300 flex flex-wrap items-center justify-between gap-2"
+                >
+                  <span className="flex items-center gap-2 min-w-0 font-semibold">
+                    <AlertTriangle className="w-4 h-4 shrink-0" aria-hidden="true" />
+                    <span>{paymentReturnError}</span>
+                  </span>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setPaymentCheckNonce((n) => n + 1)}
+                      className="min-h-11 lg:min-h-9 px-3 rounded-lg border border-red-600/40 bg-red-500/15 font-semibold hover:bg-red-500/25 transition-colors cursor-pointer"
+                    >
+                      Retry check
+                    </button>
+                    <button
+                      type="button"
+                      onClick={dismissPaymentReturnNotice}
+                      aria-label="Dismiss payment status error"
+                      className="min-h-11 min-w-11 lg:min-h-9 lg:min-w-9 rounded-lg inline-flex items-center justify-center hover:bg-red-500/15 cursor-pointer"
+                    >
+                      <X className="w-4 h-4" aria-hidden="true" />
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
           {deepLinkNotice && (
             <div
               role="alert"
@@ -3521,7 +3663,7 @@ export default function RunnerEventsPanel({
                                 </span>
                                 {isTestRace(race) && (
                                   <span className="inline-flex items-center px-2 py-0.5 rounded-lg border border-amber-500/35 bg-amber-500/10 text-xs font-semibold text-amber-800 dark:text-amber-300">
-                                    Test
+                                    Test Run
                                   </span>
                                 )}
                                 {countdown && (
@@ -3817,6 +3959,11 @@ export default function RunnerEventsPanel({
                       >
                         {existingForRace ? `Bib #${existingForRace.bibNumber}` : 'Registration Open'}
                       </span>
+                      {isTestRace(selectedRace) && (
+                        <span className="inline-flex items-center px-2 py-0.5 rounded-full border border-amber-500/35 bg-amber-500/10 text-xs font-semibold whitespace-nowrap text-amber-800 dark:text-amber-300">
+                          Test Run
+                        </span>
+                      )}
                       <span className="inline-flex items-center gap-1 text-xs font-mono font-semibold tabular-nums whitespace-nowrap text-[var(--text-secondary)]">
                         <Calendar className="w-3.5 h-3.5 text-red-700 dark:text-red-400" aria-hidden="true" />
                         {selectedRace.date}

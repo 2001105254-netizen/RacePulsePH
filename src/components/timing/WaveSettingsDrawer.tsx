@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { CalendarClock, Clock, Radio, ShieldAlert, X } from 'lucide-react';
 import { DEFAULT_PRE_START_LEAD_MINUTES, resolveWaveTimingSettings } from '../../lib/rfidAutoArm';
 import type { WaveTimingSettings } from '../../types';
+import { DatePicker } from '../ui/DatePicker';
 import { toLocalDateTimeInputValue } from './timingConsoleHelpers';
 
 interface WaveSettingsDrawerProps {
@@ -136,14 +137,17 @@ export function WaveSettingsDrawer({
               <CalendarClock className="w-4 h-4 text-red-700 dark:text-red-400 shrink-0" aria-hidden="true" />
               <span>Scheduled Gun Start Time</span>
             </label>
-            <input
+            <DatePicker
               id="wave-drawer-gun-time"
-              type="datetime-local"
-              step="1"
+              mode="datetime"
+              includeSeconds
+              clearable
+              surface="card"
               disabled={!canEditSchedule || saving}
               value={scheduledLocal}
-              onChange={(e) => setScheduledLocal(e.target.value)}
-              className="w-full min-h-11 rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] px-3 text-xs font-mono font-semibold text-[var(--text-primary)] disabled:opacity-60"
+              onChange={setScheduledLocal}
+              placeholder="Not scheduled"
+              triggerClassName="text-xs"
             />
             <p className="text-[11px] text-[var(--text-secondary)] leading-relaxed">
               Sets the official gun clock for {waveKey} and drives the header pre-start countdown.

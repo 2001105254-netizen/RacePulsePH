@@ -131,18 +131,24 @@ html {
   --surface-card: oklch(0.192 0.005 285);
   --surface-inset: oklch(0.228 0.006 285);
   --surface-hover: oklch(0.264 0.007 285);
-  --border-default: oklch(0.968 0.003 285 / 0.14);
-  --border-subtle: oklch(0.968 0.003 285 / 0.08);
-  --border-control: oklch(0.555 0.012 285);
+  --border-default: oklch(0.968 0.003 285 / 0.22);
+  --border-subtle: oklch(0.968 0.003 285 / 0.13);
+  --border-control: oklch(0.640 0.010 285);
   --border-button: var(--border-control);
-  --border-strong: oklch(0.555 0.012 285);
-  --text-primary: oklch(0.968 0.003 285);
-  --text-secondary: oklch(0.712 0.010 285);
+  --border-strong: oklch(0.640 0.010 285);
+  --text-primary: oklch(0.975 0.002 285);
+  --text-secondary: oklch(0.835 0.007 285);
   --text-muted: var(--text-secondary);
-  --scrollbar-thumb: oklch(57% 0.01 25);
-  --scrollbar-thumb-hover: oklch(71% 0.008 25);
-  --scrollbar-thumb-active: oklch(85% 0.006 25);
+  --scrollbar-thumb: oklch(62% 0.01 25);
+  --scrollbar-thumb-hover: oklch(75% 0.008 25);
+  --scrollbar-thumb-active: oklch(88% 0.006 25);
   color-scheme: dark;
+}
+
+.dark input::placeholder,
+.dark textarea::placeholder {
+  color: oklch(0.760 0.008 285);
+  opacity: 1;
 }
 
 html {
@@ -267,6 +273,25 @@ video {
   display: none;
   width: 0;
   height: 0;
+}
+
+/* Route Studio switches from a horizontal dock to a bounded vertical rail. */
+.rp-route-tool-rail {
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) transparent;
+  touch-action: pan-x;
+}
+
+@media (min-width: 640px) {
+  .rp-route-tool-rail {
+    overflow-x: hidden;
+    overflow-y: auto;
+    scrollbar-gutter: stable;
+    align-self: stretch;
+    touch-action: pan-y;
+  }
 }
 
 /* iOS Safari auto-zooms in on any <input>/<textarea>/<select> whose computed
@@ -493,7 +518,8 @@ html[data-live-rankings-open="true"] .brand-nav {
 @media (forced-colors: active) {
   .glass-panel,
   .glass-inset,
-  .brand-nav {
+  .brand-nav,
+  [data-rp-datepicker-popover] {
     border-color: CanvasText;
   }
 
@@ -509,6 +535,12 @@ html[data-live-rankings-open="true"] .brand-nav {
   [aria-selected="true"],
   [aria-pressed="true"] {
     outline: 2px solid Highlight;
+  }
+
+  [data-rp-datepicker-day][aria-selected="true"] {
+    background-color: Highlight;
+    color: HighlightText;
+    border-color: Highlight;
   }
 }
 

@@ -1,13 +1,13 @@
 import { useAccess, useScopedRaces, authenticatedFetch } from '../lib/access';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { collection, doc, onSnapshot, setDoc, updateDoc, deleteField, deleteDoc, getDocs, query, runTransaction, where, writeBatch, type UpdateData } from 'firebase/firestore';
+import { collection, doc, getDoc, onSnapshot, setDoc, updateDoc, deleteField, deleteDoc, getDocs, query, runTransaction, where, writeBatch, type UpdateData } from 'firebase/firestore';
 import { getDownloadURL, ref as storageRef, uploadBytes } from 'firebase/storage';
 import { auth, db } from '../firebase';
 import { storage } from '../firebaseStorage';
 import { dataUrlToImageBlob, imageExtensionForMime, resizeImageToDataUrl, resizeImageToDataUrlContain } from '../lib/image';
 import { subscribeRacePublishedCourses } from '../lib/routes/routeStore';
 import type { PublishedRaceRoute } from '../lib/routes/types';
-import { AgeCategory, CheckpointType, Gender, Race, RaceBibCustomFont, RaceBibFont, RaceBibTemplate, RaceDistance, RaceDistanceCoupon, RaceEntryCategory, RunnerProfile, UserProfile } from '../types';
+import { AgeCategory, Checkpoint, CheckpointType, Gender, Race, RaceBibCustomFont, RaceBibFont, RaceBibTemplate, RaceDistance, RaceDistanceCoupon, RaceEntryCategory, RunnerProfile, UserProfile, UserRole } from '../types';
 import {
   buildCouponBatchOperations,
   computeFixedCouponTotals,
@@ -34,23 +34,65 @@ import {
   isValidClockTimeHm,
 } from '../lib/distanceSchedule';
 import { ensureRaceBibCustomFont, raceBibFontFamily } from '../lib/raceBibFont';
-import { seedTestRaceRunner } from '../lib/testRaceSeed';
+import { canDeleteTestRace, isTestRace as isTestRaceDoc, resolveAssignedTestRunnerUid } from '../lib/raceModes';
+import { deleteTestRace, removeSeededTestRaceRunnerIfUnused, seedTestRaceRunner } from '../lib/testRaceSeed';
+import { AccountRequestError, searchRunnerFriends } from '../lib/accountSecurity';
 import { useAndroidBackHandler } from '../lib/capacitorAndroid';
 import { useFormDraft } from '../hooks/useFormDraft';
 import { AdminPageHeader, AdminPageShell } from './admin/AdminPageChrome';
+import { DatePicker } from './ui/DatePicker';
 import DialogSurface from './ui/DialogSurface';
 import DraftStatusBanner from './ui/DraftStatusBanner';
 import { useFeedback } from './ui/FeedbackProvider';
-import { Select } from './ui/Select';
+import { Select, type SelectBadgeTone, type SelectOption } from './ui/Select';
 import { QRCodeSVG } from 'qrcode.react';
 import { Flag, Trash2, Plus, Save, Pencil, RefreshCw, Users2, FileDown, ImagePlus, X, QrCode, Copy, Download, MapPinned, Search, Upload, Eye, UserCheck, Tag, ExternalLink } from 'lucide-react';
 
 interface CheckpointDraft {
+  routeCheckpoint?: Checkpoint['routeCheckpoint'];
   id: string;
   label: string;
   type: CheckpointType;
   mandatory: boolean;
   cutoffMinutes: string;
+}
+
+const SETUP_SECTIONS = [
+  { id: 'details', title: 'Event details', description: 'Name, date, visibility and organizer team.' },
+  { id: 'distances', title: 'Distances & categories', description: 'Distances, prices, wave schedules, cutoffs and awards.' },
+  { id: 'courses', title: 'Courses & checkpoints', description: 'Publish a GPX course for each distance and manage race timing gates.' },
+  { id: 'registration', title: 'Registration & payment', description: 'Registration availability, links and payment methods.' },
+  { id: 'artwork', title: 'Poster & inclusions', description: 'Event artwork, race kits and inclusions.' },
+  { id: 'bibs', title: 'Bib designs', description: 'Default, distance and entry-category bib templates.' },
+] as const;
+type SetupSectionId = typeof SETUP_SECTIONS[number]['id'];
+
+function SetupSection({ id, active, children }: { id: SetupSectionId; active: SetupSectionId; children: React.ReactNode }) {
+  return <div data-setup-section={id} hidden={active !== id} className="min-w-0 space-y-4">{children}</div>;
+}
+
+function checkpointDraft(cp: Checkpoint, index: number, total: number): CheckpointDraft {
+  return { id: cp.id, label: cp.label, type: cp.type || (index === 0 ? 'start' : index === total - 1 ? 'finish' : 'intermediate'), mandatory: cp.mandatory !== false, cutoffMinutes: cp.cutoffMinutes ? String(cp.cutoffMinutes) : '', ...(cp.routeCheckpoint ? { routeCheckpoint: cp.routeCheckpoint } : {}) };
+}
+
+function mergeRouteCheckpointDrafts(drafts: CheckpointDraft[], checkpoints: Checkpoint[], baseline: Checkpoint[] = []): CheckpointDraft[] {
+  const ordered = [...checkpoints].sort((a, b) => a.order - b.order);
+  const byId = new Map(drafts.map((cp) => [cp.id, cp]));
+  const routeRows = ordered.filter((cp) => cp.routeCheckpoint).map((cp) => {
+    const current = checkpointDraft(cp, 0, 3);
+    const local = byId.get(cp.id);
+    const previous = baseline.find((item) => item.id === cp.id);
+    return local && previous ? { ...current, mandatory: local.mandatory !== (previous.mandatory !== false) ? local.mandatory : current.mandatory, cutoffMinutes: local.cutoffMinutes !== (previous.cutoffMinutes ? String(previous.cutoffMinutes) : '') ? local.cutoffMinutes : current.cutoffMinutes } : current;
+  });
+  const routeById = new Map(routeRows.map((cp) => [cp.id, cp]));
+  const currentIds = new Set(ordered.map((cp) => cp.id));
+  const merged = ordered.flatMap((cp) => {
+    const row = routeById.get(cp.id) || byId.get(cp.id) || (!baseline.some((item) => item.id === cp.id) ? checkpointDraft(cp, ordered.indexOf(cp), ordered.length) : undefined);
+    return row ? [row] : [];
+  });
+  const newManual = drafts.filter((cp) => !cp.routeCheckpoint && !currentIds.has(cp.id));
+  const finishIndex = merged.findIndex((cp) => cp.type === 'finish');
+  return finishIndex < 0 ? [...merged, ...newManual] : [...merged.slice(0, finishIndex), ...newManual, ...merged.slice(finishIndex)];
 }
 
 function emptyCheckpointDrafts(): CheckpointDraft[] {
@@ -174,6 +216,7 @@ interface RaceSetupDraftData {
   registrationRedirectUrl: string;
   isMysteryRace: boolean;
   isTestRace: boolean;
+  testRunnerUid: string;
   onlinePaymentEnabled: boolean;
   paymentFeeMode: 'absorbed' | 'passed_on';
   manualPaymentEnabled: boolean;
@@ -235,10 +278,33 @@ interface RaceSetupPanelProps {
   onSimulateRunnerPage?: (race: Race) => void;
 }
 
+interface ResolvedTestRunnerAccount {
+  uid: string;
+  displayName: string;
+  email?: string;
+  username?: string;
+  role?: UserRole;
+}
+
+function testRunnerRoleBadge(role?: UserRole): { badge?: string; badgeTone?: SelectBadgeTone } {
+  switch (role) {
+    case 'superadmin':
+      return { badge: 'Super Admin', badgeTone: 'danger' };
+    case 'admin':
+      return { badge: 'Admin', badgeTone: 'warning' };
+    case 'organizer':
+      return { badge: 'Organizer', badgeTone: 'info' };
+    case 'runner':
+      return { badge: 'Runner', badgeTone: 'success' };
+    default:
+      return {};
+  }
+}
+
 // Shared by both the Admin "Race Setup" tab and the Organizer dashboard - organizers
 // need to be able to stand up a race day-of without waiting on an Admin.
 export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, canDeleteRaces, launchRequest, fixtureRaces, onSimulateRunnerPage }: RaceSetupPanelProps) {
-  const { can, authority, version } = useAccess();
+  const { can, inScope, authority, role, version } = useAccess();
   const { confirm, notify } = useFeedback();
   // `profile.uid` comes from Firestore and can be stale on older accounts.
   // Storage rules always compare against Firebase Auth's real UID, so never
@@ -249,6 +315,13 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
   const scopedRaces = useScopedRaces(!fixtureRaces && !isE2e);
   const races = fixtureRaces ?? scopedRaces;
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [activeSetupSection, setActiveSetupSection] = useState<SetupSectionId>('details');
+  const setupNavigationRef = useRef<HTMLElement>(null);
+  const goToSetupSection = (id: SetupSectionId) => {
+    setActiveSetupSection(id);
+    requestAnimationFrame(() => setupNavigationRef.current?.scrollIntoView({ block: 'start' }));
+  };
+  const [deletingRaceId, setDeletingRaceId] = useState<string | null>(null);
   const [name, setName] = useState('');
   const [date, setDate] = useState(() => new Date().toISOString().slice(0, 10));
   const [registrationOpen, setRegistrationOpen] = useState(true);
@@ -258,6 +331,14 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
   const [redirectUrlTouched, setRedirectUrlTouched] = useState(false);
   const [isMysteryRace, setIsMysteryRace] = useState(false);
   const [isTestRace, setIsTestRace] = useState(false);
+  const [testRunnerUid, setTestRunnerUid] = useState('');
+  const [assignableUsers, setAssignableUsers] = useState<UserProfile[]>([]);
+  const [testRunnerSearchQuery, setTestRunnerSearchQuery] = useState('');
+  const [testRunnerSearchBusy, setTestRunnerSearchBusy] = useState(false);
+  const [testRunnerSearchError, setTestRunnerSearchError] = useState('');
+  const [testRunnerSearchResults, setTestRunnerSearchResults] = useState<ResolvedTestRunnerAccount[]>([]);
+  const [resolvedTestRunners, setResolvedTestRunners] = useState<Record<string, ResolvedTestRunnerAccount>>({});
+  const canViewUsers = authority || can('users.view');
   const [onlinePaymentEnabled, setOnlinePaymentEnabled] = useState(false);
   const [paymentFeeMode, setPaymentFeeMode] = useState<'absorbed' | 'passed_on'>('absorbed');
   const [manualPaymentEnabled, setManualPaymentEnabled] = useState(false);
@@ -267,6 +348,17 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
   const [organizerIds, setOrganizerIds] = useState<string[]>([]);
   const [approvedOrganizers, setApprovedOrganizers] = useState<UserProfile[]>([]);
   const [checkpoints, setCheckpoints] = useState<CheckpointDraft[]>(emptyCheckpointDrafts());
+  const checkpointBaselineRef = useRef<Checkpoint[]>([]);
+  const editedRaceCheckpoints = races.find((race) => race.id === editingId)?.checkpoints;
+  useEffect(() => {
+    if (!editingId || !editedRaceCheckpoints) return;
+    const baseline = checkpointBaselineRef.current;
+    checkpointBaselineRef.current = editedRaceCheckpoints;
+    setCheckpoints((previous) => {
+      const next = mergeRouteCheckpointDrafts(previous, editedRaceCheckpoints, baseline);
+      return JSON.stringify(previous) === JSON.stringify(next) ? previous : next;
+    });
+  }, [editingId, editedRaceCheckpoints]);
   const [ageCategories, setAgeCategories] = useState<AgeCategoryDraft[]>([]);
   const [youngestRunnerAwardEnabled, setYoungestRunnerAwardEnabled] = useState(false);
   const [oldestRunnerAwardEnabled, setOldestRunnerAwardEnabled] = useState(false);
@@ -337,6 +429,7 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
       registrationRedirectUrl,
       isMysteryRace,
       isTestRace,
+      testRunnerUid,
       onlinePaymentEnabled,
       paymentFeeMode,
       manualPaymentEnabled,
@@ -395,6 +488,7 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
       registrationRedirectUrl,
       isMysteryRace,
       isTestRace,
+      testRunnerUid,
       onlinePaymentEnabled,
       paymentFeeMode,
       manualPaymentEnabled,
@@ -473,6 +567,7 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
       setRedirectUrlTouched(false);
       setIsMysteryRace(restored.isMysteryRace === true);
       setIsTestRace(restored.isTestRace === true);
+      setTestRunnerUid(typeof restored.testRunnerUid === 'string' ? restored.testRunnerUid : '');
       setOnlinePaymentEnabled(restored.onlinePaymentEnabled === true);
       setPaymentFeeMode(restored.paymentFeeMode || 'absorbed');
       setManualPaymentEnabled(restored.manualPaymentEnabled === true);
@@ -657,9 +752,212 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
     }, (err) => console.warn('Organizer team directory listener failed:', err.message));
   }, [actorUid, isE2e]);
 
+  const hasAnyTestRace = isTestRace || races.some((r) => r.isTestRace === true);
+  useEffect(() => {
+    if (isE2e || !canViewUsers || !hasAnyTestRace) {
+      setAssignableUsers([]);
+      return;
+    }
+    const roleRank: Record<string, number> = { superadmin: 0, admin: 1, organizer: 2, runner: 3 };
+    return onSnapshot(
+      collection(db, 'users'),
+      (snapshot) => {
+        const list: UserProfile[] = [];
+        snapshot.forEach((docSnap) => {
+          const user = docSnap.data() as UserProfile;
+          const uidValue = (user.uid || docSnap.id).trim();
+          if (!uidValue || user.accessRemoved) return;
+          list.push({ ...user, uid: uidValue });
+        });
+        list.sort((a, b) => {
+          if (a.uid === actorUid && b.uid !== actorUid) return -1;
+          if (b.uid === actorUid && a.uid !== actorUid) return 1;
+          const ra = roleRank[a.role] ?? 9;
+          const rb = roleRank[b.role] ?? 9;
+          if (ra !== rb) return ra - rb;
+          return (a.displayName || '').localeCompare(b.displayName || '');
+        });
+        setAssignableUsers(list);
+      },
+      (err) => console.warn('Assignable test runner directory listener failed:', err.message),
+    );
+  }, [actorUid, canViewUsers, hasAnyTestRace, isE2e]);
+
+  const testRunnerLookupMap = useMemo(() => {
+    const map = new Map<string, ResolvedTestRunnerAccount>();
+    if (actorUid) {
+      map.set(actorUid, {
+        uid: actorUid,
+        displayName: actorDisplayName?.trim() || 'Your account',
+      });
+    }
+    for (const org of approvedOrganizers) {
+      if (!org.uid) continue;
+      map.set(org.uid, {
+        uid: org.uid,
+        displayName: org.displayName || org.email || org.uid,
+        email: org.email,
+        username: org.username,
+        role: org.role,
+      });
+    }
+    for (const item of Object.values(resolvedTestRunners)) {
+      if (!item.uid) continue;
+      const existingItem = map.get(item.uid);
+      map.set(item.uid, { ...existingItem, ...item });
+    }
+    for (const item of testRunnerSearchResults) {
+      if (!item.uid) continue;
+      const existingItem = map.get(item.uid);
+      map.set(item.uid, { ...existingItem, ...item });
+    }
+    for (const user of assignableUsers) {
+      if (!user.uid) continue;
+      map.set(user.uid, {
+        uid: user.uid,
+        displayName: user.displayName || user.email || user.uid,
+        email: user.email,
+        username: user.username,
+        role: user.role,
+      });
+    }
+    return map;
+  }, [actorDisplayName, actorUid, approvedOrganizers, assignableUsers, resolvedTestRunners, testRunnerSearchResults]);
+
+  const unresolvedTestRunnerTargets = useMemo(() => {
+    const missing = new Map<string, string | undefined>();
+    const activeTarget = testRunnerUid.trim();
+    if (isTestRace && activeTarget && !testRunnerLookupMap.has(activeTarget)) {
+      missing.set(activeTarget, editingId || undefined);
+    }
+    for (const race of races) {
+      if (!race.isTestRace) continue;
+      const uidForRace = resolveAssignedTestRunnerUid(race);
+      if (uidForRace && !testRunnerLookupMap.has(uidForRace) && !missing.has(uidForRace)) {
+        missing.set(uidForRace, race.id);
+      }
+    }
+    return Array.from(missing.entries());
+  }, [editingId, isTestRace, races, testRunnerLookupMap, testRunnerUid]);
+
+  useEffect(() => {
+    if (isE2e || unresolvedTestRunnerTargets.length === 0) return;
+    let cancelled = false;
+    void Promise.all(
+      unresolvedTestRunnerTargets.map(async ([targetUid, raceIdHint]) => {
+        try {
+          const publicSnap = await getDoc(doc(db, 'publicProfiles', targetUid));
+          if (publicSnap.exists()) {
+            const data = publicSnap.data() as { displayName?: string; username?: string };
+            return {
+              uid: targetUid,
+              displayName: (data.displayName || data.username || `Account ${targetUid.slice(0, 8)}...`).trim(),
+              username: data.username,
+            } satisfies ResolvedTestRunnerAccount;
+          }
+          if (raceIdHint) {
+            const runnerSnap = await getDoc(doc(db, 'runners', `${targetUid}_${raceIdHint}`));
+            if (runnerSnap.exists()) {
+              const data = runnerSnap.data() as Partial<RunnerProfile>;
+              const cleaned = (data.fullName || '').replace(/\s*\(Test Runner\)\s*$/i, '').trim();
+              if (cleaned) {
+                return { uid: targetUid, displayName: cleaned } satisfies ResolvedTestRunnerAccount;
+              }
+            }
+          }
+        } catch {
+          // Non-fatal fallback; keep UID short label if profile cannot be read.
+        }
+        return null;
+      }),
+    ).then((resolved) => {
+      if (cancelled) return;
+      const additions: Record<string, ResolvedTestRunnerAccount> = {};
+      for (const item of resolved) {
+        if (item) additions[item.uid] = item;
+      }
+      if (Object.keys(additions).length > 0) {
+        setResolvedTestRunners((prev) => ({ ...prev, ...additions }));
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isE2e, unresolvedTestRunnerTargets]);
+
+  const testRunnerSelectOptions = useMemo<SelectOption[]>(() => {
+    const roleRank: Record<string, number> = { superadmin: 0, admin: 1, organizer: 2, runner: 3 };
+    const entries = Array.from(testRunnerLookupMap.values()).sort((a, b) => {
+      if (a.uid === actorUid && b.uid !== actorUid) return -1;
+      if (b.uid === actorUid && a.uid !== actorUid) return 1;
+      const ra = a.role ? (roleRank[a.role] ?? 9) : 9;
+      const rb = b.role ? (roleRank[b.role] ?? 9) : 9;
+      if (ra !== rb) return ra - rb;
+      return a.displayName.localeCompare(b.displayName);
+    });
+    return entries.map((account) => {
+      const { badge, badgeTone } = testRunnerRoleBadge(account.role);
+      return {
+        value: account.uid,
+        label: account.uid === actorUid ? `${account.displayName} (You)` : account.displayName,
+        sublabel: account.email || (account.username ? `@${account.username}` : undefined),
+        badge,
+        badgeTone,
+      };
+    });
+  }, [actorUid, testRunnerLookupMap]);
+
+  const handleTestRunnerSearch = async () => {
+    const normalized = testRunnerSearchQuery.trim().replace(/^@+/, '').toLowerCase();
+    if (!normalized) {
+      setTestRunnerSearchError('Enter a name or @username to find an account.');
+      return;
+    }
+    setTestRunnerSearchBusy(true);
+    setTestRunnerSearchError('');
+    try {
+      const matches = await searchRunnerFriends(normalized);
+      const mapped: ResolvedTestRunnerAccount[] = matches.map((item) => ({
+        uid: item.uid,
+        displayName: item.displayName || item.username || item.uid,
+        username: item.username,
+      }));
+      setTestRunnerSearchResults(mapped);
+      if (mapped.length === 0) {
+        setTestRunnerSearchError('No matching account found. Try their exact @username.');
+      }
+    } catch (err) {
+      if (err instanceof AccountRequestError && err.status === 404 && /^[a-z0-9][a-z0-9_.-]{1,63}$/.test(normalized)) {
+        try {
+          const directorySnap = await getDoc(doc(db, 'friendDirectory', normalized));
+          if (directorySnap.exists()) {
+            const data = directorySnap.data() as { uid?: string; displayName?: string; username?: string };
+            if (data.uid) {
+              setTestRunnerSearchResults([{
+                uid: data.uid,
+                displayName: data.displayName || data.username || data.uid,
+                username: data.username || normalized,
+              }]);
+              return;
+            }
+          }
+          setTestRunnerSearchResults([]);
+          setTestRunnerSearchError('No account found for that @username.');
+          return;
+        } catch {
+          // Fall through to standard error feedback below.
+        }
+      }
+      setTestRunnerSearchError(err instanceof Error && err.message ? err.message : 'Unable to search accounts right now.');
+    } finally {
+      setTestRunnerSearchBusy(false);
+    }
+  };
+
   const resetForm = () => {
     const freshDate = new Date().toISOString().slice(0, 10);
     setEditingId(null);
+    setActiveSetupSection('details');
     setName('');
     setDate(freshDate);
     setRegistrationOpen(true);
@@ -669,6 +967,10 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
     setRedirectUrlTouched(false);
     setIsMysteryRace(false);
     setIsTestRace(false);
+    setTestRunnerUid('');
+    setTestRunnerSearchQuery('');
+    setTestRunnerSearchError('');
+    setTestRunnerSearchResults([]);
     setOnlinePaymentEnabled(false);
     setPaymentFeeMode('absorbed');
     setManualPaymentEnabled(false);
@@ -731,6 +1033,7 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
         registrationRedirectUrl: '',
         isMysteryRace: false,
         isTestRace: false,
+        testRunnerUid: '',
         onlinePaymentEnabled: false,
         paymentFeeMode: 'absorbed',
         manualPaymentEnabled: false,
@@ -802,15 +1105,10 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
     return () => window.removeEventListener('racepulse:back', handleBack);
   }, []);
 
-  const loadForEdit = (race: Race) => {
+  const loadForEdit = (race: Race, section: SetupSectionId = 'details') => {
+    checkpointBaselineRef.current = race.checkpoints;
     const ordered = [...race.checkpoints].sort((a, b) => a.order - b.order);
-    const nextCheckpoints = ordered.map((c, index) => ({
-      id: c.id,
-      label: c.label,
-      type: c.type || (index === 0 ? 'start' : index === ordered.length - 1 ? 'finish' : 'intermediate'),
-      mandatory: c.mandatory !== false,
-      cutoffMinutes: c.cutoffMinutes ? String(c.cutoffMinutes) : '',
-    }));
+    const nextCheckpoints = ordered.map((c, index) => checkpointDraft(c, index, ordered.length));
     const nextAgeCategories = (race.ageCategories || []).map((c) => ({
       id: c.id,
       gender: c.gender,
@@ -846,6 +1144,7 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
       registrationRedirectUrl: race.registrationRedirectUrl || '',
       isMysteryRace: race.isMysteryRace === true,
       isTestRace: race.isTestRace === true,
+      testRunnerUid: race.testRunnerUid?.trim() || (race.isTestRace ? race.createdBy : ''),
       onlinePaymentEnabled: race.onlinePaymentEnabled === true,
       paymentFeeMode: race.paymentFeeMode || 'absorbed',
       manualPaymentEnabled: race.manualPaymentEnabled === true,
@@ -897,6 +1196,7 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
     };
 
     setEditingId(race.id);
+    setActiveSetupSection(section);
     setName(editSnapshot.name);
     setDate(editSnapshot.date);
     setRegistrationOpen(editSnapshot.registrationOpen);
@@ -906,6 +1206,10 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
     setRedirectUrlTouched(false);
     setIsMysteryRace(editSnapshot.isMysteryRace);
     setIsTestRace(editSnapshot.isTestRace);
+    setTestRunnerUid(editSnapshot.testRunnerUid);
+    setTestRunnerSearchQuery('');
+    setTestRunnerSearchError('');
+    setTestRunnerSearchResults([]);
     setOnlinePaymentEnabled(editSnapshot.onlinePaymentEnabled);
     setPaymentFeeMode(editSnapshot.paymentFeeMode);
     setManualPaymentEnabled(editSnapshot.manualPaymentEnabled);
@@ -1382,6 +1686,7 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
             }] as const;
           }),
       )) as Partial<Record<RaceEntryCategory, RaceBibTemplate>>;
+      const effectiveTestRunnerUid = isTestRace ? (testRunnerUid.trim() || actorUid) : '';
       const record: Race = {
         id: raceId,
         name: name.trim(),
@@ -1390,7 +1695,7 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
         ...(registrationRedirectEnabled ? { registrationRedirectEnabled: true } : {}),
         ...(redirectValidation.normalizedUrl ? { registrationRedirectUrl: redirectValidation.normalizedUrl } : {}),
         ...(isMysteryRace ? { isMysteryRace: true } : {}),
-        ...(isTestRace ? { isTestRace: true } : {}),
+        ...(isTestRace ? { isTestRace: true, testRunnerUid: effectiveTestRunnerUid } : {}),
         onlinePaymentEnabled,
         paymentFeeMode,
         manualPaymentEnabled,
@@ -1404,6 +1709,7 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
           label: c.label.trim(),
           order: idx,
           type: c.type,
+          ...(c.routeCheckpoint ? { routeCheckpoint: c.routeCheckpoint } : {}),
           ...(c.type === 'intermediate' ? { mandatory: c.mandatory !== false } : {}),
           ...((c.type === 'intermediate' || c.type === 'finish') && c.cutoffMinutes ? { cutoffMinutes: Number(c.cutoffMinutes) } : {}),
         })),
@@ -1448,7 +1754,16 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
           canConfigurePayments: can('payment.configure'),
           deleteSentinel: deleteField(),
         });
-        if (Object.keys(patch).length) await updateDoc(doc(db, 'races', raceId), patch as UpdateData<Race>);
+        if (Object.keys(patch).length) await runTransaction(db, async (transaction) => {
+          const raceRef = doc(db, 'races', raceId);
+          const latest = await transaction.get(raceRef);
+          if (!latest.exists()) throw new Error('Race no longer exists.');
+          if ('checkpoints' in patch) {
+            const merged = mergeRouteCheckpointDrafts(checkpoints, (latest.data() as Race).checkpoints, checkpointBaselineRef.current);
+            patch.checkpoints = merged.map((cp, order) => ({ id: cp.id, label: cp.label.trim(), type: cp.type, order, ...(cp.routeCheckpoint ? { routeCheckpoint: cp.routeCheckpoint } : {}), ...(cp.type === 'intermediate' ? { mandatory: cp.mandatory } : {}), ...((cp.type === 'intermediate' || cp.type === 'finish') && cp.cutoffMinutes ? { cutoffMinutes: Number(cp.cutoffMinutes) } : {}) }));
+          }
+          transaction.update(raceRef, patch as UpdateData<Race>);
+        });
       } else await setDoc(doc(db, 'races', raceId), record);
 
       const canSaveCoupons = !editingId || can('payment.configure');
@@ -1481,21 +1796,33 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
       }
 
       if (record.isTestRace === true && !isE2e) {
+        const previousTestRunnerUid = existing?.isTestRace
+          ? (existing.testRunnerUid?.trim() || existing.createdBy)
+          : '';
+        const assignedAccount = testRunnerLookupMap.get(effectiveTestRunnerUid);
+        const assignedName = assignedAccount?.displayName || (effectiveTestRunnerUid === actorUid ? actorDisplayName : '') || 'Assigned Test Runner';
         try {
           const seeded = await seedTestRaceRunner({
             race: record,
-            actorUid,
-            actorDisplayName,
+            targetUid: effectiveTestRunnerUid,
+            targetDisplayName: assignedName,
           });
+          if (previousTestRunnerUid && previousTestRunnerUid !== effectiveTestRunnerUid) {
+            try {
+              await removeSeededTestRaceRunnerIfUnused(raceId, previousTestRunnerUid);
+            } catch {
+              // Best-effort cleanup when reassigning the test runner.
+            }
+          }
           notify({
             tone: 'success',
-            title: seeded.created ? 'Test race ready' : 'Test race updated',
+            title: seeded.created ? 'Test run ready' : 'Test run updated',
             message: seeded.created
-              ? `Organizer assigned and 1 Test Runner seeded (Bib #${seeded.runner.bibNumber}).`
-              : `Test Runner already active on Bib #${seeded.runner.bibNumber}.`,
+              ? `Assigned ${assignedName} as Test Runner (Bib #${seeded.runner.bibNumber}).`
+              : `Test Runner for ${assignedName} already active on Bib #${seeded.runner.bibNumber}.`,
           });
         } catch (seedErr) {
-          console.warn('Test race saved, but seeding test runner failed:', seedErr);
+          console.warn('Test run saved, but seeding test runner failed:', seedErr);
           notify({
             tone: 'error',
             title: 'Race saved, test runner not seeded',
@@ -1505,7 +1832,10 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
       }
 
       raceSetupDraft.clearCurrentDraft();
-      resetForm();
+      if (!existing) {
+        loadForEdit(record, 'courses');
+        notify({ tone: 'success', title: 'Event created', message: 'Attach and publish the GPS course for each race distance, or return to the event list.' });
+      } else resetForm();
     } catch (err: any) {
       setError(err.message || 'Failed to save race.');
     } finally {
@@ -1513,41 +1843,81 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
     }
   };
 
-  const handleDelete = async (raceId: string) => {
-    const confirmed = await confirm({
-      title: 'Delete this race?',
-      message: 'Already-recorded chip reads are kept, but this race setup will be removed permanently.',
-      confirmLabel: 'Delete race',
-      cancelLabel: 'Keep race',
-      destructive: true,
+  const canDeleteTest = (race: Race) =>
+    canDeleteTestRace(race, {
+      uid: actorUid,
+      role,
+      isSuperAdmin: authority,
+      canEditRace: can('race.edit'),
+      inScope: inScope(race),
     });
+
+  const handleDelete = async (race: Race) => {
+    if (deletingRaceId) return;
+    const deletingTestRun = isTestRaceDoc(race);
+    const confirmed = await confirm(
+      deletingTestRun
+        ? {
+            title: 'Delete Test Run?',
+            message: `Permanently delete "${race.name}" along with its seeded test runner, test checkpoint scans, and test live results? This cannot be undone.`,
+            confirmLabel: 'Delete Test Run',
+            cancelLabel: 'Keep Test Run',
+            destructive: true,
+          }
+        : {
+            title: 'Delete this race?',
+            message: 'Already-recorded chip reads are kept, but this race setup will be removed permanently.',
+            confirmLabel: 'Delete race',
+            cancelLabel: 'Keep race',
+            destructive: true,
+          },
+    );
     if (!confirmed) return;
+    setDeletingRaceId(race.id);
     try {
-      await deleteDoc(doc(db, 'races', raceId));
-      if (editingId === raceId) resetForm();
-      notify({ title: 'Race deleted', tone: 'success' });
+      if (!isE2e) {
+        if (deletingTestRun) {
+          await deleteTestRace(race);
+        } else {
+          await deleteDoc(doc(db, 'races', race.id));
+        }
+      }
+      if (editingId === race.id) {
+        raceSetupDraft.clearCurrentDraft();
+        resetForm();
+      }
+      notify({
+        title: deletingTestRun ? 'Test Run deleted' : 'Race deleted',
+        message: deletingTestRun ? `"${race.name}" and its sandbox test data were removed.` : undefined,
+        tone: 'success',
+      });
     } catch (err) {
       console.warn('Failed to delete race:', err);
       notify({
-        title: 'Failed to delete race',
+        title: deletingTestRun ? 'Failed to delete Test Run' : 'Failed to delete race',
         message: err instanceof Error ? err.message : 'Please try again.',
         tone: 'error',
       });
+    } finally {
+      setDeletingRaceId(null);
     }
   };
 
   const handleSeedTestRunner = async (race: Race) => {
     setSeedingRaceId(race.id);
+    const targetUid = resolveAssignedTestRunnerUid(race) || actorUid;
+    const assignedAccount = testRunnerLookupMap.get(targetUid);
+    const targetDisplayName = assignedAccount?.displayName || (targetUid === actorUid ? actorDisplayName : '') || 'Test Runner';
     try {
       const seeded = await seedTestRaceRunner({
         race,
-        actorUid,
-        actorDisplayName,
+        targetUid,
+        targetDisplayName,
       });
       notify({
         tone: 'success',
         title: seeded.created ? 'Test Runner seeded' : 'Test Runner already exists',
-        message: `Linked to your account on Bib #${seeded.runner.bibNumber}.`,
+        message: `Linked to ${targetDisplayName} on Bib #${seeded.runner.bibNumber}.`,
       });
     } catch (err) {
       console.warn('Failed to seed test runner:', err);
@@ -1687,8 +2057,8 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
         }
       />
 
-      <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
-        <div className="xl:col-span-7 glass-panel p-4 sm:p-6 space-y-5">
+      <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start min-w-0">
+        <div className="xl:col-span-8 min-w-0 glass-panel p-4 sm:p-6 space-y-5">
           <div className="flex items-center justify-between gap-3">
             <h2 className="text-lg font-semibold font-display text-[var(--text-primary)] flex items-center gap-2">
               <Flag className="w-4 h-4 text-red-700 dark:text-red-400" aria-hidden="true" />
@@ -1720,9 +2090,30 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
             />
           )}
 
-        <form hidden={!editingId && !can('race.create')} onSubmit={handleSave} className="space-y-4">
+        <form hidden={!editingId && !can('race.create')} onSubmit={handleSave} onInvalidCapture={(event) => {
+          const field = event.target as HTMLElement;
+          const firstInvalid = event.currentTarget.querySelector('input:invalid, select:invalid, textarea:invalid');
+          event.preventDefault();
+          if (field !== firstInvalid) return;
+          const section = field.closest<HTMLElement>('[data-setup-section]')?.dataset.setupSection as SetupSectionId | undefined;
+          if (section) setActiveSetupSection(section);
+          requestAnimationFrame(() => { field.focus(); field.scrollIntoView({ block: 'center' }); });
+          setError((field as HTMLInputElement).validationMessage || 'Check the highlighted field before saving.');
+        }} className="space-y-4 min-w-0">
+          <nav ref={setupNavigationRef} aria-label="Event maker sections" className="grid grid-cols-2 sm:grid-cols-3 gap-2 border-b border-[var(--border-default)] pb-4 scroll-mt-4">
+            {SETUP_SECTIONS.map((section, index) => (
+              <button key={section.id} type="button" aria-current={activeSetupSection === section.id ? 'step' : undefined} onClick={() => setActiveSetupSection(section.id)} className={`min-h-12 min-w-0 rounded-lg border px-3 py-2 text-left text-sm font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-500 ${activeSetupSection === section.id ? 'border-red-600 bg-red-700 text-white' : 'border-[var(--border-default)] bg-[var(--surface-inset)] text-[var(--text-primary)] hover:border-red-600/50'}`}>
+                <span className="mr-2 tabular-nums">{index + 1}.</span>{section.title}
+              </button>
+            ))}
+          </nav>
+          <div className="pb-2">
+            <h3 className="text-xl font-semibold text-[var(--text-primary)]">{SETUP_SECTIONS.find((section) => section.id === activeSetupSection)?.title}</h3>
+            <p className="text-sm text-[var(--text-secondary)] mt-1">{SETUP_SECTIONS.find((section) => section.id === activeSetupSection)?.description}</p>
+          </div>
+          <SetupSection id="details" active={activeSetupSection}>
           <div>
-            <label htmlFor="race-setup-name" className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] mb-2">Race Name</label>
+            <label htmlFor="race-setup-name" className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-primary)] mb-2">Race Name</label>
             <input
               id="race-setup-name"
               disabled={(!!editingId && !can('race.edit'))}
@@ -1737,24 +2128,28 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
             />
           </div>
           <div>
-            <label htmlFor="race-setup-date" className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] mb-2">Race Date</label>
-            <input
+            <label htmlFor="race-setup-date" className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-primary)] mb-2">Race Date</label>
+            <DatePicker
               id="race-setup-date"
-              disabled={(!!editingId && !can('race.edit'))}
-              type="date"
+              disabled={!!editingId && !can('race.edit')}
               required
+              clearable={false}
               aria-invalid={error && !date.trim() ? 'true' : 'false'}
               aria-describedby={error ? 'race-setup-form-error' : undefined}
               value={date}
-              onChange={(e) => setDate(e.target.value)}
-              className="w-full min-h-11 glass-inset px-4 py-3 text-sm font-semibold text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-red-500/50"
+              onChange={setDate}
+              surface="inset"
+              size="lg"
+              placeholder="Select race date"
             />
           </div>
 
+          </SetupSection>
+          <SetupSection id="registration" active={activeSetupSection}>
           <div className="glass-inset p-3 space-y-3">
             <label className="flex items-center justify-between gap-3 cursor-pointer">
               <span>
-                <span className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">Registration status</span>
+                <span className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-primary)]">Registration status</span>
                 <span className="block text-xs text-[var(--text-secondary)] mt-1">Only open races appear on the public registration page.</span>
               </span>
               <input disabled={(!!editingId && !can('race.registration'))}
@@ -1765,20 +2160,24 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
               />
             </label>
             <div>
-              <label htmlFor="race-setup-close-date" className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] mb-2">Registration closes on <span className="normal-case font-normal text-[var(--text-secondary)]">(optional)</span></label>
-              <input
+              <label htmlFor="race-setup-close-date" className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-primary)] mb-2">Registration closes on <span className="normal-case font-normal text-[var(--text-secondary)]">(optional)</span></label>
+              <DatePicker
                 id="race-setup-close-date"
-                type="date"
                 value={registrationCloseDate}
-                onChange={(e) => setRegistrationCloseDate(e.target.value)}
+                max={date || undefined}
+                onChange={setRegistrationCloseDate}
                 disabled={(!registrationOpen) || (!!editingId && !can('race.registration'))}
-                className="w-full min-h-11 glass-inset px-3 py-2 text-xs font-semibold text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-red-500/50 disabled:opacity-50"
+                clearable
+                surface="inset"
+                size="md"
+                placeholder="No closing date"
+                triggerClassName="text-xs"
               />
             </div>
             <div className="border-t border-[var(--border-default)] pt-3 space-y-2.5">
               <label htmlFor="race-setup-redirect-enabled" className="flex items-center justify-between gap-3 cursor-pointer">
                 <span>
-                  <span className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">Use external registration link</span>
+                  <span className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-primary)]">Use external registration link</span>
                   <span className="block text-xs text-[var(--text-secondary)] mt-1">When checked, clicking Register and scanning the event QR redirect runners to the link below instead of RacePulsePH&apos;s built-in registration form.</span>
                 </span>
                 <input
@@ -1797,7 +2196,7 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
               </label>
               {(registrationRedirectEnabled || registrationRedirectUrl.trim().length > 0) && (
                 <div className="space-y-1.5">
-                  <label htmlFor="race-setup-redirect-url" className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
+                  <label htmlFor="race-setup-redirect-url" className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-primary)]">
                     Redirection link{' '}
                     {registrationRedirectEnabled ? (
                       <span className="normal-case font-normal text-red-700 dark:text-red-400">(required while checked)</span>
@@ -1869,10 +2268,12 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
             </div>
           </div>
 
+          </SetupSection>
+          <SetupSection id="details" active={activeSetupSection}>
           <div className="glass-inset p-3 space-y-3">
             <label className="flex items-center justify-between gap-3 cursor-pointer">
               <span>
-                <span className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">Mystery race</span>
+                <span className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-primary)]">Mystery race</span>
                 <span className="block text-xs text-[var(--text-secondary)] mt-1">Show as a Mystery Race teaser card with a masked poster and hidden distances, inclusions, and route. Registration stays locked until you turn this off.</span>
               </span>
               <input
@@ -1886,36 +2287,153 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
             <div className="border-t border-[var(--border-default)] pt-3 space-y-2.5">
               <label className="flex items-center justify-between gap-3 cursor-pointer">
                 <span>
-                  <span className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">Test race (Runner simulator)</span>
-                  <span className="block text-xs text-[var(--text-secondary)] mt-1">Hide from public pages, regular runners, stats, and badges. Assigns you as organizer and creates 1 Test Runner registration on your account so you can simulate the runner page and live timing.</span>
+                  <span className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-primary)]">Test run (Runner simulator)</span>
+                  <span className="block text-xs text-[var(--text-secondary)] mt-1">Hide from public pages, regular runners, stats, and badges. Only the organizer team, admins, and the assigned test runner can view this event, labeled as Test Run.</span>
                 </span>
                 <input
                   disabled={!!editingId && !can('race.edit')}
                   type="checkbox"
                   checked={isTestRace}
-                  onChange={(e) => setIsTestRace(e.target.checked)}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    setIsTestRace(checked);
+                    if (checked && !testRunnerUid.trim()) {
+                      setTestRunnerUid(actorUid);
+                    }
+                  }}
                   className="rp-checkbox shrink-0"
                 />
               </label>
-              {isTestRace && (
-                <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2.5 text-xs space-y-1">
-                  <p className="font-semibold text-[var(--text-primary)]">
-                    Test Race sandbox defaults on save
-                  </p>
-                  <p className="text-[var(--text-secondary)]">
-                    Organizer: <strong className="text-[var(--text-primary)]">{actorDisplayName || 'Your account'}</strong> (plus any team members below).
-                  </p>
-                  <p className="text-[var(--text-secondary)]">
-                    Runner: <strong className="text-[var(--text-primary)]">1 Test Runner</strong> registration linked to your account for Runner Page and Timing simulation.
-                  </p>
-                </div>
-              )}
+              {isTestRace && (() => {
+                const effectiveRunnerUid = testRunnerUid.trim() || actorUid;
+                const assignedRunner = testRunnerLookupMap.get(effectiveRunnerUid);
+                const assignedRunnerLabel = assignedRunner?.displayName
+                  || (effectiveRunnerUid === actorUid ? actorDisplayName : '')
+                  || `Account ${effectiveRunnerUid.slice(0, 8)}...`;
+                return (
+                  <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-3 text-xs space-y-2.5">
+                    <div className="space-y-1">
+                      <p className="font-semibold text-[var(--text-primary)]">
+                        Test Run sandbox settings
+                      </p>
+                      <p className="text-[var(--text-secondary)]">
+                        Organizer: <strong className="text-[var(--text-primary)]">{actorDisplayName || 'Your account'}</strong> (plus any team members below).
+                      </p>
+                    </div>
+                    <div className="space-y-1.5">
+                      <label htmlFor="race-setup-test-runner" className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-primary)]">
+                        Assigned test runner
+                      </label>
+                      <Select
+                        id="race-setup-test-runner"
+                        aria-label="Assigned test runner"
+                        value={effectiveRunnerUid}
+                        onChange={(selectedUid) => {
+                          if (selectedUid) setTestRunnerUid(selectedUid);
+                        }}
+                        disabled={!!editingId && !can('race.edit')}
+                        searchable={testRunnerSelectOptions.length >= 6}
+                        searchPlaceholder="Filter accounts by name, email, or role..."
+                        surface="card"
+                        size="md"
+                        triggerClassName="text-xs"
+                        options={testRunnerSelectOptions}
+                      />
+                      {!canViewUsers && (
+                        <div className="space-y-1.5 pt-1">
+                          <div className="flex items-center gap-2">
+                            <input
+                              type="text"
+                              value={testRunnerSearchQuery}
+                              disabled={!!editingId && !can('race.edit')}
+                              onChange={(e) => {
+                                setTestRunnerSearchQuery(e.target.value);
+                                if (testRunnerSearchError) setTestRunnerSearchError('');
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') {
+                                  e.preventDefault();
+                                  void handleTestRunnerSearch();
+                                }
+                              }}
+                              placeholder="Search runner or admin by name or @username"
+                              aria-label="Search runner or admin by name or username"
+                              className="flex-1 min-w-0 min-h-11 rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] px-3 py-2 text-xs text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-red-500/50"
+                            />
+                            <button
+                              type="button"
+                              disabled={testRunnerSearchBusy || (!!editingId && !can('race.edit'))}
+                              onClick={() => void handleTestRunnerSearch()}
+                              className="min-h-11 shrink-0 rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] hover:bg-[var(--surface-hover)] px-3 py-2 text-xs font-semibold text-[var(--text-primary)] inline-flex items-center gap-1.5 disabled:opacity-50"
+                            >
+                              {testRunnerSearchBusy ? <RefreshCw className="w-3.5 h-3.5 animate-spin" aria-hidden="true" /> : <Search className="w-3.5 h-3.5" aria-hidden="true" />}
+                              <span>Search</span>
+                            </button>
+                          </div>
+                          {testRunnerSearchError && (
+                            <p className="text-xs text-red-700 dark:text-red-400">{testRunnerSearchError}</p>
+                          )}
+                          {testRunnerSearchResults.length > 0 && (
+                            <div className="flex flex-wrap gap-1.5">
+                              {testRunnerSearchResults.map((candidate) => {
+                                const isChosen = effectiveRunnerUid === candidate.uid;
+                                return (
+                                  <button
+                                    key={candidate.uid}
+                                    type="button"
+                                    disabled={!!editingId && !can('race.edit')}
+                                    onClick={() => setTestRunnerUid(candidate.uid)}
+                                    className={`min-h-10 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition ${
+                                      isChosen
+                                        ? 'border-amber-600 bg-amber-600 text-white'
+                                        : 'border-[var(--border-default)] bg-[var(--surface-card)] text-[var(--text-primary)] hover:border-amber-500/50'
+                                    }`}
+                                  >
+                                    {candidate.displayName}{candidate.username ? ` (@${candidate.username})` : ''}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                    <p className="text-[var(--text-secondary)]">
+                      Runner: <strong className="text-[var(--text-primary)]">1 Test Runner</strong> registration linked to <strong className="text-[var(--text-primary)]">{assignedRunnerLabel}</strong> for Runner Page and Timing simulation.
+                    </p>
+                    {editingId && (() => {
+                      const editingRace = races.find((r) => r.id === editingId);
+                      if (!editingRace || !canDeleteTest(editingRace)) return null;
+                      return (
+                        <div className="pt-2 border-t border-amber-500/25 flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-[var(--text-secondary)]">
+                            Finished testing? Remove this Test Run and all sandbox scans.
+                          </span>
+                          <button
+                            type="button"
+                            disabled={deletingRaceId === editingRace.id}
+                            onClick={() => void handleDelete(editingRace)}
+                            className="min-h-11 inline-flex items-center gap-1.5 rounded-xl border border-red-600/35 bg-red-600/10 hover:bg-red-700 hover:text-white px-3 text-xs font-semibold text-red-700 dark:text-red-300 transition-colors disabled:opacity-50 cursor-pointer"
+                          >
+                            {deletingRaceId === editingRace.id ? (
+                              <RefreshCw className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                            ) : (
+                              <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                            )}
+                            <span>{deletingRaceId === editingRace.id ? 'Deleting...' : 'Delete Test Run'}</span>
+                          </button>
+                        </div>
+                      );
+                    })()}
+                  </div>
+                );
+              })()}
             </div>
           </div>
 
           <div className="glass-inset p-3 space-y-3">
             <div>
-              <p className="text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">Organizer team</p>
+              <p className="text-xs font-semibold uppercase tracking-wider text-[var(--text-primary)]">Organizer team</p>
               <p className="text-xs text-[var(--text-secondary)] mt-1">{canManageOrganizerTeam ? 'Add approved organizers who can edit this race, view registrations, assign chips, and run timing. The account that created the race remains the primary owner.' : 'You are a collaborator on this race. The primary organizer manages the organizer team.'}</p>
             </div>
             <Select
@@ -1946,7 +2464,7 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
                   return (
                     <span key={organizerId} className="inline-flex items-center gap-2 rounded-full border border-red-500/25 bg-red-500/10 pl-3 pr-1 py-1 text-xs font-semibold text-[var(--text-primary)]">
                       {label}
-                      <button type="button" disabled={(!canManageOrganizerTeam) || (!!editingId && !can('race.team'))} onClick={() => setOrganizerIds((current) => current.filter((id) => id !== organizerId))} className="min-h-8 min-w-8 flex items-center justify-center rounded-full text-[var(--text-secondary)] hover:text-red-700 dark:hover:text-red-400 transition disabled:opacity-40" aria-label={canManageOrganizerTeam ? `Remove ${label}` : 'Only the primary organizer can change the team'} title={canManageOrganizerTeam ? `Remove ${label}` : 'Only the primary organizer can change the team'}>
+                      <button type="button" disabled={(!canManageOrganizerTeam) || (!!editingId && !can('race.team'))} onClick={() => setOrganizerIds((current) => current.filter((id) => id !== organizerId))} className="min-h-8 min-w-8 flex items-center justify-center rounded-full text-[var(--text-secondary)] hover:text-red-700 dark:hover:text-red-400 transition disabled:opacity-60" aria-label={canManageOrganizerTeam ? `Remove ${label}` : 'Only the primary organizer can change the team'} title={canManageOrganizerTeam ? `Remove ${label}` : 'Only the primary organizer can change the team'}>
                         <X className="w-3.5 h-3.5" aria-hidden="true" />
                       </button>
                     </span>
@@ -1958,6 +2476,8 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
             )}
           </div>
 
+          </SetupSection>
+          <SetupSection id="registration" active={activeSetupSection}>
           <div className="glass-inset p-3 space-y-3">
             {registrationRedirectEnabled && (
               <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2.5 text-xs text-[var(--text-secondary)]">
@@ -1967,7 +2487,7 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
             )}
             <label className="flex items-center justify-between gap-3 cursor-pointer">
               <span>
-                <span className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">Online payment</span>
+                <span className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-primary)]">Online payment</span>
                 <span className="block text-xs text-[var(--text-secondary)] mt-1">Collect paid registrations securely through PayMongo. A bib is issued only after payment is confirmed.</span>
               </span>
               <input disabled={registrationRedirectEnabled || (!!editingId && !can('payment.configure'))}
@@ -1981,8 +2501,8 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
               />
             </label>
             {onlinePaymentEnabled && (
-              <div>
-                <label htmlFor="race-setup-fee-mode" className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] mb-2">Payment processing fee</label>
+              <div className="space-y-2">
+                <label htmlFor="race-setup-fee-mode" className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-primary)]">Payment processing fee</label>
                 <Select
                   id="race-setup-fee-mode"
                   disabled={(!!editingId && !can('payment.configure'))}
@@ -1996,12 +2516,26 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
                     { value: 'passed_on', label: "Pass fee to runner: checkout adds PayMongo's fee" },
                   ]}
                 />
+                <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
+                  PayMongo creates each runner&apos;s checkout link automatically for both fee modes. Want to redirect runners to your own external registration link instead?{' '}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const target = document.getElementById('race-setup-redirect-enabled');
+                      target?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                      target?.focus();
+                    }}
+                    className="inline-flex items-center min-h-11 lg:min-h-7 py-0.5 font-semibold text-red-700 dark:text-red-400 underline underline-offset-2 hover:text-red-600 dark:hover:text-red-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400 rounded cursor-pointer"
+                  >
+                    Jump to External registration link
+                  </button>
+                </p>
               </div>
             )}
             <div className="border-t border-[var(--border-default)] pt-3">
               <label className="flex items-center justify-between gap-3 cursor-pointer">
                 <span>
-                  <span className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">Manual payment</span>
+                  <span className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-primary)]">Manual payment</span>
                   <span className="block text-xs text-[var(--text-secondary)] mt-1">For Cash, GCash, or bank transfer while PayMongo is pending. Runners register as pending until you mark payment received.</span>
                 </span>
                 <input disabled={registrationRedirectEnabled || (!!editingId && !can('payment.configure'))}
@@ -2016,7 +2550,7 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
               </label>
               {manualPaymentEnabled && (
                 <div className="mt-3 space-y-3">
-                  <label htmlFor="race-setup-manual-instructions" className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] mb-2">Instructions shown to runners</label>
+                  <label htmlFor="race-setup-manual-instructions" className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-primary)] mb-2">Instructions shown to runners</label>
                   <textarea
                     id="race-setup-manual-instructions"
                     disabled={(!!editingId && !can('payment.configure'))}
@@ -2029,7 +2563,7 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
                   />
                   <p className="text-xs text-amber-700 dark:text-amber-400 mt-2">Only add a payment destination you are authorized to publish. Confirm each payment in Assign Chips before releasing the race kit.</p>
                   <div className="border-t border-[var(--border-default)] pt-3">
-                    <label className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] mb-2">GCash / QRPh code <span className="normal-case font-normal text-[var(--text-secondary)]">(optional)</span></label>
+                    <label className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-primary)] mb-2">GCash / QRPh code <span className="normal-case font-normal text-[var(--text-secondary)]">(optional)</span></label>
                     <p className="text-xs text-[var(--text-secondary)] mb-2">Upload the organizer’s official payment QR. Runners can scan it directly during registration.</p>
                     <input disabled={(!!editingId && !can('payment.configure'))} ref={manualPaymentQrInputRef} type="file" accept="image/*" onChange={handleManualPaymentQrSelected} className="hidden" />
                     {manualPaymentQrImage ? (
@@ -2050,8 +2584,10 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
             </div>
           </div>
 
+          </SetupSection>
+          <SetupSection id="artwork" active={activeSetupSection}>
           <div>
-            <label className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] mb-2">Event Poster</label>
+            <label className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-primary)] mb-2">Event Poster</label>
             <p className="text-xs text-[var(--text-secondary)] mb-2">Shown on the race card runners see when browsing events - a good poster gets more registrations.</p>
             <input disabled={(!!editingId && !can('race.artwork'))} ref={posterInputRef} type="file" accept="image/*" onChange={handlePosterSelected} className="hidden" />
             {posterImage ? (
@@ -2087,13 +2623,15 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
             )}
           </div>
 
+          </SetupSection>
+          <SetupSection id="courses" active={activeSetupSection}>
           <div className="rounded-[16px] border border-[var(--border-default)] bg-[var(--surface-inset)]/40 p-4">
-            <div className="flex items-start justify-between gap-3">
+            <div className="flex flex-wrap items-start justify-between gap-3">
               <div className="flex items-start gap-3">
                 <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-[12px] bg-red-500/10 text-red-700 dark:text-red-400"><MapPinned className="h-5 w-5" /></span>
                 <div>
-                  <h4 className="text-sm font-semibold text-[var(--text-primary)]">Runner route, GPX &amp; Route Studio maps</h4>
-                  <p className="mt-1 text-xs leading-relaxed text-[var(--text-secondary)]">Upload the official GPX route or use Route Studio to attach per-distance courses with terrain surfaces, elevation, checkpoints, and photo landmarks.</p>
+                  <h4 className="text-base font-semibold text-[var(--text-primary)]">GPS race courses</h4>
+                  <p className="mt-1 text-sm text-[var(--text-secondary)]">Publish a course for each race distance. Runners select their course in Participation, follow the GPX line and record checkpoints during the race.</p>
                 </div>
               </div>
               {can('routes.view') && (can('routes.assign') || can('routes.edit') || can('routes.create')) && (
@@ -2109,10 +2647,12 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
                   }}
                   className="inline-flex min-h-11 shrink-0 items-center rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] px-3 text-xs font-semibold text-red-700 hover:border-red-600/50 dark:text-red-400"
                 >
-                  {editingId ? 'Attach / Edit in Route Studio' : 'Open Route Studio'}
+                  {editingId ? 'Open Route Studio' : 'Prepare route in Route Studio'}
                 </a>
               )}
             </div>
+            <p className="mt-3 text-xs text-[var(--text-secondary)]">GPS lock: within 45 to 55 m of the route, with an exit buffer up to 68 m. Checkpoints use a 35 to 60 m detection zone and require the correct section of the course.</p>
+            {!editingId && <p className="mt-3 text-sm font-semibold text-[var(--text-primary)]">Save the event and its distances first to attach published courses.</p>}
             {editingId && (
               <div className="mt-3 space-y-2">
                 {attachedCourses.length > 0 ? (
@@ -2154,8 +2694,15 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
                     No Route Studio course attached yet. Open Route Studio above to draw or import a route, tag ground surfaces (road, dirt, grass, rocky), and click Attach &amp; Publish to Event.
                   </p>
                 )}
+                {editingRace?.distances.filter((distance) => !attachedCourses.some((course) => course.distanceId === distance.id)).map((distance) => (
+                  <div key={distance.id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border-default)] bg-[var(--surface-card)] p-3">
+                    <div><p className="text-sm font-semibold text-[var(--text-primary)]">{distance.label}</p><p className="text-xs text-[var(--text-secondary)]">No published course</p></div>
+                    {can('routes.view') && (can('routes.assign') || can('routes.edit') || can('routes.create')) && <a href={`/route-studio?raceId=${encodeURIComponent(editingId)}&distanceId=${encodeURIComponent(distance.id)}`} onClick={(event) => { event.preventDefault(); window.dispatchEvent(new CustomEvent('racepulse:navigate', { detail: { url: event.currentTarget.getAttribute('href') } })); }} className="inline-flex items-center min-h-11 rounded-lg border border-[var(--border-default)] px-3 text-sm font-semibold text-red-700 dark:text-red-400">Attach course</a>}
+                  </div>
+                ))}
               </div>
             )}
+            <div className="border-t border-[var(--border-default)] mt-4 pt-4"><p className="text-sm font-semibold text-[var(--text-primary)]">GPX download for event page</p><p className="text-xs text-[var(--text-secondary)] mt-1">Optional file for runners to download. GPS race tracking uses the published distance course above.</p></div>
             <input disabled={(!!editingId && !can('race.artwork'))} ref={routeGpxInputRef} type="file" accept=".gpx,application/gpx+xml,application/xml,text/xml" onChange={handleRouteGpxSelected} className="hidden" />
             {routeGpxUrl || routeGpxFile ? (
               <div className="mt-4 flex flex-col gap-3 rounded-[12px] border border-emerald-500/25 bg-emerald-500/5 p-3 sm:flex-row sm:items-center sm:justify-between">
@@ -2177,8 +2724,10 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
             )}
           </div>
 
+          </SetupSection>
+          <SetupSection id="bibs" active={activeSetupSection}>
           <div>
-            <label className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] mb-2">Default Race Bib Template <span className="normal-case font-normal text-[var(--text-secondary)]">(optional)</span></label>
+            <label className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-primary)] mb-2">Default Race Bib Template <span className="normal-case font-normal text-[var(--text-secondary)]">(optional)</span></label>
             <p className="text-xs text-[var(--text-secondary)] mb-2">Upload a blank horizontal bib layout as the default/fallback. RacePulse automatically adds each runner’s name and bib number after registration.</p>
             <div className="mb-3 rounded-[14px] border border-emerald-500/20 bg-emerald-500/5 px-3 py-3 text-xs leading-relaxed text-[var(--text-secondary)]">
               <span className="font-semibold uppercase tracking-wide text-emerald-700 dark:text-emerald-400">Print standard: </span>
@@ -2325,7 +2874,7 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
           </div>
 
           <div className="border-t border-[var(--border-default)] pt-5">
-            <label className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] mb-2">Different Bib Design Per Distance <span className="normal-case font-normal text-[var(--text-secondary)]">(optional)</span></label>
+            <label className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-primary)] mb-2">Different Bib Design Per Distance <span className="normal-case font-normal text-[var(--text-secondary)]">(optional)</span></label>
             <p className="text-xs text-[var(--text-secondary)] mb-3">Upload a separate blank design for 5K, 12K, 18K, and other distances. RacePulse automatically selects the correct design from the runner’s registered distance. The number/name placement above is shared by these designs.</p>
             {distances.length === 0 ? (
               <p className="rounded-xl border border-dashed border-[var(--border-default)] px-3 py-3 text-xs text-[var(--text-secondary)]">Add your race distances first, then their individual bib upload boxes will appear here.</p>
@@ -2368,7 +2917,7 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
           </div>
 
           <div className="border-t border-[var(--border-default)] pt-5">
-            <label className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] mb-2">Different Bib Design Per Entry Category <span className="normal-case font-normal text-[var(--text-secondary)]">(optional)</span></label>
+            <label className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-primary)] mb-2">Different Bib Design Per Entry Category <span className="normal-case font-normal text-[var(--text-secondary)]">(optional)</span></label>
             <p className="text-xs text-[var(--text-secondary)] mb-3">Give Solo, Duo, Trio, or Group their own blank bib artwork. A category design has priority over a distance design, then falls back to the default bib. The number/name layout above stays shared.</p>
             <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
               {entryCategories.map((entryCategory) => {
@@ -2407,8 +2956,11 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
             </div>
           </div>
 
+          </SetupSection>
+          <SetupSection id="courses" active={activeSetupSection}>
           <div>
-            <label className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] mb-2">Checkpoints (in order)</label>
+            <label className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-primary)] mb-2">Checkpoints (in order)</label>
+            <p className="text-sm text-[var(--text-secondary)] mb-3">Route Studio publishes GPS checkpoints with their exact location and distance. Set mandatory timing gates and cutoffs here. Manual timing gates do not have a GPS location until linked to the course.</p>
             <p className="text-xs text-[var(--text-secondary)] mb-2">Check-In is optional and is never used for finish time. Add cutoffs to intermediate or finish stations as minutes after the official gun start.</p>
             <div className="space-y-2">
               {checkpoints.map((cp, idx) => (
@@ -2416,7 +2968,7 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
                   <span className="text-xs font-mono text-[var(--text-secondary)] w-5 shrink-0">{idx + 1}.</span>
                   <Select
                     aria-label="Checkpoint type"
-                    disabled={(!!editingId && !can('race.categories'))}
+                    disabled={Boolean(cp.routeCheckpoint) || (!!editingId && !can('race.categories'))}
                     value={cp.type}
                     onChange={(value) => updateCheckpoint(idx, { type: value as CheckpointType, cutoffMinutes: value === 'intermediate' || value === 'finish' ? cp.cutoffMinutes : '' })}
                     surface="card"
@@ -2430,7 +2982,7 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
                       { value: 'finish', label: 'Finish' },
                     ]}
                   />
-                  <input disabled={(!!editingId && !can('race.categories'))}
+                  <input disabled={Boolean(cp.routeCheckpoint) || (!!editingId && !can('race.categories'))}
                     type="text"
                     required
                     aria-label={`Checkpoint ${idx + 1} label`}
@@ -2439,6 +2991,7 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
                     placeholder={cp.type === 'checkin' ? 'Check-In' : cp.type === 'start' ? 'Start' : cp.type === 'finish' ? 'Finish' : `Checkpoint ${idx}`}
                     className="min-w-[8rem] min-h-11 flex-1 glass-inset px-3 py-2 text-xs font-semibold text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-red-500/50"
                   />
+                  {cp.routeCheckpoint && <span className="text-xs text-[var(--text-secondary)]">{cp.routeCheckpoint.distanceLabel} · {(cp.routeCheckpoint.chainageM / 1000).toFixed(2)} km · Route Studio</span>}
                   {(cp.type === 'intermediate' || cp.type === 'finish') && (
                     <label className="flex items-center gap-2 text-xs font-semibold text-[var(--text-secondary)] shrink-0">
                       Cutoff
@@ -2467,7 +3020,7 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
                       <span>{cp.mandatory !== false ? 'Mandatory' : 'Optional'}</span>
                     </label>
                   )}
-                  {(cp.type === 'checkin' || cp.type === 'intermediate') && (
+                  {!cp.routeCheckpoint && (cp.type === 'checkin' || cp.type === 'intermediate') && (
                     <button disabled={(!!editingId && !can('race.categories'))} type="button" onClick={() => removeCheckpoint(idx)} className="min-h-11 min-w-11 flex items-center justify-center rounded-lg text-[var(--text-secondary)] hover:text-red-700 dark:hover:text-red-400 p-2" aria-label={`Remove checkpoint ${idx + 1}`} title="Remove checkpoint">
                       <Trash2 className="w-4 h-4" aria-hidden="true" />
                     </button>
@@ -2480,8 +3033,10 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
             </button>
           </div>
 
+          </SetupSection>
+          <SetupSection id="distances" active={activeSetupSection}>
           <div>
-            <p className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] mb-1">Distances (KM), Price &amp; Schedule</p>
+            <p className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-primary)] mb-1">Distances (KM), Price &amp; Schedule</p>
             <p className="text-xs text-[var(--text-secondary)] mb-2">Configure start and finish times per distance. When both times are set, cutoff minutes auto-calculate if left blank.</p>
             <div className="space-y-2.5">
               {distances.map((d, idx) => {
@@ -2736,19 +3291,23 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
                                               className="w-24 min-h-9 bg-transparent text-right font-mono font-semibold tabular-nums text-[var(--text-primary)] focus:outline-none"
                                             />
                                           </label>
-                                          <label className="flex items-center justify-between gap-2 rounded-lg border border-[var(--border-default)] bg-[var(--surface-card)] px-2.5 py-1.5 text-xs">
-                                            <span className="font-semibold text-[var(--text-secondary)] shrink-0">Expires</span>
-                                            <input
+                                          <div className="flex items-center justify-between gap-2 rounded-lg border border-[var(--border-default)] bg-[var(--surface-card)] px-2.5 py-1 text-xs">
+                                            <span className="font-semibold text-[var(--text-primary)] shrink-0">Expires</span>
+                                            <DatePicker
                                               disabled={couponEditDisabled}
-                                              type="date"
                                               value={coupon.expiresAt}
-                                              onChange={(e) =>
-                                                updateDistanceCoupon(idx, cIdx, { expiresAt: e.target.value })
+                                              onChange={(next) =>
+                                                updateDistanceCoupon(idx, cIdx, { expiresAt: next })
                                               }
                                               aria-label={`${distLabel} coupon ${cIdx + 1} expiry date`}
-                                              className="min-h-9 bg-transparent font-mono font-semibold text-[var(--text-primary)] focus:outline-none"
+                                              clearable
+                                              surface="card"
+                                              size="sm"
+                                              align="right"
+                                              placeholder="No expiry"
+                                              className="w-40"
                                             />
-                                          </label>
+                                          </div>
                                         </div>
 
                                         <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--text-secondary)]">
@@ -2820,7 +3379,7 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
 
           <div className="glass-inset p-3 space-y-2">
             <div>
-              <label className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">Road Run Entry Categories</label>
+              <label className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-primary)]">Road Run Entry Categories</label>
               <p className="text-xs text-[var(--text-secondary)] mt-1">Duo (2), Trio (3), and Group (4) share one race bib/chip and receive one team result.</p>
             </div>
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
@@ -2839,8 +3398,10 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
             </div>
           </div>
 
+          </SetupSection>
+          <SetupSection id="artwork" active={activeSetupSection}>
           <div>
-            <p className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] mb-2">Inclusions</p>
+            <p className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-primary)] mb-2">Inclusions</p>
             <div className="space-y-2">
               {inclusions.map((incl, idx) => (
                 <div key={incl.id} className="flex items-center gap-2">
@@ -2868,7 +3429,7 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
           </div>
 
           <div>
-            <label className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] mb-2">Inclusion Design Preview <span className="normal-case font-normal text-[var(--text-secondary)]">(optional)</span></label>
+            <label className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-primary)] mb-2">Inclusion Design Preview <span className="normal-case font-normal text-[var(--text-secondary)]">(optional)</span></label>
             <p className="text-xs text-[var(--text-secondary)] mb-2">Upload the shirt, medal, or race-kit design so runners can view it before registering.</p>
             <input disabled={(!!editingId && !can('race.artwork'))} ref={inclusionInputRef} type="file" accept="image/*" onChange={handleInclusionImageSelected} className="hidden" />
             {inclusionImage ? (
@@ -2904,11 +3465,13 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
             )}
           </div>
 
+          </SetupSection>
+          <SetupSection id="distances" active={activeSetupSection}>
           <div>
-            <p className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] mb-2">Age Categories (Male / Female)</p>
+            <p className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-primary)] mb-2">Age Categories (Male / Female)</p>
             <div className="space-y-2">
               {ageCategories.map((cat, idx) => (
-                <div key={cat.id} className="flex items-center gap-2">
+                <div key={cat.id} className="flex flex-wrap items-center gap-2">
                   <Select
                     aria-label="Age category gender"
                     disabled={(!!editingId && !can('race.categories'))}
@@ -2976,7 +3539,7 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
               </button>
             </div>
             <div className="mt-3 rounded-xl border border-amber-500/20 bg-amber-500/5 p-3 space-y-2">
-              <p className="text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">Special age awards</p>
+              <p className="text-xs font-semibold uppercase tracking-wider text-[var(--text-primary)]">Special age awards</p>
               <p className="text-xs text-[var(--text-secondary)]">Awards one youngest and/or oldest Solo finisher per distance and gender. These do not affect Overall or normal age-category rankings.</p>
               <div className="flex flex-wrap gap-x-5 gap-y-2">
                 <label className="flex items-center gap-2 text-xs font-semibold text-[var(--text-primary)] cursor-pointer">
@@ -2991,11 +3554,14 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
             </div>
           </div>
 
+          </SetupSection>
           {error && <p id="race-setup-form-error" role="alert" className="text-xs text-red-700 dark:text-red-400 font-semibold">{error}</p>}
 
-          <div className="flex gap-2">
+          <div className="flex flex-wrap gap-2 sticky bottom-0 z-10 bg-[var(--surface-card)] border-t border-[var(--border-default)] py-3">
+            {activeSetupSection !== SETUP_SECTIONS[0].id && <button type="button" onClick={() => goToSetupSection(SETUP_SECTIONS[SETUP_SECTIONS.findIndex((section) => section.id === activeSetupSection) - 1].id)} className="flex-1 sm:flex-none min-h-11 rounded-lg border border-[var(--border-default)] px-3 text-sm font-semibold text-[var(--text-primary)]">Back</button>}
+            {activeSetupSection !== SETUP_SECTIONS[SETUP_SECTIONS.length - 1].id && <button type="button" onClick={() => goToSetupSection(SETUP_SECTIONS[SETUP_SECTIONS.findIndex((section) => section.id === activeSetupSection) + 1].id)} className="flex-1 sm:flex-none min-h-11 rounded-lg border border-[var(--border-default)] px-3 text-sm font-semibold text-[var(--text-primary)]">Next section</button>}
             <button type="submit" disabled={saving}
-              className="flex-1 min-h-11 text-xs font-semibold uppercase tracking-widest px-5 py-3 rounded-[var(--radius-control)] text-white bg-red-700 hover:bg-red-600 shadow-lg shadow-red-900/30 flex items-center justify-center gap-2 transition disabled:opacity-60">
+              className="w-full sm:w-auto sm:flex-1 order-first sm:order-none min-h-11 text-xs font-semibold uppercase tracking-widest px-5 py-3 rounded-[var(--radius-control)] text-white bg-red-700 hover:bg-red-600 shadow-lg shadow-red-900/30 flex items-center justify-center gap-2 transition disabled:opacity-60">
               {saving ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />} {editingId ? 'Save Changes' : 'Create Race'}
             </button>
             {editingId && (
@@ -3007,7 +3573,7 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
         </form>
       </div>
 
-      <div className="xl:col-span-5 glass-panel p-4 sm:p-5 space-y-4 xl:sticky xl:top-4">
+      <div className="xl:col-span-4 min-w-0 glass-panel p-4 sm:p-5 space-y-4 xl:sticky xl:top-4">
         <div className="flex items-center justify-between gap-2">
           <h2 className="text-base font-semibold font-display text-[var(--text-primary)]">
             {canSeeAllRaces ? `Configured Races (${races.length})` : `Your Races (${races.length})`}
@@ -3050,7 +3616,7 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
                   )}
                   {race.isTestRace && (
                     <span className="inline-flex items-center px-2 py-0.5 rounded-md border border-amber-500/35 bg-amber-500/10 text-[11px] font-semibold text-amber-800 dark:text-amber-300">
-                      Test Race
+                      Test Run
                     </span>
                   )}
                   {race.registrationRedirectEnabled && race.registrationRedirectUrl && (
@@ -3066,6 +3632,17 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
                 <p className="text-xs text-[var(--text-secondary)]">
                   {formatPriceRange(race.distances)} &bull; {(race.inclusions || []).length} inclusions
                 </p>
+                {race.isTestRace && (() => {
+                  const assignedUid = resolveAssignedTestRunnerUid(race);
+                  const assignedName = assignedUid
+                    ? (testRunnerLookupMap.get(assignedUid)?.displayName || (assignedUid === actorUid ? actorDisplayName : '') || `Account ${assignedUid.slice(0, 8)}...`)
+                    : 'Organizer';
+                  return (
+                    <p className="text-xs font-medium text-amber-800 dark:text-amber-300">
+                      Test runner: {assignedName}
+                    </p>
+                  );
+                })()}
               </div>
               <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-[var(--border-subtle)]">
                 {canSeeAllRaces && (
@@ -3073,7 +3650,7 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
                     type="button"
                     onClick={() => setBibDownloadRace(race)}
                     disabled={(!hasRaceBibTemplate(race) || raceBibPdfBusyRaceId === race.id) || (!!editingId && !can('race.bibs'))}
-                    className="min-h-11 flex items-center gap-1 rounded-lg px-3 py-2 text-xs font-semibold uppercase tracking-wide text-[var(--text-secondary)] transition hover:text-red-700 dark:hover:text-red-400 disabled:cursor-not-allowed disabled:opacity-35"
+                    className="min-h-11 flex items-center gap-1 rounded-lg px-3 py-2 text-xs font-semibold uppercase tracking-wide text-[var(--text-secondary)] transition hover:text-red-700 dark:hover:text-red-400 disabled:cursor-not-allowed disabled:opacity-60"
                     title={hasRaceBibTemplate(race) ? 'Download personalized race bibs by distance or for all runners (two bibs per A4 page)' : 'Upload a race bib template first'}
                   >
                     {raceBibPdfBusyRaceId === race.id ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <FileDown className="w-3.5 h-3.5" />} BIB PDF
@@ -3096,7 +3673,7 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
                     type="button"
                     onClick={() => onSimulateRunnerPage(race)}
                     className="min-h-11 flex items-center gap-1 rounded-lg px-3 py-2 text-xs font-semibold uppercase tracking-wide text-amber-800 dark:text-amber-300 bg-amber-500/10 border border-amber-500/30 hover:bg-amber-500/20 transition"
-                    title="Open this Test Race inside your Runner workspace simulator"
+                    title="Open this Test Run inside your Runner workspace simulator"
                   >
                     <Eye className="w-3.5 h-3.5" aria-hidden="true" /> Simulate Runner
                   </button>
@@ -3107,12 +3684,43 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
                     disabled={seedingRaceId === race.id}
                     onClick={() => handleSeedTestRunner(race)}
                     className="min-h-11 flex items-center gap-1 rounded-lg px-3 py-2 text-xs font-semibold uppercase tracking-wide text-[var(--text-secondary)] hover:text-emerald-700 dark:hover:text-emerald-400 transition disabled:opacity-50"
-                    title="Ensure 1 Test Runner registration exists on your account for this Test Race"
+                    title="Ensure 1 Test Runner registration exists for the assigned test runner"
                   >
                     {seedingRaceId === race.id ? <RefreshCw className="w-3.5 h-3.5 animate-spin" aria-hidden="true" /> : <UserCheck className="w-3.5 h-3.5" aria-hidden="true" />} Seed Runner
                   </button>
                 )}
-                {canDeleteRaces && <button hidden={!authority} onClick={() => handleDelete(race.id)} className="min-h-11 min-w-11 flex items-center justify-center rounded-lg p-2 text-[var(--text-secondary)] hover:text-red-700 dark:hover:text-red-400 transition" aria-label={`Delete ${race.name}`} title="Delete race"><Trash2 className="w-4 h-4" /></button>}
+                {race.isTestRace ? (
+                  canDeleteTest(race) && (
+                    <button
+                      type="button"
+                      disabled={deletingRaceId === race.id}
+                      onClick={() => void handleDelete(race)}
+                      className="min-h-11 inline-flex items-center gap-1.5 rounded-lg border border-red-600/35 bg-red-600/10 px-3 py-2 text-xs font-semibold uppercase tracking-wide text-red-700 dark:text-red-300 hover:bg-red-700 hover:text-white transition disabled:opacity-50 cursor-pointer"
+                      aria-label={`Delete Test Run ${race.name}`}
+                      title="Delete Test Run and clean up its test data"
+                    >
+                      {deletingRaceId === race.id ? (
+                        <RefreshCw className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                      ) : (
+                        <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                      )}
+                      <span>{deletingRaceId === race.id ? 'Deleting...' : 'Delete Test Run'}</span>
+                    </button>
+                  )
+                ) : (
+                  canDeleteRaces && (
+                    <button
+                      hidden={!authority}
+                      disabled={deletingRaceId === race.id}
+                      onClick={() => void handleDelete(race)}
+                      className="min-h-11 min-w-11 flex items-center justify-center rounded-lg p-2 text-[var(--text-secondary)] hover:text-red-700 dark:hover:text-red-400 transition disabled:opacity-50 cursor-pointer"
+                      aria-label={`Delete ${race.name}`}
+                      title="Delete race"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  )
+                )}
               </div>
             </div>
           )))}
@@ -3170,7 +3778,7 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
               <h3 id="bib-download-title" className="text-lg font-display font-semibold text-[var(--text-primary)]">Download Race Bibs</h3>
               <p className="mt-1 text-xs text-[var(--text-secondary)]">Choose all runners or one distance. Each PDF keeps two borderless bibs per A4 page. Group members receive separate same-number bibs; attach the single RFID chip to the captain bib only.</p>
             </div>
-            <button hidden={!can('bibs.export')} type="button" onClick={() => setBibDownloadRace(null)} disabled={(Boolean(raceBibPdfBusyRaceId)) || (!!editingId && !can('race.bibs'))} className="min-h-11 min-w-11 flex items-center justify-center rounded-lg p-2 text-[var(--text-secondary)] hover:text-red-700 dark:hover:text-red-400 disabled:opacity-40" aria-label="Close bib download options"><X className="w-5 h-5" aria-hidden="true" /></button>
+            <button hidden={!can('bibs.export')} type="button" onClick={() => setBibDownloadRace(null)} disabled={(Boolean(raceBibPdfBusyRaceId)) || (!!editingId && !can('race.bibs'))} className="min-h-11 min-w-11 flex items-center justify-center rounded-lg p-2 text-[var(--text-secondary)] hover:text-red-700 dark:hover:text-red-400 disabled:opacity-60" aria-label="Close bib download options"><X className="w-5 h-5" aria-hidden="true" /></button>
           </div>
           <div className="mt-5 grid grid-cols-1 sm:grid-cols-2 gap-2">
             <button hidden={!can('bibs.export')}
@@ -3309,7 +3917,7 @@ function FreeSlotsDialog({ race, onClose }: FreeSlotsDialogProps) {
           <p className="mt-1 text-xs font-semibold uppercase tracking-widest text-cyan-800 dark:text-cyan-300">Race-day roster</p>
           <p className="mt-1 text-xs leading-relaxed text-[var(--text-secondary)]">Create named Free Slots for late, sponsor, or on-site runners. Every Free Slot requires the runner's name and displays a (Free-slot) label above their name across timing and results.</p>
         </div>
-        <button type="button" onClick={onClose} disabled={creating} className="min-h-11 min-w-11 flex items-center justify-center rounded-lg p-2 text-[var(--text-secondary)] hover:text-red-700 dark:hover:text-red-400 disabled:opacity-40" aria-label="Close Free Slots"><X className="w-5 h-5" aria-hidden="true" /></button>
+        <button type="button" onClick={onClose} disabled={creating} className="min-h-11 min-w-11 flex items-center justify-center rounded-lg p-2 text-[var(--text-secondary)] hover:text-red-700 dark:hover:text-red-400 disabled:opacity-60" aria-label="Close Free Slots"><X className="w-5 h-5" aria-hidden="true" /></button>
       </div>
 
       <div className="mt-5 grid grid-cols-1 sm:grid-cols-[1fr_8.5rem_7rem] gap-2">

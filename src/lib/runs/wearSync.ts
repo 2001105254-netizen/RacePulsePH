@@ -13,6 +13,7 @@ export interface WearCheckpointSyncItem {
   lon: number;
   chainageM: number;
   mandatory: boolean;
+  kind?: 'checkpoint';
 }
 
 export interface WearCourseSyncPayload {
@@ -61,6 +62,16 @@ export interface WatchCheckpointPassEvent {
   crossedAt: string;
 }
 
+export interface WatchBeaconEvent {
+  lat: number;
+  lon: number;
+  accuracyM: number;
+  fixAtMs: number;
+  batteryPct?: number;
+  onCourse?: boolean;
+  chainageM?: number;
+}
+
 export interface WearSyncPluginInterface extends Plugin {
   getConnectedWatches(): Promise<WearConnectedStatus>;
   syncCourseContext(payload: WearCourseSyncPayload): Promise<{ synced: boolean }>;
@@ -76,6 +87,10 @@ export interface WearSyncPluginInterface extends Plugin {
   addListener(
     eventName: 'watchCheckpointPass',
     listenerFunc: (event: WatchCheckpointPassEvent) => void,
+  ): Promise<PluginListenerHandle>;
+  addListener(
+    eventName: 'watchBeaconReceived',
+    listenerFunc: (event: WatchBeaconEvent) => void,
   ): Promise<PluginListenerHandle>;
   removeAllListeners(): Promise<void>;
 }

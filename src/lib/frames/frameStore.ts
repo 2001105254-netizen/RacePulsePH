@@ -2,6 +2,7 @@ import {
   collection,
   deleteDoc,
   doc,
+  getDoc,
   onSnapshot,
   query,
   setDoc,
@@ -11,6 +12,7 @@ import {
 import { db } from '../../firebase';
 import { loadFirebaseStorage } from '../lazyStorage';
 import type { FrameWindowRect } from './frameCompose';
+import { mergeFrameTemplates } from './frameTemplatesMerge';
 
 export interface FrameTemplate {
   id: string;
@@ -25,6 +27,7 @@ export interface FrameTemplate {
   archived: boolean;
   knockout: { threshold: number; feather: number } | null;
   builtIn?: boolean;
+  hasRemoteOverride?: boolean;
   createdBy: string;
   createdAt: string;
   updatedAt: string;
@@ -106,10 +109,15 @@ export function subscribeFrameTemplates(
   onUpdate: (frames: FrameTemplate[]) => void,
   onError?: (err: Error) => void,
 ): () => void {
-  const builtIns = BUILT_IN_FRAMES.filter(
-    (frame) => options.audience === 'staff' || (frame.visibility === 'runners' && !frame.archived),
-  );
-  onUpdate([...builtIns]);
+  let queryRemote: FrameTemplate[] = [];
+  const builtInOverrides = new Map<string, FrameTemplate>();
+
+  const emit = () => {
+    const combined = [...queryRemote, ...builtInOverrides.values()];
+    onUpdate(mergeFrameTemplates(BUILT_IN_FRAMES, combined, options.audience));
+  };
+
+  emit();
 
   const targetQuery =
     options.audience === 'staff'
@@ -120,23 +128,59 @@ export function subscribeFrameTemplates(
           where('archived', '==', false),
         );
 
-  return onSnapshot(
-    targetQuery,
-    (snap) => {
-      const remote = snap.docs
-        .map((docSnap) => ({
+  const unsubscribers: Array<() => void> = [];
+
+  unsubscribers.push(
+    onSnapshot(
+      targetQuery,
+      (snap) => {
+        queryRemote = snap.docs.map((docSnap) => ({
           ...(docSnap.data() as FrameTemplate),
           id: docSnap.id,
           builtIn: false,
-        }))
-        .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
-      onUpdate([...builtIns, ...remote]);
-    },
-    (err) => {
-      onUpdate([...builtIns]);
-      onError?.(err instanceof Error ? err : new Error('Failed to load custom frames.'));
-    },
+        }));
+        emit();
+      },
+      (err) => {
+        queryRemote = [];
+        emit();
+        onError?.(err instanceof Error ? err : new Error('Failed to load custom frames.'));
+      },
+    ),
   );
+
+  // For runner audience, also observe built-in override docs directly so staff-only or archived
+  // built-in frames stay hidden even when omitted by the visibility=='runners' query.
+  if (options.audience === 'runner') {
+    for (const builtIn of BUILT_IN_FRAMES) {
+      unsubscribers.push(
+        onSnapshot(
+          doc(db, 'frameTemplates', builtIn.id),
+          (snap) => {
+            if (snap.exists()) {
+              builtInOverrides.set(builtIn.id, {
+                ...(snap.data() as FrameTemplate),
+                id: snap.id,
+                builtIn: true,
+              });
+            } else {
+              builtInOverrides.delete(builtIn.id);
+            }
+            emit();
+          },
+          () => {
+            // Keep default built-in state if direct doc listen is unavailable offline.
+          },
+        ),
+      );
+    }
+  }
+
+  return () => {
+    for (const unsub of unsubscribers) {
+      unsub();
+    }
+  };
 }
 
 export async function uploadFrameTemplate(input: {
@@ -217,9 +261,11 @@ export async function uploadFrameTemplate(input: {
 export async function updateFrameTemplate(
   id: string,
   patch: Partial<Pick<FrameTemplate, 'name' | 'visibility' | 'raceId' | 'archived'>>,
+  options?: { builtInFrame?: FrameTemplate; uid?: string },
 ): Promise<void> {
+  const now = new Date().toISOString();
   const updates: Partial<Pick<FrameTemplate, 'name' | 'visibility' | 'raceId' | 'archived' | 'updatedAt'>> = {
-    updatedAt: new Date().toISOString(),
+    updatedAt: now,
   };
   if (patch.name !== undefined) {
     const nameCheck = validateFrameName(patch.name);
@@ -237,7 +283,41 @@ export async function updateFrameTemplate(
   if (patch.archived !== undefined) {
     updates.archived = Boolean(patch.archived);
   }
-  await updateDoc(doc(db, 'frameTemplates', id), updates);
+
+  const ref = doc(db, 'frameTemplates', id);
+  if (options?.builtInFrame) {
+    const existing = await getDoc(ref);
+    if (existing.exists()) {
+      await updateDoc(ref, updates);
+      return;
+    }
+    const base = options.builtInFrame;
+    const actorUid = (options.uid || '').trim();
+    if (!actorUid) {
+      throw new Error('Sign in with staff permissions to update built-in frames.');
+    }
+    await setDoc(ref, {
+      id: base.id,
+      name: updates.name ?? base.name,
+      imageUrl: base.imageUrl,
+      storagePath: null,
+      width: Math.round(base.width),
+      height: Math.round(base.height),
+      window: base.window ?? null,
+      raceId: updates.raceId !== undefined ? updates.raceId : (base.raceId ?? null),
+      visibility: updates.visibility ?? base.visibility,
+      archived: updates.archived !== undefined ? updates.archived : Boolean(base.archived),
+      knockout: base.knockout
+        ? { threshold: Math.round(base.knockout.threshold), feather: Math.round(base.knockout.feather) }
+        : null,
+      createdBy: actorUid,
+      createdAt: base.createdAt || now,
+      updatedAt: now,
+    });
+    return;
+  }
+
+  await updateDoc(ref, updates);
 }
 
 export async function deleteFrameTemplate(

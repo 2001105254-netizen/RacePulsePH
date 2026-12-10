@@ -20,7 +20,7 @@ import {
 } from 'lucide-react';
 import { safeExternalUrl } from '../../lib/liveBroadcast';
 import { loadGpxRoute, type GpxRoute } from '../../lib/gpxRoute';
-import { locateAtChainage } from '../../lib/routes/anchoring';
+import { buildRouteMarkersFromGpxWaypoints, locateAtChainage } from '../../lib/routes/anchoring';
 import { buildCourseAnalytics } from '../../lib/routes/courseAnalytics';
 import {
   exportSanitizedGpx,
@@ -115,6 +115,12 @@ function surfaceBarColorClass(surface: string): string {
 }
 
 function buildMarkersFromLegacyRace(race: Race, gpxRoute: GpxRoute): RouteMarker[] {
+  if (gpxRoute.waypoints.length > 0 && gpxRoute.points.length > 0) {
+    return buildRouteMarkersFromGpxWaypoints(gpxRoute, {
+      defaultVisibility: 'public',
+      idPrefix: 'legacy_wpt',
+    });
+  }
   const sorted = [...(race.checkpoints || [])].sort((a, b) => a.order - b.order);
   if (sorted.length === 0 || gpxRoute.points.length === 0) return [];
   const totalM = Math.max(1, gpxRoute.distanceM);
@@ -442,6 +448,17 @@ export default function EventCourseRunnerPanel({
       : `${race.name} Course`;
     const gpx = exportSanitizedGpx(activeRoute.canonicalGeometry, {
       title,
+      raceName: activePub?.raceName || race.name,
+      raceDate: activePub?.raceDate || race.date,
+      distanceLabel: activePub?.distanceLabel,
+      advertisedKm: activePub?.advertisedKm,
+      region: activePub?.mapLayerProvenance?.province || activeRoute.metadata?.region,
+      activity: activeRoute.metadata?.activity,
+      distanceM: activeRoute.distanceM,
+      elevationGainM: activeRoute.elevationGainM,
+      elevationLossM: activeRoute.elevationLossM,
+      minElevationM: activeRoute.minElevationM,
+      maxElevationM: activeRoute.maxElevationM,
       markers: activeMarkers,
     });
     const blob = new Blob([gpx], { type: 'application/gpx+xml;charset=utf-8' });
@@ -510,6 +527,16 @@ export default function EventCourseRunnerPanel({
     try {
       const gpxText = exportSanitizedGpx(activeRoute.canonicalGeometry, {
         title: `${activePub.raceName} ${activePub.distanceLabel}`,
+        raceName: activePub.raceName,
+        raceDate: activePub.raceDate,
+        distanceLabel: activePub.distanceLabel,
+        advertisedKm: activePub.advertisedKm,
+        region: activePub.mapLayerProvenance?.province,
+        distanceM: activeRoute.distanceM,
+        elevationGainM: activeRoute.elevationGainM,
+        elevationLossM: activeRoute.elevationLossM,
+        minElevationM: activeRoute.minElevationM,
+        maxElevationM: activeRoute.maxElevationM,
         markers: activeMarkers,
       });
       const pack: OfflineCoursePack = {

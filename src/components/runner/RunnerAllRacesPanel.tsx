@@ -30,13 +30,11 @@ import DialogSurface from '../ui/DialogSurface';
 import { Select } from '../ui/Select';
 import InviteFriendSheet from './InviteFriendSheet';
 import {
-  RunnerBottomSheetDetent,
   RunnerFilterRail,
   RunnerFloatingStatusPill,
   RunnerQueueSkeleton,
   RunnerTelemetryStrip,
   type QueueStatusTone,
-  type SheetDetent,
 } from './RunnerMobilePrimitives';
 import { philippineTodayStr, sortedRaceDistances } from './runnerUtils';
 
@@ -87,12 +85,20 @@ function CatalogRaceCanvasView({
   onOpenPoster: () => void;
   onBack: () => void;
 }) {
-  const [detent, setDetent] = useState<SheetDetent>('half');
+  const standingsRef = useRef<HTMLDivElement | null>(null);
   const mystery = isMysteryRace(race);
   const testRace = isTestRace(race);
   const dists = sortedRaceDistances(race);
   const statusLabel = mystery ? 'Mystery Race' : isDone ? 'Finished' : regOpen ? 'Reg Open' : 'Upcoming';
   const statusTone: QueueStatusTone = isDone ? 'done' : regOpen && !mystery ? 'open' : 'upcoming';
+  const canvasRedirectUrl = getRaceRegistrationRedirectUrl(race);
+
+  const scrollToStandings = () => {
+    const target = standingsRef.current;
+    if (!target) return;
+    const reduced = typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    target.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'start' });
+  };
 
   return (
     <div
@@ -120,8 +126,8 @@ function CatalogRaceCanvasView({
         }
       />
 
-      {/* Upper 60-70% Course & Overview Canvas */}
-      <div className="flex-1 min-h-0 overflow-y-auto overscroll-y-contain pt-[calc(76px+var(--rp-safe-top))] pb-[184px] px-3 space-y-3">
+      {/* Unified In-View Scrollable Race Overview, Course, Frames & Official Standings */}
+      <div className="flex-1 min-h-0 overflow-y-auto overscroll-y-contain pt-[calc(76px+var(--rp-safe-top))] pb-[calc(1.5rem+var(--rp-safe-bottom))] px-3 space-y-3">
         <RunnerTelemetryStrip
           ariaLabel="Race summary metrics"
           className="rounded-xl border border-[var(--border-default)]"
@@ -136,6 +142,65 @@ function CatalogRaceCanvasView({
             },
           ]}
         />
+
+        <section
+          aria-label="Race summary and actions"
+          className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] p-3 space-y-2.5"
+        >
+          <div className="min-w-0">
+            <p className="text-xs font-semibold text-[var(--text-primary)] truncate">
+              {race.name}{testRace ? ' (Test Run)' : ''}
+            </p>
+            <p className="text-xs text-[var(--text-secondary)] truncate tabular-nums">
+              {race.date}
+              {mystery ? ' · Mystery Race · Details locked' : dists.length > 0 ? ` · ${dists.map((d) => d.label).join(' · ')}` : ''}
+            </p>
+          </div>
+
+          <div className="flex items-center gap-2">
+            {regOpen && !mystery ? (
+              <button
+                type="button"
+                onClick={() => {
+                  if (canvasRedirectUrl) {
+                    openExternalRegistrationUrl(canvasRedirectUrl);
+                    return;
+                  }
+                  onRegister(race.id);
+                }}
+                className="min-h-11 flex-1 px-4 rounded-xl bg-red-700 hover:bg-red-600 text-white text-xs font-semibold inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
+              >
+                {canvasRedirectUrl ? (
+                  <ExternalLink className="w-4 h-4" aria-hidden="true" />
+                ) : (
+                  <UserPlus className="w-4 h-4" aria-hidden="true" />
+                )}
+                <span>{canvasRedirectUrl ? 'Register' : isJoined ? 'Edit Entry' : 'Register Now'}</span>
+                {canvasRedirectUrl && (
+                  <span className="sr-only"> (opens external registration in a new tab)</span>
+                )}
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={scrollToStandings}
+                className="min-h-11 flex-1 px-4 rounded-xl bg-red-700 hover:bg-red-600 text-white text-xs font-semibold inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
+              >
+                <Trophy className="w-4 h-4" aria-hidden="true" />
+                <span>View Standings</span>
+              </button>
+            )}
+            {regOpen && !mystery && (
+              <button
+                type="button"
+                onClick={scrollToStandings}
+                className="min-h-11 px-3 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] text-xs font-semibold text-[var(--text-primary)] shrink-0 cursor-pointer"
+              >
+                Standings
+              </button>
+            )}
+          </div>
+        </section>
 
         {mystery ? (
           <div className="aspect-video w-full rounded-xl border border-[var(--border-default)] overflow-hidden">
@@ -169,81 +234,17 @@ function CatalogRaceCanvasView({
             compact
           />
         )}
-      </div>
 
-      {/* 3-Detent Bottom Sheet: Official Leaderboards & Registration Action */}
-      <RunnerBottomSheetDetent
-        detent={detent}
-        onDetentChange={setDetent}
-        ariaLabel="Race standings and registration"
-        peekSummary={
-          <div className="min-w-0">
-            <p className="text-xs font-semibold text-[var(--text-primary)] truncate">
-              {race.name}{testRace ? ' (Test)' : ''}
-            </p>
-            <p className="text-xs text-[var(--text-secondary)] truncate tabular-nums">
-              {race.date}
-              {mystery ? ' · Mystery Race · Details locked' : dists.length > 0 ? ` · ${dists.map((d) => d.label).join(' · ')}` : ''}
-            </p>
-          </div>
-        }
-        primaryAction={
-          <div className="flex items-center gap-2">
-            {regOpen && !mystery ? (() => {
-              const canvasRedirectUrl = getRaceRegistrationRedirectUrl(race);
-              return (
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (canvasRedirectUrl) {
-                      openExternalRegistrationUrl(canvasRedirectUrl);
-                      return;
-                    }
-                    onRegister(race.id);
-                  }}
-                  className="min-h-11 flex-1 px-4 rounded-xl bg-red-700 hover:bg-red-600 text-white text-xs font-semibold inline-flex items-center justify-center gap-2 transition-colors"
-                >
-                  {canvasRedirectUrl ? (
-                    <ExternalLink className="w-4 h-4" aria-hidden="true" />
-                  ) : (
-                    <UserPlus className="w-4 h-4" aria-hidden="true" />
-                  )}
-                  <span>{canvasRedirectUrl ? 'Register' : isJoined ? 'Edit Entry' : 'Register Now'}</span>
-                  {canvasRedirectUrl && (
-                    <span className="sr-only"> (opens external registration in a new tab)</span>
-                  )}
-                </button>
-              );
-            })() : (
-              <button
-                type="button"
-                onClick={() => setDetent((curr) => (curr === 'peek' ? 'half' : 'expanded'))}
-                className="min-h-11 flex-1 px-4 rounded-xl bg-red-700 hover:bg-red-600 text-white text-xs font-semibold inline-flex items-center justify-center gap-2 transition-colors"
-              >
-                <Trophy className="w-4 h-4" aria-hidden="true" />
-                <span>{detent === 'peek' ? 'View Standings' : 'Expand Leaderboard'}</span>
-              </button>
-            )}
-            {regOpen && detent !== 'expanded' && (
-              <button
-                type="button"
-                onClick={() => setDetent('expanded')}
-                className="min-h-11 px-3 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] text-xs font-semibold text-[var(--text-primary)] shrink-0"
-              >
-                Standings
-              </button>
-            )}
-          </div>
-        }
-      >
-        <PublicRaceResults
-          embedded
-          hideCoursePreview
-          race={race}
-          onRegister={onRegister}
-          registerLabel={isJoined ? 'Edit entry' : 'Register for this race'}
-        />
-      </RunnerBottomSheetDetent>
+        <div ref={standingsRef} className="scroll-mt-24 pt-1">
+          <PublicRaceResults
+            embedded
+            hideCoursePreview
+            race={race}
+            onRegister={onRegister}
+            registerLabel={isJoined ? 'Edit entry' : 'Register for this race'}
+          />
+        </div>
+      </div>
     </div>
   );
 }
@@ -639,7 +640,7 @@ export default function RunnerAllRacesPanel({
                                   )}
                                   {testRace && (
                                     <span className="inline-flex items-center px-2 py-0.5 rounded-lg border border-amber-500/35 bg-amber-500/10 text-xs font-semibold text-amber-800 dark:text-amber-300">
-                                      Test
+                                      Test Run
                                     </span>
                                   )}
                                   <span
@@ -715,7 +716,7 @@ export default function RunnerAllRacesPanel({
                             )}
                             {isTestRace(selectedRace) && (
                               <span className="inline-flex items-center px-2 py-0.5 rounded-full border border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-300 text-xs font-semibold">
-                                Test Race
+                                Test Run
                               </span>
                             )}
                             <span

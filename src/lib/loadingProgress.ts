@@ -174,13 +174,14 @@ export function startLoadingTask(id: string, options: LoadingTaskOptions = {}): 
   const cleanLabel = (options.label ?? existing?.label ?? '').trim();
   if (cleanLabel) lastLabel = cleanLabel;
 
-  activeTasks.set(id, {
+  const task: ActiveLoadingTask = {
     id,
     label: cleanLabel || 'Loading',
     weight: options.weight !== undefined ? normalizeWeight(options.weight) : (existing?.weight ?? 1),
     progress: options.progress !== undefined ? clampProgress(options.progress) : (existing?.progress ?? null),
     order: taskSeq,
-  });
+  };
+  activeTasks.set(id, task);
 
   publish();
 
@@ -188,7 +189,8 @@ export function startLoadingTask(id: string, options: LoadingTaskOptions = {}): 
   return () => {
     if (done) return;
     done = true;
-    finishLoadingTask(id);
+    // A superseded task must not clear a newer task that reused its ID.
+    if (activeTasks.get(id) === task) finishLoadingTask(id);
   };
 }
 
@@ -253,6 +255,11 @@ export async function trackLoadingPromise<T>(
   }
 }
 
+/** Only explicitly user-visible requests participate in the global loading bar. */
+export function trackForegroundPromise<T>(id: string, promise: Promise<T>, label?: string): Promise<T> {
+  return label ? trackLoadingPromise(id, promise, { label }) : promise;
+}
+
 export function getLoadingProgressSnapshot(): LoadingProgressSnapshot {
   return cachedSnapshot;
 }
@@ -282,11 +289,14 @@ export function useTrackLoadingTask(
   const progress = options.progress;
   useEffect(() => {
     if (!active || !id) return undefined;
-    const finish = startLoadingTask(id, { label, weight, progress });
+    const finish = startLoadingTask(id, { weight });
     return () => {
       finish();
     };
-  }, [active, id, label, weight, progress]);
+  }, [active, id, weight]);
+  useEffect(() => {
+    if (active && id) updateLoadingTask(id, progress ?? null, label);
+  }, [active, id, label, progress]);
 }
 
 export function setCompletionHoldMsForTests(ms: number): void {

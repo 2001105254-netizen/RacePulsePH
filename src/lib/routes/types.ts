@@ -73,10 +73,26 @@ export interface ParsedGpxWaypoint {
   id: string;
   name: string;
   description?: string;
+  comment?: string;
+  symbol?: string;
+  type?: string;
   latitude: number;
   longitude: number;
   elevation?: number;
   confirmed: false;
+}
+
+export interface ParsedGpxMetadata {
+  title?: string;
+  description?: string;
+  author?: string;
+  keywords?: string[];
+  region?: string;
+  activity?: 'road' | 'trail' | 'mixed';
+  raceName?: string;
+  raceDate?: string;
+  distanceLabel?: string;
+  surfaceType?: RouteSurfaceType;
 }
 
 export interface RouteJumpWarning {
@@ -429,6 +445,7 @@ export interface RouteAnchorCandidate {
   segmentIndex: number;
   pointIndex: number;
   passNumber: number;
+  passLabel?: string;
   latitude: number;
   longitude: number;
   elevation?: number;

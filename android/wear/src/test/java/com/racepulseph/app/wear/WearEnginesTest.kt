@@ -150,4 +150,58 @@ class WearEnginesTest {
         )
         assertTrue(duplicate.isEmpty())
     }
+
+    @Test
+    fun checkpointGeofenceSkipsStartAndFinishMarkersAndOnlyTriggersIntermediate() {
+        val pts = GpsRouteMatcher.withCumulativeChainage(
+            listOf(
+                GeoPoint(14.5500, 121.0500),
+                GeoPoint(14.5500, 121.0510),
+                GeoPoint(14.5500, 121.0520),
+            ),
+        )
+        val course = WearCourseContext(
+            raceId = "race_split",
+            raceName = "Trail 10K",
+            distanceId = "10k",
+            distanceLabel = "10K",
+            publicationId = "pub_10k",
+            totalDistanceM = pts.last().chainageM,
+            routeSnapEnabled = true,
+            polyline = pts,
+            checkpoints = listOf(
+                WearCheckpoint("start", "Start", 14.5500, 121.0500, 0.0, true, kind = "start"),
+                WearCheckpoint("cp_mid", "Mid CP", 14.5500, 121.0510, pts[1].chainageM, true, kind = "checkpoint"),
+                WearCheckpoint("finish", "Finish", 14.5500, 121.0520, pts[2].chainageM, true, kind = "finish"),
+            ),
+        )
+        val engine = CheckpointGeofenceEngine()
+
+        // Crossing Start coordinate must NOT trigger a GPS pass (RFID only)
+        val atStart = engine.evaluate(course, 14.5500, 121.0500, 14.5500, 121.0500, 5.0, 0.0, true, 90.0, 1000L)
+        assertTrue(atStart.isEmpty())
+
+        // Crossing Intermediate checkpoint triggers once
+        val atMid = engine.evaluate(course, 14.5500, 121.0510, 14.5500, 121.0510, 5.0, pts[1].chainageM, true, 90.0, 10000L)
+        assertEquals(1, atMid.size)
+        assertEquals("cp_mid", atMid[0].checkpointId)
+
+        // Crossing Finish coordinate must NOT trigger a GPS pass (RFID only)
+        val atFinish = engine.evaluate(course, 14.5500, 121.0520, 14.5500, 121.0520, 5.0, pts[2].chainageM, true, 90.0, 20000L)
+        assertTrue(atFinish.isEmpty())
+    }
+
+    @Test
+    fun watchBeaconCadenceAdaptsToOffCourseAndLowBattery() {
+        assertEquals(WatchBeaconCadence.OFF_COURSE_INTERVAL_MS, WatchBeaconCadence.computeIntervalMs(onCourse = false, batteryPct = 85, lowPowerMode = false))
+        assertEquals(WatchBeaconCadence.LOW_POWER_INTERVAL_MS, WatchBeaconCadence.computeIntervalMs(onCourse = true, batteryPct = 18, lowPowerMode = false))
+        assertEquals(WatchBeaconCadence.LOW_POWER_INTERVAL_MS, WatchBeaconCadence.computeIntervalMs(onCourse = true, batteryPct = 70, lowPowerMode = true))
+        assertEquals(WatchBeaconCadence.DEFAULT_INTERVAL_MS, WatchBeaconCadence.computeIntervalMs(onCourse = true, batteryPct = 70, lowPowerMode = false))
+
+        assertTrue(WatchBeaconCadence.shouldEmitBeacon(0L, 1_000L, onCourse = true, batteryPct = 80))
+        assertFalse(WatchBeaconCadence.shouldEmitBeacon(1_000L, 10_000L, onCourse = true, batteryPct = 80))
+        assertTrue(WatchBeaconCadence.shouldEmitBeacon(1_000L, 6_000L, onCourse = false, batteryPct = 80))
+        assertFalse(WatchBeaconCadence.shouldEmitBeacon(1_000L, 20_000L, onCourse = true, batteryPct = 15))
+        assertTrue(WatchBeaconCadence.shouldEmitBeacon(1_000L, 31_000L, onCourse = true, batteryPct = 15))
+    }
 }

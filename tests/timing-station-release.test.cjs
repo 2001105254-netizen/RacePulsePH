@@ -2,6 +2,9 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const path = require('node:path');
 
 const {
   REQUIRED_STAGE_FILES,
@@ -91,4 +94,43 @@ test('formatSha256Line and formatChecksumsManifest format canonical checksum out
     ]),
     'aaa  RacePulseTimingStation-win-x64.zip\nbbb  RacePulseTimingStation-Setup.exe\n'
   );
+});
+
+test('GPX Studio and Timing Console ship distinct valid PNG and multi-frame Windows ICO logos', () => {
+  const root = path.resolve(__dirname, '..');
+  const sha = (rel) => crypto.createHash('sha256').update(fs.readFileSync(path.join(root, rel))).digest('hex');
+  const head = (rel, n) => fs.readFileSync(path.join(root, rel)).subarray(0, n);
+
+  const corePng = 'public/assets/racepulse-mark-192.png';
+  const gpxWebPng = 'public/assets/racepulse-gpx-mark-192.png';
+  const timingWebPng = 'public/assets/racepulse-timing-mark-192.png';
+  const gpxAppPng = 'gpx-studio/assets/icon.png';
+  const gpxAppIco = 'gpx-studio/assets/icon.ico';
+  const timingAppPng = 'rfid-station/assets/icon.png';
+  const timingAppIco = 'rfid-station/assets/icon.ico';
+
+  const pngMagic = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  for (const rel of [gpxWebPng, timingWebPng, gpxAppPng, timingAppPng]) {
+    assert.deepEqual(head(rel, 8), pngMagic, `${rel} must be a valid PNG`);
+  }
+
+  for (const rel of [gpxAppIco, timingAppIco]) {
+    const hdr = head(rel, 6);
+    assert.equal(hdr.readUInt16LE(0), 0, `${rel} reserved header must be 0`);
+    assert.equal(hdr.readUInt16LE(2), 1, `${rel} type header must be ICO (1)`);
+    assert.ok(hdr.readUInt16LE(4) >= 5, `${rel} must pack multiple icon sizes`);
+  }
+
+  // Distinct brand marks across Core, GPX Studio, and Timing Console
+  assert.notEqual(sha(gpxWebPng), sha(timingWebPng));
+  assert.notEqual(sha(gpxWebPng), sha(corePng));
+  assert.notEqual(sha(timingWebPng), sha(corePng));
+  assert.notEqual(sha(gpxAppIco), sha(timingAppIco));
+
+  // Verify desktop project wiring
+  const csproj = fs.readFileSync(path.join(root, 'rfid-station/RacePulseTimingStation.csproj'), 'utf8');
+  assert.match(csproj, /<ApplicationIcon>assets\\icon\.ico<\/ApplicationIcon>/);
+  assert.match(csproj, /Include="assets\\icon\.png"/);
+  const iss = fs.readFileSync(path.join(root, 'rfid-station/RacePulseTimingStation.iss'), 'utf8');
+  assert.match(iss, /SetupIconFile=assets\\icon\.ico/);
 });

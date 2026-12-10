@@ -52,6 +52,8 @@ const COMMUNITY_MUTATION_PATHS = new Set([
 
 const COMMUNITY_SOCIAL_MUTATION_PATHS = new Set([
   '/runs/checkpoint-pass',
+  '/runs/beacon-key',
+  '/runs/relay-beacons',
   '/clubs/join',
   '/clubs/leave',
   '/clubs/primary',

@@ -22,6 +22,7 @@ data class WearCheckpoint(
     val lon: Double,
     val chainageM: Double,
     val mandatory: Boolean = true,
+    val kind: String = "checkpoint",
 )
 
 data class WearCourseContext(

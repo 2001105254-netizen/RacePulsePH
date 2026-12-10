@@ -1,0 +1,116 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" fill="none">
+  <defs>
+    <linearGradient id="gpx-bg" x1="48" y1="24" x2="464" y2="488" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#172334" />
+      <stop offset="55%" stop-color="#0f1724" />
+      <stop offset="100%" stop-color="#090e17" />
+    </linearGradient>
+    <linearGradient id="gpx-border" x1="64" y1="32" x2="448" y2="480" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fb923c" stop-opacity="0.72" />
+      <stop offset="45%" stop-color="#334155" stop-opacity="0.75" />
+      <stop offset="100%" stop-color="#10b981" stop-opacity="0.55" />
+    </linearGradient>
+    <linearGradient id="gpx-route" x1="108" y1="396" x2="346" y2="210" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#22c55e" />
+      <stop offset="38%" stop-color="#f59e0b" />
+      <stop offset="100%" stop-color="#f97316" />
+    </linearGradient>
+    <linearGradient id="gpx-pin" x1="274" y1="74" x2="394" y2="292" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fdba74" />
+      <stop offset="35%" stop-color="#f97316" />
+      <stop offset="100%" stop-color="#c2410c" />
+    </linearGradient>
+    <radialGradient id="gpx-glow" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(332 184) rotate(90) scale(170)">
+      <stop offset="0%" stop-color="#f97316" stop-opacity="0.28" />
+      <stop offset="100%" stop-color="#f97316" stop-opacity="0" />
+    </radialGradient>
+    <clipPath id="gpx-clip">
+      <rect x="20" y="20" width="472" height="472" rx="108" />
+    </clipPath>
+  </defs>
+
+  <!-- Squircle Badge Base -->
+  <rect x="20" y="20" width="472" height="472" rx="108" fill="url(#gpx-bg)" />
+
+  <!-- Subtle Topographic Contour Lines & Elevation Ridge -->
+  <g clip-path="url(#gpx-clip)">
+    <circle cx="332" cy="184" r="170" fill="url(#gpx-glow)" />
+
+    <path d="M-24 176 C 72 132, 168 182, 248 130 C 322 82, 412 104, 536 62" stroke="#38bdf8" stroke-opacity="0.14" stroke-width="4" stroke-linecap="round" />
+    <path d="M-16 254 C 90 210, 174 268, 266 218 C 350 172, 430 198, 534 152" stroke="#38bdf8" stroke-opacity="0.12" stroke-width="4" stroke-linecap="round" />
+    <path d="M-12 344 C 102 292, 198 358, 294 316 C 380 278, 444 306, 534 264" stroke="#10b981" stroke-opacity="0.14" stroke-width="4" stroke-linecap="round" />
+    <path d="M24 446 C 148 394, 248 438, 356 392 C 424 364, 476 376, 534 350" stroke="#10b981" stroke-opacity="0.12" stroke-width="4" stroke-linecap="round" />
+
+    <!-- Subtle bottom mountain silhouette accent -->
+    <path d="M20 492 L20 404 L118 352 L196 396 L284 328 L374 398 L442 356 L492 392 L492 492 Z" fill="#0f2332" fill-opacity="0.58" />
+  </g>
+
+  <!-- Crisp Outer Squircle Border -->
+  <rect x="24" y="24" width="464" height="464" rx="104" stroke="url(#gpx-border)" stroke-width="8" />
+
+  <!-- Route Casing (dark halo for figure-ground contrast) -->
+  <path
+    d="M116 388 C 116 322, 224 344, 246 286 C 264 238, 178 214, 212 162 C 234 128, 274 134, 292 150"
+    stroke="#090e17"
+    stroke-width="46"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+  <!-- Active GPX Route Curve -->
+  <path
+    d="M116 388 C 116 322, 224 344, 246 286 C 264 238, 178 214, 212 162 C 234 128, 274 134, 292 150"
+    stroke="url(#gpx-route)"
+    stroke-width="28"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+  <!-- Crisp Dashed Center Direction Line -->
+  <path
+    d="M138 354 C 166 328, 224 328, 244 288"
+    stroke="#ffffff"
+    stroke-opacity="0.92"
+    stroke-width="7"
+    stroke-linecap="round"
+    stroke-dasharray="14 18"
+  />
+
+  <!-- Start Gate Node (Emerald Green, bottom-left) -->
+  <circle cx="116" cy="388" r="46" fill="#090e17" />
+  <circle cx="116" cy="388" r="34" fill="#16a34a" stroke="#ffffff" stroke-width="9" />
+  <circle cx="116" cy="388" r="11" fill="#ffffff" />
+
+  <!-- Waypoint Pin Shadow -->
+  <ellipse cx="336" cy="336" rx="54" ry="16" fill="#05080f" fill-opacity="0.72" />
+
+  <!-- Hero Checkpoint Waypoint Pin (Trail Orange, upper-right) -->
+  <path
+    d="M336 82 C 276 82, 228 130, 228 190 C 228 262, 314 326, 330 338 C 333.5 340.6, 338.5 340.6, 342 338 C 358 326, 444 262, 444 190 C 444 130, 396 82, 336 82 Z"
+    fill="url(#gpx-pin)"
+    stroke="#ffffff"
+    stroke-width="11"
+    stroke-linejoin="round"
+  />
+  <!-- Inner Waypoint Aperture -->
+  <circle cx="336" cy="188" r="44" fill="#0f1724" stroke="#ffffff" stroke-width="8" />
+  <!-- Forward Trail Chevron inside Pin -->
+  <path
+    d="M324 168 L352 188 L324 208"
+    stroke="#fb923c"
+    stroke-width="12"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+
+  <!-- Bottom-Right GPX Telemetry Micro-Bar -->
+  <rect x="272" y="384" width="166" height="44" rx="22" fill="#0f1724" fill-opacity="0.92" stroke="#f97316" stroke-opacity="0.75" stroke-width="4" />
+  <text
+    x="355"
+    y="415"
+    text-anchor="middle"
+    fill="#f8fafc"
+    font-family="Segoe UI, system-ui, -apple-system, sans-serif"
+    font-size="27"
+    font-weight="800"
+    letter-spacing="3.5"
+  >GPX</text>
+</svg>

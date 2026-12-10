@@ -219,6 +219,25 @@ namespace RacePulseTimingStation
             Font = StationTheme.FontBody;
             DoubleBuffered = true;
 
+            try
+            {
+                using (var iconStream = typeof(MainForm).Assembly.GetManifestResourceStream("RacePulseTimingStation.AppIcon.ico"))
+                {
+                    if (iconStream != null)
+                    {
+                        Icon = new Icon(iconStream);
+                    }
+                    else
+                    {
+                        Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+                    }
+                }
+            }
+            catch
+            {
+                // Keep default icon if resource loading fails on host
+            }
+
             BuildShell();
             LoadSettings();
 

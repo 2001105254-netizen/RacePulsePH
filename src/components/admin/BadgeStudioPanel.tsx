@@ -82,6 +82,7 @@ import BadgeArtwork from '../badges/BadgeArtwork';
 import DraftStatusBanner from '../ui/DraftStatusBanner';
 import { useFeedback } from '../ui/FeedbackProvider';
 import { Button } from '../ui/button';
+import { DatePicker } from '../ui/DatePicker';
 import { Input } from '../ui/input';
 import { Select, type SelectOption } from '../ui/Select';
 import { AdminPageHeader, AdminPageShell } from './AdminPageChrome';
@@ -1550,12 +1551,13 @@ export default function BadgeStudioPanel({ profile }: BadgeStudioPanelProps) {
                     >
                       Active From (Optional)
                     </label>
-                    <Input
+                    <DatePicker
                       id={`${baseId}-active-from`}
-                      type="date"
                       disabled={!canManage}
                       value={draft.activeFrom}
-                      onChange={(e) => patchDraft({ activeFrom: e.target.value })}
+                      onChange={(next) => patchDraft({ activeFrom: next })}
+                      clearable
+                      placeholder="No start date"
                     />
                   </div>
 
@@ -1566,12 +1568,14 @@ export default function BadgeStudioPanel({ profile }: BadgeStudioPanelProps) {
                     >
                       Active Until (Optional)
                     </label>
-                    <Input
+                    <DatePicker
                       id={`${baseId}-active-until`}
-                      type="date"
                       disabled={!canManage}
                       value={draft.activeUntil}
-                      onChange={(e) => patchDraft({ activeUntil: e.target.value })}
+                      min={draft.activeFrom || undefined}
+                      onChange={(next) => patchDraft({ activeUntil: next })}
+                      clearable
+                      placeholder="No end date"
                     />
                   </div>
                 </div>

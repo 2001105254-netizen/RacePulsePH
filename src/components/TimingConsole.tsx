@@ -13,7 +13,7 @@ import {
 } from '../lib/raceDataStore';
 import { useDualSync } from '../lib/dualSync';
 import { useAccess, useScopedRacesState, authenticatedFetch } from '../lib/access';
-import { checkpointType, computeResults, DEFAULT_PRE_GUN_START_GRACE_MS, getCheckpointByType, getCheckpointsByType, getWaveStartTime } from '../lib/timing';
+import { checkpointAppliesToDistance, checkpointType, computeResults, DEFAULT_PRE_GUN_START_GRACE_MS, getCheckpointByType, getCheckpointsByType, getWaveStartTime } from '../lib/timing';
 import { computeRemainingRunnersByCategory } from '../lib/courseTracking';
 import { buildCheckInReadMap, buildDistanceCheckInSummaries } from '../lib/mobileCheckIn';
 import { formatDistanceScheduleSummary } from '../lib/distanceSchedule';
@@ -1102,6 +1102,14 @@ export function TimingConsoleForRace({
     if (scanSource !== 'vf787p') {
       scanInputRef.current?.focus();
       setFeedback({ type: 'success', text: 'Keyboard scanner is ready. Scan the bib or chip, then press Enter to record.' });
+      return;
+    }
+    if (selectedCheckpointType === 'intermediate') {
+      setScannerArmed(false);
+      setFeedback({
+        type: 'warning',
+        text: 'Intermediate course checkpoints are tracked via GPS/GPX only. Select Start or Finish to arm the RFID scanner.',
+      });
       return;
     }
     if (requiresArmingConfirmation) {
@@ -3769,6 +3777,13 @@ export function TimingConsoleForRace({
             >
               <ArrowLeft className="w-4 h-4" aria-hidden="true" />
             </button>
+            <img
+              src="/assets/racepulse-timing-mark-192.png"
+              alt="RacePulse Timing Console"
+              width={32}
+              height={32}
+              className="w-8 h-8 rounded-lg object-contain shrink-0"
+            />
             <Select
               aria-label="Active race event"
               name="active-race-desktop"
@@ -3861,6 +3876,14 @@ export function TimingConsoleForRace({
         ) : (
           <div className="flex lg:hidden items-center gap-2 min-w-0 flex-1">
             <span className="h-4 w-px bg-white/15 shrink-0" aria-hidden="true" />
+            <img
+              src="/assets/racepulse-timing-mark-192.png"
+              alt=""
+              aria-hidden="true"
+              width={24}
+              height={24}
+              className="w-6 h-6 rounded-md object-contain shrink-0"
+            />
             <span className="text-sm font-semibold text-white truncate">{race.name}</span>
           </div>
         ),
@@ -4854,7 +4877,7 @@ export function TimingConsoleForRace({
                       const missingCheckpoints = orderedCheckpoints
                         .filter((checkpoint, idx) => {
                           const cpKind = checkpointType(checkpoint, idx, orderedCheckpoints.length);
-                          if (cpKind === 'checkin') return false;
+                          if (cpKind === 'checkin' || !checkpointAppliesToDistance(checkpoint, r.runnerProfile?.distance || '')) return false;
                           if (cpKind === 'intermediate' && checkpoint.mandatory === false) return false;
                           return !splitIds.has(checkpoint.id);
                         })
@@ -5105,7 +5128,16 @@ export function TimingConsoleForRace({
               <div className="flex flex-wrap gap-2">
                 {orderedCheckpoints.map((cp, index) => {
                   const phase = checkpointType(cp, index, orderedCheckpoints.length);
-                  const phaseLabel = phase === 'checkin' ? 'Check-In' : phase === 'start' ? 'Start' : phase === 'finish' ? 'Finish' : cp.cutoffMinutes ? `${cp.cutoffMinutes}m` : 'Split';
+                  const phaseLabel =
+                    phase === 'checkin'
+                      ? 'Check-In'
+                      : phase === 'start'
+                        ? 'RFID Start'
+                        : phase === 'finish'
+                          ? 'RFID Finish'
+                          : cp.cutoffMinutes
+                            ? `${cp.cutoffMinutes}m · GPS/GPX`
+                            : 'GPS/GPX';
                   const showPhaseSuffix = cp.label.trim().toLowerCase() !== phaseLabel.trim().toLowerCase();
                   return (
                     <button
@@ -5139,8 +5171,8 @@ export function TimingConsoleForRace({
                     <span className="font-semibold text-[var(--text-primary)]">{selectedCheckpoint.label}</span>
                     <span className="ml-1.5 text-[var(--text-secondary)]">
                       {selectedCheckpoint.mandatory !== false
-                        ? 'Mandatory checkpoint (missing scan flags finisher)'
-                        : 'Optional checkpoint (GPS/RFID split recorded without flagging misses)'}
+                        ? 'Mandatory GPS/GPX checkpoint (RFID scanner applies to Start and Finish only)'
+                        : 'Optional GPS/GPX checkpoint (recorded automatically without flagging misses)'}
                     </span>
                   </div>
                   <button

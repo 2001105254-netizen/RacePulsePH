@@ -1,0 +1,38 @@
+[
+  {
+    "key": "light-1440",
+    "runtimeErrors": [],
+    "errors": [],
+    "interactions": "Consent filtering, distance filtering, off-course, delayed DTN, LAN relay, RFID checkpoint verified, finished, center, fit participants"
+  },
+  {
+    "key": "light-1280",
+    "runtimeErrors": [],
+    "errors": [],
+    "interactions": "Consent filtering, distance filtering, off-course, delayed DTN, LAN relay, RFID checkpoint verified, finished, center, fit participants"
+  },
+  {
+    "key": "light-390",
+    "runtimeErrors": [],
+    "errors": [],
+    "interactions": "Consent filtering, distance filtering, off-course, delayed DTN, LAN relay, RFID checkpoint verified, finished, center, fit participants"
+  },
+  {
+    "key": "dark-1440",
+    "runtimeErrors": [],
+    "errors": [],
+    "interactions": "Consent filtering, distance filtering, off-course, delayed DTN, LAN relay, RFID checkpoint verified, finished, center, fit participants"
+  },
+  {
+    "key": "dark-1280",
+    "runtimeErrors": [],
+    "errors": [],
+    "interactions": "Consent filtering, distance filtering, off-course, delayed DTN, LAN relay, RFID checkpoint verified, finished, center, fit participants"
+  },
+  {
+    "key": "dark-390",
+    "runtimeErrors": [],
+    "errors": [],
+    "interactions": "Consent filtering, distance filtering, off-course, delayed DTN, LAN relay, RFID checkpoint verified, finished, center, fit participants"
+  }
+]

@@ -26,6 +26,8 @@ import {
   cardinalDirectionLabel,
   type FusedHeadingSource,
 } from '../../lib/routes/compassFusion';
+import type { MapLocationButtonState } from '../../lib/routes/compassSmoothing';
+import type { HeadingStream } from '../../lib/routes/headingStream';
 import type { ProcessedRoute } from '../../lib/routes/geometry';
 import type {
   CourseMapLayerProvenance,
@@ -51,7 +53,7 @@ export interface LiveCheckpointStatusItem {
   checkpointId: string;
   label: string;
   chainageM: number;
-  status: 'upcoming' | 'synced' | 'queued';
+  status: 'upcoming' | 'detected' | 'synced' | 'queued' | 'review';
   passedAtMs?: number;
 }
 
@@ -77,6 +79,8 @@ export interface RecordLiveViewProps {
   } | null;
   headingUpMode?: boolean;
   onToggleHeadingUp?: (next: boolean) => void;
+  headingStream?: HeadingStream | null;
+  locationState?: MapLocationButtonState;
   compassHud?: {
     headingDeg: number | null;
     source?: FusedHeadingSource;
@@ -88,10 +92,14 @@ export interface RecordLiveViewProps {
   onToggleRouteSnap?: (next: boolean) => void;
   liveCheckpoints?: LiveCheckpointStatusItem[];
   pendingCheckpointCount?: number;
+  liveShareStatus?: string;
+  canStartGpsOnlyOffline?: boolean;
+  onStartGpsOnlyOffline?: () => void;
   wearConnected?: boolean;
   onRecalibrateLive?: () => void;
   liveBreadcrumbPoints: Array<{ lat: number; lon: number }>;
   liveTrailSegments: LiveTrailSegment[];
+  matchedCourseSegments?: LiveTrailSegment[];
   isAutoFollowing: boolean;
   is3DEnabled: boolean;
   onToggle3D: (enabled: boolean) => void;
@@ -128,15 +136,21 @@ export function RecordLiveView({
   liveGpsPosition,
   headingUpMode = false,
   onToggleHeadingUp,
+  headingStream = null,
+  locationState,
   compassHud = null,
   routeSnapEnabled = true,
   onToggleRouteSnap,
   liveCheckpoints = [],
   pendingCheckpointCount = 0,
+  liveShareStatus,
+  canStartGpsOnlyOffline = false,
+  onStartGpsOnlyOffline,
   wearConnected = false,
   onRecalibrateLive,
   liveBreadcrumbPoints,
   liveTrailSegments,
+  matchedCourseSegments,
   isAutoFollowing,
   is3DEnabled,
   onToggle3D,
@@ -175,7 +189,7 @@ export function RecordLiveView({
 
   const progressPct =
     session.mode === 'course' && liveCorridor
-      ? Math.max(0, Math.min(100, liveCorridor.progressPct))
+      ? Math.max(0, Math.min(100, liveCorridor.onCourse && !liveGpsPosition?.isStale ? liveCorridor.progressPct : (session.lastSnappedChainageM ?? 0) / Math.max(1, mapRoute.distanceM) * 100))
       : session.distanceM > 0
         ? Math.min(100, ((session.distanceM % 1000) / 1000) * 100)
         : 0;
@@ -222,12 +236,16 @@ export function RecordLiveView({
             </span>
             <div className="min-w-0">
               <p className="font-mono text-xs font-semibold tabular-nums text-[var(--text-primary)] truncate">
-                {liveCorridor.onCourse
+                {liveGpsPosition?.isStale || (liveGpsPosition?.accuracyM ?? 0) > 65
+                  ? 'Waiting for reliable GPS'
+                  : liveCorridor.onCourse
                   ? `${formatShortDistance(liveCorridor.distanceRemainingM)} left`
-                  : `Off route +${Math.round(liveCorridor.offRouteMeters)} m`}
+                  : `Stay on trail: ${Math.round(liveCorridor.offRouteMeters)} m away`}
               </p>
-              <p className="text-xs text-[var(--text-secondary)] truncate">
-                {liveCorridor.onCourse
+              <p className="text-xs text-[var(--text-secondary)]">
+                {liveGpsPosition?.isStale || (liveGpsPosition?.accuracyM ?? 0) > 65
+                  ? 'Location is uncertain. Check GPS reception.'
+                  : liveCorridor.onCourse
                   ? liveCorridor.nextMarker
                     ? `${routeSnapEnabled ? 'Route-snapped · ' : ''}Next: ${liveCorridor.nextMarker.name}`
                     : `${routeSnapEnabled ? 'Route-snapped' : 'On course'} · ${liveCorridor.progressPct.toFixed(0)}%`
@@ -267,6 +285,10 @@ export function RecordLiveView({
         )}
       </div>
 
+      {session.mode === 'course' && !isPaused && !liveGpsPosition?.isStale && liveCorridor && !liveCorridor.onCourse && (liveGpsPosition?.accuracyM ?? Infinity) <= 65 && (
+        <div role="alert" className="max-w-[260px] rounded-xl border border-amber-600/50 bg-[var(--surface-card)] px-3 py-2 text-sm font-semibold text-amber-900 dark:text-amber-200">Return to the marked GPX trail. GPS checkpoints resume when you are back on course.</div>
+      )}
+
       {liveTrackingError && (
         <div
           role="alert"
@@ -293,7 +315,7 @@ export function RecordLiveView({
   return (
     <div className="flex-1 min-h-0 h-full w-full flex flex-col overflow-y-auto overscroll-y-contain md:grid md:grid-cols-[minmax(0,1fr)_350px] md:overflow-hidden lg:block lg:relative lg:overflow-hidden bg-[var(--surface-page)]">
       {/* Full-bleed Map Canvas */}
-      <div className="relative flex-1 min-h-[clamp(16rem,54dvh,38rem)] md:h-full md:min-h-0 lg:h-full lg:w-full">
+      <div className={`relative flex-1 ${liveShareStatus ? 'min-h-[clamp(16rem,44dvh,38rem)]' : 'min-h-[clamp(16rem,46dvh,38rem)]'} md:h-full md:min-h-0 lg:h-full lg:w-full`}>
         <Suspense
           fallback={
             <div
@@ -309,6 +331,7 @@ export function RecordLiveView({
             route={mapRoute}
             routeIdentityKey={routeIdentityKey}
             markers={markers}
+            passedCheckpointIds={liveCheckpoints.filter((checkpoint) => checkpoint.status === 'synced' || checkpoint.status === 'detected' || checkpoint.status === 'queued').map((checkpoint) => checkpoint.checkpointId)}
             selection={selection}
             theme={theme}
             onToggleMapTheme={onToggleMapTheme}
@@ -325,16 +348,23 @@ export function RecordLiveView({
             gpsLivePosition={liveGpsPosition}
             headingUpMode={headingUpMode}
             onToggleHeadingUp={onToggleHeadingUp}
+            headingStream={headingStream}
             compassHud={compassHud}
             gpsBreadcrumbPoints={liveBreadcrumbPoints}
             gpsBreadcrumbSegments={liveTrailSegments}
+            gpsMatchedCourseSegments={matchedCourseSegments}
             locateStatus={
               !isAutoFollowing && liveLocateStatus === 'active' ? 'idle' : liveLocateStatus
             }
+            locationState={locationState}
             flyToTrigger={flyToTrigger}
             onCameraMove={onMapFirstCameraReady}
             onUserPanMap={onUserPanMap}
-            onLocateMe={onLocateMe}
+            onLocateMe={
+              locationState === 'off' && onEnableLocation
+                ? onEnableLocation
+                : onLocateMe
+            }
             onCenterOnUser={onCenterOnUser}
           />
         </Suspense>
@@ -480,6 +510,21 @@ export function RecordLiveView({
                 {/* Course Route-Snap + Live Checkpoint Progress Strip */}
                 {session.mode === 'course' && (
                   <div className="space-y-2 pt-1">
+                    {liveShareStatus && (
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <p role="status" className="text-xs text-zinc-200">{liveShareStatus}</p>
+                        {canStartGpsOnlyOffline && onStartGpsOnlyOffline && (
+                          <button
+                            type="button"
+                            onClick={onStartGpsOnlyOffline}
+                            className="min-h-11 px-3 rounded-full border border-amber-400/60 bg-amber-500/20 hover:bg-amber-500/30 text-xs font-semibold text-amber-100 cursor-pointer transition-colors"
+                          >
+                            Start GPS-only now
+                          </button>
+                        )}
+                      </div>
+                    )}
+                    <div className="flex flex-wrap items-center gap-3 text-xs text-zinc-200"><span className="inline-flex items-center gap-2"><span className="h-1 w-5 rounded-full bg-emerald-400" aria-hidden="true" />Recorded on GPX</span><span className="inline-flex items-center gap-2"><span className="h-1 w-5 rounded-full bg-sky-400" aria-hidden="true" />GPS track</span></div>
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       {onToggleRouteSnap && (
                         <button
@@ -519,19 +564,20 @@ export function RecordLiveView({
                             key={cp.checkpointId}
                             role="listitem"
                             className={`shrink-0 inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-semibold ${
-                              cp.status === 'synced'
+                              cp.status === 'synced' || cp.status === 'detected'
                                 ? 'border-emerald-400/50 bg-emerald-500/20 text-emerald-200'
-                                : cp.status === 'queued'
+                                : cp.status === 'queued' || cp.status === 'review'
                                   ? 'border-amber-400/50 bg-amber-500/20 text-amber-200'
                                   : 'border-white/12 bg-white/5 text-zinc-300'
                             }`}
                           >
-                            {cp.status === 'synced' ? (
+                            {cp.status === 'synced' || cp.status === 'detected' ? (
                               <CheckCircle2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
                             ) : (
                               <Flag className="w-3 h-3 shrink-0 opacity-75" aria-hidden="true" />
                             )}
                             <span className="max-w-[120px] truncate">{cp.label}</span>
+                            <span>{cp.status === 'synced' ? 'Synced' : cp.status === 'detected' ? 'Passed' : cp.status === 'queued' ? 'Queued' : cp.status === 'review' ? 'Review' : 'Next'}</span>
                             <span className="font-mono text-zinc-400">
                               {(cp.chainageM / 1000).toFixed(1)}k
                             </span>

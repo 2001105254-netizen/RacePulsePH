@@ -2578,6 +2578,44 @@ test('frameTemplates enforces runner visibility query, race.artwork create/updat
   await assertFails(deleteDoc(doc(artworkAdminDb, 'frameTemplates', 'frame_staff_draft')));
   await assertSucceeds(deleteDoc(doc(db('superadmin'), 'frameTemplates', 'frame_staff_draft')));
   await assertSucceeds(deleteDoc(doc(db('superadmin'), 'frameTemplates', 'frame_runner_live')));
+
+  // Built-in frame metadata override: staff with race.artwork can assign built-in frame to a specific race or hide it
+  const builtInOverride = {
+    id: 'builtin_asturias_trail_quest',
+    name: 'Asturias Trail Quest',
+    imageUrl: '/frames/asturias-trail-quest.jpg',
+    storagePath: null,
+    width: 1024,
+    height: 1024,
+    window: null,
+    raceId: 'race_asturias',
+    visibility: 'runners',
+    archived: false,
+    knockout: { threshold: 40, feather: 24 },
+    createdBy: 'admin',
+    createdAt: '2026-01-01T00:00:00.000Z',
+    updatedAt: '2026-12-09T10:00:00.000Z',
+  };
+  await assertSucceeds(setDoc(doc(artworkAdminDb, 'frameTemplates', 'builtin_asturias_trail_quest'), builtInOverride));
+  await assertSucceeds(updateDoc(doc(artworkOrganizerDb, 'frameTemplates', 'builtin_asturias_trail_quest'), {
+    raceId: 'race_kibalabag',
+    visibility: 'staff',
+    archived: false,
+    updatedAt: '2026-12-09T10:05:00.000Z',
+  }));
+  // Runners can read built-in override doc directly to honor race assignment and staff-only hiding
+  await assertSucceeds(getDoc(doc(runnerDb, 'frameTemplates', 'builtin_asturias_trail_quest')));
+  // Invalid built-in URL or runner write must fail
+  await assertFails(setDoc(doc(artworkAdminDb, 'frameTemplates', 'builtin_bad_url'), {
+    ...builtInOverride,
+    id: 'builtin_bad_url',
+    imageUrl: 'https://evil.example.com/bad.jpg',
+  }));
+  await assertFails(updateDoc(doc(runnerDb, 'frameTemplates', 'builtin_asturias_trail_quest'), {
+    raceId: null,
+    updatedAt: '2026-12-09T10:06:00.000Z',
+  }));
+  await assertSucceeds(deleteDoc(doc(db('superadmin'), 'frameTemplates', 'builtin_asturias_trail_quest')));
 });
 
 test('timing.start without timing.reset can set gunStartTime when absent, null, or empty string after reset, but cannot overwrite active gunStartTime', async () => {
@@ -3100,7 +3138,7 @@ test('races/{raceId} validates boolean types and race.edit permission for isMyst
   const noEditDb = db('org_no_edit');
   const runnerDb = db('runner');
 
-  // Create succeeds with valid booleans for isMysteryRace and isTestRace.
+  // Create succeeds with valid booleans for isMysteryRace, isTestRace, and valid testRunnerUid when isTestRace is true.
   await assertSucceeds(setDoc(doc(orgDb, 'races', 'race_mode_valid'), {
     id: 'race_mode_valid',
     createdBy: 'organizer',
@@ -3110,8 +3148,38 @@ test('races/{raceId} validates boolean types and race.edit permission for isMyst
     registrationOpen: true,
     isMysteryRace: true,
     isTestRace: true,
+    testRunnerUid: 'superadmin',
     checkpoints: [],
     distances: [{ id: '5K', label: '5K', km: 5, price: 0 }],
+  }));
+
+  // Create rejects testRunnerUid when isTestRace is false/missing or when testRunnerUid is invalid.
+  await assertFails(setDoc(doc(orgDb, 'races', 'race_mode_bad_test_runner_live'), {
+    id: 'race_mode_bad_test_runner_live',
+    createdBy: 'organizer',
+    createdAt: '2026-12-08T00:00:00Z',
+    name: 'Bad Test Runner On Live',
+    date: '2026-12-20',
+    isTestRace: false,
+    testRunnerUid: 'superadmin',
+  }));
+  await assertFails(setDoc(doc(orgDb, 'races', 'race_mode_bad_test_runner_type'), {
+    id: 'race_mode_bad_test_runner_type',
+    createdBy: 'organizer',
+    createdAt: '2026-12-08T00:00:00Z',
+    name: 'Bad Test Runner Type',
+    date: '2026-12-20',
+    isTestRace: true,
+    testRunnerUid: 123,
+  }));
+  await assertFails(setDoc(doc(orgDb, 'races', 'race_mode_bad_test_runner_chars'), {
+    id: 'race_mode_bad_test_runner_chars',
+    createdBy: 'organizer',
+    createdAt: '2026-12-08T00:00:00Z',
+    name: 'Bad Test Runner Chars',
+    date: '2026-12-20',
+    isTestRace: true,
+    testRunnerUid: 'bad/uid',
   }));
 
   // Create rejects non-boolean values for isMysteryRace / isTestRace.
@@ -3140,9 +3208,11 @@ test('races/{raceId} validates boolean types and race.edit permission for isMyst
     isTestRace: 1,
   }));
 
-  // Update succeeds with race.edit and valid booleans; rejects non-booleans.
-  await assertSucceeds(updateDoc(doc(orgDb, 'races', 'race_mode_valid'), { isMysteryRace: false, isTestRace: false }));
-  await assertSucceeds(updateDoc(doc(orgDb, 'races', 'race_mode_valid'), { isMysteryRace: true }));
+  // Update succeeds with race.edit and valid booleans/testRunnerUid; clears testRunnerUid when disabling isTestRace.
+  await assertFails(updateDoc(doc(orgDb, 'races', 'race_mode_valid'), { isTestRace: false }));
+  await assertSucceeds(updateDoc(doc(orgDb, 'races', 'race_mode_valid'), { isMysteryRace: false, isTestRace: false, testRunnerUid: deleteField() }));
+  await assertSucceeds(updateDoc(doc(orgDb, 'races', 'race_mode_valid'), { isMysteryRace: true, isTestRace: true, testRunnerUid: 'runner' }));
+  await assertFails(updateDoc(doc(orgDb, 'races', 'race_mode_valid'), { testRunnerUid: '' }));
   await assertFails(updateDoc(doc(orgDb, 'races', 'race_mode_valid'), { isMysteryRace: 'yes' }));
   await assertFails(updateDoc(doc(orgDb, 'races', 'race_mode_valid'), { isTestRace: 'no' }));
   await assertFails(updateDoc(doc(orgDb, 'races', 'race_mode_valid'), { isTestRace: null }));
@@ -3159,6 +3229,7 @@ test('races/{raceId} validates boolean types and race.edit permission for isMyst
   }));
   await assertFails(updateDoc(doc(noEditDb, 'races', 'race_no_edit_owned'), { isMysteryRace: true }));
   await assertFails(updateDoc(doc(noEditDb, 'races', 'race_no_edit_owned'), { isTestRace: true }));
+  await assertFails(updateDoc(doc(noEditDb, 'races', 'race_no_edit_owned'), { isTestRace: true, testRunnerUid: 'superadmin' }));
   await assertFails(updateDoc(doc(runnerDb, 'races', 'race_mode_valid'), { isMysteryRace: false }));
   await assertFails(updateDoc(doc(orgDb, 'races', 'race_b'), { isTestRace: true }));
 });
@@ -3169,11 +3240,15 @@ test('runners/{regId} blocks self-registration on Mystery Races and Test Races a
     const users = [
       { uid: 'creator_only', role: 'organizer', approved: true, overrides: { 'roster.add': false, 'roster.import': false, 'roster.slots': false, 'personal.register': false } },
       { uid: 'other_org', role: 'organizer', approved: true, overrides: {} },
+      { uid: 'assigned_test_runner', role: 'runner', approved: true, overrides: {} },
+      { uid: 'test_admin', role: 'admin', approved: true, overrides: {} },
     ];
     for (const u of users) {
       const userDoc = { uid: u.uid, role: u.role, approved: u.approved, email: `${u.uid}@example.com`, displayName: u.uid, createdAt: '2026-01-01' };
       await setDoc(doc(root, 'users', u.uid), userDoc);
-      const state = { status: 'active', scope: 'owned-assigned', raceIds: [], overrides: u.overrides };
+      const state = u.role === 'admin'
+        ? { status: 'active', scope: 'all', raceIds: [], overrides: u.overrides }
+        : { status: 'active', scope: u.role === 'runner' ? 'owned-assigned' : 'owned-assigned', raceIds: [], overrides: u.overrides };
       await setDoc(doc(root, 'userAccess', u.uid), {
         ...state,
         permissions: Object.fromEntries(policy.keys.map((key) => [key, policy.can(userDoc, state, key)])),
@@ -3202,6 +3277,20 @@ test('runners/{regId} blocks self-registration on Mystery Races and Test Races a
       registrationOpen: true,
       isMysteryRace: false,
       isTestRace: true,
+      checkpoints: [],
+      distances: [{ id: '5K', label: '5K', km: 5, price: 0 }],
+    });
+
+    await setDoc(doc(root, 'races', 'race_test_assigned'), {
+      id: 'race_test_assigned',
+      createdBy: 'creator_only',
+      createdAt: '2026-01-01',
+      name: 'Assigned Test Run',
+      date: '2026-12-20',
+      registrationOpen: true,
+      isMysteryRace: false,
+      isTestRace: true,
+      testRunnerUid: 'assigned_test_runner',
       checkpoints: [],
       distances: [{ id: '5K', label: '5K', km: 5, price: 0 }],
     });
@@ -3371,6 +3460,214 @@ test('runners/{regId} blocks self-registration on Mystery Races and Test Races a
       createdAt: '2026-12-08T00:00:00Z',
     });
   }));
+
+  // 8. Assigned test runner (regular runner) can self-register on their assigned Test Run; unassigned runner is blocked; admin can register on Test Run.
+  const assignedRunnerDb = db('assigned_test_runner');
+  const testAdminDb = db('test_admin');
+  await assertFails(setDoc(doc(runnerDb, 'runners', 'runner_race_test_assigned'), {
+    uid: 'runner',
+    raceId: 'race_test_assigned',
+    fullName: 'Unassigned Runner',
+    bibNumber: '5-001',
+    distance: '5K',
+    gender: 'male',
+    age: 26,
+    createdAt: '2026-12-08T00:00:00Z',
+  }));
+  await assertSucceeds(setDoc(doc(assignedRunnerDb, 'runners', 'assigned_test_runner_race_test_assigned'), {
+    uid: 'assigned_test_runner',
+    raceId: 'race_test_assigned',
+    fullName: 'Assigned Test Runner',
+    bibNumber: '5-002',
+    distance: '5K',
+    gender: 'male',
+    age: 26,
+    createdAt: '2026-12-08T00:00:00Z',
+  }));
+  await assertSucceeds(setDoc(doc(testAdminDb, 'runners', 'test_admin_race_test_only'), {
+    uid: 'test_admin',
+    raceId: 'race_test_only',
+    fullName: 'Admin Tester',
+    bibNumber: '5-003',
+    distance: '5K',
+    gender: 'male',
+    age: 28,
+    createdAt: '2026-12-08T00:00:00Z',
+  }));
+
+  // 9. Creator with race.create can transactionally seed the assigned testRunnerUid, and cannot seed a different unassigned UID.
+  await env.withSecurityRulesDisabled(async (ctx) => {
+    await deleteDoc(doc(ctx.firestore(), 'runners', 'assigned_test_runner_race_test_assigned'));
+  });
+  await assertFails(runTransaction(creatorDb, async (tx) => {
+    tx.set(doc(creatorDb, 'bibCounters', 'race_test_assigned_5K_solo'), { raceId: 'race_test_assigned', count: 1 });
+    tx.set(doc(creatorDb, 'runners', 'runner_race_test_assigned'), {
+      uid: 'runner',
+      raceId: 'race_test_assigned',
+      fullName: 'Wrong Runner (Test Runner)',
+      bibNumber: '5-001',
+      distance: '5K',
+      gender: 'male',
+      age: 25,
+      isTestRunner: true,
+      createdAt: '2026-12-08T00:00:00Z',
+    });
+  }));
+  await assertSucceeds(runTransaction(creatorDb, async (tx) => {
+    tx.set(doc(creatorDb, 'bibCounters', 'race_test_assigned_5K_solo'), { raceId: 'race_test_assigned', count: 1 });
+    tx.set(doc(creatorDb, 'runners', 'assigned_test_runner_race_test_assigned'), {
+      uid: 'assigned_test_runner',
+      raceId: 'race_test_assigned',
+      fullName: 'Assigned (Test Runner)',
+      bibNumber: '5-001',
+      distance: '5K',
+      gender: 'male',
+      age: 25,
+      isTestRunner: true,
+      createdAt: '2026-12-08T00:00:00Z',
+    });
+  }));
+});
+
+test('Test Run deletion allows creator organizer, in-scope admin, and superadmin to clean up sandbox docs while keeping live races superadmin-only', async () => {
+  await env.withSecurityRulesDisabled(async (ctx) => {
+    const root = ctx.firestore();
+    const users = [
+      { uid: 'del_org_creator', role: 'organizer', approved: true, scope: 'owned-assigned', overrides: {} },
+      { uid: 'del_org_collab', role: 'organizer', approved: true, scope: 'owned-assigned', overrides: {} },
+      { uid: 'del_org_no_edit', role: 'organizer', approved: true, scope: 'owned-assigned', overrides: { 'race.edit': false } },
+      { uid: 'del_admin', role: 'admin', approved: true, scope: 'all', overrides: {} },
+      { uid: 'del_runner', role: 'runner', approved: true, scope: 'owned-assigned', overrides: {} },
+    ];
+    for (const u of users) {
+      const userDoc = { uid: u.uid, role: u.role, approved: u.approved, email: `${u.uid}@example.com`, displayName: u.uid, createdAt: '2026-01-01' };
+      await setDoc(doc(root, 'users', u.uid), userDoc);
+      const state = { status: 'active', scope: u.scope, raceIds: [], overrides: u.overrides };
+      await setDoc(doc(root, 'userAccess', u.uid), {
+        ...state,
+        permissions: Object.fromEntries(policy.keys.map((key) => [key, policy.can(userDoc, state, key)])),
+      });
+    }
+
+    // 1) Live race owned by del_org_creator (must remain Super Admin only for deletion)
+    await setDoc(doc(root, 'races', 'race_live_protected'), {
+      id: 'race_live_protected',
+      createdBy: 'del_org_creator',
+      organizerIds: ['del_org_collab'],
+      createdAt: '2026-12-08T00:00:00Z',
+      name: 'Live Protected Race',
+      date: '2026-12-25',
+      isTestRace: false,
+    });
+    await setDoc(doc(root, 'liveResults', 'race_live_protected'), {
+      raceId: 'race_live_protected',
+      updatedAt: '2026-12-08T00:00:00Z',
+    });
+
+    // 2) Test Run owned by del_org_creator (with seeded runner + chip, chipRead, liveResults, coupon, routeBinding, bibCounter)
+    await setDoc(doc(root, 'races', 'race_test_org_del'), {
+      id: 'race_test_org_del',
+      createdBy: 'del_org_creator',
+      organizerIds: ['del_org_collab'],
+      createdAt: '2026-12-08T00:00:00Z',
+      name: 'Organizer Test Run',
+      date: '2026-12-25',
+      isTestRace: true,
+      testRunnerUid: 'del_runner',
+    });
+    await setDoc(doc(root, 'runners', 'del_runner_race_test_org_del'), {
+      uid: 'del_runner',
+      raceId: 'race_test_org_del',
+      fullName: 'Del Runner (Test Runner)',
+      bibNumber: '5-001',
+      distance: '5K',
+      gender: 'male',
+      age: 25,
+      chipId: 'EPC_TEST_1',
+      isTestRunner: true,
+      createdAt: '2026-12-08T00:00:00Z',
+    });
+    await setDoc(doc(root, 'chipReads', 'read_test_org_1'), {
+      id: 'read_test_org_1',
+      raceId: 'race_test_org_del',
+      bibNumber: '5-001',
+      checkpointId: 'cp_start',
+      timestamp: '2026-12-08T01:00:00Z',
+      source: 'manual',
+      recordedBy: 'del_org_creator',
+      createdAt: '2026-12-08T01:00:00Z',
+    });
+    await setDoc(doc(root, 'liveResults', 'race_test_org_del'), {
+      raceId: 'race_test_org_del',
+      updatedAt: '2026-12-08T01:00:00Z',
+    });
+    await setDoc(doc(root, 'races', 'race_test_org_del', 'coupons', 'cpn_test_1'), {
+      id: 'cpn_test_1',
+      raceId: 'race_test_org_del',
+      distanceId: 'd5k',
+      distanceLabel: '5K',
+      code: 'TEST100',
+      discountCentavos: 10000,
+      discountAmount: 100,
+      active: true,
+      maxUses: 10,
+      usedCount: 0,
+      createdAt: '2026-12-08T00:00:00Z',
+      updatedAt: '2026-12-08T00:00:00Z',
+    });
+    await setDoc(doc(root, 'races', 'race_test_org_del', 'routeBindings', 'd5k'), {
+      raceId: 'race_test_org_del',
+      distanceId: 'd5k',
+    });
+    await setDoc(doc(root, 'bibCounters', 'race_test_org_del_5K_solo'), {
+      raceId: 'race_test_org_del',
+      count: 1,
+    });
+
+    // 3) Test Run owned by del_org_no_edit (denied race.edit) — admin can still delete, no-edit creator cannot
+    await setDoc(doc(root, 'races', 'race_test_admin_del'), {
+      id: 'race_test_admin_del',
+      createdBy: 'del_org_no_edit',
+      createdAt: '2026-12-08T00:00:00Z',
+      name: 'Admin Deletable Test Run',
+      date: '2026-12-25',
+      isTestRace: true,
+      testRunnerUid: 'del_runner',
+    });
+    await setDoc(doc(root, 'liveResults', 'race_test_admin_del'), {
+      raceId: 'race_test_admin_del',
+      updatedAt: '2026-12-08T01:00:00Z',
+    });
+  });
+
+  const creatorDb = db('del_org_creator');
+  const collabDb = db('del_org_collab');
+  const noEditDb = db('del_org_no_edit');
+  const adminDb = db('del_admin');
+  const runnerDb = db('del_runner');
+
+  // Live races remain strictly Super Admin only for delete (even for creator or admin).
+  await assertFails(deleteDoc(doc(creatorDb, 'races', 'race_live_protected')));
+  await assertFails(deleteDoc(doc(adminDb, 'races', 'race_live_protected')));
+  await assertFails(deleteDoc(doc(adminDb, 'liveResults', 'race_live_protected')));
+
+  // Collaborator, assigned test runner, and creator without race.edit cannot delete a Test Run.
+  await assertFails(deleteDoc(doc(collabDb, 'races', 'race_test_org_del')));
+  await assertFails(deleteDoc(doc(runnerDb, 'races', 'race_test_org_del')));
+  await assertFails(deleteDoc(doc(noEditDb, 'races', 'race_test_admin_del')));
+
+  // Creator organizer CAN clean up all sandbox artifacts while race exists, then delete the Test Run.
+  await assertSucceeds(deleteDoc(doc(creatorDb, 'runners', 'del_runner_race_test_org_del')));
+  await assertSucceeds(deleteDoc(doc(creatorDb, 'chipReads', 'read_test_org_1')));
+  await assertSucceeds(deleteDoc(doc(creatorDb, 'races', 'race_test_org_del', 'coupons', 'cpn_test_1')));
+  await assertSucceeds(deleteDoc(doc(creatorDb, 'races', 'race_test_org_del', 'routeBindings', 'd5k')));
+  await assertSucceeds(deleteDoc(doc(creatorDb, 'bibCounters', 'race_test_org_del_5K_solo')));
+  await assertSucceeds(deleteDoc(doc(creatorDb, 'liveResults', 'race_test_org_del')));
+  await assertSucceeds(deleteDoc(doc(creatorDb, 'races', 'race_test_org_del')));
+
+  // In-scope Admin with race.edit CAN clean up liveResults and delete another organizer's Test Run.
+  await assertSucceeds(deleteDoc(doc(adminDb, 'liveResults', 'race_test_admin_del')));
+  await assertSucceeds(deleteDoc(doc(adminDb, 'races', 'race_test_admin_del')));
 });
 
 test('races/{raceId}/coupons/{couponId} enforces payment RBAC, race scope, strict schema, and immutable usage counters', async () => {

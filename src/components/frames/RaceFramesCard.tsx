@@ -205,7 +205,7 @@ export default function RaceFramesCard({
                 raceId={race.id}
                 initialFrameId={activeFrameId || raceFrames[0].id}
                 initialCaption={defaultCaption}
-                framesOverride={framesOverride ?? frames}
+                framesOverride={raceFrames}
               />
             </Suspense>
           </div>

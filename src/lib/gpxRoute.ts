@@ -5,6 +5,7 @@ import {
   exportSanitizedGpx,
   reverseCanonicalGeometry,
   geodesicDistanceM,
+  type ExportSanitizedGpxOptions,
   type ProcessedRoute,
 } from './routes/geometry';
 import type {
@@ -12,6 +13,7 @@ import type {
   ElevationProfileSample,
   ElevationProvenance,
   GpxCanonicalPoint,
+  ParsedGpxMetadata,
   ParsedGpxWaypoint,
   RouteValidationReport,
 } from './routes/types';
@@ -32,7 +34,9 @@ export type {
   CanonicalRouteGeometry,
   ElevationProfileSample,
   ElevationProvenance,
+  ExportSanitizedGpxOptions,
   GpxCanonicalPoint,
+  ParsedGpxMetadata,
   ParsedGpxWaypoint,
   RouteValidationReport,
 };

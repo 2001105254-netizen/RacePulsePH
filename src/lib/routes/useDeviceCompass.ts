@@ -44,20 +44,56 @@ function classifyWebCompassAccuracy(webkitAcc?: number): CompassAccuracyLevel {
   return 'low';
 }
 
+export interface DeviceCompassOptions {
+  onHeadingSample?: (sample: {
+    headingDeg: number;
+    accuracy: CompassAccuracyLevel;
+    timestampMs: number;
+  }) => void;
+}
+
 /**
  * Streams live true/magnetic compass heading from native Android Rotation Vector sensors
  * (via RunTrackingPlugin) when running in Capacitor Android, or from browser
  * DeviceOrientationEvent (with iOS permission request + screen orientation compensation) on Web.
+ *
+ * When `options.onHeadingSample` is provided, high-frequency heading angles are delivered
+ * imperatively without triggering React state churn on every degree change.
  */
-export function useDeviceCompass(enabled: boolean): DeviceCompassReading & {
+export function useDeviceCompass(
+  enabled: boolean,
+  options?: DeviceCompassOptions,
+): DeviceCompassReading & {
   requestPermission: () => Promise<boolean>;
 } {
-  const [reading, setReading] = useState<DeviceCompassReading>({
-    headingDeg: null,
-    accuracy: 'unavailable',
-    supported: false,
-    permissionState: 'prompt',
-    updatedAtMs: 0,
+  const [reading, setReading] = useState<DeviceCompassReading>(() => {
+    if (Capacitor.isNativePlatform()) {
+      return {
+        headingDeg: null,
+        accuracy: 'unavailable',
+        supported: true,
+        permissionState: 'granted',
+        updatedAtMs: 0,
+      };
+    }
+    if (typeof window === 'undefined' || !('DeviceOrientationEvent' in window)) {
+      return {
+        headingDeg: null,
+        accuracy: 'unavailable',
+        supported: false,
+        permissionState: 'unsupported',
+        updatedAtMs: 0,
+      };
+    }
+    const ctor = window.DeviceOrientationEvent as unknown as DeviceOrientationEventStatic | undefined;
+    const needsExplicitPrompt = Boolean(ctor && typeof ctor.requestPermission === 'function');
+    return {
+      headingDeg: null,
+      accuracy: 'unavailable',
+      supported: true,
+      permissionState: needsExplicitPrompt ? 'prompt' : 'granted',
+      updatedAtMs: 0,
+    };
   });
   const [webPermissionGranted, setWebPermissionGranted] = useState<boolean>(() => {
     if (Capacitor.isNativePlatform()) return true;
@@ -66,6 +102,9 @@ export function useDeviceCompass(enabled: boolean): DeviceCompassReading & {
     return Boolean(ctor && typeof ctor.requestPermission !== 'function');
   });
   const lastEmitAtRef = useRef(0);
+  const onHeadingSampleRef = useRef(options?.onHeadingSample);
+  onHeadingSampleRef.current = options?.onHeadingSample;
+  const hasStreamedHeadingRef = useRef(false);
 
   const requestPermission = useCallback(async (): Promise<boolean> => {
     if (Capacitor.isNativePlatform()) return true;
@@ -74,6 +113,11 @@ export function useDeviceCompass(enabled: boolean): DeviceCompassReading & {
     if (!ctor) return false;
     if (typeof ctor.requestPermission !== 'function') {
       setWebPermissionGranted(true);
+      setReading((prev) => ({
+        ...prev,
+        supported: true,
+        permissionState: 'granted',
+      }));
       return true;
     }
     try {
@@ -105,12 +149,38 @@ export function useDeviceCompass(enabled: boolean): DeviceCompassReading & {
           listenerHandle = await RunTracking.addListener('headingUpdate', (ev) => {
             if (cancelled) return;
             if (!Number.isFinite(ev.headingDeg)) return;
+            const normalized = normalizeAngleDeg(ev.headingDeg);
+            const acc = ev.accuracy ?? 'medium';
+            const ts = ev.timestamp || Date.now();
+            const sampleCb = onHeadingSampleRef.current;
+            if (sampleCb) {
+              sampleCb({ headingDeg: normalized, accuracy: acc, timestampMs: ts });
+              setReading((prev) => {
+                if (
+                  hasStreamedHeadingRef.current &&
+                  prev.supported &&
+                  prev.permissionState === 'granted' &&
+                  prev.accuracy === acc
+                ) {
+                  return prev;
+                }
+                hasStreamedHeadingRef.current = true;
+                return {
+                  headingDeg: normalized,
+                  accuracy: acc,
+                  supported: true,
+                  permissionState: 'granted',
+                  updatedAtMs: ts,
+                };
+              });
+              return;
+            }
             setReading({
-              headingDeg: normalizeAngleDeg(ev.headingDeg),
-              accuracy: ev.accuracy ?? 'medium',
+              headingDeg: normalized,
+              accuracy: acc,
               supported: true,
               permissionState: 'granted',
-              updatedAtMs: ev.timestamp || Date.now(),
+              updatedAtMs: ts,
             });
           });
           if (cancelled) {
@@ -169,7 +239,9 @@ export function useDeviceCompass(enabled: boolean): DeviceCompassReading & {
 
     const onOrientation = (ev: Event) => {
       const now = Date.now();
-      if (now - lastEmitAtRef.current < 80) return; // Cap React state churn at ~12 Hz
+      const sampleCb = onHeadingSampleRef.current;
+      const minIntervalMs = sampleCb ? 16 : 80;
+      if (now - lastEmitAtRef.current < minIntervalMs) return;
       const oe = ev as DeviceOrientationEventWithCompass;
       let rawHeading: number | null = null;
       let acc: CompassAccuracyLevel = 'medium';
@@ -186,8 +258,31 @@ export function useDeviceCompass(enabled: boolean): DeviceCompassReading & {
 
       if (rawHeading === null) return;
       lastEmitAtRef.current = now;
+      const normalized = Math.round(normalizeAngleDeg(rawHeading) * 100) / 100;
+      if (sampleCb) {
+        sampleCb({ headingDeg: normalized, accuracy: acc, timestampMs: now });
+        setReading((prev) => {
+          if (
+            hasStreamedHeadingRef.current &&
+            prev.supported &&
+            prev.permissionState === 'granted' &&
+            prev.accuracy === acc
+          ) {
+            return prev;
+          }
+          hasStreamedHeadingRef.current = true;
+          return {
+            headingDeg: normalized,
+            accuracy: acc,
+            supported: true,
+            permissionState: 'granted',
+            updatedAtMs: now,
+          };
+        });
+        return;
+      }
       setReading({
-        headingDeg: Math.round(normalizeAngleDeg(rawHeading) * 10) / 10,
+        headingDeg: Math.round(normalized * 10) / 10,
         accuracy: acc,
         supported: true,
         permissionState: 'granted',

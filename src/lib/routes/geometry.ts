@@ -4,9 +4,12 @@ import type {
   ElevationProfileSample,
   ElevationProvenance,
   GpxCanonicalPoint,
+  ParsedGpxMetadata,
   ParsedGpxWaypoint,
   RouteJumpWarning,
   RouteMarker,
+  RouteMarkerKind,
+  RouteSurfaceType,
   RouteTrackSummary,
   RouteValidationReport,
 } from './types';
@@ -40,6 +43,7 @@ export interface ProcessedRoute {
   maxElevationM?: number;
   bounds: { north: number; south: number; east: number; west: number };
   waypoints: ParsedGpxWaypoint[];
+  metadata?: ParsedGpxMetadata;
   elevationProvenance: ElevationProvenance;
   validationReport: RouteValidationReport;
   canonicalGeometry: CanonicalRouteGeometry;
@@ -98,6 +102,9 @@ function parseElevationValue(raw: string | null | undefined): number | undefined
 interface RawParsedTrack {
   name: string;
   kind: 'trk' | 'rte';
+  comment?: string;
+  description?: string;
+  type?: string;
   segments: Array<{
     points: Array<{ lat: number; lon: number; ele?: number }>;
   }>;
@@ -106,8 +113,99 @@ interface RawParsedTrack {
 interface RawParsedGpx {
   tracks: RawParsedTrack[];
   waypoints: ParsedGpxWaypoint[];
+  metadata?: ParsedGpxMetadata;
   totalPointCount: number;
   rejectedPointCount: number;
+}
+
+const VALID_SURFACE_TYPES = new Set<RouteSurfaceType>([
+  'paved',
+  'dirt',
+  'grass',
+  'gravel',
+  'singletrack',
+  'technical',
+  'boardwalk',
+]);
+
+function normalizeActivityToken(raw?: string): 'road' | 'trail' | 'mixed' | undefined {
+  if (!raw) return undefined;
+  const lower = raw.trim().toLowerCase();
+  if (!lower) return undefined;
+  if (lower.includes('trail')) return 'trail';
+  if (lower.includes('road')) return 'road';
+  if (lower.includes('mixed')) return 'mixed';
+  return undefined;
+}
+
+function parseStructuredMetadataHints(
+  rawMetadata: {
+    name?: string;
+    desc?: string;
+    author?: string;
+    keywords?: string;
+  },
+  firstTrack?: { name?: string; comment?: string; description?: string; type?: string },
+): ParsedGpxMetadata | undefined {
+  const title = rawMetadata.name?.trim() || firstTrack?.name?.trim() || undefined;
+  const combinedText = [rawMetadata.desc, firstTrack?.comment, firstTrack?.description]
+    .filter(Boolean)
+    .join(' | ');
+
+  const readField = (label: string): string | undefined => {
+    const re = new RegExp(`(?:^|\\|\\s*)${label}:\\s*([^|\\n]+)`, 'i');
+    const match = re.exec(combinedText);
+    return match ? match[1].trim() || undefined : undefined;
+  };
+
+  const region = readField('Region');
+  const raceName = readField('Race');
+  const raceDate = readField('Date');
+  const distanceLabel = readField('Distance');
+  const activity =
+    normalizeActivityToken(readField('Activity')) ||
+    normalizeActivityToken(firstTrack?.type);
+  const surfaceRaw = readField('Surface')?.split(',')[0]?.trim().toLowerCase();
+  const surfaceType =
+    surfaceRaw && VALID_SURFACE_TYPES.has(surfaceRaw as RouteSurfaceType)
+      ? (surfaceRaw as RouteSurfaceType)
+      : undefined;
+
+  const keywords = rawMetadata.keywords
+    ? rawMetadata.keywords
+        .split(',')
+        .map((k) => k.trim())
+        .filter(Boolean)
+    : undefined;
+
+  // Keep user description clean (prefer firstTrack.description or metadata.desc before structured summary)
+  const rawDesc = firstTrack?.description?.trim() || rawMetadata.desc?.trim() || undefined;
+  const cleanedDesc = rawDesc
+    ? rawDesc
+        .split('|')
+        .map((part) => part.trim())
+        .filter(
+          (part) =>
+            part &&
+            !/^(Race|Date|Distance|Measured|Elevation|Region|Activity|Surface|Checkpoints):/i.test(part),
+        )
+        .join(' | ') || undefined
+    : undefined;
+
+  const meta: ParsedGpxMetadata = {
+    ...(title ? { title } : {}),
+    ...(cleanedDesc ? { description: cleanedDesc } : {}),
+    ...(rawMetadata.author?.trim() ? { author: rawMetadata.author.trim() } : {}),
+    ...(keywords && keywords.length > 0 ? { keywords } : {}),
+    ...(region ? { region } : {}),
+    ...(activity ? { activity } : {}),
+    ...(raceName ? { raceName } : {}),
+    ...(raceDate ? { raceDate } : {}),
+    ...(distanceLabel ? { distanceLabel } : {}),
+    ...(surfaceType ? { surfaceType } : {}),
+  };
+
+  return Object.keys(meta).length > 0 ? meta : undefined;
 }
 
 function decodeXmlEntities(text: string): string {
@@ -171,6 +269,15 @@ function parseGpxWithFallbackXml(source: string): RawParsedGpx {
     return out;
   };
 
+  const metadataBlock = /<(?:[a-zA-Z0-9_-]+:)?metadata\b[^>]*>([\s\S]*?)<\/(?:[a-zA-Z0-9_-]+:)?metadata>/i.exec(body)?.[1] || '';
+  const authorBlock = /<(?:[a-zA-Z0-9_-]+:)?author\b[^>]*>([\s\S]*?)<\/(?:[a-zA-Z0-9_-]+:)?author>/i.exec(metadataBlock)?.[1] || '';
+  const rawMeta = {
+    name: extractTagText(metadataBlock.replace(/<(?:[a-zA-Z0-9_-]+:)?author\b[^>]*>[\s\S]*?<\/(?:[a-zA-Z0-9_-]+:)?author>/i, ''), 'name'),
+    desc: extractTagText(metadataBlock, 'desc'),
+    author: extractTagText(authorBlock, 'name'),
+    keywords: extractTagText(metadataBlock, 'keywords'),
+  };
+
   const wptRe = /<(?:[a-zA-Z0-9_-]+:)?wpt\b([^>]*?)(?:\/>|>([\s\S]*?)<\/(?:[a-zA-Z0-9_-]+:)?wpt>)/gi;
   let wptMatch: RegExpExecArray | null;
   let wptIndex = 0;
@@ -181,11 +288,17 @@ function parseGpxWithFallbackXml(source: string): RawParsedGpx {
     const inner = wptMatch[2] || '';
     const ele = parseElevationValue(extractTagText(inner, 'ele'));
     const name = extractTagText(inner, 'name') || `Waypoint ${++wptIndex}`;
+    const cmt = extractTagText(inner, 'cmt');
     const desc = extractTagText(inner, 'desc');
+    const sym = extractTagText(inner, 'sym');
+    const wptType = extractTagText(inner, 'type');
     waypoints.push({
-      id: `wpt_${wptIndex}`,
+      id: `wpt_${++wptIndex}`,
       name,
       ...(desc ? { description: desc } : {}),
+      ...(cmt ? { comment: cmt } : {}),
+      ...(sym ? { symbol: sym } : {}),
+      ...(wptType ? { type: wptType } : {}),
       latitude: coords.latitude,
       longitude: coords.longitude,
       ...(ele !== undefined ? { elevation: ele } : {}),
@@ -198,7 +311,11 @@ function parseGpxWithFallbackXml(source: string): RawParsedGpx {
   let trkIdx = 0;
   while ((trkMatch = trkRe.exec(body)) !== null) {
     const trkInner = trkMatch[1];
-    const name = extractTagText(trkInner, 'name') || `Track ${++trkIdx}`;
+    const trkHeader = trkInner.replace(/<(?:[a-zA-Z0-9_-]+:)?trkseg\b[^>]*>[\s\S]*?<\/(?:[a-zA-Z0-9_-]+:)?trkseg>/gi, '');
+    const name = extractTagText(trkHeader, 'name') || `Track ${++trkIdx}`;
+    const comment = extractTagText(trkHeader, 'cmt');
+    const description = extractTagText(trkHeader, 'desc');
+    const trkType = extractTagText(trkHeader, 'type');
     const segRe = /<(?:[a-zA-Z0-9_-]+:)?trkseg\b[^>]*>([\s\S]*?)<\/(?:[a-zA-Z0-9_-]+:)?trkseg>/gi;
     const segs: Array<{ points: Array<{ lat: number; lon: number; ele?: number }> }> = [];
     let segMatch: RegExpExecArray | null;
@@ -207,7 +324,14 @@ function parseGpxWithFallbackXml(source: string): RawParsedGpx {
       if (pts.length >= 2) segs.push({ points: pts });
     }
     if (segs.length > 0) {
-      tracks.push({ name, kind: 'trk', segments: segs });
+      tracks.push({
+        name,
+        kind: 'trk',
+        ...(comment ? { comment } : {}),
+        ...(description ? { description } : {}),
+        ...(trkType ? { type: trkType } : {}),
+        segments: segs,
+      });
     }
   }
 
@@ -217,15 +341,27 @@ function parseGpxWithFallbackXml(source: string): RawParsedGpx {
     let rteIdx = 0;
     while ((rteMatch = rteRe.exec(body)) !== null) {
       const rteInner = rteMatch[1];
-      const name = extractTagText(rteInner, 'name') || `Route ${++rteIdx}`;
+      const rteHeader = rteInner.replace(/<(?:[a-zA-Z0-9_-]+:)?rtept\b[^>]*?(?:\/>|>[\s\S]*?<\/(?:[a-zA-Z0-9_-]+:)?rtept>)/gi, '');
+      const name = extractTagText(rteHeader, 'name') || `Route ${++rteIdx}`;
+      const comment = extractTagText(rteHeader, 'cmt');
+      const description = extractTagText(rteHeader, 'desc');
+      const rteType = extractTagText(rteHeader, 'type');
       const pts = parsePointTags(rteInner, 'rtept');
       if (pts.length >= 2) {
-        tracks.push({ name, kind: 'rte', segments: [{ points: pts }] });
+        tracks.push({
+          name,
+          kind: 'rte',
+          ...(comment ? { comment } : {}),
+          ...(description ? { description } : {}),
+          ...(rteType ? { type: rteType } : {}),
+          segments: [{ points: pts }],
+        });
       }
     }
   }
 
-  return { tracks, waypoints, totalPointCount, rejectedPointCount };
+  const metadata = parseStructuredMetadataHints(rawMeta, tracks[0]);
+  return { tracks, waypoints, ...(metadata ? { metadata } : {}), totalPointCount, rejectedPointCount };
 }
 
 function parseGpxWithDomParser(source: string): RawParsedGpx {
@@ -242,6 +378,15 @@ function parseGpxWithDomParser(source: string): RawParsedGpx {
   let totalPointCount = 0;
   let rejectedPointCount = 0;
 
+  const metadataEl = childrenByLocalName(doc.documentElement, 'metadata')[0];
+  const authorEl = metadataEl ? childrenByLocalName(metadataEl, 'author')[0] : undefined;
+  const rawMeta = {
+    name: metadataEl ? childrenByLocalName(metadataEl, 'name')[0]?.textContent?.trim() : undefined,
+    desc: metadataEl ? childrenByLocalName(metadataEl, 'desc')[0]?.textContent?.trim() : undefined,
+    author: authorEl ? childrenByLocalName(authorEl, 'name')[0]?.textContent?.trim() : undefined,
+    keywords: metadataEl ? childrenByLocalName(metadataEl, 'keywords')[0]?.textContent?.trim() : undefined,
+  };
+
   let wptCounter = 0;
   for (const wptEl of childrenByLocalName(doc.documentElement, 'wpt')) {
     const coords = validateCoordinatePair(wptEl.getAttribute('lat'), wptEl.getAttribute('lon'));
@@ -249,11 +394,17 @@ function parseGpxWithDomParser(source: string): RawParsedGpx {
     wptCounter += 1;
     const ele = parseElevationValue(childrenByLocalName(wptEl, 'ele')[0]?.textContent);
     const name = childrenByLocalName(wptEl, 'name')[0]?.textContent?.trim() || `Waypoint ${wptCounter}`;
+    const cmt = childrenByLocalName(wptEl, 'cmt')[0]?.textContent?.trim();
     const desc = childrenByLocalName(wptEl, 'desc')[0]?.textContent?.trim();
+    const sym = childrenByLocalName(wptEl, 'sym')[0]?.textContent?.trim();
+    const wptType = childrenByLocalName(wptEl, 'type')[0]?.textContent?.trim();
     waypoints.push({
       id: `wpt_${wptCounter}`,
       name,
       ...(desc ? { description: desc } : {}),
+      ...(cmt ? { comment: cmt } : {}),
+      ...(sym ? { symbol: sym } : {}),
+      ...(wptType ? { type: wptType } : {}),
       latitude: coords.latitude,
       longitude: coords.longitude,
       ...(ele !== undefined ? { elevation: ele } : {}),
@@ -278,6 +429,9 @@ function parseGpxWithDomParser(source: string): RawParsedGpx {
   const trkElements = childrenByLocalName(doc.documentElement, 'trk');
   trkElements.forEach((trkEl, idx) => {
     const name = childrenByLocalName(trkEl, 'name')[0]?.textContent?.trim() || `Track ${idx + 1}`;
+    const comment = childrenByLocalName(trkEl, 'cmt')[0]?.textContent?.trim();
+    const description = childrenByLocalName(trkEl, 'desc')[0]?.textContent?.trim();
+    const trkType = childrenByLocalName(trkEl, 'type')[0]?.textContent?.trim();
     const segElements = childrenByLocalName(trkEl, 'trkseg');
     const segs: Array<{ points: Array<{ lat: number; lon: number; ele?: number }> }> = [];
     for (const segEl of segElements) {
@@ -294,7 +448,14 @@ function parseGpxWithDomParser(source: string): RawParsedGpx {
       if (currentPts.length >= 2) segs.push({ points: currentPts });
     }
     if (segs.length > 0) {
-      tracks.push({ name, kind: 'trk', segments: segs });
+      tracks.push({
+        name,
+        kind: 'trk',
+        ...(comment ? { comment } : {}),
+        ...(description ? { description } : {}),
+        ...(trkType ? { type: trkType } : {}),
+        segments: segs,
+      });
     }
   });
 
@@ -302,6 +463,9 @@ function parseGpxWithDomParser(source: string): RawParsedGpx {
     const rteElements = childrenByLocalName(doc.documentElement, 'rte');
     rteElements.forEach((rteEl, idx) => {
       const name = childrenByLocalName(rteEl, 'name')[0]?.textContent?.trim() || `Route ${idx + 1}`;
+      const comment = childrenByLocalName(rteEl, 'cmt')[0]?.textContent?.trim();
+      const description = childrenByLocalName(rteEl, 'desc')[0]?.textContent?.trim();
+      const rteType = childrenByLocalName(rteEl, 'type')[0]?.textContent?.trim();
       let currentPts: Array<{ lat: number; lon: number; ele?: number }> = [];
       const segs: Array<{ points: Array<{ lat: number; lon: number; ele?: number }> }> = [];
       for (const ptEl of childrenByLocalName(rteEl, 'rtept')) {
@@ -315,12 +479,20 @@ function parseGpxWithDomParser(source: string): RawParsedGpx {
       }
       if (currentPts.length >= 2) segs.push({ points: currentPts });
       if (segs.length > 0) {
-        tracks.push({ name, kind: 'rte', segments: segs });
+        tracks.push({
+          name,
+          kind: 'rte',
+          ...(comment ? { comment } : {}),
+          ...(description ? { description } : {}),
+          ...(rteType ? { type: rteType } : {}),
+          segments: segs,
+        });
       }
     });
   }
 
-  return { tracks, waypoints, totalPointCount, rejectedPointCount };
+  const metadata = parseStructuredMetadataHints(rawMeta, tracks[0]);
+  return { tracks, waypoints, ...(metadata ? { metadata } : {}), totalPointCount, rejectedPointCount };
 }
 
 function medianOf(values: number[]): number {
@@ -631,6 +803,7 @@ export function processCanonicalGeometry(
   options?: {
     bytes?: number;
     waypoints?: ParsedGpxWaypoint[];
+    metadata?: ParsedGpxMetadata;
     trackSummaries?: RouteTrackSummary[];
     selectedTrackIndices?: number[];
     extraWarnings?: string[];
@@ -730,6 +903,7 @@ export function processCanonicalGeometry(
         elevationLossM: 0,
         bounds: { ...PHILIPPINES_NATIONAL_BOUNDS },
         waypoints: options?.waypoints || [],
+        ...(options?.metadata ? { metadata: options.metadata } : {}),
         elevationProvenance: {
           source: 'unavailable',
           status: 'unavailable',
@@ -952,6 +1126,7 @@ export function processCanonicalGeometry(
     ...( !isCleared && Number.isFinite(maxElevationM) ? { maxElevationM: Number(maxElevationM.toFixed(1)) } : {}),
     bounds,
     waypoints: options?.waypoints || [],
+    ...(options?.metadata ? { metadata: options.metadata } : {}),
     elevationProvenance,
     validationReport,
     canonicalGeometry: normalizedCanonical,
@@ -1044,6 +1219,7 @@ export function parseGpxCourse(
     {
       bytes,
       waypoints: parsed.waypoints,
+      ...(parsed.metadata ? { metadata: parsed.metadata } : {}),
       trackSummaries,
       selectedTrackIndices: chosenIndices,
       extraWarnings,
@@ -1075,24 +1251,197 @@ function escapeXml(value: string): string {
     .replace(/'/g, '&apos;');
 }
 
+export interface ExportSanitizedGpxOptions {
+  title: string;
+  markers?: RouteMarker[];
+  includeDraftMarkers?: boolean;
+  description?: string;
+  region?: string;
+  activity?: 'road' | 'trail' | 'mixed';
+  raceName?: string;
+  raceDate?: string;
+  distanceLabel?: string;
+  advertisedKm?: number;
+  author?: string;
+  distanceM?: number;
+  elevationGainM?: number;
+  elevationLossM?: number;
+  minElevationM?: number;
+  maxElevationM?: number;
+}
+
+const MARKER_GPX_SYMBOL: Record<RouteMarkerKind, string> = {
+  start: 'Flag, Green',
+  finish: 'Flag, Red',
+  timing: 'Flag, Blue',
+  aid: 'Picnic Area',
+  water: 'Water Source',
+  medical: 'Medical Facility',
+  hazard: 'Danger Area',
+  landmark: 'Scenic Area',
+};
+
+function resolveWaypointElevation(
+  geometry: CanonicalRouteGeometry,
+  marker: RouteMarker,
+): number | undefined {
+  const seg = geometry.segments[marker.segmentIndex];
+  const indexedPt = seg?.points[marker.pointIndex];
+  const directEle = indexedPt?.ele ?? indexedPt?.rawEle;
+  if (typeof directEle === 'number' && Number.isFinite(directEle)) {
+    return directEle;
+  }
+  let bestDist = Infinity;
+  let bestEle: number | undefined;
+  for (const s of geometry.segments) {
+    for (const pt of s.points) {
+      const ele = pt.ele ?? pt.rawEle;
+      if (typeof ele !== 'number' || !Number.isFinite(ele)) continue;
+      const d = geodesicDistanceM(
+        { latitude: marker.latitude, longitude: marker.longitude },
+        { latitude: pt.lat, longitude: pt.lon },
+      );
+      if (d < bestDist) {
+        bestDist = d;
+        bestEle = ele;
+      }
+    }
+  }
+  return bestDist <= 250 ? bestEle : undefined;
+}
+
 export function exportSanitizedGpx(
   geometry: CanonicalRouteGeometry,
-  options: {
-    title: string;
-    markers?: RouteMarker[];
-  },
+  options: ExportSanitizedGpxOptions,
 ): string {
-  const safeTitle = escapeXml(options.title.trim() || 'RacePulsePH Course');
-  const publicMarkers = (options.markers || []).filter((m) => m.visibility === 'public');
-  const wptXml = publicMarkers
+  const rawTitle = options.title.trim() || 'RacePulsePH Course';
+  const safeTitle = escapeXml(rawTitle);
+  const exportedMarkers = [...(options.markers || [])]
+    .filter((m) => (options.includeDraftMarkers ? true : m.visibility === 'public'))
+    .sort((a, b) => a.chainageM - b.chainageM || (a.passNumber || 1) - (b.passNumber || 1));
+
+  // Compute bounding box, distance fallback, and unique surface labels across all segments/points
+  let minLat = Infinity;
+  let maxLat = -Infinity;
+  let minLon = Infinity;
+  let maxLon = -Infinity;
+  let computedDistanceM = 0;
+  const surfaceSet = new Set<string>();
+
+  for (const seg of geometry.segments) {
+    if (seg.surfaceType) surfaceSet.add(seg.surfaceType);
+    for (let i = 0; i < seg.points.length; i += 1) {
+      const pt = seg.points[i];
+      if (!Number.isFinite(pt.lat) || !Number.isFinite(pt.lon)) continue;
+      if (pt.surfaceType) surfaceSet.add(pt.surfaceType);
+      minLat = Math.min(minLat, pt.lat);
+      maxLat = Math.max(maxLat, pt.lat);
+      minLon = Math.min(minLon, pt.lon);
+      maxLon = Math.max(maxLon, pt.lon);
+      if (i > 0) {
+        const prev = seg.points[i - 1];
+        if (Number.isFinite(prev.lat) && Number.isFinite(prev.lon)) {
+          computedDistanceM += geodesicDistanceM(
+            { latitude: prev.lat, longitude: prev.lon },
+            { latitude: pt.lat, longitude: pt.lon },
+          );
+        }
+      }
+    }
+  }
+
+  for (const m of exportedMarkers) {
+    if (!Number.isFinite(m.latitude) || !Number.isFinite(m.longitude)) continue;
+    minLat = Math.min(minLat, m.latitude);
+    maxLat = Math.max(maxLat, m.latitude);
+    minLon = Math.min(minLon, m.longitude);
+    maxLon = Math.max(maxLon, m.longitude);
+  }
+
+  const finalDistanceM =
+    typeof options.distanceM === 'number' && Number.isFinite(options.distanceM) && options.distanceM > 0
+      ? options.distanceM
+      : computedDistanceM;
+
+  const metaSummaryParts: string[] = [];
+  if (options.raceName?.trim()) metaSummaryParts.push(`Race: ${options.raceName.trim()}`);
+  if (options.raceDate?.trim()) metaSummaryParts.push(`Date: ${options.raceDate.trim()}`);
+  if (options.distanceLabel?.trim()) metaSummaryParts.push(`Distance: ${options.distanceLabel.trim()}`);
+  if (finalDistanceM > 0) metaSummaryParts.push(`Measured: ${(finalDistanceM / 1000).toFixed(2)} km`);
+  if (
+    typeof options.elevationGainM === 'number' &&
+    Number.isFinite(options.elevationGainM) &&
+    (options.elevationGainM > 0 || (options.elevationLossM ?? 0) > 0)
+  ) {
+    const gain = Math.round(options.elevationGainM);
+    const loss = Math.round(options.elevationLossM ?? 0);
+    metaSummaryParts.push(`Elevation: +${gain} m / -${loss} m`);
+  }
+  if (options.region?.trim()) metaSummaryParts.push(`Region: ${options.region.trim()}`);
+  if (options.activity) metaSummaryParts.push(`Activity: ${options.activity}`);
+  if (surfaceSet.size > 0) metaSummaryParts.push(`Surface: ${Array.from(surfaceSet).join(', ')}`);
+  if (exportedMarkers.length > 0) metaSummaryParts.push(`Checkpoints: ${exportedMarkers.length}`);
+
+  const cleanUserDesc = options.description?.trim() || '';
+  const metadataDesc = [cleanUserDesc, ...metaSummaryParts].filter(Boolean).join(' | ');
+  const trackComment = metaSummaryParts.join(' | ');
+  const authorName = options.author?.trim() || 'RacePulsePH';
+  const trackType =
+    options.activity === 'trail'
+      ? 'trail_running'
+      : options.activity === 'road'
+        ? 'road_running'
+        : 'running';
+
+  const keywordList = Array.from(
+    new Set(
+      [
+        'RacePulsePH',
+        options.activity,
+        options.region?.trim(),
+        options.raceName?.trim(),
+        options.distanceLabel?.trim(),
+        ...Array.from(surfaceSet),
+      ].filter((item): item is string => Boolean(item)),
+    ),
+  );
+
+  const boundsLine =
+    Number.isFinite(minLat) && Number.isFinite(maxLat) && Number.isFinite(minLon) && Number.isFinite(maxLon)
+      ? `    <bounds minlat="${minLat.toFixed(6)}" minlon="${minLon.toFixed(6)}" maxlat="${maxLat.toFixed(6)}" maxlon="${maxLon.toFixed(6)}" />`
+      : null;
+
+  const wptXml = exportedMarkers
     .map((m) => {
-      const descParts = [m.description, m.instruction, m.services.length ? `Services: ${m.services.join(', ')}` : '']
-        .filter(Boolean)
-        .join(' | ');
+      const eleVal = resolveWaypointElevation(geometry, m);
+      const kmVal = Number.isFinite(m.chainageM) ? (m.chainageM / 1000).toFixed(2) : '0.00';
+      const cmtParts = [
+        `KM ${kmVal}`,
+        `Pass ${m.passNumber || 1}`,
+        typeof m.cutoffMinutes === 'number' && Number.isFinite(m.cutoffMinutes) && m.cutoffMinutes > 0
+          ? `Cutoff ${Math.round(m.cutoffMinutes)} min`
+          : '',
+        m.services.length > 0 ? `Services: ${m.services.join(', ')}` : '',
+        m.instruction?.trim() ? `Instruction: ${m.instruction.trim()}` : '',
+        m.timingCheckpointId?.trim() ? `Timing ID: ${m.timingCheckpointId.trim()}` : '',
+      ].filter(Boolean);
+      const cmtText = cmtParts.join(' | ');
+
+      const descParts = [
+        m.description?.trim(),
+        !m.description?.trim() && m.instruction?.trim() ? m.instruction.trim() : '',
+        !m.description?.trim() && m.services.length > 0 ? `Services: ${m.services.join(', ')}` : '',
+      ].filter(Boolean);
+      const descText = descParts.join(' | ');
+      const symbol = MARKER_GPX_SYMBOL[m.kind] || 'Flag, Blue';
+
       return [
         `  <wpt lat="${m.latitude.toFixed(6)}" lon="${m.longitude.toFixed(6)}">`,
+        ...(eleVal !== undefined ? [`    <ele>${eleVal.toFixed(1)}</ele>`] : []),
         `    <name>${escapeXml(m.name)}</name>`,
-        ...(descParts ? [`    <desc>${escapeXml(descParts)}</desc>`] : []),
+        ...(cmtText ? [`    <cmt>${escapeXml(cmtText)}</cmt>`] : []),
+        ...(descText ? [`    <desc>${escapeXml(descText)}</desc>`] : []),
+        `    <sym>${escapeXml(symbol)}</sym>`,
         `    <type>${escapeXml(m.kind)}</type>`,
         `  </wpt>`,
       ].join('\n');
@@ -1119,10 +1468,17 @@ export function exportSanitizedGpx(
     '<gpx version="1.1" creator="RacePulsePH Sanitized Course Export" xmlns="http://www.topografix.com/GPX/1/1">',
     '  <metadata>',
     `    <name>${safeTitle}</name>`,
+    ...(metadataDesc ? [`    <desc>${escapeXml(metadataDesc)}</desc>`] : []),
+    `    <author><name>${escapeXml(authorName)}</name></author>`,
+    ...(keywordList.length > 0 ? [`    <keywords>${escapeXml(keywordList.join(', '))}</keywords>`] : []),
+    ...(boundsLine ? [boundsLine] : []),
     '  </metadata>',
     ...(wptXml ? [wptXml] : []),
     '  <trk>',
     `    <name>${safeTitle}</name>`,
+    ...(trackComment ? [`    <cmt>${escapeXml(trackComment)}</cmt>`] : []),
+    ...(cleanUserDesc ? [`    <desc>${escapeXml(cleanUserDesc)}</desc>`] : []),
+    `    <type>${escapeXml(trackType)}</type>`,
     segXml,
     '  </trk>',
     '</gpx>',

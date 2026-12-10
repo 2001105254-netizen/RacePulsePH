@@ -637,7 +637,7 @@ test('start-window filtering ignores pre-gun staging reads, accepts 2s horn grac
     { id: 'r6_chk', raceId: waveRace.id, bibNumber: 'S-106', checkpointId: 'checkin', timestamp: offsetIso(-900), source: 'manual', recordedBy: 'op', createdAt: offsetIso(-900) },
 
     { id: 'r7_chk', raceId: waveRace.id, bibNumber: 'S-107', checkpointId: 'checkin', timestamp: offsetIso(-900), source: 'manual', recordedBy: 'op', createdAt: offsetIso(-900) },
-    { id: 'r7_5k', raceId: waveRace.id, bibNumber: 'S-107', checkpointId: 'cp5k', timestamp: offsetIso(800), source: 'rfid-bridge', recordedBy: 'op', createdAt: offsetIso(800) },
+    { id: 'r7_5k', raceId: waveRace.id, bibNumber: 'S-107', checkpointId: 'cp5k', timestamp: offsetIso(800), source: 'gps-checkpoint', recordedBy: 'u_s107', createdAt: offsetIso(800) },
   ];
 
   const results = computeResults(checkpoints, reads, runners, [], waveRace);

@@ -78,6 +78,7 @@ export interface RunnerLocationProjection {
 
 const DEFAULT_ON_COURSE_TOLERANCE_M = 50;
 const ON_COURSE_HYSTERESIS_BONUS_M = 15;
+export const MAX_COURSE_FIX_ACCURACY_M = 65;
 const STALE_FIX_THRESHOLD_MS = 15_000;
 
 /**
@@ -188,7 +189,8 @@ export function computeRunnerLocationRelativeToRoute(
     options?.wasOnCourse === true
       ? Math.min(68, baseToleranceM + ON_COURSE_HYSTERESIS_BONUS_M + 3)
       : baseToleranceM;
-  const onCourse = best.offsetMeters <= onCourseToleranceM;
+  const onCourse = best.offsetMeters <= onCourseToleranceM &&
+    (options?.accuracyM === undefined || (Number.isFinite(options.accuracyM) && options.accuracyM > 0 && options.accuracyM <= MAX_COURSE_FIX_ACCURACY_M));
 
   const aheadTangent = locateAtChainage(route, Math.min(route.distanceM, best.chainageM + 20), best.passNumber);
   const behindTangent = locateAtChainage(route, Math.max(0, best.chainageM - 20), best.passNumber);

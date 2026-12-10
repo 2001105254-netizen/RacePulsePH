@@ -85,6 +85,7 @@ import {
 import DialogSurface from './ui/DialogSurface';
 import DraftStatusBanner from './ui/DraftStatusBanner';
 import { Button } from './ui/button';
+import { DatePicker } from './ui/DatePicker';
 import { Input } from './ui/input';
 import { Select } from './ui/Select';
 import { useFeedback } from './ui/FeedbackProvider';
@@ -2645,13 +2646,16 @@ export default function HighlightsStudioPanel({
                   />
                 </div>
                 <div className="space-y-1">
-                  <label className="text-xs font-mono text-[var(--text-secondary)]">Date</label>
-                  <Input
-                    type="date"
+                  <label htmlFor="hl-race-date" className="text-xs font-mono text-[var(--text-secondary)]">Date</label>
+                  <DatePicker
+                    id="hl-race-date"
                     value={draft.raceDate}
                     disabled={!canManage}
-                    onChange={(e) => setDraft((p) => ({ ...p, raceDate: e.target.value }))}
-                    className="h-11 font-mono text-xs"
+                    onChange={(next) => setDraft((p) => ({ ...p, raceDate: next }))}
+                    clearable
+                    placeholder="Select date"
+                    size="md"
+                    triggerClassName="text-xs"
                   />
                 </div>
               </div>
@@ -3152,13 +3156,16 @@ export default function HighlightsStudioPanel({
                 <label htmlFor="hl-expires" className="text-xs font-mono text-[var(--text-secondary)]">
                   Auto-expire after
                 </label>
-                <Input
+                <DatePicker
                   id="hl-expires"
-                  type="date"
                   disabled={!canManage}
                   value={draft.expiresAt || ''}
-                  onChange={(e) => setDraft((p) => ({ ...p, expiresAt: e.target.value }))}
-                  className="w-44 h-10 font-mono text-xs"
+                  onChange={(next) => setDraft((p) => ({ ...p, expiresAt: next }))}
+                  clearable
+                  align="right"
+                  size="sm"
+                  placeholder="No expiry"
+                  className="w-44"
                 />
               </div>
             </div>

@@ -68,6 +68,10 @@ export function getCheckpointByType(checkpoints: Checkpoint[], type: CheckpointT
   return getCheckpointsByType(checkpoints, type)[0];
 }
 
+export function checkpointAppliesToDistance(checkpoint: Checkpoint, distance: string): boolean {
+  return !checkpoint.routeCheckpoint || checkpoint.routeCheckpoint.distanceLabel.trim().toLowerCase() === distance.trim().toLowerCase();
+}
+
 export function findRunnerAgeCategory(
   ageCategories: AgeCategory[],
   runner: Pick<RunnerProfile, 'gender' | 'age' | 'ageCategoryOverrideId' | 'ageNotProvided'>,
@@ -413,7 +417,8 @@ export function computeResults(
     }
   }
 
-  // bibKey -> checkpointId -> earliest valid scan; start and finish scans are ordered so pre-gun staging reads can be skipped once wave start time is known.
+  const intermediateCheckpointIds = new Set(intermediateCheckpoints.map((cp) => cp.id));
+  // bibKey -> checkpointId -> earliest valid scan; start and finish scans are RFID-only while intermediate checkpoints are GPS/GPX-only.
   const readsByBib = new Map<string, Map<string, ChipRead>>();
   const startReadsByBib = new Map<string, Map<string, ChipRead[]>>();
   const finishReadsByBib = new Map<string, ChipRead[]>();
@@ -423,6 +428,8 @@ export function computeResults(
     if (!bibKey) continue;
     const activeDequeueRead = activeDequeueByBib.get(bibKey);
     if (finishCheckpoint && read.checkpointId === finishCheckpoint.id) {
+      // Finish timing is strictly RFID scanner / timing station only (never gps-checkpoint).
+      if (read.source === 'gps-checkpoint') continue;
       if (activeDequeueRead && compareReadOrderCached(read, activeDequeueRead) <= 0) continue;
       const list = finishReadsByBib.get(bibKey) ?? [];
       list.push(read);
@@ -430,6 +437,8 @@ export function computeResults(
       continue;
     }
     if (startCheckpointIds.has(read.checkpointId)) {
+      // Start timing is strictly RFID scanner / timing station only (never gps-checkpoint).
+      if (read.source === 'gps-checkpoint') continue;
       let startMap = startReadsByBib.get(bibKey);
       if (!startMap) {
         startMap = new Map();
@@ -440,18 +449,21 @@ export function computeResults(
       startMap.set(read.checkpointId, list);
       continue;
     }
+    const isIntermediate = intermediateCheckpointIds.has(read.checkpointId);
+    // Intermediate course checkpoints are tracked via GPS/GPX only (ignore RFID bridge scans on intermediate checkpoints).
+    if (isIntermediate && read.source === 'rfid-bridge') continue;
     let checkpointMap = readsByBib.get(bibKey);
     if (!checkpointMap) {
       checkpointMap = new Map();
       readsByBib.set(bibKey, checkpointMap);
     }
     const existing = checkpointMap.get(read.checkpointId);
-    const isOfficialRead = read.source !== 'gps-checkpoint';
-    const existingIsOfficial = existing ? existing.source !== 'gps-checkpoint' : false;
+    const isGpsRead = read.source === 'gps-checkpoint';
+    const existingIsGps = existing ? existing.source === 'gps-checkpoint' : false;
     if (
       !existing
-      || (isOfficialRead && !existingIsOfficial)
-      || (isOfficialRead === existingIsOfficial && compareReadOrderCached(read, existing) < 0)
+      || (isIntermediate && isGpsRead && !existingIsGps)
+      || (isGpsRead === existingIsGps && compareReadOrderCached(read, existing) < 0)
     ) {
       checkpointMap.set(read.checkpointId, read);
     }
@@ -486,6 +498,7 @@ export function computeResults(
     if (computing.has(bibKey)) return undefined;
     computing.add(bibKey);
     const checkpointMap = new Map(readsByBib.get(bibKey) || []);
+    const applicableIntermediateCheckpoints = intermediateCheckpoints.filter((cp) => checkpointAppliesToDistance(cp, runnerProfile.distance));
     const startMap = startReadsByBib.get(bibKey);
 
     let finishTime: string | undefined;
@@ -589,20 +602,16 @@ export function computeResults(
       for (const cp of startCheckpoints) {
         const candidates = startMap.get(cp.id);
         if (!candidates || candidates.length === 0) continue;
-        // Official RFID/manual start reads always take precedence over gps-checkpoint reads.
+        // Start timing is strictly RFID scanner / timing station only (never gps-checkpoint).
         const officialCandidates = candidates.filter((r) => r.source !== 'gps-checkpoint');
-        const gpsCandidates = candidates.filter((r) => r.source === 'gps-checkpoint');
         const officialSel = officialCandidates.length > 0
           ? selectValidStartReadCached(officialCandidates, gunStart)
           : { validStartRead: undefined, ignoredPreGunStartReads: 0 };
-        const fallbackSel = !officialSel.validStartRead && gpsCandidates.length > 0
-          ? selectValidStartReadCached(gpsCandidates, gunStart)
-          : { validStartRead: undefined, ignoredPreGunStartReads: 0 };
-        ignoredPreGunStartReads += officialSel.ignoredPreGunStartReads + fallbackSel.ignoredPreGunStartReads;
-        const chosenStart = officialSel.validStartRead ?? fallbackSel.validStartRead;
+        ignoredPreGunStartReads += officialSel.ignoredPreGunStartReads;
+        const chosenStart = officialSel.validStartRead;
         if (chosenStart) {
           checkpointMap.set(cp.id, chosenStart);
-          if (!validStartRead || (validStartRead.source === 'gps-checkpoint' && chosenStart.source !== 'gps-checkpoint')) {
+          if (!validStartRead) {
             validStartRead = chosenStart;
           }
         }
@@ -616,20 +625,16 @@ export function computeResults(
       const effectiveBasisStart = runnerProfile.startsAfterBib ? sequenceStartTime : (gunStart ?? chipStart);
       const effectiveStartTicks = effectiveBasisStart ? cachedPreciseTicks(effectiveBasisStart) : undefined;
       let firstValidOfficialFinish: ChipRead | undefined;
-      let firstValidGpsFinish: ChipRead | undefined;
       for (const candidate of candidateFinishReads) {
+        if (candidate.source === 'gps-checkpoint') continue;
         const readTicks = cachedPreciseTicks(candidate.timestamp);
         if (effectiveStartTicks !== undefined && readTicks !== undefined && readTicks < effectiveStartTicks) {
           ignoredPreStartFinishReads += 1;
           continue;
         }
-        if (candidate.source !== 'gps-checkpoint') {
-          if (!firstValidOfficialFinish) firstValidOfficialFinish = candidate;
-        } else if (!firstValidGpsFinish) {
-          firstValidGpsFinish = candidate;
-        }
+        if (!firstValidOfficialFinish) firstValidOfficialFinish = candidate;
       }
-      validFinishRead = firstValidOfficialFinish ?? firstValidGpsFinish;
+      validFinishRead = firstValidOfficialFinish;
       if (validFinishRead) {
         checkpointMap.set(finishCheckpoint.id, validFinishRead);
       }
@@ -690,6 +695,7 @@ export function computeResults(
 
     const splits: RunnerSplit[] = [];
     for (const cp of orderedCheckpoints) {
+      if (!checkpointAppliesToDistance(cp, runnerProfile.distance)) continue;
       const cpRead = checkpointMap.get(cp.id);
       if (cpRead) splits.push({ checkpointId: cp.id, timestamp: cpRead.timestamp, source: cpRead.source });
     }
@@ -724,9 +730,9 @@ export function computeResults(
               .sort(compareReadOrderCached)[0];
     const corralVerified = Boolean(firstCheckInRead);
     const intermediateReads =
-      intermediateCheckpoints.length === 0
+      applicableIntermediateCheckpoints.length === 0
         ? []
-        : intermediateCheckpoints
+        : applicableIntermediateCheckpoints
             .filter((cp) => checkpointMap.has(cp.id))
             .map((cp) => checkpointMap.get(cp.id)!)
             .sort(compareReadOrderCached);
@@ -789,7 +795,7 @@ export function computeResults(
           : startStatus === 'corral-fallback'
             ? 'in-corral'
             : 'pending';
-    const mandatoryIntermediateCheckpoints = intermediateCheckpoints.filter((cp) => cp.mandatory !== false);
+    const mandatoryIntermediateCheckpoints = applicableIntermediateCheckpoints.filter((cp) => cp.mandatory !== false);
     const missingIntermediateLabels =
       finishTime && mandatoryIntermediateCheckpoints.length > 0
         ? mandatoryIntermediateCheckpoints.filter((cp) => !checkpointMap.has(cp.id)).map((cp) => cp.label)

@@ -11,6 +11,10 @@ import {
   slugifyFileName,
   sortFramesForRace,
 } from '../src/lib/frames/frameCompose.ts';
+import {
+  mergeFrameTemplates,
+  type MergeableFrameTemplate,
+} from '../src/lib/frames/frameTemplatesMerge.ts';
 
 function buildSyntheticFrameRgba(): Uint8ClampedArray {
   const width = 64;
@@ -225,4 +229,92 @@ test('knockoutDarkCenter supports light-window knockout mode for white-center JP
   assert.equal(modified, 20 * 20);
   assert.equal(data[(20 * width + 20) * 4 + 3], 0);
   assert.equal(data[(2 * width + 2) * 4 + 3], 255);
+});
+
+test('mergeFrameTemplates overlays Firestore race assignment and visibility onto built-in frames', () => {
+  const builtIns: MergeableFrameTemplate[] = [
+    {
+      id: 'builtin_asturias_trail_quest',
+      name: 'Asturias Trail Quest',
+      imageUrl: '/frames/asturias-trail-quest.jpg',
+      storagePath: null,
+      width: 1024,
+      height: 1024,
+      window: null,
+      raceId: null,
+      visibility: 'runners',
+      archived: false,
+      knockout: { threshold: 40, feather: 24 },
+      builtIn: true,
+      createdBy: 'system',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    },
+  ];
+
+  const remote: MergeableFrameTemplate[] = [
+    {
+      id: 'builtin_asturias_trail_quest',
+      name: 'Asturias Trail Quest 2026',
+      imageUrl: '/frames/asturias-trail-quest.jpg',
+      storagePath: null,
+      width: 1024,
+      height: 1024,
+      window: null,
+      raceId: 'race_asturias',
+      visibility: 'runners' as const,
+      archived: false,
+      knockout: { threshold: 40, feather: 24 },
+      builtIn: false,
+      createdBy: 'admin_1',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-12-09T10:00:00.000Z',
+    },
+    {
+      id: 'frame_custom_kibalabag',
+      name: 'Kibalabag Finisher',
+      imageUrl: 'https://firebasestorage.googleapis.com/v0/b/racepulseph.appspot.com/o/frame-assets%2Fa%2Fb.png?alt=media',
+      storagePath: 'frame-assets/a/b.png',
+      width: 1080,
+      height: 1080,
+      window: null,
+      raceId: 'race_kibalabag',
+      visibility: 'runners' as const,
+      archived: false,
+      knockout: null,
+      builtIn: false,
+      createdBy: 'admin_1',
+      createdAt: '2026-12-09T09:00:00.000Z',
+      updatedAt: '2026-12-09T09:00:00.000Z',
+    },
+  ];
+
+  const mergedRunner = mergeFrameTemplates(builtIns, remote, 'runner');
+  assert.equal(mergedRunner.length, 2);
+  const asturias = mergedRunner.find((f) => f.id === 'builtin_asturias_trail_quest');
+  assert.ok(asturias);
+  assert.equal(asturias.builtIn, true);
+  assert.equal(asturias.hasRemoteOverride, true);
+  assert.equal(asturias.raceId, 'race_asturias');
+  assert.equal(asturias.name, 'Asturias Trail Quest 2026');
+
+  // Once assigned to race_asturias, Asturias frame MUST NOT appear on race_kibalabag!
+  assert.deepEqual(
+    resolveRunnerFramesForRace(mergedRunner, 'race_kibalabag').map((f) => f.id),
+    ['frame_custom_kibalabag'],
+  );
+  assert.deepEqual(
+    resolveRunnerFramesForRace(mergedRunner, 'race_asturias').map((f) => f.id),
+    ['builtin_asturias_trail_quest'],
+  );
+
+  // If built-in is hidden from runners or archived in Firestore, runner audience omits it while staff keeps it
+  const hiddenRemote = [
+    { ...remote[0], visibility: 'staff' as const },
+  ];
+  assert.equal(mergeFrameTemplates(builtIns, hiddenRemote, 'runner').length, 0);
+  const staffMerged = mergeFrameTemplates(builtIns, hiddenRemote, 'staff');
+  assert.equal(staffMerged.length, 1);
+  assert.equal(staffMerged[0].visibility, 'staff');
+  assert.equal(staffMerged[0].builtIn, true);
 });

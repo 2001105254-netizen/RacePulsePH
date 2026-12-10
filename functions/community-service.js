@@ -439,6 +439,9 @@ function createCommunityService(db, storage = null, options = {}) {
     }
 
     if (path === '/runs/checkpoint-pass') {
+      if (input.positionOnly === true) {
+        return getCheckpointPassService().recordLivePosition({ actorUid, input, nowIso: now });
+      }
       return getCheckpointPassService().recordGpsCheckpointPass({
         actorUid,
         userData: actor,
@@ -448,6 +451,14 @@ function createCommunityService(db, storage = null, options = {}) {
         nowIso: now,
         checkIdempotentReplay,
       });
+    }
+
+    if (path === '/runs/beacon-key') {
+      return getCheckpointPassService().issueRunnerBeaconKey({ actorUid, input });
+    }
+
+    if (path === '/runs/relay-beacons') {
+      return getCheckpointPassService().ingestRelayedBeacons({ actorUid, input, nowIso: now });
     }
 
     fail('Unknown community command.', 404);

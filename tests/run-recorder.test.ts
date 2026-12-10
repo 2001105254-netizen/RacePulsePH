@@ -478,6 +478,39 @@ test('runRecorderEngine: buildRunGpxXml escapes XML entities and parses cleanly'
   assert.equal(parsed.validationReport.trackNames[0], 'UP Oval & "BGC" <5K> \'Morning\'');
 });
 
+test('runRecorderEngine: buildRunGpxXml includes bounds, course metadata, and checkpoint waypoints when provided', () => {
+  const pts = buildNorthboundTrack({ stepMeters: 100, count: 5, eleFn: (i) => 50 + i * 5 });
+  const xml = buildRunGpxXml({
+    title: 'Bukidnon Trail Recon',
+    startedAt: '2026-12-09T06:00:00.000Z',
+    points: pts,
+    distanceM: 400,
+    elevationGainM: 20,
+    elevationLossM: 0,
+    courseName: 'Kibalabag 25K',
+    waypoints: [
+      {
+        name: 'Checkpoint 1',
+        lat: pts[2].lat,
+        lon: pts[2].lon,
+        ele: pts[2].ele,
+        description: 'Water station',
+        type: 'timing',
+      },
+    ],
+  });
+
+  assert.ok(xml.includes('<bounds '));
+  assert.ok(xml.includes('<author><name>RacePulsePH</name></author>'));
+  assert.ok(xml.includes('<type>running</type>'));
+  assert.ok(xml.includes('Kibalabag 25K'));
+  assert.ok(xml.includes('<wpt '));
+  assert.ok(xml.includes('<name>Checkpoint 1</name>'));
+  const parsed = parseGpxRoute(xml);
+  assert.equal(parsed.waypoints.length, 1);
+  assert.equal(parsed.waypoints[0].name, 'Checkpoint 1');
+});
+
 test('runCrashRecovery: saves, loads, and clears active sessions & pending uploads via StorageLike fallback', async () => {
   const storage = createMemoryStorage();
   const session = ingestRunFix(

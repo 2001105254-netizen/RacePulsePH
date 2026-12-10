@@ -8,6 +8,7 @@ public class MainActivity extends BridgeActivity {
     public void onCreate(Bundle savedInstanceState) {
         registerPlugin(RunTrackingPlugin.class);
         registerPlugin(WearSyncPlugin.class);
+        registerPlugin(MeshRelayPlugin.class);
         super.onCreate(savedInstanceState);
     }
 }

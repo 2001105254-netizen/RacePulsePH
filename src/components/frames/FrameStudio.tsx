@@ -33,6 +33,7 @@ import {
   findTransparentWindow,
   hasTransparency,
   knockoutDarkCenter,
+  resolveRunnerFramesForRace,
   slugifyFileName,
   sortFramesForRace,
   type FrameWindowRect,
@@ -53,6 +54,7 @@ import { createStoredZip } from '../../lib/frames/zip';
 import { subscribeSharedRaces } from '../../lib/racesStore';
 import type { Race } from '../../types';
 import DialogSurface from '../ui/DialogSurface';
+import { Select } from '../ui/Select';
 
 const MAX_TRAY_PHOTOS = 50;
 const MAX_DECODED_EDGE_PX = 2048;
@@ -333,6 +335,7 @@ export default function FrameStudio({
   const uploadFileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [races, setRaces] = useState<Race[]>([]);
+  const [staffRaceFilter, setStaffRaceFilter] = useState<string>('all');
   const [editName, setEditName] = useState('');
   const [editRaceId, setEditRaceId] = useState('');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
@@ -397,10 +400,57 @@ export default function FrameStudio({
     return subscribeSharedRaces(setRaces);
   }, [mode]);
 
+  const sortedRaces = useMemo(
+    () => [...races].sort((a, b) => (b.date || '').localeCompare(a.date || '') || a.name.localeCompare(b.name)),
+    [races],
+  );
+
+  const raceNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const race of races) {
+      map.set(race.id, race.name);
+    }
+    return map;
+  }, [races]);
+
+  const raceAssignOptions = useMemo(
+    () => [
+      { value: '', label: 'All events / general', sublabel: 'Shown on every race' },
+      ...sortedRaces.map((race) => ({
+        value: race.id,
+        label: race.name,
+        sublabel: race.date || undefined,
+      })),
+    ],
+    [sortedRaces],
+  );
+
+  const staffFilterOptions = useMemo(
+    () => [
+      { value: 'all', label: 'All races & general' },
+      { value: 'general', label: 'General (all events)' },
+      ...sortedRaces.map((race) => ({
+        value: race.id,
+        label: race.name,
+        sublabel: race.date || undefined,
+      })),
+    ],
+    [sortedRaces],
+  );
+
   const visibleFrames = useMemo(() => {
+    if (mode === 'runner' && raceId) {
+      return resolveRunnerFramesForRace(frames, raceId);
+    }
     const filtered = frames.filter((f) => (mode === 'staff' && showArchived ? true : !f.archived));
+    if (mode === 'staff' && staffRaceFilter !== 'all') {
+      if (staffRaceFilter === 'general') {
+        return filtered.filter((f) => f.raceId === null);
+      }
+      return filtered.filter((f) => f.raceId === staffRaceFilter);
+    }
     return sortFramesForRace(filtered, raceId);
-  }, [frames, mode, showArchived, raceId]);
+  }, [frames, mode, showArchived, raceId, staffRaceFilter]);
 
   const selectedFrame = useMemo(
     () => visibleFrames.find((f) => f.id === selectedFrameId) || visibleFrames[0] || null,
@@ -983,12 +1033,22 @@ export default function FrameStudio({
   };
 
   const handleSaveCustomMeta = async (patch: Partial<Pick<FrameTemplate, 'name' | 'visibility' | 'raceId' | 'archived'>>) => {
-    if (!selectedFrame || selectedFrame.builtIn || manageBusy) return;
+    if (!selectedFrame || manageBusy) return;
     setManageBusy(true);
     setActionError(null);
+    setActionSuccess(null);
     try {
-      await updateFrameTemplate(selectedFrame.id, patch);
-      setActionSuccess('Updated frame settings.');
+      await updateFrameTemplate(
+        selectedFrame.id,
+        patch,
+        selectedFrame.builtIn ? { builtInFrame: selectedFrame, uid } : undefined,
+      );
+      if (patch.raceId !== undefined) {
+        const assignedLabel = patch.raceId ? (raceNameById.get(patch.raceId) || 'selected race') : 'All events / general';
+        setActionSuccess(`Assigned "${selectedFrame.name}" to ${assignedLabel}.`);
+      } else {
+        setActionSuccess('Updated frame settings.');
+      }
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Could not update frame.');
     } finally {
@@ -1047,6 +1107,21 @@ export default function FrameStudio({
           </div>
           <div className="flex flex-wrap items-center gap-2">
             {mode === 'staff' && (
+              <div className="w-full sm:w-56">
+                <Select
+                  value={staffRaceFilter}
+                  onChange={setStaffRaceFilter}
+                  ariaLabel="Filter frames by race"
+                  surface="inset"
+                  size="sm"
+                  searchable={staffFilterOptions.length >= 6}
+                  searchPlaceholder="Filter races..."
+                  triggerClassName="min-h-11 text-xs"
+                  options={staffFilterOptions}
+                />
+              </div>
+            )}
+            {mode === 'staff' && (
               <label className="inline-flex min-h-11 items-center gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] px-3 text-xs font-semibold text-[var(--text-primary)] cursor-pointer">
                 <input
                   type="checkbox"
@@ -1062,6 +1137,9 @@ export default function FrameStudio({
                 type="button"
                 onClick={() => {
                   setUploadError(null);
+                  setUploadRaceId(
+                    staffRaceFilter !== 'all' && staffRaceFilter !== 'general' ? staffRaceFilter : '',
+                  );
                   setUploadOpen(true);
                 }}
                 className="min-h-11 inline-flex items-center gap-1.5 rounded-xl bg-red-700 px-3.5 text-xs font-semibold text-white hover:bg-red-600"
@@ -1073,49 +1151,96 @@ export default function FrameStudio({
           </div>
         </div>
 
-        <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-2.5">
-          {visibleFrames.map((frame) => {
-            const active = selectedFrame?.id === frame.id;
-            return (
-              <button
-                key={frame.id}
-                type="button"
-                onClick={() => {
-                  userSelectedFrameRef.current = true;
-                  setSelectedFrameId(frame.id);
-                }}
-                className={`group rounded-xl border p-2 text-left transition-colors ${
-                  active
-                    ? 'border-red-600 bg-red-600/10'
-                    : 'border-[var(--border-default)] bg-[var(--surface-inset)] hover:border-red-600/50'
-                }`}
-              >
-                <div
-                  className="w-full aspect-square rounded-lg overflow-hidden border border-[var(--border-subtle)] flex items-center justify-center"
-                  style={checkerboardBgStyle}
+        {visibleFrames.length === 0 ? (
+          <div className="rounded-xl border border-dashed border-[var(--border-default)] bg-[var(--surface-inset)] px-4 py-6 text-center space-y-2">
+            <p className="text-xs font-semibold text-[var(--text-primary)]">
+              No frames assigned to this filter yet.
+            </p>
+            <p className="text-xs text-[var(--text-secondary)]">
+              Upload a new frame for this race or clear the race filter to assign an existing frame.
+            </p>
+            {mode === 'staff' && (
+              <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setUploadError(null);
+                    setUploadRaceId(
+                      staffRaceFilter !== 'all' && staffRaceFilter !== 'general' ? staffRaceFilter : '',
+                    );
+                    setUploadOpen(true);
+                  }}
+                  className="min-h-11 inline-flex items-center gap-1.5 rounded-xl bg-red-700 px-3.5 text-xs font-semibold text-white hover:bg-red-600"
                 >
-                  <img
-                    src={processedFramesRef.current[frame.id]?.thumbUrl || frame.imageUrl}
-                    alt={frame.name}
-                    className="w-full h-full object-contain"
-                    loading="lazy"
-                  />
-                </div>
-                <p className="mt-1.5 truncate text-xs font-semibold text-[var(--text-primary)]">
-                  {frame.name}
-                </p>
-                <div className="mt-0.5 flex items-center justify-between gap-1 text-[11px] text-[var(--text-secondary)]">
-                  <span>{frame.builtIn ? 'Built-in' : frame.visibility === 'runners' ? 'Runners' : 'Staff'}</span>
-                  {raceId && frame.raceId === raceId ? (
-                    <span className="font-semibold text-red-700 dark:text-red-400">This race</span>
-                  ) : frame.archived ? (
-                    <span className="text-amber-600 dark:text-amber-400">Archived</span>
-                  ) : null}
-                </div>
-              </button>
-            );
-          })}
-        </div>
+                  <Upload className="w-4 h-4" aria-hidden="true" />
+                  <span>Upload frame for this race</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setStaffRaceFilter('all')}
+                  className="min-h-11 rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] px-3.5 text-xs font-semibold text-[var(--text-primary)] hover:border-red-600/50"
+                >
+                  Show all frames
+                </button>
+              </div>
+            )}
+          </div>
+        ) : (
+          <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-2.5">
+            {visibleFrames.map((frame) => {
+              const active = selectedFrame?.id === frame.id;
+              const assignedRaceLabel = frame.raceId ? (raceNameById.get(frame.raceId) || 'Specific race') : 'All events';
+              return (
+                <button
+                  key={frame.id}
+                  type="button"
+                  onClick={() => {
+                    userSelectedFrameRef.current = true;
+                    setSelectedFrameId(frame.id);
+                  }}
+                  className={`group rounded-xl border p-2 text-left transition-colors ${
+                    active
+                      ? 'border-red-600 bg-red-600/10'
+                      : 'border-[var(--border-default)] bg-[var(--surface-inset)] hover:border-red-600/50'
+                  }`}
+                >
+                  <div
+                    className="w-full aspect-square rounded-lg overflow-hidden border border-[var(--border-subtle)] flex items-center justify-center"
+                    style={checkerboardBgStyle}
+                  >
+                    <img
+                      src={processedFramesRef.current[frame.id]?.thumbUrl || frame.imageUrl}
+                      alt={frame.name}
+                      className="w-full h-full object-contain"
+                      loading="lazy"
+                    />
+                  </div>
+                  <p className="mt-1.5 truncate text-xs font-semibold text-[var(--text-primary)]">
+                    {frame.name}
+                  </p>
+                  <div className="mt-0.5 flex items-center justify-between gap-1 text-[11px] text-[var(--text-secondary)]">
+                    <span>{frame.builtIn ? 'Built-in' : frame.visibility === 'runners' ? 'Runners' : 'Staff'}</span>
+                    {raceId && frame.raceId === raceId ? (
+                      <span className="font-semibold text-red-700 dark:text-red-400">This race</span>
+                    ) : frame.archived ? (
+                      <span className="text-amber-600 dark:text-amber-400">Archived</span>
+                    ) : null}
+                  </div>
+                  {mode === 'staff' && (
+                    <p
+                      title={assignedRaceLabel}
+                      className={`mt-1 truncate text-[11px] font-semibold ${
+                        frame.raceId ? 'text-red-700 dark:text-red-400' : 'text-[var(--text-secondary)]'
+                      }`}
+                    >
+                      {assignedRaceLabel}
+                    </p>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        )}
 
         {cloudError && (
           <p role="status" className="text-xs text-[var(--text-secondary)]">
@@ -1123,94 +1248,129 @@ export default function FrameStudio({
           </p>
         )}
 
-        {mode === 'staff' && selectedFrame && !selectedFrame.builtIn && (
-          <div className="flex flex-wrap items-center gap-2 border-t border-[var(--border-subtle)] pt-3">
-            <input
-              type="text"
-              value={editName}
-              maxLength={80}
-              onChange={(e) => setEditName(e.target.value)}
-              aria-label="Frame name"
-              className="min-h-11 flex-1 min-w-[180px] rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] px-3 text-xs text-[var(--text-primary)]"
-            />
-            <button
-              type="button"
-              disabled={manageBusy || editName.trim() === selectedFrame.name}
-              onClick={() => void handleSaveCustomMeta({ name: editName })}
-              className="min-h-11 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] px-3 text-xs font-semibold text-[var(--text-primary)] hover:border-red-600/50 disabled:opacity-45"
-            >
-              Rename
-            </button>
-            <button
-              type="button"
-              disabled={manageBusy}
-              onClick={() =>
-                void handleSaveCustomMeta({
-                  visibility: selectedFrame.visibility === 'runners' ? 'staff' : 'runners',
-                })
-              }
-              className="min-h-11 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] px-3 text-xs font-semibold text-[var(--text-primary)] hover:border-red-600/50 disabled:opacity-45"
-            >
-              {selectedFrame.visibility === 'runners' ? 'Hide from runners' : 'Show to runners'}
-            </button>
-            <select
-              value={editRaceId}
-              disabled={manageBusy}
-              aria-label="Assigned race"
-              onChange={(e) => {
-                const nextRaceId = e.target.value;
-                setEditRaceId(nextRaceId);
-                void handleSaveCustomMeta({ raceId: nextRaceId || null });
-              }}
-              className="min-h-11 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] px-3 text-xs text-[var(--text-primary)]"
-            >
-              <option value="">All events / general</option>
-              {races.map((race) => (
-                <option key={race.id} value={race.id}>
-                  {race.name}
-                </option>
-              ))}
-            </select>
-            <button
-              type="button"
-              disabled={manageBusy}
-              onClick={() => void handleSaveCustomMeta({ archived: !selectedFrame.archived })}
-              className="min-h-11 inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] px-3 text-xs font-semibold text-[var(--text-primary)] hover:border-red-600/50 disabled:opacity-45"
-            >
-              <Archive className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>{selectedFrame.archived ? 'Restore' : 'Archive'}</span>
-            </button>
-            {confirmDeleteId === selectedFrame.id ? (
-              <div className="inline-flex items-center gap-1.5">
+        {mode === 'staff' && selectedFrame && (
+          <div className="space-y-2.5 border-t border-[var(--border-subtle)] pt-3">
+            <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_minmax(240px,320px)] gap-2.5 items-end">
+              <div className="flex flex-wrap items-end gap-2">
+                <label className="flex-1 min-w-[180px] space-y-1 text-xs">
+                  <span className="block font-semibold text-[var(--text-secondary)]">Frame name</span>
+                  <input
+                    type="text"
+                    value={editName}
+                    maxLength={80}
+                    onChange={(e) => setEditName(e.target.value)}
+                    aria-label="Frame name"
+                    className="min-h-11 w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] px-3 text-xs text-[var(--text-primary)]"
+                  />
+                </label>
                 <button
                   type="button"
-                  disabled={manageBusy}
-                  onClick={() => void handleDeleteCustomFrame()}
-                  className="min-h-11 inline-flex items-center gap-1.5 rounded-xl bg-red-700 hover:bg-red-600 px-3 text-xs font-semibold text-white disabled:opacity-45"
+                  disabled={manageBusy || editName.trim() === selectedFrame.name}
+                  onClick={() => void handleSaveCustomMeta({ name: editName })}
+                  className="min-h-11 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] px-3 text-xs font-semibold text-[var(--text-primary)] hover:border-red-600/50 disabled:opacity-45"
                 >
-                  <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
-                  <span>Confirm delete</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={manageBusy}
-                  onClick={() => setConfirmDeleteId(null)}
-                  className="min-h-11 rounded-xl border border-[var(--border-default)] px-3 text-xs font-semibold text-[var(--text-secondary)]"
-                >
-                  Cancel
+                  Rename
                 </button>
               </div>
-            ) : (
-              <button
-                type="button"
-                disabled={manageBusy}
-                onClick={() => setConfirmDeleteId(selectedFrame.id)}
-                className="min-h-11 inline-flex items-center gap-1.5 rounded-xl border border-red-600/35 bg-red-600/10 px-3 text-xs font-semibold text-red-700 dark:text-red-300 hover:bg-red-700 hover:text-white disabled:opacity-45 transition-colors"
-              >
-                <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
-                <span>Delete</span>
-              </button>
-            )}
+
+              <div className="space-y-1 text-xs">
+                <label
+                  htmlFor="frame-assigned-race-select"
+                  className="block font-semibold text-[var(--text-secondary)]"
+                >
+                  Assigned race
+                </label>
+                <Select
+                  id="frame-assigned-race-select"
+                  value={editRaceId}
+                  disabled={manageBusy}
+                  ariaLabel="Assigned race"
+                  searchable={raceAssignOptions.length >= 6}
+                  searchPlaceholder="Search races..."
+                  surface="inset"
+                  size="sm"
+                  triggerClassName="min-h-11 text-xs"
+                  onChange={(nextRaceId) => {
+                    setEditRaceId(nextRaceId);
+                    void handleSaveCustomMeta({ raceId: nextRaceId || null });
+                  }}
+                  options={raceAssignOptions}
+                />
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-xs text-[var(--text-secondary)]">
+                {selectedFrame.raceId ? (
+                  <>
+                    Assigned exclusively to{' '}
+                    <span className="font-semibold text-[var(--text-primary)]">
+                      {raceNameById.get(selectedFrame.raceId) || 'the selected race'}
+                    </span>
+                    . Hidden on other races.
+                  </>
+                ) : (
+                  'Shown across all races whenever runner visibility is enabled.'
+                )}
+              </p>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={manageBusy}
+                  onClick={() =>
+                    void handleSaveCustomMeta({
+                      visibility: selectedFrame.visibility === 'runners' ? 'staff' : 'runners',
+                    })
+                  }
+                  className="min-h-11 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] px-3 text-xs font-semibold text-[var(--text-primary)] hover:border-red-600/50 disabled:opacity-45"
+                >
+                  {selectedFrame.visibility === 'runners' ? 'Hide from runners' : 'Show to runners'}
+                </button>
+                <button
+                  type="button"
+                  disabled={manageBusy}
+                  onClick={() => void handleSaveCustomMeta({ archived: !selectedFrame.archived })}
+                  className="min-h-11 inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] px-3 text-xs font-semibold text-[var(--text-primary)] hover:border-red-600/50 disabled:opacity-45"
+                >
+                  <Archive className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>{selectedFrame.archived ? 'Restore' : 'Archive'}</span>
+                </button>
+                {!selectedFrame.builtIn && (
+                  confirmDeleteId === selectedFrame.id ? (
+                    <div className="inline-flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={manageBusy}
+                        onClick={() => void handleDeleteCustomFrame()}
+                        className="min-h-11 inline-flex items-center gap-1.5 rounded-xl bg-red-700 hover:bg-red-600 px-3 text-xs font-semibold text-white disabled:opacity-45"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>Confirm delete</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={manageBusy}
+                        onClick={() => setConfirmDeleteId(null)}
+                        className="min-h-11 rounded-xl border border-[var(--border-default)] px-3 text-xs font-semibold text-[var(--text-secondary)]"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={manageBusy}
+                      onClick={() => setConfirmDeleteId(selectedFrame.id)}
+                      className="min-h-11 inline-flex items-center gap-1.5 rounded-xl border border-red-600/35 bg-red-600/10 px-3 text-xs font-semibold text-red-700 dark:text-red-300 hover:bg-red-700 hover:text-white disabled:opacity-45 transition-colors"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Delete</span>
+                    </button>
+                  )
+                )}
+              </div>
+            </div>
           </div>
         )}
       </section>
@@ -1745,24 +1905,26 @@ export default function FrameStudio({
               />
             </label>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 items-center">
-              <label className="block space-y-1 text-xs">
-                <span className="font-semibold text-[var(--text-secondary)]">Race link (optional)</span>
-                <select
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 items-end">
+              <div className="space-y-1 text-xs">
+                <label htmlFor="frame-upload-race-select" className="block font-semibold text-[var(--text-secondary)]">
+                  Assigned race
+                </label>
+                <Select
+                  id="frame-upload-race-select"
                   value={uploadRaceId}
-                  onChange={(e) => setUploadRaceId(e.target.value)}
-                  className="min-h-11 w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] px-3 text-xs text-[var(--text-primary)]"
-                >
-                  <option value="">All events / general</option>
-                  {races.map((race) => (
-                    <option key={race.id} value={race.id}>
-                      {race.name}
-                    </option>
-                  ))}
-                </select>
-              </label>
+                  onChange={setUploadRaceId}
+                  ariaLabel="Assigned race for uploaded frame"
+                  searchable={raceAssignOptions.length >= 6}
+                  searchPlaceholder="Search races..."
+                  surface="inset"
+                  size="sm"
+                  triggerClassName="min-h-11 text-xs"
+                  options={raceAssignOptions}
+                />
+              </div>
 
-              <label className="inline-flex min-h-11 items-center gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] px-3 text-xs font-semibold text-[var(--text-primary)] cursor-pointer sm:mt-5">
+              <label className="inline-flex min-h-11 items-center gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] px-3 text-xs font-semibold text-[var(--text-primary)] cursor-pointer">
                 <input
                   type="checkbox"
                   checked={uploadVisibility === 'runners'}

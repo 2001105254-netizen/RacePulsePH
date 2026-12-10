@@ -15,6 +15,7 @@ import {
   Map as MapIcon,
   RefreshCw,
   Search,
+  Trash2,
   Trophy,
   User,
   UserCheck,
@@ -45,13 +46,13 @@ import { subscribeSharedLiveResults } from '../lib/liveResultsStore';
 import { claimRaceBib, claimableEntryLabel, parseRaceBibQr, previewRaceBibClaim, RaceBibClaimPreview } from '../lib/raceBibClaim';
 import { getSharedRacesSnapshot, subscribeSharedRaces } from '../lib/racesStore';
 import { getRunnerDataStore } from '../lib/runnerDataStore';
-import { filterVisibleRaces, isMysteryRace, isTestRace } from '../lib/raceModes';
+import { canDeleteTestRace, canViewTestRace, filterVisibleRaces, isMysteryRace, isTestRace } from '../lib/raceModes';
 import {
   getRaceRegistrationRedirectUrl,
   isRaceRegistrationOpen,
   openExternalRegistrationUrl,
 } from '../lib/raceRegistration';
-import { seedTestRaceRunner } from '../lib/testRaceSeed';
+import { deleteTestRace, seedTestRaceRunner } from '../lib/testRaceSeed';
 import {
   buildFriendActivitySyncFingerprint,
   buildFriendDirectorySyncFingerprint,
@@ -72,9 +73,11 @@ import { resolveRunnerDesktopNavActiveKey } from '../lib/runnerRegistrationGuide
 import {
   deleteRecordedRun,
   loadRecordedRunTrackPoints,
+  submitGpsCheckpointPass,
   updateRecordedRun,
   type CompleteRecordedRunResponse,
 } from '../lib/runs/communityRunsClient';
+import { flushPendingCheckpointQueue, loadPendingCheckpointQueue } from '../lib/runs/checkpointTrigger';
 import { slugifyFilename } from '../lib/runs/runLiveHelpers';
 import { buildRunGpxXml } from '../lib/runs/runRecorderEngine';
 import { pinAthleteBadges } from '../lib/community/leaderboardClient';
@@ -192,7 +195,7 @@ export default function RunnerDashboard({
   workspaceSwitch,
   pendingApprovalNotice,
 }: RunnerDashboardProps) {
-  const { can, authority } = useAccess();
+  const { can, inScope, authority, role } = useAccess();
   const isE2e = import.meta.env.DEV && profile.uid.startsWith('e2e-');
   const { confirm, notify } = useFeedback();
   const headerCtx = useWorkspaceHeader();
@@ -296,6 +299,21 @@ export default function RunnerDashboard({
     return resolveDefaultRunnerTab(can, hasPaymentParam);
   });
   const [tabDirection, setTabDirection] = useState<NavDirection>('forward');
+  useEffect(() => {
+    if (tab === 'record') return;
+    let active = true;
+    const flush = async () => {
+      if (navigator.onLine === false || !loadPendingCheckpointQueue(profile.uid).length) return;
+      const result = await flushPendingCheckpointQueue(profile.uid, submitGpsCheckpointPass, undefined, (item) => {
+        if (active) notify({ tone: 'error', title: `Checkpoint needs review: ${item.markerName}`, message: 'Official timing did not accept this queued GPS pass. Contact the race organizer.' });
+      });
+      if (active && result.synced) notify({ tone: 'success', title: `${result.synced} race checkpoint${result.synced === 1 ? '' : 's'} synced` });
+    };
+    void flush();
+    const timer = window.setInterval(() => void flush(), 12_000);
+    window.addEventListener('online', flush);
+    return () => { active = false; window.clearInterval(timer); window.removeEventListener('online', flush); };
+  }, [tab, profile.uid, notify]);
   const [showProfile, setShowProfile] = useState(false);
   const [alertsOpen, setAlertsOpen] = useState(false);
 
@@ -358,6 +376,7 @@ export default function RunnerDashboard({
   const [simulatedTestRaceId, setSimulatedTestRaceId] = useState<string | null>(null);
   const [simViewMode, setSimViewMode] = useState<'runner' | 'visitor'>('runner');
   const [reseedingTestRunner, setReseedingTestRunner] = useState(false);
+  const [deletingSimulatedTestRace, setDeletingSimulatedTestRace] = useState(false);
   const autoLaunchedGuideUidRef = useRef<string | null>(null);
 
   useEffect(() => {
@@ -961,21 +980,31 @@ export default function RunnerDashboard({
     });
   }, [profile.uid, canAnyRunnerData, isE2e]);
 
+  const viewerContext = useMemo(
+    () => ({
+      uid: profile.uid,
+      role: profile.role,
+      isSuperAdmin: authority,
+    }),
+    [profile.uid, profile.role, authority],
+  );
+
   const visibleRaces = useMemo(
-    () =>
-      filterVisibleRaces(sharedRaces, {
-        uid: profile.uid,
-        role: profile.role,
-        isSuperAdmin: authority,
-      }),
-    [sharedRaces, profile.uid, profile.role, authority],
+    () => filterVisibleRaces(sharedRaces, viewerContext),
+    [sharedRaces, viewerContext],
   );
 
   const effectiveRunnerProfiles = useMemo(() => {
     if (!runnerProfiles) return undefined;
-    if (!simulatedTestRaceId || simViewMode !== 'visitor') return runnerProfiles;
-    return runnerProfiles.filter((rp) => rp.raceId !== simulatedTestRaceId);
-  }, [runnerProfiles, simulatedTestRaceId, simViewMode]);
+    const raceById = new Map(sharedRaces.map((r) => [r.id, r]));
+    const viewerFiltered = runnerProfiles.filter((rp) => {
+      const race = raceById.get(rp.raceId);
+      if (!race || !isTestRace(race)) return true;
+      return canViewTestRace(race, viewerContext);
+    });
+    if (!simulatedTestRaceId || simViewMode !== 'visitor') return viewerFiltered;
+    return viewerFiltered.filter((rp) => rp.raceId !== simulatedTestRaceId);
+  }, [runnerProfiles, sharedRaces, viewerContext, simulatedTestRaceId, simViewMode]);
 
   const simulatedTestRace = useMemo(
     () => (simulatedTestRaceId ? visibleRaces.find((r) => r.id === simulatedTestRaceId) || null : null),
@@ -1472,6 +1501,13 @@ export default function RunnerDashboard({
           startedAt: run.startedAt,
           points,
           privacyTrimApplied: run.homePrivacyTrimEnabled,
+          author: profile.displayName || 'RacePulsePH',
+          distanceM: run.distanceM,
+          elevationGainM: run.elevationGainM,
+          elevationLossM: run.elevationLossM,
+          courseName: run.courseRef
+            ? `${run.courseRef.raceName} ${run.courseRef.distanceLabel}`.trim()
+            : undefined,
         });
         const blob = new Blob([xml], { type: 'application/gpx+xml' });
         const url = URL.createObjectURL(blob);
@@ -2286,7 +2322,7 @@ export default function RunnerDashboard({
 
       {simulatedTestRace && (
         <section
-          aria-label="Test Race Simulation controls"
+          aria-label="Test Run Simulation controls"
           className="shrink-0 mx-3 sm:mx-4 mt-2 rounded-2xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5"
         >
           <div className="min-w-0 flex items-center gap-2.5">
@@ -2296,7 +2332,7 @@ export default function RunnerDashboard({
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-1.5">
                 <span className="text-xs font-semibold uppercase tracking-wider text-amber-900 dark:text-amber-200">
-                  Test Race Simulation
+                  Test Run Simulation
                 </span>
                 {isMysteryRace(simulatedTestRace) && (
                   <span className="inline-flex items-center px-2 py-0.5 rounded-md border border-violet-500/35 bg-violet-500/15 text-[11px] font-semibold text-violet-900 dark:text-violet-200">
@@ -2432,6 +2468,59 @@ export default function RunnerDashboard({
               >
                 <ArrowLeft className="w-3.5 h-3.5" aria-hidden="true" />
                 <span>Back to Operations</span>
+              </button>
+            )}
+
+            {canDeleteTestRace(simulatedTestRace, {
+              uid: profile.uid,
+              role,
+              isSuperAdmin: authority,
+              canEditRace: can('race.edit'),
+              inScope: inScope(simulatedTestRace),
+            }) && (
+              <button
+                type="button"
+                disabled={deletingSimulatedTestRace}
+                onClick={async () => {
+                  const confirmed = await confirm({
+                    title: 'Delete Test Run?',
+                    message: `Permanently delete "${simulatedTestRace.name}" along with its seeded test runner, test checkpoint scans, and test live results? This cannot be undone.`,
+                    confirmLabel: 'Delete Test Run',
+                    cancelLabel: 'Keep Test Run',
+                    destructive: true,
+                  });
+                  if (!confirmed) return;
+                  setDeletingSimulatedTestRace(true);
+                  try {
+                    if (!isE2e) {
+                      await deleteTestRace(simulatedTestRace);
+                    }
+                    setSimulatedTestRaceId(null);
+                    setSimViewMode('runner');
+                    notify({
+                      tone: 'success',
+                      title: 'Test Run deleted',
+                      message: `"${simulatedTestRace.name}" and its sandbox test data were removed.`,
+                    });
+                    onReturnToOperations?.();
+                  } catch (err) {
+                    notify({
+                      tone: 'error',
+                      title: 'Could not delete Test Run',
+                      message: err instanceof Error && err.message ? err.message : 'Please try again.',
+                    });
+                  } finally {
+                    setDeletingSimulatedTestRace(false);
+                  }
+                }}
+                className="min-h-11 px-3 rounded-xl border border-red-600/35 bg-red-600/10 hover:bg-red-700 hover:text-white text-xs font-semibold text-red-700 dark:text-red-300 inline-flex items-center gap-1.5 transition-colors disabled:opacity-50 cursor-pointer"
+              >
+                {deletingSimulatedTestRace ? (
+                  <RefreshCw className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                ) : (
+                  <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                )}
+                <span>{deletingSimulatedTestRace ? 'Deleting...' : 'Delete Test Run'}</span>
               </button>
             )}
 

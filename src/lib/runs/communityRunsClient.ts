@@ -845,6 +845,7 @@ export async function loadRecordedRunTrackPoints(
 }
 
 export interface GpsCheckpointPassInput {
+  shareLive?: boolean;
   requestId: string;
   raceId: string;
   publicationId?: string;
@@ -882,6 +883,7 @@ export async function submitGpsCheckpointPass(
     {
       requestId: input.requestId,
       raceId: input.raceId,
+      ...(input.shareLive !== undefined ? { shareLive: input.shareLive } : {}),
       ...(input.publicationId ? { publicationId: input.publicationId } : {}),
       checkpointId: input.checkpointId,
       lat: input.lat,

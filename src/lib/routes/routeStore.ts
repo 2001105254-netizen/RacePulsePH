@@ -1,4 +1,5 @@
-import { collection, doc, getDoc, getDocs, onSnapshot, query, setDoc, where } from 'firebase/firestore';
+import { collection, doc, getDoc, getDocs, onSnapshot, query, runTransaction, setDoc, where } from 'firebase/firestore';
+import { reconcileRouteCheckpoints, sameCheckpointConfiguration } from './checkpointSync';
 import { getDownloadURL, ref, uploadBytes } from 'firebase/storage';
 import { auth, db } from '../../firebase';
 import { storage } from '../../firebaseStorage';
@@ -6,7 +7,12 @@ import { getAppCheckHeaders } from '../botProtection';
 import { parseRetryAfterSeconds } from '../resilientFetch';
 import type { Race } from '../../types';
 import { fetchGpxText, parseGpxRoute } from '../gpxRoute';
-import { deriveDefaultChapters, evaluateMarkerOffset, reanchorMarkersForRoute } from './anchoring';
+import {
+  buildRouteMarkersFromGpxWaypoints,
+  deriveDefaultChapters,
+  evaluateMarkerOffset,
+  reanchorMarkersForRoute,
+} from './anchoring';
 import { createEmptyRouteGeometry, processCanonicalGeometry, type ProcessedRoute } from './geometry';
 import { isDefaultStarterGeometry } from './trailTools';
 import {
@@ -1466,7 +1472,7 @@ function mapCloudPublishError(err: unknown): string {
   const code = typeof err === 'object' && err !== null && 'code' in err ? String((err as { code?: unknown }).code || '') : '';
   const message = err instanceof Error ? err.message : String(err || '');
   if (code === 'permission-denied' || /permission-denied|insufficient permissions/i.test(message)) {
-    return 'Cloud publish blocked: your account lacks route publish access for this race.';
+    return 'Cloud publish blocked: route publishing and race category permissions are required to synchronize checkpoints.';
   }
   if (code === 'invalid-argument' || /exceeds the maximum|maximum size/i.test(message)) {
     return 'Course document exceeds Firestore size limit after compression.';
@@ -1555,21 +1561,47 @@ async function syncPublicationToCloud(params: {
       }
     }
 
-    const { doc: cloudDoc, report } = buildCloudPublication(workingPub);
+    const { report } = buildCloudPublication(workingPub);
     const pubDocId = toValidFirestoreId(workingPub.id, 'pub');
-    await setDoc(doc(db, 'publishedRaceRoutes', pubDocId), sanitizeForFirestore(cloudDoc));
-
-    if (catalogEntry) {
-      const catDocId = toValidFirestoreId(catalogEntry.id, 'cat');
-      await setDoc(doc(db, 'raceRouteCatalog', catDocId), sanitizeForFirestore(catalogEntry), { merge: true });
-    }
-    if (binding) {
-      const distDocId = toValidFirestoreId(binding.distanceId, 'dist');
-      await setDoc(
-        doc(db, 'races', binding.raceId, 'routeBindings', distDocId),
-        sanitizeForFirestore(binding),
-        { merge: true },
-      );
+    const syncedRoute = await runTransaction(db, async (tx) => {
+      const raceRef = doc(db, 'races', workingPub.raceId);
+      const bindingRef = doc(db, 'races', workingPub.raceId, 'routeBindings', toValidFirestoreId(workingPub.distanceId, 'dist'));
+      const [raceSnap, bindingSnap] = await Promise.all([tx.get(raceRef), tx.get(bindingRef)]);
+      if (!raceSnap.exists()) throw new Error('Race no longer exists.');
+      const race = raceSnap.data() as Race;
+      const currentBinding = bindingSnap.data() as RaceRouteBinding | undefined;
+      if (binding && currentBinding && (currentBinding.bindingRevision > binding.bindingRevision || (currentBinding.bindingRevision === binding.bindingRevision && currentBinding.currentPublicationId !== binding.currentPublicationId))) throw new Error('A newer route was published. Reload Route Studio.');
+      const previousPublicationRef = binding && currentBinding?.currentPublicationId && currentBinding.currentPublicationId !== workingPub.id
+        ? doc(db, 'publishedRaceRoutes', toValidFirestoreId(currentBinding.currentPublicationId, 'pub'))
+        : null;
+      const previousPublication = previousPublicationRef ? await tx.get(previousPublicationRef) : null;
+      const isCurrent = Boolean(binding) || currentBinding?.currentPublicationId === workingPub.id;
+      let nextPub = workingPub;
+      let nextBinding = binding;
+      if (isCurrent && (workingPub.status === 'published' || workingPub.status === 'withdrawn')) {
+        const reconciled = reconcileRouteCheckpoints(race, workingPub.distanceId, workingPub.status === 'published' ? workingPub.markers : []);
+        const changed = !sameCheckpointConfiguration(race.checkpoints, reconciled.checkpoints);
+        if (changed) {
+          const timingStarted = Boolean(race.gunStartTime || race.completedAt || Object.keys(race.waveStartTimes || {}).length);
+          if (timingStarted && (!workingPub.overrideReason || race.checkpoints.some((cp) => !reconciled.checkpoints.some((next) => next.id === cp.id)))) throw new Error('Timing has started. Checkpoint changes require a documented override; existing timing checkpoints cannot be removed.');
+          tx.update(raceRef, { checkpoints: sanitizeForFirestore(reconciled.checkpoints) });
+        }
+        if (workingPub.status === 'published') {
+          nextPub = { ...workingPub, markers: reconciled.markers };
+          if (binding) nextBinding = { ...binding, checkpointLinks: reconciled.checkpointLinks };
+        }
+      }
+      tx.set(doc(db, 'publishedRaceRoutes', pubDocId), sanitizeForFirestore(buildCloudPublication(nextPub).doc));
+      if (previousPublicationRef && previousPublication?.exists()) tx.update(previousPublicationRef, { status: 'superseded' });
+      if (catalogEntry && isCurrent) tx.set(doc(db, 'raceRouteCatalog', toValidFirestoreId(catalogEntry.id, 'cat')), sanitizeForFirestore(catalogEntry), { merge: true });
+      if (nextBinding) tx.set(bindingRef, sanitizeForFirestore(nextBinding), { merge: true });
+      return { publication: nextPub, binding: nextBinding };
+    });
+    const local = structuredClone(getRouteStoreSnapshot());
+    if (local.publications[syncedRoute.publication.id]) {
+      local.publications[syncedRoute.publication.id] = syncedRoute.publication;
+      if (syncedRoute.binding && local.bindings[syncedRoute.binding.id]?.currentPublicationId === syncedRoute.publication.id) local.bindings[syncedRoute.binding.id] = syncedRoute.binding;
+      saveToStorage(local);
     }
 
     const synced: PublicationCloudSyncResult = {
@@ -2531,20 +2563,24 @@ export function bindAndPublishRaceRouteCommand(input: {
     throw new Error('A written correction reason is required to override the race-day freeze.');
   }
 
-  const checkpointLinks = input.checkpointLinks || {};
-  const mergedMarkers: RouteMarker[] = version.markers.map((m) => ({
+  const requestedLinks = input.checkpointLinks || {};
+  const candidateMarkers: RouteMarker[] = version.markers.map((m) => ({
     ...m,
-    timingCheckpointId: checkpointLinks[m.id] || m.timingCheckpointId,
+    timingCheckpointId: requestedLinks[m.id] || m.timingCheckpointId,
     visibility: 'public',
     reviewedBy: input.actorUid,
     reviewedAt: new Date().toISOString(),
   }));
+  const { markers: mergedMarkers, checkpoints, checkpointLinks } = reconcileRouteCheckpoints(input.race, input.distanceId, candidateMarkers);
+  if (raceStarted && input.race.checkpoints.some((cp) => !checkpoints.some((next) => next.id === cp.id))) {
+    throw new Error('Timing has started. Existing timing checkpoints cannot be removed.');
+  }
 
   const readiness = validatePublicationReadiness({
     title: version.title,
     geometry: version.canonicalGeometry,
     markers: mergedMarkers,
-    race: input.race,
+    race: { ...input.race, checkpoints },
     distanceId: input.distanceId,
   });
   if (!readiness.ready) {
@@ -2830,53 +2866,59 @@ export async function migrateLegacyRaceGpxCommand(input: {
     const parsed = parseGpxRoute(gpxText);
     const startPt = parsed.points[0];
     const endPt = parsed.points[parsed.points.length - 1];
-    const defaultMarkers: RouteMarker[] = [
-      {
-        id: `m_leg_start_${Date.now().toString(36)}`,
-        kind: 'start',
-        name: 'Start',
-        description: 'Migrated start point (review before publishing)',
-        latitude: startPt.latitude,
-        longitude: startPt.longitude,
-        chainageM: 0,
-        segmentIndex: 0,
-        pointIndex: 0,
-        passNumber: 1,
-        offsetMeters: 0,
-        needsReview: false,
-        offCourseBlocked: false,
-        offCourseConfirmed: false,
-        services: [],
-        photos: [],
-        visibility: 'draft',
-      },
-      {
-        id: `m_leg_finish_${Date.now().toString(36)}`,
-        kind: 'finish',
-        name: 'Finish',
-        description: 'Migrated finish point (review before publishing)',
-        latitude: endPt.latitude,
-        longitude: endPt.longitude,
-        chainageM: parsed.distanceM,
-        segmentIndex: parsed.canonicalSegments.length - 1,
-        pointIndex: parsed.canonicalSegments[parsed.canonicalSegments.length - 1].length - 1,
-        passNumber: 1,
-        offsetMeters: 0,
-        needsReview: false,
-        offCourseBlocked: false,
-        offCourseConfirmed: false,
-        services: [],
-        photos: [],
-        visibility: 'draft',
-      },
-    ];
+    const defaultMarkers: RouteMarker[] =
+      parsed.waypoints.length > 0
+        ? buildRouteMarkersFromGpxWaypoints(parsed, {
+            defaultVisibility: 'draft',
+            idPrefix: `m_leg_${Date.now().toString(36)}`,
+          })
+        : [
+            {
+              id: `m_leg_start_${Date.now().toString(36)}`,
+              kind: 'start',
+              name: 'Start',
+              description: 'Migrated start point (review before publishing)',
+              latitude: startPt.latitude,
+              longitude: startPt.longitude,
+              chainageM: 0,
+              segmentIndex: 0,
+              pointIndex: 0,
+              passNumber: 1,
+              offsetMeters: 0,
+              needsReview: false,
+              offCourseBlocked: false,
+              offCourseConfirmed: false,
+              services: [],
+              photos: [],
+              visibility: 'draft',
+            },
+            {
+              id: `m_leg_finish_${Date.now().toString(36)}`,
+              kind: 'finish',
+              name: 'Finish',
+              description: 'Migrated finish point (review before publishing)',
+              latitude: endPt.latitude,
+              longitude: endPt.longitude,
+              chainageM: parsed.distanceM,
+              segmentIndex: parsed.canonicalSegments.length - 1,
+              pointIndex: parsed.canonicalSegments[parsed.canonicalSegments.length - 1].length - 1,
+              passNumber: 1,
+              offsetMeters: 0,
+              needsReview: false,
+              offCourseBlocked: false,
+              offCourseConfirmed: false,
+              services: [],
+              photos: [],
+              visibility: 'draft',
+            },
+          ];
 
     const created = createPresetDraftCommand({
       actorUid: input.actorUid,
       actorName: input.actorName,
       title: `${input.race.name} (${distId.toUpperCase()} migrated)`,
-      region: 'Philippines',
-      activity: 'road',
+      region: parsed.metadata?.region || 'Philippines',
+      activity: parsed.metadata?.activity || 'road',
       raceId: input.race.id,
       distanceId: distId,
       geometry: parsed.canonicalGeometry,

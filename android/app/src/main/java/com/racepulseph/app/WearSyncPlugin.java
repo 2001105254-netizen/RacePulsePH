@@ -29,10 +29,12 @@ public class WearSyncPlugin extends Plugin {
     public static final String PATH_LIVE_STATE = "/racepulse/live_state";
     public static final String PATH_WATCH_COMMAND = "/racepulse/watch_command";
     public static final String PATH_WATCH_CHECKPOINT_PASS = "/racepulse/checkpoint_pass";
+    public static final String PATH_WATCH_BEACON = "/racepulse/watch_beacon";
 
     private static final String EVENT_CONNECTION_CHANGED = "watchConnectionChanged";
     private static final String EVENT_WATCH_COMMAND = "watchCommand";
     private static final String EVENT_WATCH_CHECKPOINT = "watchCheckpointPass";
+    private static final String EVENT_WATCH_BEACON = "watchBeaconReceived";
 
     private static final Object BRIDGE_LOCK = new Object();
     @Nullable
@@ -76,6 +78,22 @@ public class WearSyncPlugin extends Plugin {
             }
         }
         target.notifyListeners(EVENT_WATCH_CHECKPOINT, obj);
+    }
+
+    public static void dispatchWatchBeacon(@NonNull String payloadJson) {
+        JSObject obj;
+        try {
+            obj = new JSObject(payloadJson);
+        } catch (JSONException ex) {
+            return;
+        }
+        WearSyncPlugin target;
+        synchronized (BRIDGE_LOCK) {
+            target = activeInstance;
+        }
+        if (target != null) {
+            target.notifyListeners(EVENT_WATCH_BEACON, obj);
+        }
     }
 
     @Override

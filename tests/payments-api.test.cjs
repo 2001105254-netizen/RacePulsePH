@@ -1425,3 +1425,244 @@ test('POST /coupons/preview, /checkout, and /manual-register reject races with r
   assert.equal(manualRes.statusCode, 400);
   assert.match(manualRes.body.error, /external link/i);
 });
+
+test('POST /checkout defaults to racepulseph.com, preserves allowed HTTPS web Origin, and adds payment_status=cancelled to cancel_url', async () => {
+  const clockMs = Date.parse('2026-12-09T09:00:00Z');
+  const store = createMockFirestore({
+    ...baseDocs(),
+    'users/runner-2': { uid: 'runner-2', role: 'runner', approved: true, email: 'runner2@example.com' },
+    'users/runner-3': { uid: 'runner-3', role: 'runner', approved: true, email: 'runner3@example.com' },
+  });
+  const admin = createMockAdmin({
+    'tok-1': { uid: 'runner-1', email: 'runner@example.com' },
+    'tok-2': { uid: 'runner-2', email: 'runner2@example.com' },
+    'tok-3': { uid: 'runner-3', email: 'runner3@example.com' },
+  });
+
+  const capturedPayloads = [];
+  const handler = createPaymentsApp({
+    admin,
+    db: store.db,
+    getPaymongoSecretKey: () => ['sk', 'live', 'unit000000000000'].join('_'),
+    getPaymongoWebhookSecret: () => ['whsec', 'unit000000000000'].join('_'),
+    appCheckMode: 'off',
+    turnstileMode: 'off',
+    now: () => clockMs,
+    fetchImpl: async (_url, init) => {
+      capturedPayloads.push(JSON.parse(init.body));
+      return {
+        ok: true,
+        async json() {
+          return { data: { id: `cs_orig_${capturedPayloads.length}`, attributes: { checkout_url: 'https://checkout.paymongo.com/cs_orig' } } };
+        },
+      };
+    },
+  });
+
+  // 1) No Origin -> defaults to https://racepulseph.com
+  const resDefault = makeRes();
+  await handler(
+    makeReq({ headers: { authorization: 'Bearer tok-1' }, body: { registration: validRegistration() } }),
+    resDefault,
+  );
+  assert.equal(resDefault.statusCode, 200);
+  const attrsDefault = capturedPayloads[0].data.attributes;
+  assert.equal(attrsDefault.success_url, `https://racepulseph.com/?payment=${encodeURIComponent(resDefault.body.paymentId)}`);
+  assert.equal(
+    attrsDefault.cancel_url,
+    `https://racepulseph.com/?payment=${encodeURIComponent(resDefault.body.paymentId)}&payment_status=cancelled`,
+  );
+
+  // 2) Allowed HTTPS web origin https://racepulseph.web.app -> preserved so Firebase Auth session stays intact
+  const resWebApp = makeRes();
+  await handler(
+    makeReq({
+      headers: { authorization: 'Bearer tok-2', origin: 'https://racepulseph.web.app' },
+      body: { registration: validRegistration() },
+    }),
+    resWebApp,
+  );
+  assert.equal(resWebApp.statusCode, 200);
+  const attrsWebApp = capturedPayloads[1].data.attributes;
+  assert.equal(attrsWebApp.success_url, `https://racepulseph.web.app/?payment=${encodeURIComponent(resWebApp.body.paymentId)}`);
+  assert.equal(
+    attrsWebApp.cancel_url,
+    `https://racepulseph.web.app/?payment=${encodeURIComponent(resWebApp.body.paymentId)}&payment_status=cancelled`,
+  );
+
+  // 3) Capacitor native origin https://localhost -> falls back to public https://racepulseph.com
+  const resNative = makeRes();
+  await handler(
+    makeReq({
+      headers: { authorization: 'Bearer tok-3', origin: 'https://localhost' },
+      body: { registration: validRegistration() },
+    }),
+    resNative,
+  );
+  assert.equal(resNative.statusCode, 200);
+  const attrsNative = capturedPayloads[2].data.attributes;
+  assert.equal(attrsNative.success_url, `https://racepulseph.com/?payment=${encodeURIComponent(resNative.body.paymentId)}`);
+});
+
+test('POST /checkout trims secret newlines, omits empty billing.email, sets description, supports custom payment methods, and verifies trimmed webhook secret', async () => {
+  const clockMs = Date.parse('2026-12-09T09:00:00Z');
+  const nowSec = Math.floor(clockMs / 1000);
+  const rawSecret = ['sk', 'live', 'trimmedsecret123'].join('_');
+  const rawWebhook = ['whsec', 'trimmedwebhook123'].join('_');
+  const store = createMockFirestore({
+    ...baseDocs(),
+    'users/runner-no-email': { uid: 'runner-no-email', role: 'runner', approved: true },
+  });
+  const admin = createMockAdmin({
+    'tok-no-email': { uid: 'runner-no-email', email: '' },
+  });
+
+  let capturedAuthHeader = '';
+  let capturedPayload = null;
+  const handler = createPaymentsApp({
+    admin,
+    db: store.db,
+    getPaymongoSecretKey: () => `  ${rawSecret}\r\n`,
+    getPaymongoWebhookSecret: () => `${rawWebhook}\r\n`,
+    getPaymentMethodTypes: () => 'gcash, qrph, invalid_channel, card',
+    appCheckMode: 'off',
+    turnstileMode: 'off',
+    now: () => clockMs,
+    fetchImpl: async (_url, init) => {
+      capturedAuthHeader = init.headers.Authorization;
+      capturedPayload = JSON.parse(init.body);
+      return {
+        ok: true,
+        async json() {
+          return { data: { id: 'cs_clean', attributes: { checkout_url: 'https://checkout.paymongo.com/cs_clean' } } };
+        },
+      };
+    },
+  });
+
+  const res = makeRes();
+  await handler(
+    makeReq({
+      headers: { authorization: 'Bearer tok-no-email', origin: 'https://racepulseph.com' },
+      body: { registration: validRegistration() },
+    }),
+    res,
+  );
+  assert.equal(res.statusCode, 200);
+  assert.equal(capturedAuthHeader, `Basic ${Buffer.from(`${rawSecret}:`).toString('base64')}`);
+  const attrs = capturedPayload.data.attributes;
+  assert.equal('email' in attrs.billing, false);
+  assert.equal(typeof attrs.description, 'string');
+  assert.ok(attrs.description.length > 0);
+  assert.deepEqual(attrs.payment_method_types, ['gcash', 'qrph', 'card']);
+
+  // Webhook signed with clean rawWebhook succeeds even though secret store had trailing \r\n
+  const webhookBody = {
+    data: {
+      attributes: {
+        livemode: true,
+        type: 'checkout_session.payment.paid',
+        data: {
+          id: 'cs_clean',
+          attributes: {
+            reference_number: res.body.paymentId,
+            payments: [{ attributes: { status: 'paid', amount: 150_000, currency: 'PHP', source: { type: 'qrph' } } }],
+          },
+        },
+      },
+    },
+  };
+  const sig = signWebhook({ secret: rawWebhook, timestampSec: nowSec, body: webhookBody, livemode: true });
+  const whRes = makeRes();
+  await handler(
+    makeReq({
+      path: '/webhooks/paymongo',
+      headers: { 'paymongo-signature': sig.signature },
+      body: webhookBody,
+      rawBody: sig.rawBody,
+    }),
+    whRes,
+  );
+  assert.equal(whRes.statusCode, 200);
+  assert.equal(store.docs.get('runners/runner-no-email_race_1').paymentMethod, 'qrph');
+});
+
+test('POST /checkout creates a new session when race paymentFeeMode changes between absorbed and passed_on', async () => {
+  const clockMs = Date.parse('2026-12-09T09:00:00Z');
+  const store = createMockFirestore(baseDocs());
+  const admin = createMockAdmin({ 'tok-1': { uid: 'runner-1', email: 'runner@example.com' } });
+  const payloads = [];
+
+  const handler = createPaymentsApp({
+    admin,
+    db: store.db,
+    getPaymongoSecretKey: () => ['sk', 'test', 'unit000000000000'].join('_'),
+    getPaymongoWebhookSecret: () => ['whsec', 'unit000000000000'].join('_'),
+    appCheckMode: 'off',
+    turnstileMode: 'off',
+    now: () => clockMs,
+    fetchImpl: async (_url, init) => {
+      payloads.push(JSON.parse(init.body));
+      return {
+        ok: true,
+        async json() {
+          return {
+            data: {
+              id: `cs_fee_${payloads.length}`,
+              attributes: { checkout_url: `https://checkout.paymongo.com/cs_fee_${payloads.length}` },
+            },
+          };
+        },
+      };
+    },
+  });
+
+  // First checkout under absorbed fee mode
+  const resAbsorbed = makeRes();
+  await handler(
+    makeReq({ headers: { authorization: 'Bearer tok-1' }, body: { registration: validRegistration() } }),
+    resAbsorbed,
+  );
+  assert.equal(resAbsorbed.statusCode, 200);
+  assert.equal(payloads.length, 1);
+  assert.equal(payloads[0].data.attributes.pass_on_fees, undefined);
+
+  // Organizer switches race to passed_on fee mode within 30m window
+  const race = store.docs.get('races/race_1');
+  store.docs.set('races/race_1', { ...race, paymentFeeMode: 'passed_on' });
+
+  const resPassedOn = makeRes();
+  await handler(
+    makeReq({ headers: { authorization: 'Bearer tok-1' }, body: { registration: validRegistration() } }),
+    resPassedOn,
+  );
+  assert.equal(resPassedOn.statusCode, 200);
+  assert.equal(payloads.length, 2);
+  assert.equal(payloads[1].data.attributes.pass_on_fees, true);
+  assert.notEqual(resPassedOn.body.paymentId, resAbsorbed.body.paymentId);
+});
+
+test('GET /health reports safe readiness without leaking secrets', async () => {
+  const store = createMockFirestore(baseDocs());
+  const configuredHandler = createPaymentsApp({
+    admin: createMockAdmin({}),
+    db: store.db,
+    getPaymongoSecretKey: () => ['sk', 'live', 'unit000000000000'].join('_'),
+    getPaymongoWebhookSecret: () => ['whsec', 'unit000000000000'].join('_'),
+  });
+  const okRes = makeRes();
+  await configuredHandler(makeReq({ method: 'GET', path: '/health' }), okRes);
+  assert.equal(okRes.statusCode, 200);
+  assert.deepEqual(okRes.body, { ok: true, configured: true });
+
+  const missingHandler = createPaymentsApp({
+    admin: createMockAdmin({}),
+    db: store.db,
+    getPaymongoSecretKey: () => '',
+    getPaymongoWebhookSecret: () => '',
+  });
+  const missingRes = makeRes();
+  await missingHandler(makeReq({ method: 'GET', path: '/health' }), missingRes);
+  assert.equal(missingRes.statusCode, 200);
+  assert.deepEqual(missingRes.body, { ok: true, configured: false });
+});
