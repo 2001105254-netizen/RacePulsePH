@@ -3,6 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { spawnSync } = require('node:child_process');
+const fs = require('node:fs');
 const path = require('node:path');
 
 const {
@@ -83,5 +84,43 @@ test('repository version metadata passes --check CLI gate', () => {
     encoding: 'utf8',
   });
   assert.equal(res.status, 0, res.stderr || res.stdout);
+});
+
+test('AndroidManifest marks hardware features implied by optional permissions as required="false"', () => {
+  const manifestPath = path.join(process.cwd(), 'android', 'app', 'src', 'main', 'AndroidManifest.xml');
+  const manifest = fs.readFileSync(manifestPath, 'utf8');
+
+  const hasOptionalFeature = (featureName) => {
+    const escaped = featureName.replace(/\./g, '\\.');
+    return new RegExp(
+      `<uses-feature\\b[^>]*android:name="${escaped}"[^>]*android:required="false"[^>]*\\/?>`,
+      'i'
+    ).test(manifest);
+  };
+
+  if (/android\.permission\.BLUETOOTH(?:_ADMIN|_SCAN|_ADVERTISE|_CONNECT)?\b/.test(manifest)) {
+    assert.ok(
+      hasOptionalFeature('android.hardware.bluetooth'),
+      'Bluetooth permissions require <uses-feature android:name="android.hardware.bluetooth" android:required="false" /> to avoid dropping non-Bluetooth devices on Google Play'
+    );
+    assert.ok(
+      hasOptionalFeature('android.hardware.bluetooth_le'),
+      'Bluetooth LE permissions require <uses-feature android:name="android.hardware.bluetooth_le" android:required="false" />'
+    );
+  }
+
+  if (/android\.permission\.CAMERA\b/.test(manifest)) {
+    assert.ok(
+      hasOptionalFeature('android.hardware.camera'),
+      'CAMERA permission requires <uses-feature android:name="android.hardware.camera" android:required="false" />'
+    );
+  }
+
+  if (/android\.permission\.ACCESS_FINE_LOCATION\b/.test(manifest)) {
+    assert.ok(
+      hasOptionalFeature('android.hardware.location.gps'),
+      'ACCESS_FINE_LOCATION requires <uses-feature android:name="android.hardware.location.gps" android:required="false" />'
+    );
+  }
 });
 

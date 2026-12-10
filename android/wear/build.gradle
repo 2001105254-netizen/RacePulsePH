@@ -16,8 +16,8 @@ android {
         applicationId "com.racepulseph.app"
         minSdk = 30
         targetSdk = 35
-        versionCode 200113
-        versionName "1.0.112"
+        versionCode 200114
+        versionName "1.0.113"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
     }
 
