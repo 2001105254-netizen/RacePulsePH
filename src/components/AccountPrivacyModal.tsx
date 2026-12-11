@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import './runner/runner-portal.css';
 import {
   collection,
@@ -19,6 +19,7 @@ import {
   CheckCircle2,
   Eye,
   EyeOff,
+  FlaskConical,
   Flag,
   Globe,
   HeartPulse,
@@ -32,6 +33,7 @@ import {
   Phone,
   RefreshCw,
   ShieldCheck,
+  Smartphone,
   Trash2,
   Trophy,
   Upload,
@@ -40,6 +42,17 @@ import {
   X,
 } from 'lucide-react';
 import { auth, changeAccountPassword, db, signOutUser, updateAccountDisplayName } from '../firebase';
+import { accessCommand } from '../lib/access';
+import {
+  APP_VERSION,
+  advanceVersionTapCounter,
+  clearRunnerDevModeState,
+  isValidDevModePin,
+  notifyRunnerDevModeChanged,
+  readRunnerDevModeState,
+  writeRunnerDevModeState,
+  type VersionTapCounterState,
+} from '../lib/devMode';
 import { updateMarketingPreference } from '../lib/accountSecurity';
 import { mapProfileCreationError } from '../lib/authProfileErrors';
 import { useAndroidBackHandler } from '../lib/capacitorAndroid';
@@ -63,6 +76,8 @@ import DeleteAccountModal from './DeleteAccountModal';
 import DialogSurface from './ui/DialogSurface';
 import RaceTimeText from './ui/RaceTimeText';
 import { Select } from './ui/Select';
+
+const DeveloperModePinCard = lazy(() => import('./admin/DeveloperModePinCard'));
 
 interface AccountPrivacyModalProps {
   profile: UserProfile;
@@ -462,6 +477,77 @@ export default function AccountPrivacyModal({ profile, runnerProfiles: providedR
   const [aboutCategory, setAboutCategory] = useState<AboutCategory>('overview');
   const [showCoverPicker, setShowCoverPicker] = useState(false);
   const [editingBioInline, setEditingBioInline] = useState(false);
+  const [devModeEnabled, setDevModeEnabled] = useState(() => readRunnerDevModeState(profile.uid).enabled);
+  const [versionTapState, setVersionTapState] = useState<VersionTapCounterState>({ count: 0, lastTapAtMs: 0 });
+  const [versionTapHint, setVersionTapHint] = useState('');
+  const [showDevPinPrompt, setShowDevPinPrompt] = useState(false);
+  const [devPinInput, setDevPinInput] = useState('');
+  const [devPinBusy, setDevPinBusy] = useState(false);
+  const [devPinError, setDevPinError] = useState('');
+
+  useEffect(() => {
+    setDevModeEnabled(readRunnerDevModeState(profile.uid).enabled);
+    setVersionTapState({ count: 0, lastTapAtMs: 0 });
+    setVersionTapHint('');
+    setShowDevPinPrompt(false);
+    setDevPinInput('');
+    setDevPinError('');
+  }, [profile.uid]);
+
+  const handleAppVersionTap = () => {
+    if (devModeEnabled) {
+      setVersionTapHint('Developer Mode is already active on this device.');
+      return;
+    }
+    const res = advanceVersionTapCounter(versionTapState, Date.now());
+    setVersionTapState(res.nextState);
+    if (res.triggered) {
+      setVersionTapHint('');
+      setDevPinError('');
+      setShowDevPinPrompt(true);
+    } else {
+      setVersionTapHint(`Tap ${res.remaining} more time${res.remaining === 1 ? '' : 's'} to open Developer Mode`);
+    }
+  };
+
+  const handleVerifyDevPin = async (event: React.FormEvent) => {
+    event.preventDefault();
+    setDevPinError('');
+    const pin = devPinInput.trim();
+    if (!isValidDevModePin(pin)) {
+      setDevPinError('Enter the 4 to 12 character Developer Mode PIN set in Admin settings.');
+      return;
+    }
+    setDevPinBusy(true);
+    try {
+      const result = (await accessCommand('dev-mode/verify', { pin })) as { ok?: boolean; unlockedAt?: string };
+      if (!result?.ok) {
+        setDevPinError('Could not verify Developer Mode PIN.');
+        return;
+      }
+      writeRunnerDevModeState(profile.uid, {
+        enabled: true,
+        unlockedAt: typeof result.unlockedAt === 'string' ? result.unlockedAt : new Date().toISOString(),
+      });
+      notifyRunnerDevModeChanged();
+      setDevModeEnabled(true);
+      setShowDevPinPrompt(false);
+      setDevPinInput('');
+      setVersionTapHint('');
+    } catch (err) {
+      setDevPinError(err instanceof Error ? err.message : 'Incorrect Developer Mode PIN.');
+    } finally {
+      setDevPinBusy(false);
+    }
+  };
+
+  const handleDisableDevMode = () => {
+    clearRunnerDevModeState(profile.uid);
+    notifyRunnerDevModeChanged();
+    setDevModeEnabled(false);
+    setShowDevPinPrompt(false);
+    setVersionTapHint('');
+  };
 
   const updateTabFades = useCallback(() => {
     const nav = profileTabsRef.current;
@@ -2063,6 +2149,109 @@ export default function AccountPrivacyModal({ profile, runnerProfiles: providedR
                 className="rp-checkbox shrink-0"
               />
             </label>
+
+            {(profile.role === 'admin' || profile.role === 'superadmin') && (
+              <Suspense fallback={null}>
+                <DeveloperModePinCard compact />
+              </Suspense>
+            )}
+
+            <div className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] p-4 space-y-3">
+              <button
+                type="button"
+                onClick={handleAppVersionTap}
+                className="w-full min-h-11 flex items-center justify-between gap-3 text-left rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
+              >
+                <span className="flex items-center gap-2.5 min-w-0">
+                  <Smartphone className="w-4 h-4 text-[var(--text-secondary)] shrink-0" aria-hidden="true" />
+                  <span className="min-w-0">
+                    <span className="block text-sm font-semibold text-[var(--text-primary)]">
+                      App Version
+                    </span>
+                    <span className="block text-xs text-[var(--text-secondary)]">
+                      {versionTapHint || `RacePulsePH · v${APP_VERSION}`}
+                    </span>
+                  </span>
+                </span>
+                <span className="font-mono text-xs font-semibold text-[var(--text-secondary)] shrink-0">
+                  v{APP_VERSION}
+                </span>
+              </button>
+
+              {devModeEnabled && (
+                <div className="rounded-xl border border-amber-700/40 bg-amber-500/12 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="space-y-1">
+                    <p className="text-xs font-semibold uppercase tracking-wider text-amber-900 dark:text-amber-200 flex items-center gap-1.5">
+                      <FlaskConical className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Developer Mode Active</span>
+                    </p>
+                    <p className="text-xs text-[var(--text-secondary)]">
+                      Simulated GPS running is enabled for Test Races and Free Run. Live official races always require real GPS.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleDisableDevMode}
+                    className="min-h-11 px-3.5 rounded-xl border border-amber-700/45 bg-[var(--surface-card)] hover:bg-amber-600 hover:text-white text-xs font-semibold text-amber-900 dark:text-amber-200 transition-colors shrink-0"
+                  >
+                    Disable Developer Mode
+                  </button>
+                </div>
+              )}
+
+              {showDevPinPrompt && !devModeEnabled && (
+                <form onSubmit={(e) => void handleVerifyDevPin(e)} className="rounded-xl border border-red-700/35 bg-[var(--surface-card)] p-3.5 space-y-3">
+                  <div>
+                    <p className="text-xs font-semibold uppercase tracking-wider text-red-700 dark:text-red-400">
+                      Enter Developer Mode PIN
+                    </p>
+                    <p className="mt-1 text-xs text-[var(--text-secondary)]">
+                      Enter the Developer PIN configured by your Admin to enable Simulated GPS running for Test Races.
+                    </p>
+                  </div>
+                  {devPinError && (
+                    <p role="alert" className="text-xs font-semibold text-red-700 dark:text-red-400">
+                      {devPinError}
+                    </p>
+                  )}
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <label htmlFor={`${dialogId}-dev-pin`} className="sr-only">Developer Mode PIN</label>
+                    <input
+                      id={`${dialogId}-dev-pin`}
+                      type="password"
+                      value={devPinInput}
+                      onChange={(e) => setDevPinInput(e.target.value)}
+                      disabled={devPinBusy}
+                      maxLength={12}
+                      placeholder="Developer PIN"
+                      autoFocus
+                      className="flex-1 min-h-11 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] px-3 text-sm font-mono font-semibold text-[var(--text-primary)] placeholder:text-[var(--text-secondary)] focus:outline-none focus:ring-2 focus:ring-red-600/60"
+                    />
+                    <div className="flex gap-2 shrink-0">
+                      <button
+                        type="button"
+                        disabled={devPinBusy}
+                        onClick={() => {
+                          setShowDevPinPrompt(false);
+                          setDevPinInput('');
+                          setDevPinError('');
+                        }}
+                        className="min-h-11 px-4 rounded-xl border border-[var(--border-default)] text-xs font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={devPinBusy}
+                        className="min-h-11 px-4 rounded-xl bg-red-700 hover:bg-red-600 text-white text-xs font-semibold uppercase tracking-wider disabled:opacity-55"
+                      >
+                        {devPinBusy ? 'Checking...' : 'Unlock Developer Mode'}
+                      </button>
+                    </div>
+                  </div>
+                </form>
+              )}
+            </div>
 
             <div className="rounded-xl border border-red-700/30 bg-red-50 dark:bg-red-950/30 p-4 space-y-3">
               <div>

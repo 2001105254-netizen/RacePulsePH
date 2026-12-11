@@ -1,8 +1,12 @@
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
+import fs from 'fs';
 import path from 'path';
 import {defineConfig} from 'vite';
 import {LOCAL_RUNTIME_WATCH_IGNORE} from './src/lib/viteWatchIgnore';
+
+const pkgJson = JSON.parse(fs.readFileSync(path.resolve(__dirname, 'package.json'), 'utf8')) as { version?: string };
+const appVersion = String(pkgJson.version || '1.0.0');
 
 const NON_WEB_WATCH_IGNORE: RegExp[] = [
   /[\\/](?:\.worktrees|android|gpx-studio|output|prototypes|release|rfid-bridge|rfid-station|functions|tmp|dist|my-app|signing)[\\/]/i,
@@ -47,6 +51,9 @@ function nonBlockingEntryCss() {
 
 export default defineConfig(() => {
   return {
+    define: {
+      __APP_VERSION__: JSON.stringify(appVersion),
+    },
     plugins: [react(), tailwindcss(), nonBlockingEntryCss()],
     optimizeDeps: {
       entries: ['index.html'],

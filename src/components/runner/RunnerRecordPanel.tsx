@@ -1,7 +1,15 @@
-import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { doc, onSnapshot } from 'firebase/firestore';
 import { db } from '../../firebase';
 import { getWaveStartTime } from '../../lib/timing';
+import {
+  DEV_MODE_CHANGED_EVENT,
+  canUseSimulatedGpsForSession,
+  interpolateRoutePositionAtChainage,
+  offsetCoordMeters,
+  readRunnerDevModeState,
+} from '../../lib/devMode';
+import { isTestRace } from '../../lib/raceModes';
 import type { Race, RunnerProfile } from '../../types';
 import { getRunnerDataStore } from '../../lib/runnerDataStore';
 import type { PluginListenerHandle } from '@capacitor/core';
@@ -14,6 +22,7 @@ import {
   Compass,
   Download,
   Flag,
+  FlaskConical,
   Info,
   LocateFixed,
   Lock,
@@ -186,6 +195,7 @@ import {
 } from './RunnerRecordViews';
 
 const RouteMapCanvas = React.lazy(() => import('../routes/RouteMapCanvas'));
+const DevGpsSimulatorBar = React.lazy(() => import('./DevGpsSimulatorBar'));
 
 export interface RunnerRecordPanelProps {
   profile: UserProfile;
@@ -310,6 +320,21 @@ export default function RunnerRecordPanel({
   const gunArmedRef = useRef(false);
   const waitingForGunRef = useRef(false);
   const [waitingForGun, setWaitingForGun] = useState(false);
+  const [runnerDevMode, setRunnerDevMode] = useState(() => readRunnerDevModeState(profile.uid));
+  const [useSimulatedGps, setUseSimulatedGps] = useState(false);
+  const [simGpsActive, setSimGpsActive] = useState(false);
+  const simGpsActiveRef = useRef(false);
+  simGpsActiveRef.current = simGpsActive;
+  const [simChainageM, setSimChainageM] = useState(0);
+  const simChainageRef = useRef(0);
+  simChainageRef.current = simChainageM;
+  const [simCoord, setSimCoord] = useState<{ lat: number; lon: number; headingDeg: number } | null>(null);
+  const simCoordRef = useRef<{ lat: number; lon: number; headingDeg: number } | null>(null);
+  simCoordRef.current = simCoord;
+  const [simAutoRunning, setSimAutoRunning] = useState(false);
+  const [simSpeedMultiplier, setSimSpeedMultiplier] = useState<1 | 5 | 20 | 50>(1);
+  const [simOffCourse, setSimOffCourse] = useState(false);
+  const [simTapToTeleport, setSimTapToTeleport] = useState(true);
   const lastWearSyncAtRef = useRef(0);
   const [flyToTrigger, setFlyToTrigger] = useState<{
     lat: number;
@@ -735,7 +760,37 @@ export default function RunnerRecordPanel({
     [loadedCourse],
   );
   const exactRegistration = courseRegistration?.courseId === loadedCourse?.id ? courseRegistration?.registration : null;
-  const officialCourse = Boolean(exactRegistration?.bibNumber && courseRace?.raceId === loadedCourse?.raceId && courseRace?.race && !courseRace.race.completedAt);
+  const activeCourseRaceDoc = courseRace?.raceId === loadedCourse?.raceId ? courseRace?.race : null;
+  const officialCourse = Boolean(exactRegistration?.bibNumber && activeCourseRaceDoc && !activeCourseRaceDoc.completedAt);
+  const simGpsAllowed = canUseSimulatedGpsForSession({
+    devModeEnabled: runnerDevMode.enabled,
+    mode: selectedCourseKey ? 'course' : 'free',
+    race: activeCourseRaceDoc,
+  });
+
+  useEffect(() => {
+    setRunnerDevMode(readRunnerDevModeState(profile.uid));
+    if (typeof window === 'undefined') return;
+    const onDevModeChanged = () => {
+      setRunnerDevMode(readRunnerDevModeState(profile.uid));
+    };
+    window.addEventListener(DEV_MODE_CHANGED_EVENT, onDevModeChanged);
+    window.addEventListener('storage', onDevModeChanged);
+    return () => {
+      window.removeEventListener(DEV_MODE_CHANGED_EVENT, onDevModeChanged);
+      window.removeEventListener('storage', onDevModeChanged);
+    };
+  }, [profile.uid]);
+
+  useEffect(() => {
+    if (!simGpsAllowed) {
+      setUseSimulatedGps(false);
+      return;
+    }
+    if (selectedCourseKey && isTestRace(activeCourseRaceDoc)) {
+      setUseSimulatedGps(true);
+    }
+  }, [simGpsAllowed, selectedCourseKey, activeCourseRaceDoc]);
   const awaitingCourseContext = Boolean(loadedCourse && registeredRaceIds?.has(loadedCourse.raceId) && (courseRegistration?.courseId !== loadedCourse.id || (exactRegistration?.bibNumber && (courseRace?.raceId !== loadedCourse.raceId || !courseRace?.race))));
   const courseStartBlocked = Boolean(selectedCourseKey && (courseLoading || !loadedCourse || buildCourseKey(loadedCourse.raceId, loadedCourse.distanceId) !== selectedCourseKey || !courseRoute || courseRoute.points.length < 2 || awaitingCourseContext));
 
@@ -1751,6 +1806,10 @@ export default function RunnerRecordPanel({
   const stopAndFlushActiveSession = useCallback(async (): Promise<ActiveRunSession | null> => {
     const current = sessionRef.current;
     if (!current) return null;
+    if (simGpsActiveRef.current) {
+      setSimAutoRunning(false);
+      return current;
+    }
     const stopDrain =
       current.status === 'recording'
         ? await drainCoordinatorRef.current.beginStopDrain(
@@ -2062,6 +2121,12 @@ export default function RunnerRecordPanel({
     segmentStartFloorMsRef.current = 0;
     lastNotificationAtRef.current = 0;
     prevCorridorChainageRef.current = undefined;
+    setSimAutoRunning(false);
+    setSimGpsActive(false);
+    simGpsActiveRef.current = false;
+    setSimCoord(null);
+    setSimChainageM(0);
+    setSimOffCourse(false);
     setPhase('setup');
     const latestPending = await listPendingRunUploads(profile.uid).catch((err) => {
       console.warn('[RunnerRecordPanel] listPendingRunUploads failed during reset', err);
@@ -2077,43 +2142,50 @@ export default function RunnerRecordPanel({
       notify({ tone: 'error', title: 'Course not ready', message: 'Wait for the published GPX course to load or select Free Run.' });
       return;
     }
+    const startingSimulated = simGpsAllowed && useSimulatedGps;
     transitionLockRef.current = true;
     try {
-      const readyCheck = await ensureTrackingReadySafely(true);
-      if (!isMountedRef.current) return;
-      if (!readyCheck.ready) {
-        const msg =
-          readyCheck.reason ||
-          'Turn on device Location (GPS) and allow permission before starting your run.';
-        setReadinessError(msg);
-        notify({
-          tone: 'error',
-          title: 'Enable Location to Start',
-          message: msg,
-        });
-        return;
-      }
+      let preStartPos: { lat: number; lon: number; accuracyM: number; updatedAtMs: number } | null = null;
+      if (startingSimulated) {
+        setReadinessError(null);
+        geo.stopTracking();
+      } else {
+        const readyCheck = await ensureTrackingReadySafely(true);
+        if (!isMountedRef.current) return;
+        if (!readyCheck.ready) {
+          const msg =
+            readyCheck.reason ||
+            'Turn on device Location (GPS) and allow permission before starting your run.';
+          setReadinessError(msg);
+          notify({
+            tone: 'error',
+            title: 'Enable Location to Start',
+            message: msg,
+          });
+          return;
+        }
 
-      if (
-        readyCheck.mode === 'native-foreground-service' &&
-        readyCheck.notificationsPermission === 'denied'
-      ) {
-        notify({
-          tone: 'info',
-          title: 'Notifications disabled',
-          message:
-            'GPS tracking is active, but the Android run status notification is disabled in App Settings.',
-        });
-      }
-      setReadinessError(null);
+        if (
+          readyCheck.mode === 'native-foreground-service' &&
+          readyCheck.notificationsPermission === 'denied'
+        ) {
+          notify({
+            tone: 'info',
+            title: 'Notifications disabled',
+            message:
+              'GPS tracking is active, but the Android run status notification is disabled in App Settings.',
+          });
+        }
+        setReadinessError(null);
 
-      const preStartPos =
-        geo.position &&
-        Date.now() - geo.position.updatedAtMs <= 15_000 &&
-        geo.position.accuracyM <= 35
-          ? geo.position
-          : null;
-      geo.stopTracking();
+        preStartPos =
+          geo.position &&
+          Date.now() - geo.position.updatedAtMs <= 15_000 &&
+          geo.position.accuracyM <= 35
+            ? geo.position
+            : null;
+        geo.stopTracking();
+      }
       pendingSetupLocateRef.current = false;
       hasAutoCenteredRef.current = false;
       mapReadyForFreeCenterRef.current = false;
@@ -2174,9 +2246,25 @@ export default function RunnerRecordPanel({
 
       segmentStartFloorMsRef.current = newSession.startedAtMs - 2000;
       lastRawTimestampRef.current = 0;
+      setSimGpsActive(startingSimulated);
+      simGpsActiveRef.current = startingSimulated;
+      setSimAutoRunning(false);
+      setSimOffCourse(false);
+      setSimTapToTeleport(true);
+      if (startingSimulated) {
+        const startSimPos =
+          courseRef && courseRoute
+            ? interpolateRoutePositionAtChainage(courseRoute, 0)
+            : { lat: 8.3675, lon: 124.9830, chainageM: 0, headingDeg: 0 };
+        setSimChainageM(startSimPos.chainageM);
+        simChainageRef.current = startSimPos.chainageM;
+        setSimCoord({ lat: startSimPos.lat, lon: startSimPos.lon, headingDeg: startSimPos.headingDeg });
+        simCoordRef.current = { lat: startSimPos.lat, lon: startSimPos.lon, headingDeg: startSimPos.headingDeg };
+        centerMapOn(startSimPos.lat, startSimPos.lon, 16);
+      }
       updateSession(newSession);
       setNowTickMs(newSession.startedAtMs);
-      if (preStartPos) {
+      if (!startingSimulated && preStartPos) {
         centerMapOn(preStartPos.lat, preStartPos.lon, 17);
       }
       setPhase('live');
@@ -2188,6 +2276,26 @@ export default function RunnerRecordPanel({
         sessionRef.current?.status !== 'recording' ||
         phaseRef.current !== 'live'
       ) {
+        return;
+      }
+      if (startingSimulated) {
+        const startSimPos = simCoordRef.current;
+        if (startSimPos && !waitingForGunRef.current) {
+          const ts = Math.max(Date.now(), lastRawTimestampRef.current + 1);
+          applyAcceptedFixBatch(
+            [{
+              latitude: startSimPos.lat,
+              longitude: startSimPos.lon,
+              accuracyM: 5,
+              altitudeM: null,
+              speedMps: 3.2,
+              headingDeg: startSimPos.headingDeg,
+              timestamp: ts,
+              provider: 'web-geolocation',
+            }],
+            sessionRef.current,
+          );
+        }
         return;
       }
       await startNativeTracking(newSession);
@@ -2325,6 +2433,9 @@ export default function RunnerRecordPanel({
       ) {
         return;
       }
+      if (simGpsActiveRef.current) {
+        return;
+      }
       await startNativeTracking(resumed);
     } finally {
       transitionLockRef.current = false;
@@ -2361,7 +2472,7 @@ export default function RunnerRecordPanel({
 
     transitionLockRef.current = true;
     try {
-      if (initial.status === 'recording' && initial.movingTimeMs < MIN_SERVER_MOVING_TIME_MS) {
+      if (!simGpsActiveRef.current && initial.status === 'recording' && initial.movingTimeMs < MIN_SERVER_MOVING_TIME_MS) {
         let preCheck: { bufferedFixes: NativeRunFix[]; minLastTimestampMs: number } = {
           bufferedFixes: [],
           minLastTimestampMs: lastRawTimestampRef.current,
@@ -3149,6 +3260,141 @@ export default function RunnerRecordPanel({
     void handleDiscardLiveOrSummaryRun();
   }, [handleDiscardLiveOrSummaryRun]);
 
+  const injectSimulatedGpsFix = useCallback(
+    (lat: number, lon: number, headingDeg?: number | null, confirmJump = false) => {
+      if (!simGpsActiveRef.current || phaseRef.current !== 'live') return;
+      const current = sessionRef.current;
+      if (!current || current.status !== 'recording') return;
+      const now = Date.now();
+      const safeHeading = headingDeg ?? simCoordRef.current?.headingDeg ?? 0;
+      setSimCoord({ lat, lon, headingDeg: safeHeading });
+      simCoordRef.current = { lat, lon, headingDeg: safeHeading };
+      const buildFix = (timestamp: number): NativeRunFix => ({
+        latitude: lat,
+        longitude: lon,
+        accuracyM: 5,
+        altitudeM: null,
+        speedMps: 3.2,
+        headingDeg: safeHeading,
+        timestamp,
+        provider: 'web-geolocation',
+      });
+      if (confirmJump) {
+        const ts1 = Math.max(lastRawTimestampRef.current + 1, now - 250);
+        const ts2 = Math.max(ts1 + 100, now);
+        applyAcceptedFixBatch([buildFix(ts1), buildFix(ts2)], current);
+      } else {
+        const ts = Math.max(lastRawTimestampRef.current + 1, now);
+        applyAcceptedFixBatch([buildFix(ts)], current);
+      }
+      if (autoFollowLiveRef.current) {
+        centerMapOn(lat, lon);
+      }
+    },
+    [applyAcceptedFixBatch, centerMapOn],
+  );
+
+  const handleSimJumpToChainage = useCallback(
+    (nextChainageM: number, options?: { clearOffCourse?: boolean; confirmJump?: boolean }) => {
+      const route = courseRouteRef.current;
+      if (!route || route.points.length < 2) return;
+      const clamped = Math.max(0, Math.min(route.distanceM, nextChainageM));
+      setSimChainageM(clamped);
+      simChainageRef.current = clamped;
+      const pos = interpolateRoutePositionAtChainage(route, clamped);
+      const offCourseActive = options?.clearOffCourse ? false : simOffCourse;
+      if (options?.clearOffCourse) setSimOffCourse(false);
+      const target = offCourseActive
+        ? offsetCoordMeters(pos.lat, pos.lon, 0, 60)
+        : { lat: pos.lat, lon: pos.lon };
+      const deltaM = Math.abs(clamped - (sessionRef.current?.lastSnappedChainageM ?? clamped));
+      injectSimulatedGpsFix(target.lat, target.lon, pos.headingDeg, options?.confirmJump ?? deltaM > 35);
+    },
+    [injectSimulatedGpsFix, simOffCourse],
+  );
+
+  const handleSimJumpToCheckpoint = useCallback(
+    (marker: { latitude: number; longitude: number; chainageM: number }) => {
+      const route = courseRouteRef.current;
+      setSimOffCourse(false);
+      setSimAutoRunning(false);
+      setSimChainageM(marker.chainageM);
+      simChainageRef.current = marker.chainageM;
+      const headingDeg = route ? interpolateRoutePositionAtChainage(route, marker.chainageM).headingDeg : 0;
+      injectSimulatedGpsFix(marker.latitude, marker.longitude, headingDeg, true);
+    },
+    [injectSimulatedGpsFix],
+  );
+
+  const handleSimFreeStep = useCallback(
+    (northM: number, eastM: number) => {
+      const base = simCoordRef.current ?? { lat: 8.3675, lon: 124.9830, headingDeg: 0 };
+      const next = offsetCoordMeters(base.lat, base.lon, northM, eastM);
+      const headingDeg = eastM > 0 ? 90 : eastM < 0 ? 270 : northM < 0 ? 180 : 0;
+      injectSimulatedGpsFix(next.lat, next.lon, headingDeg, Math.hypot(northM, eastM) > 35);
+    },
+    [injectSimulatedGpsFix],
+  );
+
+  const handleSimMapTap = useCallback(
+    (lat: number, lon: number) => {
+      if (!simGpsActiveRef.current || !simTapToTeleport) return;
+      injectSimulatedGpsFix(lat, lon, null, true);
+    },
+    [injectSimulatedGpsFix, simTapToTeleport],
+  );
+
+  const handleSimForceSync = useCallback(() => {
+    liveUploadRef.current.cloudRetryAtMs = 0;
+    liveUploadRef.current.lanRetryAtMs = 0;
+    const current = sessionRef.current;
+    if (current) {
+      void publishLivePosition(current);
+    }
+    void flushCheckpoints();
+    notify({ tone: 'info', title: 'Live Hub sync triggered', message: 'Pushed latest simulated coordinates and queued checkpoints.' });
+  }, [flushCheckpoints, notify, publishLivePosition]);
+
+  useEffect(() => {
+    if (phase !== 'live' || !simGpsActive || !waitingForGun || !session?.raceArmed || !session.courseRef) return;
+    const timing = courseRace?.raceId === session.courseRef.raceId ? courseRace.race : raceTimingRef.current;
+    const waveIso = timing
+      ? getWaveStartTime(timing, session.courseRef.distanceLabel, raceRegistrationRef.current?.entryCategory || 'solo')
+      : undefined;
+    const observedGunMs = waveIso ? Date.parse(waveIso) : NaN;
+    if (Number.isFinite(observedGunMs) && !timing?.completedAt) {
+      const pos = simCoordRef.current ?? { lat: 8.3675, lon: 124.9830, headingDeg: 0 };
+      const ts = Math.max(Date.now(), observedGunMs + 100, lastRawTimestampRef.current + 1);
+      applyAcceptedFixBatch(
+        [{
+          latitude: pos.lat,
+          longitude: pos.lon,
+          accuracyM: 5,
+          altitudeM: null,
+          speedMps: 3.2,
+          headingDeg: pos.headingDeg,
+          timestamp: ts,
+          provider: 'web-geolocation',
+        }],
+        session,
+      );
+    }
+  }, [phase, simGpsActive, waitingForGun, session, courseRace, applyAcceptedFixBatch]);
+
+  useEffect(() => {
+    if (phase !== 'live' || !simGpsActive || !simAutoRunning || session?.status !== 'recording') return;
+    const timer = window.setInterval(() => {
+      const route = courseRouteRef.current;
+      if (!route || route.distanceM <= 0) return;
+      const nextChainage = Math.min(route.distanceM, simChainageRef.current + 3.2 * simSpeedMultiplier);
+      handleSimJumpToChainage(nextChainage, { confirmJump: simSpeedMultiplier >= 20 });
+      if (nextChainage >= route.distanceM) {
+        setSimAutoRunning(false);
+      }
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [phase, simGpsActive, simAutoRunning, session?.status, simSpeedMultiplier, handleSimJumpToChainage]);
+
   if (phase === 'live' && session) {
     const liveLocationState = resolveMapLocationButtonState({
       readinessEnabled: readiness?.locationEnabled,
@@ -3242,6 +3488,55 @@ export default function RunnerRecordPanel({
         onResumeRun={handleResumeRunClick}
         onFinishRun={handleFinishRunClick}
         onDiscardRun={handleDiscardRunClick}
+        onSimulatedGpsMapTap={simGpsActive && simTapToTeleport ? handleSimMapTap : undefined}
+        devGpsOverlay={
+          simGpsActive ? (
+            <Suspense fallback={null}>
+              <DevGpsSimulatorBar
+                isCourseMode={session.mode === 'course'}
+                totalDistanceM={session.mode === 'course' && courseRoute ? courseRoute.distanceM : 0}
+                currentChainageM={simChainageM}
+                currentLat={simCoord?.lat ?? liveGpsPosition?.lat ?? null}
+                currentLon={simCoord?.lon ?? liveGpsPosition?.lon ?? null}
+                autoRunning={simAutoRunning}
+                speedMultiplier={simSpeedMultiplier}
+                offCourse={simOffCourse}
+                tapToTeleport={simTapToTeleport}
+                awaitingGun={Boolean(session.raceArmed && waitingForGun)}
+                liveShareStatus={
+                  session.shareLiveRace
+                    ? liveShareStatus === 'live'
+                      ? 'Cloud Live'
+                      : liveShareStatus === 'lan-relay'
+                        ? 'LAN Live'
+                        : liveShareStatus === 'buffering'
+                          ? 'Buffering'
+                          : 'Waiting'
+                    : 'Private'
+                }
+                markers={session.mode === 'course' ? courseMarkers : []}
+                liveCheckpoints={liveCheckpoints}
+                onToggleAutoRun={() => setSimAutoRunning((prev) => !prev)}
+                onChangeSpeed={setSimSpeedMultiplier}
+                onJumpToChainage={(nextChainage) => handleSimJumpToChainage(nextChainage, { confirmJump: true })}
+                onJumpToCheckpoint={handleSimJumpToCheckpoint}
+                onStepFreeDirection={handleSimFreeStep}
+                onToggleOffCourse={() => {
+                  const nextOff = !simOffCourse;
+                  setSimOffCourse(nextOff);
+                  const route = courseRouteRef.current;
+                  if (route && route.points.length >= 2) {
+                    const pos = interpolateRoutePositionAtChainage(route, simChainageRef.current);
+                    const target = nextOff ? offsetCoordMeters(pos.lat, pos.lon, 0, 60) : { lat: pos.lat, lon: pos.lon };
+                    injectSimulatedGpsFix(target.lat, target.lon, pos.headingDeg, true);
+                  }
+                }}
+                onToggleTapToTeleport={() => setSimTapToTeleport((prev) => !prev)}
+                onForceSyncHub={handleSimForceSync}
+              />
+            </Suspense>
+          ) : undefined
+        }
       />
     );
   }
@@ -3932,6 +4227,37 @@ export default function RunnerRecordPanel({
                 </details>
               )}
             </div>
+
+            {/* Developer Mode: Simulated GPS Option (Test Races & Free Run only) */}
+            {simGpsAllowed ? (
+              <div className="rounded-2xl border border-amber-600/50 bg-amber-500/12 p-3 space-y-1.5">
+                <label className="flex items-center justify-between gap-3 cursor-pointer">
+                  <span className="flex items-center gap-2 min-w-0">
+                    <FlaskConical className="w-4 h-4 text-amber-700 dark:text-amber-300 shrink-0" aria-hidden="true" />
+                    <span className="text-xs font-semibold text-[var(--text-primary)]">
+                      Developer Mode: Simulate GPS ({selectedCourseKey ? 'Test Race' : 'Free Run'})
+                    </span>
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={useSimulatedGps}
+                    onChange={(e) => setUseSimulatedGps(e.target.checked)}
+                    className="rp-checkbox shrink-0"
+                  />
+                </label>
+                <p className="text-xs text-[var(--text-secondary)]">
+                  {selectedCourseKey
+                    ? officialCourse && exactRegistration?.bibNumber
+                      ? `Simulates movement along checkpoints and streams Live Hub presence as bib #${exactRegistration.bibNumber}.`
+                      : 'Runs simulated GPS along this Test Race route. Seed or assign a Test Runner bib to stream checkpoints to Live Hub.'
+                    : 'Simulates GPS coordinates on Free Run without device location hardware.'}
+                </p>
+              </div>
+            ) : runnerDevMode.enabled && selectedCourseKey && activeCourseRaceDoc ? (
+              <div className="rounded-2xl border border-[var(--border-default)] bg-[var(--surface-inset)] px-3 py-2.5 text-xs text-[var(--text-secondary)]">
+                Developer GPS simulation is disabled on live official races. Select a Test Race or Free Run to simulate GPS.
+              </div>
+            ) : null}
 
             {/* Slide to Start Run Pill */}
             <SlideToStartControl

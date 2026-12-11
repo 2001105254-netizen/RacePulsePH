@@ -34,6 +34,7 @@ const requestedView = params.get('view');
 const requestedMode = params.get('mode') as TimingMode | null;
 const initialMode: TimingMode = requestedMode && VALID_MODES.includes(requestedMode) ? requestedMode : 'record';
 const isLiveMode = params.get('live') === '1';
+const isTestRaceFixture = params.get('testRace') === '1';
 const demoSkeleton = params.get('demoSkeleton') === '1';
 const demoProgressRaw = params.get('demoProgress');
 const demoProgress = demoProgressRaw !== null && Number.isFinite(Number(demoProgressRaw))
@@ -189,7 +190,10 @@ const syntheticChipReads: ChipRead[] = syntheticRunners.slice(0, 20).flatMap((ru
   return reads;
 });
 
-const liveRace: Race = isLiveMode ? { ...syntheticRace, completedAt: undefined } : syntheticRace;
+const liveRace: Race = {
+  ...(isLiveMode ? { ...syntheticRace, completedAt: undefined } : syntheticRace),
+  ...(isTestRaceFixture ? { isTestRace: true, testRunnerUid: 'runner-1', name: 'Test Run For Checkpoint Feature' } : {}),
+};
 const liveRunners: RunnerProfile[] = isLiveMode
   ? syntheticRunners.map((runner, idx) => (idx === 18 ? { ...runner, startsAfterBib: '5-101' } : runner))
   : syntheticRunners;

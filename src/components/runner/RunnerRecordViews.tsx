@@ -121,6 +121,8 @@ export interface RecordLiveViewProps {
   onResumeRun: () => void;
   onFinishRun: () => void;
   onDiscardRun: () => void;
+  devGpsOverlay?: React.ReactNode;
+  onSimulatedGpsMapTap?: (lat: number, lon: number) => void;
 }
 
 export function RecordLiveView({
@@ -172,6 +174,8 @@ export function RecordLiveView({
   onResumeRun,
   onFinishRun,
   onDiscardRun,
+  devGpsOverlay,
+  onSimulatedGpsMapTap,
 }: RecordLiveViewProps) {
   const [cardCollapsed, setCardCollapsed] = React.useState(false);
   const isPaused = session.status === 'paused';
@@ -366,12 +370,14 @@ export function RecordLiveView({
                 : onLocateMe
             }
             onCenterOnUser={onCenterOnUser}
+            onSimulatedGpsMapTap={onSimulatedGpsMapTap}
           />
         </Suspense>
       </div>
 
       {/* Collapsible Floating Run Card (stays unobtrusive on the map) */}
       <div className="relative z-10 -mt-6 px-3 pb-[max(0.75rem,var(--rp-safe-bottom))] md:mt-0 md:p-3 md:flex md:flex-col md:justify-center md:bg-[var(--surface-page)] md:border-l md:border-[var(--border-default)] md:overflow-y-auto lg:p-0 lg:bg-transparent lg:border-0 lg:overflow-visible lg:absolute lg:bottom-5 lg:left-5 lg:w-[440px] lg:max-w-[calc(100%-2.5rem)] lg:z-20">
+        {devGpsOverlay}
         <section
           aria-label="Live run progress"
           className="rounded-[24px] bg-[#121316] dark:bg-[#0e0f12] text-white border border-white/12 shadow-xl p-4 space-y-3.5 lg:max-h-[calc(100dvh-7.5rem)] lg:overflow-y-auto"

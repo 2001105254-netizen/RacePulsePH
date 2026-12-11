@@ -1,13 +1,18 @@
-import { lazy, Suspense, useMemo, useState } from 'react';
-import { QrCode, CheckCircle2, Circle, Smartphone, Search, UserCheck, ShieldAlert, FileDown, Undo2, X } from 'lucide-react';
+import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
+import { QrCode, CheckCircle2, Circle, Smartphone, Search, UserCheck, ShieldAlert, FileDown, Undo2, X, PackageCheck, SlidersHorizontal } from 'lucide-react';
 import { useAccess } from '../../lib/access';
 import {
+  DEFAULT_CHECKIN_KIT_MODE,
   buildCheckInReadMap,
   buildCheckInRosterGroups,
   buildDistanceCheckInSummaries,
+  countKitClaimed,
   downloadCheckInCsv,
+  isRunnerKitClaimed,
   normalizeCheckInBib,
   resolveRunnerDetailNameParts,
+  shouldClaimKitWithCheckIn,
+  type CheckInKitMode,
   type CheckInStatusFilter,
 } from '../../lib/mobileCheckIn';
 import {
@@ -30,6 +35,7 @@ export interface CheckInGearOptions {
   withoutMandatoryGear?: boolean;
   missingGearNote?: string;
   penaltyMinutes?: number;
+  claimKit?: boolean;
 }
 
 interface RunnerGearDraft {
@@ -48,9 +54,13 @@ interface MobileCheckInPanelProps {
   checkedInCount: number;
   raceCompleted: boolean;
   checkingBib: string | null;
+  claimingKitBib?: string | null;
+  kitMode?: CheckInKitMode;
+  onKitModeChange?: (mode: CheckInKitMode) => void;
   feedback: ScanFeedback | null;
   gearPenaltiesByBib?: Map<string, MandatoryGearPenalty>;
   onCheckIn: (runner: RunnerProfile, gearOptions?: CheckInGearOptions) => Promise<void>;
+  onToggleKitClaim?: (runner: RunnerProfile) => Promise<void>;
   onUpdateGearPenalty?: (runner: RunnerProfile, enabled: boolean, missingGearNote?: string, penaltyMinutes?: number) => Promise<void>;
   canUndoCheckIn?: boolean;
   onUndoCheckIn?: (read: ChipRead) => Promise<void>;
@@ -66,9 +76,13 @@ export function MobileCheckInPanel({
   checkedInCount,
   raceCompleted,
   checkingBib,
+  claimingKitBib = null,
+  kitMode = DEFAULT_CHECKIN_KIT_MODE,
+  onKitModeChange,
   feedback,
   gearPenaltiesByBib,
   onCheckIn,
+  onToggleKitClaim,
   onUpdateGearPenalty,
   canUndoCheckIn = false,
   onUndoCheckIn,
@@ -77,6 +91,7 @@ export function MobileCheckInPanel({
   const [search, setSearch] = useState('');
   const [distanceFilter, setDistanceFilter] = useState<string>('all');
   const [statusFilter, setStatusFilter] = useState<CheckInStatusFilter>('all');
+  const [showStationSettings, setShowStationSettings] = useState(false);
   const [showQrScanner, setShowQrScanner] = useState(false);
   const [qrScanError, setQrScanError] = useState('');
   const [pendingQrRunner, setPendingQrRunner] = useState<RunnerProfile | null>(null);
@@ -113,6 +128,22 @@ export function MobileCheckInPanel({
   const effectiveDistanceFilter = useMemo(
     () => (distanceFilter === 'all' || distanceSummaries.some((d) => d.distance === distanceFilter) ? distanceFilter : 'all'),
     [distanceFilter, distanceSummaries],
+  );
+  const isSeparateKitMode = kitMode === 'separate';
+  const effectiveStatusFilter: CheckInStatusFilter =
+    !isSeparateKitMode && (statusFilter === 'kit-claimed' || statusFilter === 'kit-unclaimed')
+      ? 'all'
+      : statusFilter;
+
+  useEffect(() => {
+    if (!isSeparateKitMode && (statusFilter === 'kit-claimed' || statusFilter === 'kit-unclaimed')) {
+      setStatusFilter('all');
+    }
+  }, [isSeparateKitMode, statusFilter]);
+
+  const kitSummary = useMemo(
+    () => countKitClaimed(runners, effectiveDistanceFilter === 'all' ? undefined : effectiveDistanceFilter),
+    [runners, effectiveDistanceFilter],
   );
 
   const overallCheckedIn = useMemo(
@@ -152,11 +183,11 @@ export function MobileCheckInPanel({
         runners,
         checkInReadByBib,
         distanceFilter: effectiveDistanceFilter,
-        statusFilter,
+        statusFilter: effectiveStatusFilter,
         searchQuery: search,
         raceDistances,
       }),
-    [runners, checkInReadByBib, effectiveDistanceFilter, statusFilter, search, raceDistances],
+    [runners, checkInReadByBib, effectiveDistanceFilter, effectiveStatusFilter, search, raceDistances],
   );
 
   const visibleRosterCount = useMemo(
@@ -333,7 +364,47 @@ export function MobileCheckInPanel({
   };
 
   const canCheckInRunner = Boolean(checkInCheckpoint) && can('timing.scan') && !raceCompleted;
+  const canManageKits = Boolean(onToggleKitClaim) && can('roster.kits') && !raceCompleted;
   const canEditGearFlag = Boolean(onUpdateGearPenalty) && (can('timing.scan') || can('timing.correct')) && !raceCompleted;
+  const anyActionBusy = Boolean(checkingBib || claimingKitBib);
+
+  const renderKitClaimButton = (runner: RunnerProfile, compactLabel = false) => {
+    const kitClaimed = isRunnerKitClaimed(runner);
+    const isKitBusy = claimingKitBib === runner.bibNumber;
+    if (!canManageKits) {
+      return kitClaimed ? (
+        <span className="shrink-0 inline-flex items-center gap-1 text-xs font-semibold text-emerald-700 dark:text-emerald-400">
+          <PackageCheck className="w-3.5 h-3.5" aria-hidden="true" />
+          <span>Kit claimed</span>
+        </span>
+      ) : null;
+    }
+    return (
+      <button
+        type="button"
+        disabled={anyActionBusy}
+        onClick={(event) => {
+          event.stopPropagation();
+          void onToggleKitClaim?.(runner);
+        }}
+        aria-label={`${kitClaimed ? 'Undo kit claim' : 'Claim kit'} for ${runnerTimingName(runner)} bib ${runner.bibNumber}`}
+        className={`relative z-10 shrink-0 min-h-11 rounded-xl border px-3 text-xs font-semibold uppercase tracking-wider transition-colors inline-flex items-center justify-center gap-1.5 disabled:opacity-55 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400 ${
+          kitClaimed
+            ? 'border-emerald-700/35 bg-emerald-500/12 text-emerald-800 hover:bg-emerald-500/20 dark:border-emerald-400/35 dark:text-emerald-300'
+            : 'border-[var(--border-default)] bg-[var(--surface-card)] text-[var(--text-primary)] hover:border-red-600/50 hover:bg-[var(--surface-hover)]'
+        }`}
+      >
+        <PackageCheck className="w-4 h-4 shrink-0" aria-hidden="true" />
+        <span>
+          {isKitBusy
+            ? 'Saving...'
+            : kitClaimed
+              ? compactLabel ? 'Kit' : 'Kit claimed'
+              : 'Claim kit'}
+        </span>
+      </button>
+    );
+  };
 
   const formatRunnerInlineMeta = (
     runner: RunnerProfile,
@@ -359,7 +430,7 @@ export function MobileCheckInPanel({
       runner.shirtSize ? `Shirt ${runner.shirtSize}` : '',
       runner.chipId ? `Chip ${runner.chipId.slice(-6)}` : '',
       paymentLabel,
-      runner.kitClaimedAt || runner.kitClaimed ? 'Kit claimed' : '',
+      isRunnerKitClaimed(runner) ? 'Kit claimed' : '',
       gearPenalty?.missingGearNote ? `Missing: ${gearPenalty.missingGearNote}` : '',
     ].filter(Boolean).join(' · ');
   };
@@ -410,7 +481,7 @@ export function MobileCheckInPanel({
                       : 'text-red-700 dark:text-red-400 bg-red-500/10 border-red-700/25'
                 }`}
               >
-                {feedback.type === 'success' ? 'Check-in saved' : feedback.type === 'warning' ? 'Notice' : 'Issue'}: <span className="font-normal">{feedback.text}</span>
+                {feedback.type === 'success' ? 'Saved' : feedback.type === 'warning' ? 'Notice' : 'Issue'}: <span className="font-normal">{feedback.text}</span>
               </p>
             )}
 
@@ -422,6 +493,8 @@ export function MobileCheckInPanel({
                   const bibKey = normalizeCheckInBib(runner.bibNumber);
                   const checkInRead = checkInReadByBib.get(bibKey);
                   const alreadyCheckedIn = Boolean(checkInRead);
+                  const kitClaimed = isRunnerKitClaimed(runner);
+                  const claimWithCheckIn = shouldClaimKitWithCheckIn({ mode: kitMode, canManageKits, runner });
                   const gearPenalty = gearPenaltiesByBib?.get(bibKey);
                   const isBusy = checkingBib === runner.bibNumber;
                   const inlineMeta = formatRunnerInlineMeta(runner, gearPenalty, { includeDistance: true });
@@ -435,7 +508,7 @@ export function MobileCheckInPanel({
                           : 'glass-inset border-[var(--border-default)] hover:border-red-600/45 hover:bg-[var(--surface-hover)]'
                       }`}
                     >
-                      <div className="flex items-center gap-2.5">
+                      <div className="flex flex-wrap items-center gap-2.5">
                         <span className="shrink-0 font-mono font-semibold text-xs text-[var(--text-primary)]">#{runner.bibNumber}</span>
                         <button
                           type="button"
@@ -459,28 +532,39 @@ export function MobileCheckInPanel({
                             </p>
                           )}
                         </button>
-                        {alreadyCheckedIn ? (
-                          <span className="shrink-0 inline-flex items-center gap-1 text-xs font-semibold uppercase tracking-wider text-emerald-700 dark:text-emerald-400">
-                            <CheckCircle2 className="w-4 h-4" aria-hidden="true" /> Done
-                          </span>
-                        ) : canCheckInRunner ? (
-                          <button
-                            type="button"
-                            disabled={raceCompleted || !!checkingBib}
-                            onClick={(event) => {
-                              event.stopPropagation();
-                              void handleQuickCheckIn(runner);
-                            }}
-                            aria-label={`Check in ${runnerTimingName(runner)} bib ${runner.bibNumber}`}
-                            className="relative z-10 shrink-0 min-h-11 rounded-xl bg-red-700 hover:bg-red-600 disabled:opacity-55 px-3 text-xs font-semibold uppercase tracking-wider text-white transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
-                          >
-                            {isBusy ? 'Saving...' : <span className="inline-flex items-center gap-1.5"><UserCheck className="w-4 h-4" aria-hidden="true" /> Check in</span>}
-                          </button>
-                        ) : (
-                          <span className="shrink-0 text-xs font-semibold text-[var(--text-secondary)]">
-                            Not checked in
-                          </span>
-                        )}
+                        <div className="shrink-0 flex flex-wrap items-center justify-end gap-1.5 ml-auto">
+                          {isSeparateKitMode && renderKitClaimButton(runner, true)}
+                          {alreadyCheckedIn ? (
+                            <>
+                              {!isSeparateKitMode && !kitClaimed && canManageKits && renderKitClaimButton(runner, true)}
+                              <span className="shrink-0 inline-flex items-center gap-1 text-xs font-semibold uppercase tracking-wider text-emerald-700 dark:text-emerald-400">
+                                <CheckCircle2 className="w-4 h-4" aria-hidden="true" /> Done
+                              </span>
+                            </>
+                          ) : canCheckInRunner ? (
+                            <button
+                              type="button"
+                              disabled={raceCompleted || anyActionBusy}
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                void handleQuickCheckIn(runner);
+                              }}
+                              aria-label={`Check in ${runnerTimingName(runner)} bib ${runner.bibNumber}`}
+                              className="relative z-10 shrink-0 min-h-11 rounded-xl bg-red-700 hover:bg-red-600 disabled:opacity-55 px-3 text-xs font-semibold uppercase tracking-wider text-white transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
+                            >
+                              {isBusy ? 'Saving...' : (
+                                <span className="inline-flex items-center gap-1.5">
+                                  <UserCheck className="w-4 h-4" aria-hidden="true" />
+                                  <span>{claimWithCheckIn ? 'Check in + Kit' : 'Check in'}</span>
+                                </span>
+                              )}
+                            </button>
+                          ) : (
+                            <span className="shrink-0 text-xs font-semibold text-[var(--text-secondary)]">
+                              Not checked in
+                            </span>
+                          )}
+                        </div>
                       </div>
                     </div>
                   );
@@ -500,10 +584,21 @@ export function MobileCheckInPanel({
                 <Smartphone className="w-4 h-4 shrink-0" aria-hidden="true" /> Attendance Check-In
               </p>
               <p className="text-xs text-white/75 mt-1 truncate">
-                {raceName}{checkInCheckpoint ? ` · ${checkInCheckpoint.label}` : ''}
+                {raceName}{checkInCheckpoint ? ` · ${checkInCheckpoint.label}` : ''} · {isSeparateKitMode ? 'Separate stations: Kit claim & Check-in' : 'Same station: Check-in + Kit claim'} · Kits {kitSummary.claimed}/{kitSummary.total}
               </p>
             </div>
             <div className="flex items-center gap-2 shrink-0">
+              {onKitModeChange && (
+                <button
+                  type="button"
+                  onClick={() => setShowStationSettings(true)}
+                  aria-label="Check-in and kit claim station settings"
+                  className="min-h-11 rounded-xl border border-white/20 bg-white/10 hover:bg-white/15 px-3 text-xs font-semibold text-white inline-flex items-center gap-2 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-400"
+                >
+                  <SlidersHorizontal className="w-4 h-4 shrink-0" aria-hidden="true" />
+                  <span className="hidden sm:inline">Station settings</span>
+                </button>
+              )}
               {(can('roster.export') || can('timing.scan')) && visibleRosterCount > 0 && (
                 <button
                   type="button"
@@ -512,7 +607,7 @@ export function MobileCheckInPanel({
                       runners,
                       checkInReadByBib,
                       distanceFilter: effectiveDistanceFilter,
-                      statusFilter,
+                      statusFilter: effectiveStatusFilter,
                       searchQuery: search,
                       raceDistances,
                     });
@@ -590,13 +685,19 @@ export function MobileCheckInPanel({
             </div>
           )}
 
-          <div role="group" aria-label="Filter runners by check-in status" className="flex flex-wrap gap-2">
+          <div role="group" aria-label="Filter runners by check-in and kit status" className="flex flex-wrap gap-2">
             {([
               ['all', `All (${activeScope.total})`],
               ['checked-in', `Checked in (${activeScope.checkedIn})`],
               ['not-checked-in', `Not checked in (${activeScope.notCheckedIn})`],
+              ...(isSeparateKitMode
+                ? ([
+                    ['kit-unclaimed', `Kit unclaimed (${kitSummary.unclaimed})`],
+                    ['kit-claimed', `Kit claimed (${kitSummary.claimed})`],
+                  ] as const)
+                : []),
             ] as const).map(([value, label]) => {
-              const active = statusFilter === value;
+              const active = effectiveStatusFilter === value;
               return (
                 <button
                   key={value}
@@ -623,13 +724,19 @@ export function MobileCheckInPanel({
             <p className="px-4 text-xs text-[var(--text-secondary)] py-3">
               {search.trim()
                 ? `No runners in ${activeScope.label} match "${search.trim()}".`
-                : statusFilter === 'checked-in'
+                : effectiveStatusFilter === 'checked-in'
                   ? `No runners checked in for ${activeScope.label} yet.`
-                  : statusFilter === 'not-checked-in'
+                  : effectiveStatusFilter === 'not-checked-in'
                     ? activeScope.total === 0
                       ? `No runners registered in ${activeScope.label} yet.`
                       : `Everyone in ${activeScope.label} is checked in.`
-                    : `No runners registered in ${activeScope.label} yet.`}
+                    : effectiveStatusFilter === 'kit-claimed'
+                      ? `No runners have claimed a kit in ${activeScope.label} yet.`
+                      : effectiveStatusFilter === 'kit-unclaimed'
+                        ? activeScope.total === 0
+                          ? `No runners registered in ${activeScope.label} yet.`
+                          : `Everyone in ${activeScope.label} has claimed their kit.`
+                        : `No runners registered in ${activeScope.label} yet.`}
             </p>
           ) : (
             rosterGroups.map((group) => (
@@ -648,6 +755,8 @@ export function MobileCheckInPanel({
                   {group.entries.map((entry) => {
                     const { runner, checkedIn, checkInRead } = entry;
                     const bibKey = normalizeCheckInBib(runner.bibNumber);
+                    const kitClaimed = isRunnerKitClaimed(runner);
+                    const claimWithCheckIn = shouldClaimKitWithCheckIn({ mode: kitMode, canManageKits, runner });
                     const gearPenalty = gearPenaltiesByBib?.get(bibKey);
                     const isBusy = checkingBib === runner.bibNumber;
                     const inlineMeta = formatRunnerInlineMeta(runner, gearPenalty);
@@ -694,10 +803,15 @@ export function MobileCheckInPanel({
                               )}
                             </button>
                           </div>
-                          <div className="shrink-0 flex items-center justify-between sm:justify-end gap-2 pt-2 border-t border-[var(--border-default)]/60 sm:border-t-0 sm:pt-0 sm:ml-auto">
+                          <div className="shrink-0 flex flex-wrap items-center justify-between sm:justify-end gap-2 pt-2 border-t border-[var(--border-default)]/60 sm:border-t-0 sm:pt-0 sm:ml-auto">
+                            {isSeparateKitMode && (
+                              <div className="shrink-0 sm:order-1">
+                                {renderKitClaimButton(runner)}
+                              </div>
+                            )}
                             {checkedIn ? (
                               <>
-                                <div className="text-left sm:text-right sm:order-2">
+                                <div className="text-left sm:text-right sm:order-3">
                                   <p className="text-xs font-semibold text-emerald-700 dark:text-emerald-400">Checked in</p>
                                   {checkInRead && (
                                     <p className="font-mono text-xs text-[var(--text-secondary)] tabular-nums">
@@ -705,7 +819,12 @@ export function MobileCheckInPanel({
                                     </p>
                                   )}
                                 </div>
-                                <div className="flex items-center gap-2 sm:contents">
+                                <div className="flex flex-wrap items-center gap-2 sm:contents">
+                                  {!isSeparateKitMode && !kitClaimed && (
+                                    <div className="shrink-0 sm:order-1">
+                                      {renderKitClaimButton(runner)}
+                                    </div>
+                                  )}
                                   {canEditGearFlag && (
                                     <button
                                       type="button"
@@ -714,7 +833,7 @@ export function MobileCheckInPanel({
                                         openGearEdit(runner);
                                       }}
                                       aria-label={`Gear check for ${runnerTimingName(runner)} bib ${runner.bibNumber}`}
-                                      className={`relative z-10 sm:order-1 min-h-11 px-2.5 rounded-xl border text-xs font-semibold transition-colors inline-flex items-center gap-1 ${
+                                      className={`relative z-10 sm:order-2 min-h-11 px-2.5 rounded-xl border text-xs font-semibold transition-colors inline-flex items-center gap-1 ${
                                         gearPenalty
                                           ? 'border-orange-700/45 bg-orange-500/15 text-orange-900 dark:text-amber-300'
                                           : 'border-[var(--border-default)] bg-[var(--surface-card)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
@@ -733,7 +852,7 @@ export function MobileCheckInPanel({
                                       }}
                                       aria-label={`Undo check-in for ${runnerTimingName(runner)} bib ${runner.bibNumber}`}
                                       title="Remove check-in scan"
-                                      className="relative z-10 sm:order-3 min-h-11 min-w-11 rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] hover:border-red-600/50 hover:text-red-700 dark:hover:text-red-400 text-[var(--text-secondary)] flex items-center justify-center transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
+                                      className="relative z-10 sm:order-4 min-h-11 min-w-11 rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] hover:border-red-600/50 hover:text-red-700 dark:hover:text-red-400 text-[var(--text-secondary)] flex items-center justify-center transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
                                     >
                                       <Undo2 className="w-4 h-4" aria-hidden="true" />
                                     </button>
@@ -742,24 +861,26 @@ export function MobileCheckInPanel({
                               </>
                             ) : canCheckInRunner ? (
                               <>
-                                <span className="sm:hidden text-xs font-semibold text-[var(--text-secondary)]">
-                                  Not checked in
-                                </span>
+                                {!isSeparateKitMode && (
+                                  <span className="sm:hidden text-xs font-semibold text-[var(--text-secondary)]">
+                                    Not checked in
+                                  </span>
+                                )}
                                 <button
                                   type="button"
-                                  disabled={!!checkingBib}
+                                  disabled={anyActionBusy}
                                   onClick={(event) => {
                                     event.stopPropagation();
                                     void handleQuickCheckIn(runner);
                                   }}
                                   aria-label={`Check in ${runnerTimingName(runner)} bib ${runner.bibNumber}`}
-                                  className="relative z-10 min-h-11 rounded-xl bg-red-700 hover:bg-red-600 disabled:opacity-55 px-3 text-xs font-semibold uppercase tracking-wider text-white transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
+                                  className="relative z-10 sm:order-2 min-h-11 rounded-xl bg-red-700 hover:bg-red-600 disabled:opacity-55 px-3 text-xs font-semibold uppercase tracking-wider text-white transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
                                 >
-                                  {isBusy ? 'Saving...' : 'Check in'}
+                                  {isBusy ? 'Saving...' : claimWithCheckIn ? 'Check in + Kit' : 'Check in'}
                                 </button>
                               </>
                             ) : (
-                              <span className="text-xs font-semibold text-[var(--text-secondary)]">
+                              <span className="sm:order-2 text-xs font-semibold text-[var(--text-secondary)]">
                                 Not checked in
                               </span>
                             )}
@@ -825,10 +946,15 @@ export function MobileCheckInPanel({
         const bibKey = normalizeCheckInBib(detailRunner.bibNumber);
         const checkInRead = checkInReadByBib.get(bibKey);
         const checkedIn = Boolean(checkInRead);
+        const detailKitClaimed = isRunnerKitClaimed(detailRunner);
+        const claimWithCheckIn = shouldClaimKitWithCheckIn({ mode: kitMode, canManageKits, runner: detailRunner });
         const gearPenalty = gearPenaltiesByBib?.get(bibKey);
         const entry = runnerEntryCategory(detailRunner);
         const draft = getRunnerGearDraft(detailRunner, gearPenalty);
-        const isBusy = checkingBib === detailRunner.bibNumber || savingDetailGearBib === detailRunner.bibNumber;
+        const isBusy =
+          checkingBib === detailRunner.bibNumber ||
+          claimingKitBib === detailRunner.bibNumber ||
+          savingDetailGearBib === detailRunner.bibNumber;
         const emergencyContact = [detailRunner.emergencyContactName, detailRunner.emergencyContactPhone].filter(Boolean).join(' · ');
         const canModifyGear = checkedIn ? canEditGearFlag : canCheckInRunner;
         const showGearAction = checkedIn && canEditGearFlag && (draft.checked || Boolean(gearPenalty));
@@ -953,7 +1079,7 @@ export function MobileCheckInPanel({
                 <div>
                   <dt className="font-semibold uppercase tracking-wider text-[var(--text-secondary)]">Kit claim</dt>
                   <dd className="mt-0.5 font-semibold text-[var(--text-primary)]">
-                    {detailRunner.kitClaimedAt ? formatClockTime(detailRunner.kitClaimedAt) : detailRunner.kitClaimed ? 'Claimed' : 'Unclaimed'}
+                    {detailRunner.kitClaimedAt ? formatClockTime(detailRunner.kitClaimedAt) : detailKitClaimed ? 'Claimed' : 'Unclaimed'}
                   </dd>
                 </div>
                 {detailRunner.paymentStatus && (
@@ -1012,6 +1138,21 @@ export function MobileCheckInPanel({
                 >
                   Close
                 </button>
+                {canManageKits && (isSeparateKitMode || checkedIn || detailKitClaimed) && (
+                  <button
+                    type="button"
+                    disabled={raceCompleted || isBusy || anyActionBusy}
+                    onClick={() => { void onToggleKitClaim?.(detailRunner); }}
+                    className={`min-h-11 rounded-xl border px-4 text-xs font-semibold uppercase tracking-wider transition-colors inline-flex items-center justify-center gap-1.5 disabled:opacity-55 ${
+                      detailKitClaimed
+                        ? 'border-emerald-700/40 bg-emerald-500/12 text-emerald-800 hover:bg-emerald-500/20 dark:border-emerald-400/40 dark:text-emerald-300'
+                        : 'border-[var(--border-default)] bg-[var(--surface-inset)] text-[var(--text-primary)] hover:border-red-600/50 hover:bg-[var(--surface-hover)]'
+                    }`}
+                  >
+                    <PackageCheck className="w-4 h-4" aria-hidden="true" />
+                    <span>{claimingKitBib === detailRunner.bibNumber ? 'Saving...' : detailKitClaimed ? 'Undo kit claim' : 'Claim kit'}</span>
+                  </button>
+                )}
                 {checkedIn && canUndoCheckIn && onUndoCheckIn && checkInRead && (
                   <button
                     type="button"
@@ -1026,17 +1167,21 @@ export function MobileCheckInPanel({
                 {!checkedIn && canCheckInRunner && (
                   <button
                     type="button"
-                    disabled={raceCompleted || isBusy || Boolean(checkingBib)}
+                    disabled={raceCompleted || isBusy || anyActionBusy}
                     onClick={() => { void handleQuickCheckIn(detailRunner); }}
                     className="min-h-11 flex-[1.4] rounded-xl bg-red-700 hover:bg-red-600 disabled:opacity-55 px-4 text-xs font-semibold uppercase tracking-wider text-white transition-colors inline-flex items-center justify-center gap-2"
                   >
                     <UserCheck className="w-4 h-4" aria-hidden="true" />
                     <span>
-                      {isBusy
+                      {checkingBib === detailRunner.bibNumber
                         ? 'Saving...'
-                        : draft.checked
-                          ? `Check in + Flag (+${draft.penaltyMinutes}m)`
-                          : 'Confirm Check-In'}
+                        : claimWithCheckIn
+                          ? draft.checked
+                            ? `Check in + Kit + Flag (+${draft.penaltyMinutes}m)`
+                            : 'Check in + Kit'
+                          : draft.checked
+                            ? `Check in + Flag (+${draft.penaltyMinutes}m)`
+                            : 'Confirm Check-In'}
                     </span>
                   </button>
                 )}
@@ -1065,11 +1210,14 @@ export function MobileCheckInPanel({
       })()}
 
       {pendingQrRunner && (() => {
-        const alreadyCheckedIn = checkInReadByBib.has(normalizeCheckInBib(pendingQrRunner.bibNumber));
-        const isSaving = checkingBib === pendingQrRunner.bibNumber;
-        const entry = runnerEntryCategory(pendingQrRunner);
-        const emergencyContact = [pendingQrRunner.emergencyContactName, pendingQrRunner.emergencyContactPhone].filter(Boolean).join(' · ');
-        const qrNameParts = resolveRunnerDetailNameParts(pendingQrRunner);
+        const livePendingQrRunner = runnerByBib.get(normalizeCheckInBib(pendingQrRunner.bibNumber)) ?? pendingQrRunner;
+        const alreadyCheckedIn = checkInReadByBib.has(normalizeCheckInBib(livePendingQrRunner.bibNumber));
+        const qrKitClaimed = isRunnerKitClaimed(livePendingQrRunner);
+        const claimWithCheckIn = shouldClaimKitWithCheckIn({ mode: kitMode, canManageKits, runner: livePendingQrRunner });
+        const isSaving = checkingBib === livePendingQrRunner.bibNumber || claimingKitBib === livePendingQrRunner.bibNumber;
+        const entry = runnerEntryCategory(livePendingQrRunner);
+        const emergencyContact = [livePendingQrRunner.emergencyContactName, livePendingQrRunner.emergencyContactPhone].filter(Boolean).join(' · ');
+        const qrNameParts = resolveRunnerDetailNameParts(livePendingQrRunner);
         return (
           <DialogSurface
             className="rp-confirm !max-w-lg"
@@ -1126,8 +1274,14 @@ export function MobileCheckInPanel({
                     <div><dt className="font-semibold uppercase tracking-wider text-[var(--text-secondary)]">Age</dt><dd className="mt-1 font-semibold text-[var(--text-primary)]">{pendingQrRunner.ageNotProvided ? 'Not provided' : pendingQrRunner.age}</dd></div>
                   </>
                 )}
-                {pendingQrRunner.shirtSize && <div><dt className="font-semibold uppercase tracking-wider text-[var(--text-secondary)]">Shirt size</dt><dd className="mt-1 font-semibold text-[var(--text-primary)]">{pendingQrRunner.shirtSize}</dd></div>}
-                {pendingQrRunner.chipId && <div><dt className="font-semibold uppercase tracking-wider text-[var(--text-secondary)]">RFID chip</dt><dd className="mt-1 truncate font-mono font-semibold text-[var(--text-primary)]">{pendingQrRunner.chipId}</dd></div>}
+                {livePendingQrRunner.shirtSize && <div><dt className="font-semibold uppercase tracking-wider text-[var(--text-secondary)]">Shirt size</dt><dd className="mt-1 font-semibold text-[var(--text-primary)]">{livePendingQrRunner.shirtSize}</dd></div>}
+                {livePendingQrRunner.chipId && <div><dt className="font-semibold uppercase tracking-wider text-[var(--text-secondary)]">RFID chip</dt><dd className="mt-1 truncate font-mono font-semibold text-[var(--text-primary)]">{livePendingQrRunner.chipId}</dd></div>}
+                <div>
+                  <dt className="font-semibold uppercase tracking-wider text-[var(--text-secondary)]">Kit claim</dt>
+                  <dd className="mt-1 font-semibold text-[var(--text-primary)]">
+                    {livePendingQrRunner.kitClaimedAt ? formatClockTime(livePendingQrRunner.kitClaimedAt) : qrKitClaimed ? 'Claimed' : 'Unclaimed'}
+                  </dd>
+                </div>
               </dl>
 
               {(pendingQrRunner.teamName || (pendingQrRunner.teamMembers?.length || 0) > 1) && (
@@ -1162,7 +1316,7 @@ export function MobileCheckInPanel({
                 compact
               />
 
-              <div className="flex gap-2 pt-2 border-t border-[var(--border-default)]">
+              <div className="flex flex-wrap gap-2 pt-2 border-t border-[var(--border-default)]">
                 <button
                   type="button"
                   onClick={() => setPendingQrRunner(null)}
@@ -1171,12 +1325,27 @@ export function MobileCheckInPanel({
                 >
                   {alreadyCheckedIn ? 'Close' : 'Cancel'}
                 </button>
+                {canManageKits && (isSeparateKitMode || (alreadyCheckedIn && !qrKitClaimed)) && (
+                  <button
+                    type="button"
+                    onClick={() => { void onToggleKitClaim?.(livePendingQrRunner); }}
+                    disabled={raceCompleted || isSaving || anyActionBusy}
+                    className={`min-h-11 rounded-xl border px-4 text-xs font-semibold uppercase tracking-wider transition-colors inline-flex items-center justify-center gap-1.5 disabled:opacity-55 ${
+                      qrKitClaimed
+                        ? 'border-emerald-700/40 bg-emerald-500/12 text-emerald-800 hover:bg-emerald-500/20 dark:border-emerald-400/40 dark:text-emerald-300'
+                        : 'border-[var(--border-default)] bg-[var(--surface-inset)] text-[var(--text-primary)] hover:border-red-600/50 hover:bg-[var(--surface-hover)]'
+                    }`}
+                  >
+                    <PackageCheck className="w-4 h-4" aria-hidden="true" />
+                    <span>{claimingKitBib === livePendingQrRunner.bibNumber ? 'Saving...' : qrKitClaimed ? 'Undo Kit Claim' : 'Claim Kit'}</span>
+                  </button>
+                )}
                 {alreadyCheckedIn && onUpdateGearPenalty ? (
                   <button
                     type="button"
                     onClick={async () => {
                       await onUpdateGearPenalty(
-                        pendingQrRunner,
+                        livePendingQrRunner,
                         pendingQrMissingGear,
                         pendingQrGearNote,
                         normalizePenaltyMinutes(pendingQrPenaltyMinutes),
@@ -1192,10 +1361,18 @@ export function MobileCheckInPanel({
                   <button
                     type="button"
                     onClick={() => { void confirmQrCheckIn(); }}
-                    disabled={raceCompleted || isSaving}
+                    disabled={raceCompleted || isSaving || anyActionBusy}
                     className="min-h-11 flex-[1.4] rounded-xl bg-red-700 hover:bg-red-600 px-4 text-xs font-semibold uppercase tracking-wider text-white disabled:opacity-55"
                   >
-                    {isSaving ? 'Checking in...' : pendingQrMissingGear ? `Check-In + Flag (+${normalizePenaltyMinutes(pendingQrPenaltyMinutes)}m)` : 'Confirm Check-In'}
+                    {checkingBib === livePendingQrRunner.bibNumber
+                      ? 'Checking in...'
+                      : claimWithCheckIn
+                        ? pendingQrMissingGear
+                          ? `Check-In + Kit + Flag (+${normalizePenaltyMinutes(pendingQrPenaltyMinutes)}m)`
+                          : 'Confirm Check-In + Kit'
+                        : pendingQrMissingGear
+                          ? `Check-In + Flag (+${normalizePenaltyMinutes(pendingQrPenaltyMinutes)}m)`
+                          : 'Confirm Check-In'}
                   </button>
                 ) : null}
               </div>
@@ -1203,6 +1380,105 @@ export function MobileCheckInPanel({
           </DialogSurface>
         );
       })()}
+
+      {showStationSettings && onKitModeChange && (
+        <DialogSurface
+          className="rp-confirm !max-w-lg"
+          titleId="checkin-station-settings-title"
+          descriptionId="checkin-station-settings-desc"
+          onRequestClose={() => setShowStationSettings(false)}
+        >
+          <div className="space-y-4">
+            <div className="flex items-start justify-between gap-3 border-b border-[var(--border-default)] pb-3">
+              <div>
+                <h3 id="checkin-station-settings-title" className="font-display text-lg font-semibold text-[var(--text-primary)]">
+                  Check-In Station Settings
+                </h3>
+                <p id="checkin-station-settings-desc" className="mt-1 text-xs text-[var(--text-secondary)]">
+                  Choose whether kit claiming happens at the check-in desk or at a separate station for this race.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowStationSettings(false)}
+                aria-label="Close station settings"
+                className="rp-icon-button border border-[var(--border-default)] bg-[var(--surface-inset)] hover:text-[var(--text-primary)]"
+              >
+                <X className="w-4 h-4" aria-hidden="true" />
+              </button>
+            </div>
+
+            <div role="radiogroup" aria-labelledby="checkin-station-settings-title" className="space-y-2.5">
+              {([
+                {
+                  value: 'combined' as const,
+                  title: 'Same station (Default)',
+                  description: "Check-in also marks the runner's race kit as claimed in one tap.",
+                },
+                {
+                  value: 'separate' as const,
+                  title: 'Separate stations',
+                  description: 'Show independent Kit claim and Check-in buttons next to each other for separate desks.',
+                },
+              ]).map((option) => {
+                const selected = kitMode === option.value;
+                return (
+                  <button
+                    key={option.value}
+                    type="button"
+                    role="radio"
+                    aria-checked={selected}
+                    onClick={() => {
+                      onKitModeChange(option.value);
+                      if (option.value === 'combined' && (statusFilter === 'kit-claimed' || statusFilter === 'kit-unclaimed')) {
+                        setStatusFilter('all');
+                      }
+                    }}
+                    className={`w-full min-h-11 rounded-xl border p-3.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400 ${
+                      selected
+                        ? 'border-red-700 bg-red-500/10'
+                        : 'border-[var(--border-default)] bg-[var(--surface-inset)] hover:border-red-600/45 hover:bg-[var(--surface-hover)]'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="space-y-1">
+                        <p className="text-sm font-semibold text-[var(--text-primary)]">{option.title}</p>
+                        <p className="text-xs text-[var(--text-secondary)]">{option.description}</p>
+                      </div>
+                      <span
+                        aria-hidden="true"
+                        className={`mt-0.5 h-5 w-5 shrink-0 rounded-full border flex items-center justify-center ${
+                          selected
+                            ? 'border-red-700 bg-red-700 text-white'
+                            : 'border-[var(--border-default)] bg-[var(--surface-card)]'
+                        }`}
+                      >
+                        {selected && <span className="h-2 w-2 rounded-full bg-white" />}
+                      </span>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+
+            {!can('roster.kits') && (
+              <p className="rounded-xl border border-amber-700/30 bg-amber-500/10 px-3 py-2.5 text-xs text-amber-800 dark:text-amber-300">
+                Kit claim actions require kit management permission (roster.kits). Your account currently sees check-in status only.
+              </p>
+            )}
+
+            <div className="flex justify-end pt-2 border-t border-[var(--border-default)]">
+              <button
+                type="button"
+                onClick={() => setShowStationSettings(false)}
+                className="min-h-11 rounded-xl bg-red-700 hover:bg-red-600 px-5 text-xs font-semibold uppercase tracking-wider text-white transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
+              >
+                Done
+              </button>
+            </div>
+          </div>
+        </DialogSurface>
+      )}
 
       {gearEditRunner && (
         <DialogSurface

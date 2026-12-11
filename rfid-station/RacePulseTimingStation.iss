@@ -2,7 +2,7 @@
 ; It packages the staged files produced by package-station.ps1.
 
 #define AppName "RacePulse Timing Station"
-#define AppVersion "1.0.114"
+#define AppVersion "1.0.115"
 #define AppPublisher "RacePulse PH"
 #define AppExeName "RacePulseTimingStation.exe"
 #define StageDir "..\release\RacePulseTimingStation"

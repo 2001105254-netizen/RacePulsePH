@@ -7,7 +7,88 @@ import {
 } from './personName';
 import { entryCategoryLabels, isUnnamedFreeSlot, runnerEntryCategory } from './raceEntry';
 
-export type CheckInStatusFilter = 'all' | 'checked-in' | 'not-checked-in';
+export type CheckInStatusFilter =
+  | 'all'
+  | 'checked-in'
+  | 'not-checked-in'
+  | 'kit-claimed'
+  | 'kit-unclaimed';
+
+export type CheckInKitMode = 'combined' | 'separate';
+
+export const DEFAULT_CHECKIN_KIT_MODE: CheckInKitMode = 'combined';
+
+export interface CheckInKitStorageAdapter {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+}
+
+export function checkInKitModeStorageKey(raceId: string): string {
+  return `racepulse_checkin_kit_mode_v1:${raceId}`;
+}
+
+export function readCheckInKitMode(
+  raceId: string,
+  storage: CheckInKitStorageAdapter | null = typeof localStorage !== 'undefined' ? localStorage : null,
+): CheckInKitMode {
+  if (!raceId || !storage) return DEFAULT_CHECKIN_KIT_MODE;
+  try {
+    const raw = storage.getItem(checkInKitModeStorageKey(raceId));
+    return raw === 'separate' || raw === 'combined' ? raw : DEFAULT_CHECKIN_KIT_MODE;
+  } catch {
+    return DEFAULT_CHECKIN_KIT_MODE;
+  }
+}
+
+export function writeCheckInKitMode(
+  raceId: string,
+  mode: CheckInKitMode,
+  storage: CheckInKitStorageAdapter | null = typeof localStorage !== 'undefined' ? localStorage : null,
+): void {
+  if (!raceId || !storage) return;
+  try {
+    storage.setItem(checkInKitModeStorageKey(raceId), mode);
+  } catch {
+    // Ignore storage quota or private-mode restrictions.
+  }
+}
+
+export function isRunnerKitClaimed(
+  runner: Pick<RunnerProfile, 'kitClaimedAt' | 'kitClaimed'>,
+): boolean {
+  return Boolean((runner.kitClaimedAt || '').trim() || runner.kitClaimed);
+}
+
+export function shouldClaimKitWithCheckIn(params: {
+  mode: CheckInKitMode;
+  canManageKits: boolean;
+  runner: Pick<RunnerProfile, 'kitClaimedAt' | 'kitClaimed'>;
+}): boolean {
+  return params.mode === 'combined' && params.canManageKits && !isRunnerKitClaimed(params.runner);
+}
+
+export function countKitClaimed(
+  runners: RunnerProfile[],
+  distanceFilter?: string,
+): { claimed: number; unclaimed: number; total: number } {
+  const normalizedFilter = distanceFilter && distanceFilter !== 'all' ? distanceFilter.trim().toLowerCase() : null;
+  let claimed = 0;
+  let total = 0;
+  for (const runner of runners) {
+    if (normalizedFilter && normalizeRunnerDistance(runner.distance).toLowerCase() !== normalizedFilter) {
+      continue;
+    }
+    total += 1;
+    if (isRunnerKitClaimed(runner)) {
+      claimed += 1;
+    }
+  }
+  return {
+    claimed,
+    unclaimed: Math.max(0, total - claimed),
+    total,
+  };
+}
 
 export interface RunnerDetailNameParts {
   lastName: string;
@@ -291,6 +372,8 @@ export function buildCheckInRosterGroups(params: {
       const entries = allEntries.filter((entry) => {
         if (statusFilter === 'checked-in' && !entry.checkedIn) return false;
         if (statusFilter === 'not-checked-in' && entry.checkedIn) return false;
+        if (statusFilter === 'kit-claimed' && !isRunnerKitClaimed(entry.runner)) return false;
+        if (statusFilter === 'kit-unclaimed' && isRunnerKitClaimed(entry.runner)) return false;
         if (normalizedQuery && !runnerMatchesCheckInSearch(entry.runner, normalizedQuery)) return false;
         return true;
       });
@@ -353,7 +436,7 @@ export function buildCheckInCsv(params: {
           runnerLabel,
           isUnnamedFreeSlot(runner) ? 'Free Slot' : entryCategoryLabels[entryCat] || entryCat,
           runner.chipId || '',
-          runner.kitClaimedAt ? 'Yes' : 'No',
+          isRunnerKitClaimed(runner) ? 'Yes' : 'No',
         ]
           .map(escapeCsvCell)
           .join(','),

@@ -8,6 +8,7 @@ import {
   CheckCircle2,
   CirclePlay,
   ExternalLink,
+  FlaskConical,
   ListFilter,
   MapPinned,
   Radio,
@@ -29,6 +30,7 @@ import {
   subscribeSharedRaceRunners,
 } from '../lib/raceDataStore';
 import { embeddableMapUrl, safeExternalUrl, youtubeEmbedUrl } from '../lib/liveBroadcast';
+import { isTestRace } from '../lib/raceModes';
 import { formatClockTime, formatDateTime, formatRaceTime } from '../lib/preciseTime';
 import GearPenaltyBadge from './ui/GearPenaltyBadge';
 import { SAFE_IFRAME_SANDBOX } from '../lib/security';
@@ -779,7 +781,10 @@ export default function LiveBroadcastPanel({ uid: _uid, launchRequest }: LiveBro
       options={
         sortedRaces.length === 0
           ? [{ value: '', label: racesLoading ? 'Loading events...' : 'No race events' }]
-          : sortedRaces.map((race) => ({ value: race.id, label: `${race.name} (${race.date})` }))
+          : sortedRaces.map((race) => ({
+              value: race.id,
+              label: `${isTestRace(race) ? '[TEST] ' : ''}${race.name} (${race.date})`,
+            }))
       }
     />
   );
@@ -1019,6 +1024,21 @@ export default function LiveBroadcastPanel({ uid: _uid, launchRequest }: LiveBro
         </div>
       ) : (
         <>
+          {activeRace && isTestRace(activeRace) && (
+            <div
+              role="status"
+              className="shrink-0 mb-3 lg:mb-0 border border-amber-600/50 lg:border-x-0 lg:border-t-0 rounded-2xl lg:rounded-none bg-amber-500/12 px-4 py-2 flex flex-wrap items-center gap-2"
+            >
+              <span className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 px-2.5 py-0.5 text-xs font-semibold text-black shrink-0">
+                <FlaskConical className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Test Race Environment</span>
+              </span>
+              <span className="text-xs font-semibold text-amber-950 dark:text-amber-200">
+                This is a test race environment. It is only visible to assigned tester runners, organizers, and admins.
+              </span>
+            </div>
+          )}
+
           {/* 48px Live Broadcast Telemetry Ribbon matching Engraving Command Center */}
           <section
             aria-label="Live broadcast telemetry"

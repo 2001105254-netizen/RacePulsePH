@@ -63,23 +63,28 @@ function createAccessApp({ admin: adminClient, db, appCheckMode } = {}) {
         return res.status(401).json({ error: 'Your session has expired.' });
       }
 
-      const isMutation = ['/save', '/restore', '/remove'].includes(path);
+      const isMutation = ['/save', '/restore', '/remove', '/dev-mode/pin'].includes(path);
       const isHeartbeat = path === '/presence/heartbeat';
       const isClientError = path === '/telemetry/client-error';
+      const isDevPinVerify = path === '/dev-mode/verify';
       await enforceRateLimit({
         db,
         namespace: isMutation
           ? 'access_mut_u'
+          : isDevPinVerify
+            ? 'access_devpin_u'
           : isHeartbeat
             ? 'access_hb_u'
             : isClientError
               ? 'access_err_u'
               : 'access_uid',
         identifier: identity.uid,
-        limit: isMutation ? 20 : isHeartbeat ? 12 : isClientError ? 10 : path === '/telemetry' ? 30 : 60,
-        windowMs: isHeartbeat || isClientError ? 15 * 60 * 1000 : 60 * 1000,
-        message: 'Too many access requests. Please wait a moment.',
-        memoryOnly: !isMutation,
+        limit: isMutation ? 20 : isDevPinVerify ? 5 : isHeartbeat ? 12 : isClientError ? 10 : path === '/telemetry' ? 30 : 60,
+        windowMs: isDevPinVerify || isHeartbeat || isClientError ? 15 * 60 * 1000 : 60 * 1000,
+        message: isDevPinVerify
+          ? 'Too many Developer PIN attempts. Please wait before trying again.'
+          : 'Too many access requests. Please wait a moment.',
+        memoryOnly: !isMutation && !isDevPinVerify,
       });
 
       const authClient = typeof adminClient?.auth === 'function' ? adminClient.auth() : null;

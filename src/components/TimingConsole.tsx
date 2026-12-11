@@ -4,8 +4,9 @@ import { useWorkspaceHeader } from '../lib/workspaceHeader';
 import { useAndroidBackHandler } from '../lib/capacitorAndroid';
 import React, { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { doc, setDoc, updateDoc, deleteDoc, writeBatch, deleteField } from 'firebase/firestore';
+import { doc, setDoc, updateDoc, deleteDoc, writeBatch, deleteField, collection, getDocs, query, where } from 'firebase/firestore';
 import { db } from '../firebase';
+import { isTestRace } from '../lib/raceModes';
 import {
   getSharedRaceChipReadsSnapshot,
   getSharedRaceRunnersSnapshot,
@@ -16,7 +17,15 @@ import { useDualSync } from '../lib/dualSync';
 import { useAccess, useScopedRacesState, authenticatedFetch } from '../lib/access';
 import { checkpointAppliesToDistance, checkpointType, computeResults, DEFAULT_PRE_GUN_START_GRACE_MS, getCheckpointByType, getCheckpointsByType, getWaveStartTime } from '../lib/timing';
 import { computeRemainingRunnersByCategory } from '../lib/courseTracking';
-import { buildCheckInReadMap, buildDistanceCheckInSummaries } from '../lib/mobileCheckIn';
+import {
+  buildCheckInReadMap,
+  buildDistanceCheckInSummaries,
+  isRunnerKitClaimed,
+  readCheckInKitMode,
+  shouldClaimKitWithCheckIn,
+  writeCheckInKitMode,
+  type CheckInKitMode,
+} from '../lib/mobileCheckIn';
 import { formatDistanceScheduleSummary } from '../lib/distanceSchedule';
 import { deriveEffectiveGunStartTime, formatCountdownClock } from '../lib/gunStartClock';
 import {
@@ -105,6 +114,7 @@ const loadTechnicalDiagnosticsDrawer = () => import('./timing/TechnicalDiagnosti
 const loadTimingGuideModal = () => import('./timing/TimingGuideModal').then((m) => ({ default: m.TimingGuideModal }));
 const loadExceptionsInboxPanel = () => import('./timing/ExceptionsInboxPanel').then((m) => ({ default: m.ExceptionsInboxPanel }));
 const loadSandboxControlBar = () => import('./timing/SandboxControlBar').then((m) => ({ default: m.SandboxControlBar }));
+const loadTestRaceSimulationBar = () => import('./timing/TestRaceSimulationBar').then((m) => ({ default: m.TestRaceSimulationBar }));
 const loadUnmatchedChipsPanel = () => import('./timing/UnmatchedChipsPanel');
 const loadEntrySequencePanel = () => import('./EntrySequencePanel');
 const loadMobileCheckInPanel = () => import('./timing/MobileCheckInPanel').then((m) => ({ default: m.MobileCheckInPanel }));
@@ -121,6 +131,7 @@ const TechnicalDiagnosticsDrawer = lazy(loadTechnicalDiagnosticsDrawer);
 const TimingGuideModal = lazy(loadTimingGuideModal);
 const ExceptionsInboxPanel = lazy(loadExceptionsInboxPanel);
 const SandboxControlBar = lazy(loadSandboxControlBar);
+const TestRaceSimulationBar = lazy(loadTestRaceSimulationBar);
 const UnmatchedChipsPanel = lazy(loadUnmatchedChipsPanel);
 const EntrySequencePanel = lazy(loadEntrySequencePanel);
 const MobileCheckInPanel = lazy(loadMobileCheckInPanel);
@@ -488,6 +499,11 @@ export function TimingConsoleForRace({
   const [scanSource, setScanSource] = useState<'keyboard' | 'vf787p'>('keyboard');
   const [runnerSearch, setRunnerSearch] = useState('');
   const [mobileCheckInBib, setMobileCheckInBib] = useState<string | null>(null);
+  const [claimingKitBib, setClaimingKitBib] = useState<string | null>(null);
+  const [checkInKitMode, setCheckInKitMode] = useState<CheckInKitMode>(() => readCheckInKitMode(race.id));
+  const [sandboxKitOverrides, setSandboxKitOverrides] = useState<Record<string, string | null>>({});
+  const [testRaceSimBusy, setTestRaceSimBusy] = useState(false);
+  const [localLiveBroadcastOverride, setLocalLiveBroadcastOverride] = useState<boolean | undefined>(undefined);
   // Live reader input is deliberately opt-in. A reader may continue to see
   // nearby chips before the gun, so selecting a station alone must never arm
   // automatic timing.
@@ -593,6 +609,10 @@ export function TimingConsoleForRace({
     setFlagNextScanGear(false);
     setNextScanGearPenaltyMinutes(DEFAULT_MANDATORY_GEAR_PENALTY_MINUTES);
     setNextScanGearNote('');
+    setCheckInKitMode(readCheckInKitMode(race.id));
+    setSandboxKitOverrides({});
+    setLocalLiveBroadcastOverride(undefined);
+    setTestRaceSimBusy(false);
     recordedStartTimestampsRef.current.clear();
     autoArmedWaveKeysRef.current.clear();
     if (typeof localStorage !== 'undefined') {
@@ -796,8 +816,9 @@ export function TimingConsoleForRace({
       ...(effectiveDqs && Object.keys(effectiveDqs).length > 0 ? { disqualifiedBibs: effectiveDqs } : {}),
       ...(Object.keys(mergedGearPenalties).length > 0 ? { gearPenalties: mergedGearPenalties } : { gearPenalties: undefined }),
       ...(localPenaltyAffectsCutoff !== undefined ? { penaltyAffectsCutoff: localPenaltyAffectsCutoff } : {}),
+      ...(localLiveBroadcastOverride !== undefined ? { liveBroadcastEnabled: localLiveBroadcastOverride } : {}),
     };
-  }, [race, waveOverrides, localWaveTimingSettings, sandboxWaveTimingSettings, sandboxWaveStartTimes, sandboxDisqualifiedBibs, testMode, localGearPenalties, localPenaltyAffectsCutoff]);
+  }, [race, waveOverrides, localWaveTimingSettings, sandboxWaveTimingSettings, sandboxWaveStartTimes, sandboxDisqualifiedBibs, testMode, localGearPenalties, localPenaltyAffectsCutoff, localLiveBroadcastOverride]);
 
   const selectedCheckpoint = orderedCheckpoints.find((checkpoint) => checkpoint.id === selectedCheckpointId);
   const selectedCheckpointIndex = selectedCheckpoint ? orderedCheckpoints.findIndex((checkpoint) => checkpoint.id === selectedCheckpoint.id) : -1;
@@ -1344,6 +1365,248 @@ export function TimingConsoleForRace({
     setFeedback({ type: 'success', text: `${distance} gun started. Arming Start RFID and syncing start window...` });
   };
 
+  const handleFireTestRaceGun = async (runner: RunnerProfile | null, offsetMs: number) => {
+    if (!isTestRace(effectiveRace) || !can('timing.start')) return;
+    setTestRaceSimBusy(true);
+    try {
+      const targetWaveKey = runner
+        ? runnerWaveLabel(runner)
+        : (effectiveRace.distances[0]?.label ? `${effectiveRace.distances[0].label} Solo` : 'Open Solo');
+      const startedAt = new Date(Date.now() + offsetMs).toISOString();
+      applyLocalWaveOverride(targetWaveKey, 'start', startedAt);
+      const nextWaves = { ...(effectiveRace.waveStartTimes || {}), [targetWaveKey]: startedAt };
+      delete nextWaves[`${targetWaveKey} Free Slots`];
+      if (!fixtureChipReads) {
+        await updateDoc(doc(db, 'races', race.id), {
+          waveStartTimes: nextWaves,
+          gunStartTime: deriveEffectiveGunStartTime(nextWaves) || startedAt,
+        });
+      }
+      setFeedback({
+        type: 'success',
+        text: `Test Race gun time set for ${targetWaveKey} at ${formatClockTime(startedAt).slice(0, 8)}.`,
+      });
+    } catch (err) {
+      setFeedback({ type: 'error', text: err instanceof Error ? err.message : 'Failed to update Test Race gun start.' });
+    } finally {
+      setTestRaceSimBusy(false);
+    }
+  };
+
+  const handleSimulateTestRaceScan = async (runner: RunnerProfile, checkpoint: Checkpoint) => {
+    if (!isTestRace(effectiveRace) || !can('timing.scan')) return;
+    if (isRaceCompleted) {
+      setFeedback({ type: 'warning', text: 'Reopen timing first or reset the Test Race before simulating scans.' });
+      return;
+    }
+    setTestRaceSimBusy(true);
+    try {
+      const nowIso = new Date().toISOString();
+      const record: ChipRead = {
+        id: buildChipReadId({
+          raceId: race.id,
+          bibNumber: runner.bibNumber,
+          checkpointId: checkpoint.id,
+          uniqueSuffix: `sim_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        }),
+        raceId: race.id,
+        bibNumber: runner.bibNumber,
+        ...(runner.chipId ? { chipId: runner.chipId } : {}),
+        checkpointId: checkpoint.id,
+        timestamp: nowIso,
+        source: 'manual',
+        recordedBy: uid,
+        createdAt: nowIso,
+      };
+      if (fixtureChipReads) {
+        setFixtureAddedReads((prev) => [...prev, record]);
+      } else {
+        enqueueScan(record);
+      }
+      setFeedback({
+        type: 'success',
+        text: `Simulated ${checkpoint.label} scan for #${runner.bibNumber} (${runnerTimingName(runner)}).`,
+      });
+      announceSuccessfulScan();
+    } finally {
+      setTestRaceSimBusy(false);
+    }
+  };
+
+  const handleSimulateTestRaceFullRun = async (runner: RunnerProfile) => {
+    if (!isTestRace(effectiveRace) || !can('timing.scan')) return;
+    if (isRaceCompleted) {
+      setFeedback({ type: 'warning', text: 'Reopen timing first or reset the Test Race before simulating a full run.' });
+      return;
+    }
+    const checkpoints = orderedCheckpoints.filter((cp) =>
+      checkpointAppliesToDistance(cp, runner.distance),
+    );
+    if (checkpoints.length === 0) return;
+
+    setTestRaceSimBusy(true);
+    try {
+      const nowMs = Date.now();
+      const waveKey = runnerWaveLabel(runner);
+      let gunIso = getWaveStartTime(effectiveRace, runner.distance, runnerEntryCategory(runner));
+      let gunMs = gunIso ? Date.parse(gunIso) : Number.NaN;
+      if (!Number.isFinite(gunMs)) {
+        gunMs = nowMs - 15 * 60_000;
+        gunIso = new Date(gunMs).toISOString();
+        applyLocalWaveOverride(waveKey, 'start', gunIso);
+        const nextWaves = { ...(effectiveRace.waveStartTimes || {}), [waveKey]: gunIso };
+        delete nextWaves[`${waveKey} Free Slots`];
+        if (!fixtureChipReads && can('timing.start')) {
+          await updateDoc(doc(db, 'races', race.id), {
+            waveStartTimes: nextWaves,
+            gunStartTime: deriveEffectiveGunStartTime(nextWaves) || gunIso,
+          });
+        }
+      }
+
+      const spanMs = Math.max(60_000, nowMs - gunMs);
+      const nonCheckIn = checkpoints.filter((cp) => {
+        const idx = orderedCheckpoints.findIndex((item) => item.id === cp.id);
+        return checkpointType(cp, idx >= 0 ? idx : 0, orderedCheckpoints.length) !== 'checkin';
+      });
+      const records: ChipRead[] = [];
+      checkpoints.forEach((cp) => {
+        const idx = orderedCheckpoints.findIndex((item) => item.id === cp.id);
+        const kind = checkpointType(cp, idx >= 0 ? idx : 0, orderedCheckpoints.length);
+        let tsMs = nowMs;
+        if (kind === 'checkin') {
+          tsMs = gunMs - 5 * 60_000;
+        } else if (kind === 'start') {
+          tsMs = gunMs + 2_000;
+        } else if (kind === 'finish') {
+          tsMs = nowMs;
+        } else {
+          const nonCheckInIdx = Math.max(1, nonCheckIn.findIndex((item) => item.id === cp.id));
+          const stepCount = Math.max(2, nonCheckIn.length);
+          tsMs = Math.round(gunMs + (spanMs * nonCheckInIdx) / stepCount);
+        }
+        const tsIso = new Date(tsMs).toISOString();
+        records.push({
+          id: buildChipReadId({
+            raceId: race.id,
+            bibNumber: runner.bibNumber,
+            checkpointId: cp.id,
+            uniqueSuffix: `full_${tsMs}_${Math.random().toString(36).slice(2, 6)}`,
+          }),
+          raceId: race.id,
+          bibNumber: runner.bibNumber,
+          ...(runner.chipId ? { chipId: runner.chipId } : {}),
+          checkpointId: cp.id,
+          timestamp: tsIso,
+          source: 'manual',
+          recordedBy: uid,
+          createdAt: tsIso,
+        });
+      });
+
+      if (fixtureChipReads) {
+        setFixtureAddedReads((prev) => [...prev, ...records]);
+      } else {
+        enqueueScanBatch(records);
+      }
+      if (can('roster.kits') && !isRunnerKitClaimed(runner)) {
+        await persistRunnerKitClaim(runner, true, new Date(gunMs - 6 * 60_000).toISOString()).catch(() => undefined);
+      }
+      setFeedback({
+        type: 'success',
+        text: `Simulated full ${checkpoints.length}-station run for #${runner.bibNumber} (${runnerTimingName(runner)}).`,
+      });
+      announceSuccessfulScan();
+    } catch (err) {
+      setFeedback({ type: 'error', text: err instanceof Error ? err.message : 'Failed to simulate full run.' });
+    } finally {
+      setTestRaceSimBusy(false);
+    }
+  };
+
+  const handleToggleTestRaceLiveHub = async () => {
+    if (!isTestRace(effectiveRace) || !can('hub.publish')) return;
+    const nextEnabled = !effectiveRace.liveBroadcastEnabled;
+    setTestRaceSimBusy(true);
+    try {
+      setLocalLiveBroadcastOverride(nextEnabled);
+      if (!fixtureChipReads) {
+        await updateDoc(doc(db, 'races', race.id), { liveBroadcastEnabled: nextEnabled });
+      }
+      setFeedback({
+        type: 'success',
+        text: `Test Race Live Hub ${nextEnabled ? 'enabled' : 'disabled'}.`,
+      });
+    } catch (err) {
+      setLocalLiveBroadcastOverride(undefined);
+      setFeedback({ type: 'error', text: err instanceof Error ? err.message : 'Could not update Live Hub visibility.' });
+    } finally {
+      setTestRaceSimBusy(false);
+    }
+  };
+
+  const handleResetTestRaceSimulation = async () => {
+    if (!isTestRace(effectiveRace)) return;
+    const approved = await confirm({
+      title: 'Reset all Test Race simulation data?',
+      message: 'Clears all recorded scans, gun starts, kit claims, penalties, and completion lock for this Test Race so you can run a clean simulation.',
+      confirmLabel: 'Reset Test Race',
+      cancelLabel: 'Cancel',
+      destructive: true,
+    });
+    if (!approved) return;
+
+    setTestRaceSimBusy(true);
+    try {
+      for (const waveKey of Object.keys(effectiveRace.waveStartTimes || {})) {
+        applyLocalWaveOverride(waveKey, 'reset');
+      }
+      if (fixtureChipReads && onFixtureChipReadsChange) {
+        onFixtureChipReadsChange([]);
+        setFixtureAddedReads([]);
+      } else {
+        for (const read of chipReads) {
+          discardQueuedScan(read.id);
+        }
+        const readSnap = await getDocs(query(collection(db, 'chipReads'), where('raceId', '==', race.id)));
+        const docsToDelete = readSnap.docs.map((d) => d.ref);
+        for (let i = 0; i < docsToDelete.length; i += 400) {
+          const batch = writeBatch(db);
+          docsToDelete.slice(i, i + 400).forEach((ref) => batch.delete(ref));
+          await batch.commit();
+        }
+        await updateDoc(doc(db, 'races', race.id), {
+          gunStartTime: deleteField(),
+          waveStartTimes: deleteField(),
+          completedAt: deleteField(),
+          disqualifiedBibs: deleteField(),
+          podiumIneligibleBibs: deleteField(),
+          gearPenalties: deleteField(),
+        });
+      }
+      if (fixtureRunners && onFixtureRunnersChange) {
+        onFixtureRunnersChange(
+          fixtureRunners.map((r) => ({ ...r, kitClaimedAt: undefined, kitClaimed: undefined })),
+        );
+      } else if (can('roster.kits')) {
+        const claimed = runnerProfiles.filter((r) => isRunnerKitClaimed(r));
+        for (let i = 0; i < claimed.length; i += 400) {
+          const batch = writeBatch(db);
+          claimed.slice(i, i + 400).forEach((r) => {
+            batch.update(doc(db, 'runners', `${r.uid}_${race.id}`), { kitClaimedAt: deleteField() });
+          });
+          await batch.commit();
+        }
+      }
+      setLocalGearPenalties({});
+      setFeedback({ type: 'success', text: 'Test Race reset. Ready for a fresh simulation.' });
+    } catch (err) {
+      setFeedback({ type: 'error', text: err instanceof Error ? err.message : 'Failed to reset Test Race data.' });
+    } finally {
+      setTestRaceSimBusy(false);
+    }
+  };
+
   const quickStartWaveFromHeader = async (waveKey: string) => {
     if (isRaceCompleted || !can('timing.start')) return;
     const startedAt = new Date().toISOString();
@@ -1420,6 +1683,7 @@ export function TimingConsoleForRace({
       return;
     }
     setTestMode(false);
+    setSandboxKitOverrides({});
     setFeedback({ type: 'success', text: 'Exited Practice Mode. Returned to live race timing.' });
   };
 
@@ -1428,6 +1692,7 @@ export function TimingConsoleForRace({
     setSandboxWaveStartTimes({});
     setSandboxWaveTimingSettings({});
     setSandboxDisqualifiedBibs({});
+    setSandboxKitOverrides({});
     setSandboxClockOffsetMs(0);
     setSandboxSpeedMultiplier(1);
     const now = Date.now();
@@ -3379,6 +3644,96 @@ export function TimingConsoleForRace({
   // Designed for staff carrying a phone or tablet. This deliberately writes
   // only at the Check-In checkpoint, so it can never create a Start, Finish,
   // or split time while the staff are walking around the venue.
+  const effectiveCheckInRunners = useMemo(() => {
+    if (!testMode || Object.keys(sandboxKitOverrides).length === 0) {
+      return runnerProfiles;
+    }
+    return runnerProfiles.map((runner) => {
+      const key = `${runner.uid}_${race.id}`;
+      if (!(key in sandboxKitOverrides)) return runner;
+      const override = sandboxKitOverrides[key];
+      return {
+        ...runner,
+        kitClaimedAt: override ?? undefined,
+        kitClaimed: Boolean(override),
+      };
+    });
+  }, [testMode, sandboxKitOverrides, runnerProfiles, race.id]);
+
+  const handleChangeCheckInKitMode = (nextMode: CheckInKitMode) => {
+    setCheckInKitMode(nextMode);
+    writeCheckInKitMode(race.id, nextMode);
+  };
+
+  const persistRunnerKitClaim = async (runner: RunnerProfile, claimed: boolean, timestampIso?: string) => {
+    if (!can('roster.kits')) {
+      throw new Error('You do not have permission to update race kit claims.');
+    }
+    if (isRaceCompleted) {
+      throw new Error('Race timing is closed. Reopen timing first before changing kit claims.');
+    }
+    const claimIso = timestampIso || new Date().toISOString();
+    const runnerKey = `${runner.uid}_${race.id}`;
+    if (testMode) {
+      setSandboxKitOverrides((prev) => ({
+        ...prev,
+        [runnerKey]: claimed ? claimIso : null,
+      }));
+      return;
+    }
+    if (fixtureRunners && onFixtureRunnersChange) {
+      const next = fixtureRunners.map((item) => (
+        item.uid === runner.uid && normalizeScanValue(item.bibNumber) === normalizeScanValue(runner.bibNumber)
+          ? { ...item, kitClaimedAt: claimed ? claimIso : undefined, kitClaimed: claimed ? true : undefined }
+          : item
+      ));
+      onFixtureRunnersChange(next);
+      return;
+    }
+    await updateDoc(doc(db, 'runners', runnerKey), {
+      kitClaimedAt: claimed ? claimIso : deleteField(),
+    });
+  };
+
+  const toggleKitClaimFromMobile = async (runner: RunnerProfile) => {
+    if (!can('roster.kits')) return;
+    if (isRaceCompleted) {
+      setFeedback({ type: 'warning', text: 'Race timing is closed. Reopen timing first before updating kit claims.' });
+      return;
+    }
+    const alreadyClaimed = isRunnerKitClaimed(runner);
+    const runnerLabel = runnerTimingName(runner);
+    if (alreadyClaimed) {
+      const approved = await confirm({
+        title: `Undo kit claim for bib #${runner.bibNumber}?`,
+        message: `Marks the race kit for ${runnerLabel} as unclaimed.`,
+        confirmLabel: 'Mark unclaimed',
+        cancelLabel: 'Keep claimed',
+      });
+      if (!approved) return;
+    }
+
+    setClaimingKitBib(runner.bibNumber);
+    setFeedback(null);
+    try {
+      await persistRunnerKitClaim(runner, !alreadyClaimed);
+      setFeedback({
+        type: 'success',
+        text: alreadyClaimed
+          ? `Kit claim removed for ${runnerLabel}${isUnnamedFreeSlot(runner) ? '' : ` • bib ${runner.bibNumber}`}.`
+          : `Kit claimed for ${runnerLabel}${isUnnamedFreeSlot(runner) ? '' : ` • bib ${runner.bibNumber}`}.`,
+      });
+      if (!alreadyClaimed) {
+        announceSuccessfulScan();
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Failed to update kit claim.';
+      setFeedback({ type: 'error', text: message });
+    } finally {
+      setClaimingKitBib(null);
+    }
+  };
+
   const checkInFromMobile = async (runner: RunnerProfile, gearOptions?: CheckInGearOptions) => {
     if (!can('timing.scan')) return;
     if (isRaceCompleted) {
@@ -3434,11 +3789,31 @@ export function TimingConsoleForRace({
           penaltySeconds: penaltyMinutesToSeconds(penaltyMinutes),
         });
       }
+      const shouldAlsoClaimKit = gearOptions?.claimKit ?? shouldClaimKitWithCheckIn({
+        mode: checkInKitMode,
+        canManageKits: can('roster.kits'),
+        runner,
+      });
+      let kitClaimSuffix = '';
+      let kitClaimWarning = '';
+      if (shouldAlsoClaimKit) {
+        try {
+          await persistRunnerKitClaim(runner, true, nowIso);
+          kitClaimSuffix = ' + kit claimed';
+        } catch (kitError) {
+          const errMessage = kitError instanceof Error ? kitError.message : 'Failed to update kit claim.';
+          kitClaimWarning = `Checked in ${runnerTimingName(runner)}, but kit claim could not be saved: ${errMessage}. Tap Claim kit to retry.`;
+        }
+      }
       const queuedOffline = typeof navigator !== 'undefined' && !navigator.onLine;
       const penaltySuffix = gearOptions?.withoutMandatoryGear
         ? ` • +${penaltyMinutes}m Gear Penalty${sanitizeMissingGearNote(gearOptions.missingGearNote) ? ` (${sanitizeMissingGearNote(gearOptions.missingGearNote)})` : ''}`
         : '';
-      setFeedback({ type: 'success', text: `${queuedOffline ? 'Saved to this device' : 'Checked in'} ${runnerTimingName(runner)}${isUnnamedFreeSlot(runner) ? '' : ` • bib ${runner.bibNumber}`}${penaltySuffix}.` });
+      if (kitClaimWarning) {
+        setFeedback({ type: 'warning', text: kitClaimWarning });
+      } else {
+        setFeedback({ type: 'success', text: `${queuedOffline ? 'Saved to this device' : 'Checked in'} ${runnerTimingName(runner)}${isUnnamedFreeSlot(runner) ? '' : ` • bib ${runner.bibNumber}`}${kitClaimSuffix}${penaltySuffix}.` });
+      }
       announceSuccessfulScan();
     } finally {
       setMobileCheckInBib(null);
@@ -3797,10 +4172,19 @@ export function TimingConsoleForRace({
               className="w-auto min-w-[160px] max-w-[200px] xl:max-w-[260px]"
               triggerClassName="text-xs"
               options={[
-                ...races.map((item) => ({ value: item.id, label: item.name })),
+                ...races.map((item) => ({
+                  value: item.id,
+                  label: isTestRace(item) ? `[TEST] ${item.name}` : item.name,
+                })),
                 { value: '', label: 'All race events...' },
               ]}
             />
+            {isTestRace(effectiveRace) && (
+              <span className="inline-flex items-center gap-1 rounded-lg bg-amber-500 px-2.5 py-1 text-xs font-semibold text-black shrink-0">
+                <FlaskConical className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Test Race</span>
+              </span>
+            )}
             <div ref={raceDetailsPopoverRef} className="relative">
               <button
                 type="button"
@@ -3886,6 +4270,11 @@ export function TimingConsoleForRace({
               className="w-6 h-6 rounded-md object-contain shrink-0"
             />
             <span className="text-sm font-semibold text-white truncate">{race.name}</span>
+            {isTestRace(effectiveRace) && (
+              <span className="inline-flex items-center gap-1 rounded-md bg-amber-500 px-2 py-0.5 text-xs font-semibold text-black shrink-0">
+                Test Race
+              </span>
+            )}
           </div>
         ),
         headerCtx.leftSlotEl,
@@ -4016,7 +4405,10 @@ export function TimingConsoleForRace({
             className="flex-1 min-w-0"
             triggerClassName="text-xs"
             options={[
-              ...races.map((item) => ({ value: item.id, label: item.name })),
+              ...races.map((item) => ({
+                value: item.id,
+                label: isTestRace(item) ? `[TEST] ${item.name}` : item.name,
+              })),
               { value: '', label: 'All race events...' },
             ]}
           />
@@ -4232,6 +4624,26 @@ export function TimingConsoleForRace({
         )}
       </div>
 
+      {isTestRace(effectiveRace) && !testMode && (
+        <Suspense fallback={null}>
+          <TestRaceSimulationBar
+            race={effectiveRace}
+            runners={effectiveCheckInRunners}
+            orderedCheckpoints={orderedCheckpoints}
+            busy={testRaceSimBusy}
+            canReset={authority || can('timing.reset') || can('timing.correct') || can('race.edit')}
+            canToggleLiveHub={can('hub.publish')}
+            canManageKits={can('roster.kits')}
+            onFireGun={handleFireTestRaceGun}
+            onToggleKitClaim={toggleKitClaimFromMobile}
+            onSimulateScan={handleSimulateTestRaceScan}
+            onSimulateFullRun={handleSimulateTestRaceFullRun}
+            onToggleLiveHub={handleToggleTestRaceLiveHub}
+            onResetTestRace={handleResetTestRaceSimulation}
+          />
+        </Suspense>
+      )}
+
       {testMode && (
         <Suspense fallback={null}>
           <SandboxControlBar
@@ -4314,15 +4726,19 @@ export function TimingConsoleForRace({
               raceId={race.id}
               raceName={race.name}
               raceDistances={race.distances}
-              runners={runnerProfiles}
+              runners={effectiveCheckInRunners}
               chipReads={chipReads}
               checkInCheckpoint={checkInCheckpoint}
               checkedInCount={checkInCount}
               raceCompleted={isRaceCompleted}
               checkingBib={mobileCheckInBib}
+              claimingKitBib={claimingKitBib}
+              kitMode={checkInKitMode}
+              onKitModeChange={handleChangeCheckInKitMode}
               feedback={feedback}
               gearPenaltiesByBib={gearPenaltiesByBib}
               onCheckIn={checkInFromMobile}
+              onToggleKitClaim={toggleKitClaimFromMobile}
               onUpdateGearPenalty={async (runner, enabled, note, penaltyMinutes) => {
                 if (enabled) {
                   await applyGearPenalty(runner.bibNumber, runner, note, checkInCheckpoint?.id, {

@@ -2,11 +2,18 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { ChipRead, Race, RunnerProfile } from '../src/types.ts';
 import {
+  DEFAULT_CHECKIN_KIT_MODE,
   buildCheckInCsv,
   buildCheckInReadMap,
   buildCheckInRosterGroups,
   buildDistanceCheckInSummaries,
+  checkInKitModeStorageKey,
+  countKitClaimed,
+  isRunnerKitClaimed,
+  readCheckInKitMode,
   resolveRunnerDetailNameParts,
+  shouldClaimKitWithCheckIn,
+  writeCheckInKitMode,
 } from '../src/lib/mobileCheckIn.ts';
 
 function makeRunner(
@@ -389,4 +396,110 @@ test('resolveRunnerDetailNameParts returns last, first, and middle name across e
     formatted: 'Free Slot #8-010',
     isUnnamed: true,
   });
+});
+
+test('DEFAULT_CHECKIN_KIT_MODE defaults to combined and storage helpers persist per-race mode safely', () => {
+  assert.equal(DEFAULT_CHECKIN_KIT_MODE, 'combined');
+  assert.equal(checkInKitModeStorageKey('race-abc'), 'racepulse_checkin_kit_mode_v1:race-abc');
+
+  const backing = new Map<string, string>();
+  const mockStorage = {
+    getItem: (key: string) => backing.get(key) ?? null,
+    setItem: (key: string, value: string) => {
+      backing.set(key, value);
+    },
+  };
+
+  assert.equal(readCheckInKitMode('race-abc', mockStorage), 'combined');
+  backing.set(checkInKitModeStorageKey('race-abc'), 'unexpected-value');
+  assert.equal(readCheckInKitMode('race-abc', mockStorage), 'combined');
+
+  writeCheckInKitMode('race-abc', 'separate', mockStorage);
+  assert.equal(readCheckInKitMode('race-abc', mockStorage), 'separate');
+
+  writeCheckInKitMode('race-abc', 'combined', mockStorage);
+  assert.equal(readCheckInKitMode('race-abc', mockStorage), 'combined');
+
+  const throwingStorage = {
+    getItem: () => {
+      throw new Error('blocked');
+    },
+    setItem: () => {
+      throw new Error('blocked');
+    },
+  };
+  assert.equal(readCheckInKitMode('race-abc', throwingStorage), 'combined');
+  assert.doesNotThrow(() => writeCheckInKitMode('race-abc', 'separate', throwingStorage));
+});
+
+test('isRunnerKitClaimed and shouldClaimKitWithCheckIn enforce mode, permission, and claim state', () => {
+  assert.equal(isRunnerKitClaimed(makeRunner({ uid: 'u-1', bibNumber: '5-001', fullName: 'Runner A' })), false);
+  assert.equal(
+    isRunnerKitClaimed(makeRunner({ uid: 'u-2', bibNumber: '5-002', fullName: 'Runner B', kitClaimedAt: '   ' })),
+    false,
+  );
+  assert.equal(
+    isRunnerKitClaimed(makeRunner({ uid: 'u-3', bibNumber: '5-003', fullName: 'Runner C', kitClaimedAt: '2026-12-01T06:00:00.000Z' })),
+    true,
+  );
+  assert.equal(
+    isRunnerKitClaimed(makeRunner({ uid: 'u-4', bibNumber: '5-004', fullName: 'Runner D', kitClaimed: true })),
+    true,
+  );
+
+  const unclaimed = makeRunner({ uid: 'u-5', bibNumber: '5-005', fullName: 'Runner E' });
+  const claimed = makeRunner({ uid: 'u-6', bibNumber: '5-006', fullName: 'Runner F', kitClaimedAt: '2026-12-01T06:00:00.000Z' });
+
+  assert.equal(shouldClaimKitWithCheckIn({ mode: 'combined', canManageKits: true, runner: unclaimed }), true);
+  assert.equal(shouldClaimKitWithCheckIn({ mode: 'separate', canManageKits: true, runner: unclaimed }), false);
+  assert.equal(shouldClaimKitWithCheckIn({ mode: 'combined', canManageKits: false, runner: unclaimed }), false);
+  assert.equal(shouldClaimKitWithCheckIn({ mode: 'combined', canManageKits: true, runner: claimed }), false);
+});
+
+test('countKitClaimed, kit status filters, and CSV output handle kitClaimedAt and legacy kitClaimed', () => {
+  const runners: RunnerProfile[] = [
+    makeRunner({ uid: 'u-1', bibNumber: '5-001', fullName: 'Runner 5A', distance: '5K', kitClaimedAt: '2026-12-01T06:00:00.000Z' }),
+    makeRunner({ uid: 'u-2', bibNumber: '5-002', fullName: 'Runner 5B', distance: '5K' }),
+    makeRunner({ uid: 'u-3', bibNumber: '10-001', fullName: 'Runner 10A', distance: '10K', kitClaimed: true }),
+    makeRunner({ uid: 'u-4', bibNumber: '10-002', fullName: 'Runner 10B', distance: '10K' }),
+  ];
+
+  assert.deepEqual(countKitClaimed(runners), { claimed: 2, unclaimed: 2, total: 4 });
+  assert.deepEqual(countKitClaimed(runners, '5K'), { claimed: 1, unclaimed: 1, total: 2 });
+
+  const checkInReadByBib = buildCheckInReadMap([], 'cp-checkin');
+  const claimedGroups = buildCheckInRosterGroups({
+    runners,
+    checkInReadByBib,
+    distanceFilter: 'all',
+    statusFilter: 'kit-claimed',
+    raceDistances,
+  });
+  assert.deepEqual(
+    claimedGroups.flatMap((g) => g.entries.map((e) => e.runner.bibNumber)),
+    ['5-001', '10-001'],
+  );
+
+  const unclaimedGroups = buildCheckInRosterGroups({
+    runners,
+    checkInReadByBib,
+    distanceFilter: 'all',
+    statusFilter: 'kit-unclaimed',
+    raceDistances,
+  });
+  assert.deepEqual(
+    unclaimedGroups.flatMap((g) => g.entries.map((e) => e.runner.bibNumber)),
+    ['5-002', '10-002'],
+  );
+
+  const csv = buildCheckInCsv({
+    runners,
+    checkInReadByBib,
+    distanceFilter: '10K',
+    statusFilter: 'all',
+    raceDistances,
+  });
+  const lines = csv.trim().split('\n');
+  assert.ok(lines[1].endsWith(',Yes'));
+  assert.ok(lines[2].endsWith(',No'));
 });

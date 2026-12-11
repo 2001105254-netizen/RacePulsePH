@@ -288,6 +288,7 @@ interface RouteMapCanvasProps {
   onRequestStartPointMode?: () => void;
   flyToTrigger?: { lat: number; lon: number; zoom?: number; nonce: number } | null;
   onCameraMove?: (lat: number, lon: number, zoom?: number) => void;
+  onSimulatedGpsMapTap?: (lat: number, lon: number) => void;
 }
 
 function markerColorForKind(kind: RouteMarker['kind']): { bg: string; label: string } {
@@ -701,6 +702,7 @@ export default function RouteMapCanvas({
   onRequestStartPointMode,
   flyToTrigger,
   onCameraMove,
+  onSimulatedGpsMapTap,
 }: RouteMapCanvasProps) {
   const [toolsExpanded, setToolsExpanded] = useState(false);
   const mapBearingRef = useRef(0);
@@ -883,6 +885,7 @@ export default function RouteMapCanvas({
     onRequestStartPointMode,
     onUserPanMap,
     onMapCanvasTap,
+    onSimulatedGpsMapTap,
   });
   latestCallbacksRef.current = {
     route,
@@ -908,6 +911,7 @@ export default function RouteMapCanvas({
     onRequestStartPointMode,
     onUserPanMap,
     onMapCanvasTap,
+    onSimulatedGpsMapTap,
   };
 
   const providerConfig = useMemo(
@@ -1439,6 +1443,7 @@ export default function RouteMapCanvas({
         moveMarkerTargetName: activeMoveTarget,
         onSelectChainage: selectChainageCb,
         onMapClickCoordinate: clickCb,
+        onSimulatedGpsMapTap: simulatedGpsTapCb,
         onPlaceStartPoint: placeStartCb,
         onRouteLineClick: routeLineClickCb,
         onEmptyMapClick: emptyMapClickCb,
@@ -1446,6 +1451,11 @@ export default function RouteMapCanvas({
 
       if (isStartMenuOpen) {
         setStartMenuOpen(false);
+        return;
+      }
+
+      if (simulatedGpsTapCb) {
+        simulatedGpsTapCb(ev.lngLat.lat, ev.lngLat.lng);
         return;
       }
 

@@ -2,9 +2,10 @@ import { formatClockTime, formatRaceTime } from '../lib/preciseTime';
 import GearPenaltyBadge from './ui/GearPenaltyBadge';
 import { useEffect, useMemo, useState } from 'react';
 import LiveRunnerMap from './routes/LiveRunnerMap';
-import { CirclePlay, ExternalLink, MapPinned, Radio, RefreshCw, Search, Trophy, Users2 } from 'lucide-react';
+import { CirclePlay, ExternalLink, FlaskConical, MapPinned, Radio, RefreshCw, Search, Trophy, Users2 } from 'lucide-react';
 import { subscribeLiveResultByRace } from '../lib/liveResultsStore';
 import { embeddableMapUrl, safeExternalUrl, youtubeEmbedUrl } from '../lib/liveBroadcast';
+import { isTestRace } from '../lib/raceModes';
 import { isUnnamedFreeSlot } from '../lib/raceEntry';
 import { FreeSlotName } from './ui/FreeSlotName';
 import { SAFE_IFRAME_SANDBOX } from '../lib/security';
@@ -90,7 +91,18 @@ export default function PublicLiveRaceHub({ races }: PublicLiveRaceHubProps) {
               <span className={`inline-flex items-center gap-2 text-xs font-semibold px-3 py-1 rounded-full border ${statusClass}`}>
                 <span className="w-1.5 h-1.5 rounded-full bg-current" aria-hidden="true" /> {statusLabel}
               </span>
+              {isTestRace(activeRace) && (
+                <span className="inline-flex items-center gap-1.5 text-xs font-semibold px-3 py-1 rounded-full bg-amber-500 text-black">
+                  <FlaskConical className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Test Race Environment</span>
+                </span>
+              )}
             </div>
+            {isTestRace(activeRace) && (
+              <p className="mt-2 rounded-xl border border-amber-600/45 bg-amber-500/12 px-3 py-2 text-xs font-semibold text-amber-950 dark:text-amber-200">
+                This is a test race environment. It is only visible to assigned tester runners, organizers, and admins.
+              </p>
+            )}
           </div>
           {races.length > 1 && (
             <div className="sm:w-64">
@@ -103,7 +115,7 @@ export default function PublicLiveRaceHub({ races }: PublicLiveRaceHubProps) {
                 searchPlaceholder="Filter live races..."
                 surface="inset"
                 size="md"
-                options={races.map((race) => ({ value: race.id, label: race.name }))}
+                options={races.map((race) => ({ value: race.id, label: isTestRace(race) ? `[TEST] ${race.name}` : race.name }))}
               />
             </div>
           )}
@@ -130,7 +142,7 @@ export default function PublicLiveRaceHub({ races }: PublicLiveRaceHubProps) {
             </div>
           )}
 
-          {activeRace.liveBroadcastEnabled && <LiveRunnerMap race={activeRace} />}
+          {(activeRace.liveBroadcastEnabled || isTestRace(activeRace)) && <LiveRunnerMap race={activeRace} />}
           <h4 className="pt-2 text-sm font-semibold text-[var(--text-primary)] flex items-center gap-2"><MapPinned className="w-4 h-4 text-red-700 dark:text-red-400" aria-hidden="true" /> Course map</h4>
           {activeRace.routeGpxUrl && (
             <a

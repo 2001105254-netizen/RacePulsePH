@@ -1,6 +1,15 @@
 const crypto = require('crypto');
 const policy = require('./access-policy');
 const { getSystemTelemetrySnapshot, recordClientErrorEvent, recordPresenceHeartbeat } = require('./telemetry-service');
+const DEV_PIN_RE = /^[a-zA-Z0-9]{4,12}$/;
+function hashDevPin(pin, saltHex) {
+  return crypto.scryptSync(pin, saltHex, 32).toString('hex');
+}
+function verifyDevPinHash(pin, saltHex, expectedHex) {
+  const actualBuf = Buffer.from(hashDevPin(pin, saltHex), 'hex');
+  const expectedBuf = Buffer.from(String(expectedHex || ''), 'hex');
+  return actualBuf.length === expectedBuf.length && crypto.timingSafeEqual(actualBuf, expectedBuf);
+}
 function fail(message, status = 400) { throw Object.assign(new Error(message), { status }); }
 function createAccessService(db, auth = null) {
   const userRef = uid => db.doc(`users/${uid}`), accessRef = uid => db.doc(`userAccess/${uid}`);
@@ -67,6 +76,59 @@ function createAccessService(db, auth = null) {
       }
       const ownSplits = policy.can(actor, actorAccess, 'personal.results') ? (await db.collection('runners').where('uid', '==', actorUid).get()).docs.map(doc => ({ raceId: doc.data().raceId, bibNumber: doc.data().bibNumber })) : [];
       return { uid: actorUid, role: actor.role, authority: policy.isAuthority(actor, actorAccess), permissions: Object.fromEntries(policy.keys.map(key => [key, policy.can(actor, actorAccess, key)])), scope: actorAccess.scope, allowedRaceIds, ownSplits, revision: actorAccess.revision };
+    }
+    if (path === '/dev-mode/status') {
+      const snap = await db.doc('accessSystem/devMode').get();
+      const data = snap.exists ? snap.data() : null;
+      return {
+        configured: Boolean(data?.pinHash && data?.pinSalt),
+        updatedAt: data?.updatedAt || null,
+        updatedByName: data?.updatedByName || null,
+      };
+    }
+    if (path === '/dev-mode/verify') {
+      const pin = typeof input?.pin === 'string' ? input.pin.trim() : '';
+      const snap = await db.doc('accessSystem/devMode').get();
+      const data = snap.exists ? snap.data() : null;
+      if (!data?.pinHash || !data?.pinSalt) {
+        fail('Developer Mode PIN is not configured yet. Ask an Admin to set it in Admin settings.', 409);
+      }
+      if (!DEV_PIN_RE.test(pin) || !verifyDevPinHash(pin, data.pinSalt, data.pinHash)) {
+        fail('Incorrect Developer Mode PIN.', 403);
+      }
+      return { ok: true, unlockedAt: new Date().toISOString() };
+    }
+    if (path === '/dev-mode/pin') {
+      if (!['admin', 'superadmin'].includes(actor.role) || actorAccess.status !== 'active') {
+        fail('Admin access required to update the Developer Mode PIN.', 403);
+      }
+      const devModeRef = db.doc('accessSystem/devMode');
+      const nowIso = new Date().toISOString();
+      const updatedByName = String(actor.displayName || actor.email || actorUid).slice(0, 80);
+      if (input?.clear === true) {
+        await devModeRef.set({
+          pinHash: null,
+          pinSalt: null,
+          updatedAt: nowIso,
+          updatedBy: actorUid,
+          updatedByName,
+        });
+        return { configured: false, updatedAt: nowIso, updatedByName };
+      }
+      const pin = typeof input?.pin === 'string' ? input.pin.trim() : '';
+      if (!DEV_PIN_RE.test(pin)) {
+        fail('PIN must be 4 to 12 letters or digits.', 400);
+      }
+      const pinSalt = crypto.randomBytes(16).toString('hex');
+      const pinHash = hashDevPin(pin, pinSalt);
+      await devModeRef.set({
+        pinHash,
+        pinSalt,
+        updatedAt: nowIso,
+        updatedBy: actorUid,
+        updatedByName,
+      });
+      return { configured: true, updatedAt: nowIso, updatedByName };
     }
     if (!policy.isAuthority(actor, actorAccess)) fail('Super Admin access required.', 403);
     if (path === '/telemetry') {

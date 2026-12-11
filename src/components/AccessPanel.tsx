@@ -1,7 +1,7 @@
 import { Suspense, lazy, useEffect, useId, useMemo, useRef, useState } from 'react';
 import '../access-ui.css';
 import { collection, doc, onSnapshot } from 'firebase/firestore';
-import { Activity, ArrowRight, Search, ShieldCheck, X } from 'lucide-react';
+import { Activity, ArrowRight, KeyRound, Search, ShieldCheck, X } from 'lucide-react';
 import { db } from '../firebase';
 import { Race, UserProfile } from '../types';
 import { accessCommand, useAccess } from '../lib/access';
@@ -17,6 +17,7 @@ import { useFeedback } from './ui/FeedbackProvider';
 import { Select } from './ui/Select';
 
 const SystemTelemetryPanel = lazy(() => import('./admin/SystemTelemetryPanel'));
+const DeveloperModePinCard = lazy(() => import('./admin/DeveloperModePinCard'));
 
 interface AccessRecord {
   scope?: string;
@@ -49,7 +50,7 @@ export default function AccessPanel({
   const { authority: isSuperAdmin } = useAccess();
   const baseId = useId();
   const isE2e = import.meta.env.DEV && Boolean(currentUserId?.startsWith('e2e-'));
-  const [sectionTab, setSectionTab] = useState<'roles' | 'telemetry'>('roles');
+  const [sectionTab, setSectionTab] = useState<'roles' | 'telemetry' | 'devmode'>('roles');
 
   const [users, setUsers] = useState<UserProfile[]>([]);
   const [states, setStates] = useState<Record<string, AccessRecord>>({});
@@ -197,14 +198,15 @@ export default function AccessPanel({
         title="Access & Roles"
         subtitle="Assign role presets, customize individual permissions, set race scope, and inspect system telemetry."
         headerIdPrefix={baseId}
-        tabListLabel="Super Admin access and telemetry sections"
+        tabListLabel="Super Admin access, telemetry, and developer settings sections"
         activeTab={isSuperAdmin ? sectionTab : undefined}
-        onSelectTab={isSuperAdmin ? (id) => setSectionTab(id as 'roles' | 'telemetry') : undefined}
+        onSelectTab={isSuperAdmin ? (id) => setSectionTab(id as 'roles' | 'telemetry' | 'devmode') : undefined}
         tabs={
           isSuperAdmin
             ? [
                 { id: 'roles', label: 'Access & Roles', icon: <ShieldCheck className="w-4 h-4" aria-hidden="true" /> },
                 { id: 'telemetry', label: 'System Telemetry', icon: <Activity className="w-4 h-4" aria-hidden="true" /> },
+                { id: 'devmode', label: 'Developer Mode', icon: <KeyRound className="w-4 h-4" aria-hidden="true" /> },
               ]
             : undefined
         }
@@ -218,6 +220,16 @@ export default function AccessPanel({
         >
           <Suspense fallback={<ViewLoadingSkeleton label="Loading system telemetry" />}>
             <SystemTelemetryPanel currentUserId={currentUserId} />
+          </Suspense>
+        </div>
+      ) : isSuperAdmin && sectionTab === 'devmode' ? (
+        <div
+          id={`${baseId}-panel-devmode`}
+          role="tabpanel"
+          aria-labelledby={`${baseId}-tab-devmode`}
+        >
+          <Suspense fallback={<ViewLoadingSkeleton label="Loading developer settings" />}>
+            <DeveloperModePinCard />
           </Suspense>
         </div>
       ) : (
