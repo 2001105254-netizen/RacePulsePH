@@ -1,0 +1,221 @@
+<template>
+  <style>
+    #root {
+      position: absolute;
+      inset: 0;
+      overflow: hidden;
+      background: #0a0a0a;
+    }
+    .s01-stage {
+      position: absolute;
+      inset: 0;
+      overflow: hidden;
+    }
+    .s01-plate-wrap {
+      position: absolute;
+      inset: 0;
+    }
+    .s01-plate {
+      position: absolute;
+      left: 0;
+      top: 0;
+      width: 1920px;
+      height: 1080px;
+      object-fit: cover;
+      display: block;
+    }
+    .s01-vignette {
+      position: absolute;
+      inset: 0;
+      background:
+        linear-gradient(180deg, rgba(10, 10, 10, 0.52) 0%, rgba(10, 10, 10, 0.08) 34%, rgba(10, 10, 10, 0.16) 66%, rgba(10, 10, 10, 0.78) 100%),
+        radial-gradient(ellipse at 50% 48%, rgba(10, 10, 10, 0) 52%, rgba(10, 10, 10, 0.56) 100%);
+      pointer-events: none;
+    }
+    .s01-fx {
+      position: absolute;
+      inset: 0;
+      width: 1920px;
+      height: 1080px;
+      pointer-events: none;
+    }
+    .s01-hud {
+      position: absolute;
+      left: 192px;
+      right: 192px;
+      bottom: 124px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      z-index: 4;
+    }
+    .s01-eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 14px;
+      font-family: "JetBrains Mono", monospace;
+      font-size: 30px;
+      font-weight: 700;
+      letter-spacing: 0.14em;
+      text-transform: uppercase;
+      color: #f59e0b;
+      text-shadow: 0 3px 16px rgba(0, 0, 0, 0.85);
+    }
+    .s01-bar {
+      width: 52px;
+      height: 5px;
+      background: #cc251c;
+      border-radius: 2px;
+      display: inline-block;
+    }
+    .s01-title {
+      font-family: "Montserrat", sans-serif;
+      font-size: 72px;
+      font-weight: 900;
+      line-height: 1.04;
+      letter-spacing: -0.025em;
+      color: #f8f8fa;
+      text-transform: uppercase;
+      text-shadow: 0 8px 32px rgba(0, 0, 0, 0.88);
+    }
+    .s01-accent {
+      color: #ff3b30;
+    }
+    .s01-mist-wipe {
+      position: absolute;
+      inset: -120px -360px;
+      background: linear-gradient(
+        90deg,
+        rgba(220, 232, 240, 0) 0%,
+        rgba(226, 236, 242, 0.72) 28%,
+        rgba(236, 243, 247, 0.94) 50%,
+        rgba(218, 230, 238, 0.65) 74%,
+        rgba(218, 230, 238, 0) 100%
+      );
+      filter: blur(28px);
+      z-index: 8;
+      pointer-events: none;
+    }
+  </style>
+  <div id="root" data-composition-id="s01-bukidnon" data-width="1920" data-height="1080">
+    <div id="s01-stage" class="s01-stage" data-beat="bukidnon-pan">
+      <div id="s01-plate-wrap" class="s01-plate-wrap" data-layout-allow-overflow>
+        <img
+          id="s01-plate"
+          class="s01-plate"
+          src="assets/frames/01-bukidnon-pan.jpg"
+          alt="Bukidnon mountain highlands at sunrise"
+        />
+      </div>
+      <div class="s01-vignette" data-layout-ignore></div>
+      <canvas id="s01-fx" class="s01-fx" width="1920" height="1080" data-layout-ignore></canvas>
+      <div class="s01-hud">
+        <div id="s01-eyebrow" class="s01-eyebrow">
+          <span class="s01-bar" data-layout-ignore></span>
+          <span>BUKIDNON HIGHLANDS · 1,000M+ ASL</span>
+        </div>
+        <h1 id="s01-title" class="s01-title">
+          WHERE THE TRAIL <span class="s01-accent">TESTS YOU</span>
+        </h1>
+      </div>
+      <div id="s01-mist-wipe" class="s01-mist-wipe" data-layout-allow-overflow data-layout-ignore></div>
+    </div>
+  </div>
+  <script>
+    const tl = gsap.timeline({ paused: true });
+    const canvas = document.getElementById("s01-fx");
+    const ctx = canvas.getContext("2d");
+    const particles = [];
+    let seed = 4201;
+    function rand() {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      return seed / 4294967296;
+    }
+    for (let i = 0; i < 42; i++) {
+      particles.push({
+        x: rand() * 1920,
+        y: 120 + rand() * 880,
+        r: 2 + rand() * 5,
+        speedX: 35 + rand() * 85,
+        speedY: -10 - rand() * 24,
+        alpha: 0.14 + rand() * 0.34,
+        gold: rand() > 0.35,
+      });
+    }
+    const state = { t: 0 };
+    function drawFx() {
+      ctx.clearRect(0, 0, 1920, 1080);
+      const t = state.t;
+      // Soft highland valley mist ribbons drifting left
+      for (let m = 0; m < 4; m++) {
+        const mx = ((1920 - ((t * (110 + m * 35) + m * 460) % 2800)) + 400);
+        const my = 560 + m * 115;
+        const grad = ctx.createRadialGradient(mx, my, 40, mx, my, 420 + m * 60);
+        grad.addColorStop(0, "rgba(218, 232, 240, 0.16)");
+        grad.addColorStop(1, "rgba(218, 232, 240, 0)");
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.arc(mx, my, 420 + m * 60, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      // Golden sunrise dust motes
+      for (const p of particles) {
+        const px = ((p.x - t * p.speedX) % 1920 + 1920) % 1920;
+        const py = ((p.y + t * p.speedY) % 1080 + 1080) % 1080;
+        ctx.fillStyle = p.gold
+          ? `rgba(245, 158, 11, ${p.alpha})`
+          : `rgba(255, 240, 220, ${p.alpha * 0.8})`;
+        ctx.beginPath();
+        ctx.arc(px, py, p.r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    // Majestic LEFT PAN across Bukidnon highlands (frame 0 visible immediately as hero thumbnail)
+    tl.fromTo(
+      "#s01-plate-wrap",
+      { scale: 1.28, x: -210, y: 24 },
+      { scale: 1.24, x: 210, y: -22, duration: 6.8, ease: "power1.inOut" },
+      0
+    );
+    tl.to(state, { t: 6.8, duration: 6.8, ease: "none", onUpdate: drawFx }, 0);
+
+    // Titles land crisp and stay dead still
+    tl.fromTo(
+      "#s01-eyebrow",
+      { opacity: 0, filter: "blur(8px)" },
+      { opacity: 1, filter: "blur(0px)", duration: 0.35, ease: "power4.out" },
+      0.65
+    );
+    tl.fromTo(
+      "#s01-title",
+      { opacity: 0, filter: "blur(10px)" },
+      { opacity: 1, filter: "blur(0px)", duration: 0.45, ease: "power4.out" },
+      0.95
+    );
+    tl.fromTo(
+      "#s01-eyebrow",
+      { opacity: 1, filter: "blur(0px)" },
+      { opacity: 0, filter: "blur(6px)", duration: 0.28, ease: "power2.in", immediateRender: false },
+      5.45
+    );
+    tl.fromTo(
+      "#s01-title",
+      { opacity: 1, filter: "blur(0px)" },
+      { opacity: 0, filter: "blur(8px)", duration: 0.28, ease: "power2.in", immediateRender: false },
+      5.5
+    );
+
+    // T1 Transition: Mist-Curtain Sweep Right-to-Left
+    tl.fromTo(
+      "#s01-mist-wipe",
+      { x: 2250, opacity: 0.95 },
+      { x: -2250, opacity: 1, duration: 1.05, ease: "power2.inOut" },
+      5.75
+    );
+    tl.fromTo("#s01-stage", { opacity: 1 }, { opacity: 0, duration: 0.3, ease: "power2.in", immediateRender: false }, 6.45);
+
+    drawFx();
+    window.__timelines["s01-bukidnon"] = tl;
+  </script>
+</template>

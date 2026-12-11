@@ -1,0 +1,174 @@
+<template>
+  <style>
+    #root {
+      position: absolute;
+      inset: 0;
+      overflow: hidden;
+      background: transparent;
+    }
+    .s03-stage {
+      position: absolute;
+      inset: 0;
+      overflow: hidden;
+    }
+    .s03-plate-wrap {
+      position: absolute;
+      inset: 0;
+    }
+    .s03-plate {
+      position: absolute;
+      left: 0;
+      top: 0;
+      width: 1920px;
+      height: 1080px;
+      object-fit: cover;
+      display: block;
+    }
+    .s03-vignette {
+      position: absolute;
+      inset: 0;
+      background: linear-gradient(90deg, rgba(10, 10, 10, 0.72) 0%, rgba(10, 10, 10, 0.14) 44%, rgba(10, 10, 10, 0.08) 72%, rgba(10, 10, 10, 0.52) 100%);
+      pointer-events: none;
+    }
+    .s03-fx {
+      position: absolute;
+      inset: 0;
+      width: 1920px;
+      height: 1080px;
+      pointer-events: none;
+    }
+    .s03-hud {
+      position: absolute;
+      left: 192px;
+      bottom: 140px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      z-index: 4;
+    }
+    .s03-tag {
+      font-family: "JetBrains Mono", monospace;
+      font-size: 32px;
+      font-weight: 700;
+      letter-spacing: 0.12em;
+      color: #f59e0b;
+      text-shadow: 0 4px 16px rgba(0, 0, 0, 0.9);
+    }
+    .s03-word {
+      font-family: "Montserrat", sans-serif;
+      font-size: 104px;
+      font-weight: 900;
+      line-height: 0.98;
+      letter-spacing: -0.03em;
+      color: #f8f8fa;
+      text-shadow: 0 10px 34px rgba(0, 0, 0, 0.92);
+    }
+    .s03-whip {
+      position: absolute;
+      inset: 0;
+      background: linear-gradient(90deg, rgba(204, 37, 28, 0) 0%, rgba(255, 59, 48, 0.65) 45%, rgba(10, 10, 10, 0.95) 85%, rgba(10, 10, 10, 0) 100%);
+      z-index: 8;
+      pointer-events: none;
+    }
+  </style>
+  <div id="root" data-composition-id="s03-smirk" data-width="1920" data-height="1080">
+    <div id="s03-stage" class="s03-stage" data-beat="runner-smirk-launch">
+      <div id="s03-plate-wrap" class="s03-plate-wrap" data-layout-allow-overflow>
+        <img
+          id="s03-plate"
+          class="s03-plate"
+          src="assets/frames/03-runner-smirk.jpg"
+          alt="Side profile up to shoulder as runner smirks and launches"
+        />
+      </div>
+      <div class="s03-vignette" data-layout-ignore></div>
+      <canvas id="s03-fx" class="s03-fx" width="1920" height="1080" data-layout-ignore></canvas>
+      <div class="s03-hud">
+        <div id="s03-tag" class="s03-tag">5K WAVE · GUN LIVE</div>
+        <h2 id="s03-word" class="s03-word">UNBROKEN.</h2>
+      </div>
+      <div id="s03-whip" class="s03-whip" data-layout-allow-overflow data-layout-ignore></div>
+    </div>
+  </div>
+  <script>
+    const tl = gsap.timeline({ paused: true });
+    const canvas = document.getElementById("s03-fx");
+    const ctx = canvas.getContext("2d");
+    const streaks = [];
+    let seed = 9182;
+    function rand() {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      return seed / 4294967296;
+    }
+    for (let i = 0; i < 26; i++) {
+      streaks.push({
+        x: rand() * 1920,
+        y: 80 + rand() * 920,
+        len: 140 + rand() * 340,
+        speed: 900 + rand() * 1100,
+        w: 2 + rand() * 4.5,
+        crimson: rand() > 0.65,
+      });
+    }
+    const fx = { t: 0, power: 0.25 };
+    function drawFx() {
+      ctx.clearRect(0, 0, 1920, 1080);
+      const t = fx.t;
+      // Fortiche 2D hand-painted wind & dust momentum streaks
+      ctx.lineCap = "round";
+      for (const s of streaks) {
+        const px = ((s.x - t * s.speed) % 2400 + 2400) % 2400 - 240;
+        const grad = ctx.createLinearGradient(px, s.y, px + s.len, s.y + 14);
+        const col = s.crimson ? "255, 59, 48" : "245, 190, 96";
+        grad.addColorStop(0, `rgba(${col}, 0)`);
+        grad.addColorStop(0.5, `rgba(${col}, ${0.38 * fx.power})`);
+        grad.addColorStop(1, `rgba(${col}, 0)`);
+        ctx.strokeStyle = grad;
+        ctx.lineWidth = s.w;
+        ctx.beginPath();
+        ctx.moveTo(px, s.y);
+        ctx.lineTo(px + s.len, s.y + 14);
+        ctx.stroke();
+      }
+    }
+
+    // Seamless arrival continuing upward shoulder momentum -> holds on smirk -> explodes forward!
+    tl.fromTo("#s03-stage", { opacity: 0 }, { opacity: 1, duration: 0.22, ease: "power2.out" }, 0);
+    tl.fromTo(
+      "#s03-plate-wrap",
+      { scale: 1.24, y: 120, x: -75 },
+      { scale: 1.07, y: -15, x: 15, duration: 2.35, ease: "power3.out" },
+      0
+    );
+    // Explosive launch surge on smirk
+    tl.to(
+      "#s03-plate-wrap",
+      { scale: 1.22, x: -130, y: -25, duration: 2.55, ease: "power2.in" },
+      2.45
+    );
+    tl.to(fx, { t: 5.2, duration: 5.2, ease: "none", onUpdate: drawFx }, 0);
+    tl.fromTo(fx, { power: 0.25 }, { power: 1.0, duration: 1.4, ease: "power2.in", onUpdate: drawFx }, 2.2);
+
+    tl.fromTo(
+      "#s03-tag",
+      { opacity: 0, filter: "blur(8px)" },
+      { opacity: 1, filter: "blur(0px)", duration: 0.22, ease: "power4.out" },
+      0.55
+    );
+    tl.fromTo(
+      "#s03-word",
+      { opacity: 0, filter: "blur(10px)" },
+      { opacity: 1, filter: "blur(0px)", duration: 0.28, ease: "power4.out" },
+      0.85
+    );
+    tl.fromTo("#s03-tag", { opacity: 1 }, { opacity: 0, duration: 0.18, ease: "power2.in", immediateRender: false }, 4.4);
+    tl.fromTo("#s03-word", { opacity: 1 }, { opacity: 0, duration: 0.18, ease: "power2.in", immediateRender: false }, 4.45);
+
+    // T3 Whip-Smear into 4-Antenna / Blue Mat Hardware scene
+    tl.fromTo("#s03-whip", { x: 2100, opacity: 1 }, { x: -2100, opacity: 1, duration: 0.55, ease: "power3.inOut" }, 4.6);
+    tl.fromTo("#s03-stage", { opacity: 1 }, { opacity: 0, duration: 0.2, ease: "power2.in", immediateRender: false }, 4.95);
+
+    drawFx();
+    window.__timelines["s03-smirk"] = tl;
+  </script>
+</template>

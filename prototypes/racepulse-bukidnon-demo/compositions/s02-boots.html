@@ -1,0 +1,201 @@
+<template>
+  <style>
+    #root {
+      position: absolute;
+      inset: 0;
+      overflow: hidden;
+      background: transparent;
+    }
+    .s02-stage {
+      position: absolute;
+      inset: 0;
+      overflow: hidden;
+    }
+    .s02-plate-wrap {
+      position: absolute;
+      inset: 0;
+    }
+    .s02-plate {
+      position: absolute;
+      left: 0;
+      top: 0;
+      width: 1920px;
+      height: 1080px;
+      object-fit: cover;
+      display: block;
+    }
+    .s02-vignette {
+      position: absolute;
+      inset: 0;
+      background:
+        linear-gradient(180deg, rgba(10, 10, 10, 0.56) 0%, rgba(10, 10, 10, 0.05) 36%, rgba(10, 10, 10, 0.22) 68%, rgba(10, 10, 10, 0.84) 100%);
+      pointer-events: none;
+    }
+    .s02-fx {
+      position: absolute;
+      inset: 0;
+      width: 1920px;
+      height: 1080px;
+      pointer-events: none;
+    }
+    .s02-hud {
+      position: absolute;
+      left: 192px;
+      top: 120px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+      z-index: 4;
+    }
+    .s02-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 12px;
+      align-self: flex-start;
+      padding: 12px 24px;
+      border-radius: 10px;
+      background: rgba(18, 19, 22, 0.86);
+      border: 2px solid rgba(204, 37, 28, 0.85);
+      font-family: "JetBrains Mono", monospace;
+      font-size: 30px;
+      font-weight: 700;
+      letter-spacing: 0.1em;
+      color: #f8f8fa;
+    }
+    .s02-dot {
+      width: 14px;
+      height: 14px;
+      border-radius: 999px;
+      background: #ff3b30;
+    }
+    .s02-headline {
+      font-family: "Montserrat", sans-serif;
+      font-size: 74px;
+      font-weight: 900;
+      letter-spacing: -0.02em;
+      color: #f8f8fa;
+      text-transform: uppercase;
+      text-shadow: 0 8px 30px rgba(0, 0, 0, 0.9);
+    }
+    .s02-flash {
+      position: absolute;
+      inset: 0;
+      background: radial-gradient(circle at 46% 74%, rgba(255, 59, 48, 0.55) 0%, rgba(245, 158, 11, 0.25) 38%, rgba(10, 10, 10, 0) 75%);
+      pointer-events: none;
+      z-index: 7;
+    }
+  </style>
+  <div id="root" data-composition-id="s02-boots" data-width="1920" data-height="1080">
+    <div id="s02-stage" class="s02-stage" data-beat="trail-boots">
+      <div id="s02-plate-wrap" class="s02-plate-wrap" data-layout-allow-overflow>
+        <img
+          id="s02-plate"
+          class="s02-plate"
+          src="assets/frames/02-trail-boots.jpg"
+          alt="Trail running shoes behind RFID start mat"
+        />
+      </div>
+      <div class="s02-vignette" data-layout-ignore></div>
+      <canvas id="s02-fx" class="s02-fx" width="1920" height="1080" data-layout-ignore></canvas>
+      <div class="s02-hud">
+        <div id="s02-pill" class="s02-pill">
+          <span class="s02-dot" data-layout-ignore></span>
+          <span>START LINE · RFID TIMING MAT</span>
+        </div>
+        <h2 id="s02-headline" class="s02-headline">EVERY STEP EARNED</h2>
+      </div>
+      <div id="s02-flash" class="s02-flash" data-layout-ignore></div>
+    </div>
+  </div>
+  <script>
+    const tl = gsap.timeline({ paused: true });
+    const canvas = document.getElementById("s02-fx");
+    const ctx = canvas.getContext("2d");
+    const specks = [];
+    let seed = 7712;
+    function rand() {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      return seed / 4294967296;
+    }
+    for (let i = 0; i < 48; i++) {
+      specks.push({
+        x: 120 + rand() * 1680,
+        y: 520 + rand() * 520,
+        vx: -25 - rand() * 75,
+        vy: -18 - rand() * 55,
+        r: 2 + rand() * 4.5,
+        a: 0.18 + rand() * 0.42,
+      });
+    }
+    const fx = { t: 0, burst: 0 };
+    function drawFx() {
+      ctx.clearRect(0, 0, 1920, 1080);
+      const t = fx.t;
+      // Low ground mist drifting across boots
+      for (let i = 0; i < 3; i++) {
+        const mx = 420 + i * 520 - t * (55 + i * 18);
+        const grad = ctx.createRadialGradient(mx, 860, 30, mx, 860, 440);
+        grad.addColorStop(0, "rgba(225, 232, 238, 0.14)");
+        grad.addColorStop(1, "rgba(225, 232, 238, 0)");
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.arc(mx, 860, 440, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      // Red-ochre grit & golden sparks lifting on launch coil
+      const boost = 1 + fx.burst * 4.2;
+      for (const s of specks) {
+        const px = ((s.x + t * s.vx * boost) % 1920 + 1920) % 1920;
+        const py = ((s.y + t * s.vy * boost) % 1080 + 1080) % 1080;
+        ctx.fillStyle = `rgba(245, 168, 72, ${Math.min(0.85, s.a * (1 + fx.burst))})`;
+        ctx.beginPath();
+        ctx.arc(px, py, s.r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    // Mist-curtain horizontal reveal syncing right behind Scene 1's mist bank
+    tl.fromTo(
+      "#s02-stage",
+      { clipPath: "inset(0 0 0 100%)", opacity: 1 },
+      { clipPath: "inset(0 0 0 0%)", opacity: 1, duration: 0.55, ease: "power2.inOut" },
+      0
+    );
+    // Gradual tilt-down onto coiled trail boots -> pre-launch upward surge
+    tl.fromTo(
+      "#s02-plate-wrap",
+      { scale: 1.26, y: 110, x: -40 },
+      { scale: 1.07, y: -25, x: 20, duration: 5.1, ease: "power2.out" },
+      0
+    );
+    // T2 Transition: Footstrike shockwave upward thrust matching Scene 3's shoulder rise
+    tl.to(
+      "#s02-plate-wrap",
+      { scale: 1.24, y: -115, x: 55, duration: 0.7, ease: "power3.in" },
+      5.15
+    );
+    tl.to(fx, { t: 6.0, duration: 6.0, ease: "none", onUpdate: drawFx }, 0);
+    tl.fromTo(fx, { burst: 0 }, { burst: 1, duration: 0.65, ease: "power3.in", onUpdate: drawFx }, 5.15);
+
+    tl.fromTo(
+      "#s02-pill",
+      { opacity: 0, filter: "blur(8px)" },
+      { opacity: 1, filter: "blur(0px)", duration: 0.25, ease: "power4.out" },
+      0.75
+    );
+    tl.fromTo(
+      "#s02-headline",
+      { opacity: 0, filter: "blur(10px)" },
+      { opacity: 1, filter: "blur(0px)", duration: 0.35, ease: "power4.out" },
+      1.05
+    );
+    tl.fromTo("#s02-pill", { opacity: 1 }, { opacity: 0, duration: 0.2, ease: "power2.in", immediateRender: false }, 4.95);
+    tl.fromTo("#s02-headline", { opacity: 1 }, { opacity: 0, duration: 0.2, ease: "power2.in", immediateRender: false }, 5.0);
+
+    tl.fromTo("#s02-flash", { opacity: 0 }, { opacity: 0.9, duration: 0.25, ease: "power3.in" }, 5.45);
+    tl.fromTo("#s02-stage", { opacity: 1 }, { opacity: 0, duration: 0.25, ease: "power2.in", immediateRender: false }, 5.7);
+
+    drawFx();
+    window.__timelines["s02-boots"] = tl;
+  </script>
+</template>

@@ -1,0 +1,209 @@
+<template>
+  <style>
+    #root {
+      position: absolute;
+      inset: 0;
+      overflow: hidden;
+      background: transparent;
+    }
+    .s06-stage {
+      position: absolute;
+      inset: 0;
+      overflow: hidden;
+    }
+    .s06-plate-wrap {
+      position: absolute;
+      inset: 0;
+    }
+    .s06-plate {
+      position: absolute;
+      left: 0;
+      top: 0;
+      width: 1920px;
+      height: 1080px;
+      object-fit: cover;
+      display: block;
+    }
+    .s06-vignette {
+      position: absolute;
+      inset: 0;
+      background:
+        linear-gradient(90deg, rgba(10, 10, 10, 0.62) 0%, rgba(10, 10, 10, 0.08) 45%, rgba(10, 10, 10, 0.72) 100%);
+      pointer-events: none;
+    }
+    .s06-fx {
+      position: absolute;
+      inset: 0;
+      width: 1920px;
+      height: 1080px;
+      pointer-events: none;
+    }
+    .s06-left {
+      position: absolute;
+      left: 192px;
+      top: 112px;
+      max-width: 780px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      z-index: 5;
+    }
+    .s06-kicker {
+      font-family: "JetBrains Mono", monospace;
+      font-size: 30px;
+      font-weight: 700;
+      letter-spacing: 0.14em;
+      color: #34d399;
+      text-shadow: 0 3px 14px rgba(0, 0, 0, 0.9);
+    }
+    .s06-title {
+      font-family: "Montserrat", sans-serif;
+      font-size: 66px;
+      font-weight: 900;
+      line-height: 1.04;
+      color: #f8f8fa;
+      text-transform: uppercase;
+      text-shadow: 0 8px 30px rgba(0, 0, 0, 0.92);
+    }
+    .s06-cp-stack {
+      position: absolute;
+      right: 192px;
+      bottom: 128px;
+      width: 560px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+      z-index: 6;
+    }
+    .s06-cp {
+      padding: 18px 24px;
+      border-radius: 14px;
+      background: rgba(14, 18, 22, 0.92);
+      border: 2px solid rgba(16, 185, 129, 0.85);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+    }
+    .s06-cp-name {
+      font-family: "Montserrat", sans-serif;
+      font-size: 32px;
+      font-weight: 800;
+      color: #f8f8fa;
+    }
+    .s06-cp-meta {
+      font-family: "JetBrains Mono", monospace;
+      font-size: 28px;
+      font-weight: 700;
+      color: #34d399;
+    }
+  </style>
+  <div id="root" data-composition-id="s06-gps-surge" data-width="1920" data-height="1080">
+    <div id="s06-stage" class="s06-stage" data-beat="gps-checkpoint-surge">
+      <div id="s06-plate-wrap" class="s06-plate-wrap" data-layout-allow-overflow>
+        <img
+          id="s06-plate"
+          class="s06-plate"
+          src="assets/frames/05-checkpoint-surge.jpg"
+          alt="Runner surging uphill through storm triggering emerald GPS checkpoint pulse along crimson GPX ridge"
+        />
+      </div>
+      <div class="s06-vignette" data-layout-ignore></div>
+      <canvas id="s06-fx" class="s06-fx" width="1920" height="1080" data-layout-ignore></canvas>
+
+      <div class="s06-left">
+        <div id="s06-kicker" class="s06-kicker">HYBRID GPX GEOFENCE · OFFLINE-SAFE</div>
+        <h2 id="s06-title" class="s06-title">EVERY CHECKPOINT LOCKED LIVE</h2>
+      </div>
+
+      <div class="s06-cp-stack">
+        <div id="s06-cp1" class="s06-cp">
+          <span class="s06-cp-name">CP 1 · 0.19 KM</span>
+          <span class="s06-cp-meta">SYNCED</span>
+        </div>
+        <div id="s06-cp2" class="s06-cp">
+          <span class="s06-cp-name">CP 2 · 0.54 KM</span>
+          <span class="s06-cp-meta">SYNCED</span>
+        </div>
+        <div id="s06-cp3" class="s06-cp">
+          <span class="s06-cp-name">CP 3 · 0.71 KM</span>
+          <span class="s06-cp-meta">SYNCED</span>
+        </div>
+      </div>
+    </div>
+  </div>
+  <script>
+    const tl = gsap.timeline({ paused: true });
+    const canvas = document.getElementById("s06-fx");
+    const ctx = canvas.getContext("2d");
+    const rain = [];
+    let seed = 8831;
+    function rand() {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      return seed / 4294967296;
+    }
+    for (let i = 0; i < 85; i++) {
+      rain.push({
+        x: rand() * 2100,
+        y: rand() * 1080,
+        len: 45 + rand() * 70,
+        speed: 1200 + rand() * 650,
+        a: 0.12 + rand() * 0.22,
+      });
+    }
+    const fx = { t: 0 };
+
+    function drawFx() {
+      ctx.clearRect(0, 0, 1920, 1080);
+      const t = fx.t;
+      // Slanted Bukidnon storm rain streaks
+      ctx.lineWidth = 2;
+      for (const r of rain) {
+        const px = ((r.x - t * r.speed * 0.35) % 2100 + 2100) % 2100 - 90;
+        const py = ((r.y + t * r.speed) % 1200 + 1200) % 1200 - 80;
+        ctx.strokeStyle = `rgba(206, 232, 245, ${r.a})`;
+        ctx.beginPath();
+        ctx.moveTo(px, py);
+        ctx.lineTo(px - r.len * 0.35, py + r.len);
+        ctx.stroke();
+      }
+      // Concentric emerald GPS checkpoint shockwaves aligned to CP1 (1.6s), CP2 (3.4s), CP3 (5.2s)
+      const pings = [1.6, 3.4, 5.2];
+      for (const pTime of pings) {
+        const dt = t - pTime;
+        if (dt >= 0 && dt <= 1.25) {
+          const p = dt / 1.25;
+          const rad = 55 + p * 540;
+          const alpha = (1 - p) * 0.75;
+          ctx.strokeStyle = `rgba(16, 185, 129, ${alpha})`;
+          ctx.lineWidth = 6 * (1 - p * 0.6);
+          ctx.beginPath();
+          ctx.arc(1140, 620, rad, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+      }
+    }
+
+    tl.fromTo("#s06-stage", { opacity: 0 }, { opacity: 1, duration: 0.25, ease: "power2.out" }, 0);
+    tl.fromTo(
+      "#s06-plate-wrap",
+      { scale: 1.04, x: 35, y: 15 },
+      { scale: 1.19, x: -65, y: -22, duration: 7.3, ease: "power1.inOut" },
+      0
+    );
+    tl.to(fx, { t: 7.5, duration: 7.5, ease: "none", onUpdate: drawFx }, 0);
+
+    tl.fromTo("#s06-kicker", { opacity: 0, filter: "blur(8px)" }, { opacity: 1, filter: "blur(0px)", duration: 0.25, ease: "power4.out" }, 0.45);
+    tl.fromTo("#s06-title", { opacity: 0, filter: "blur(10px)" }, { opacity: 1, filter: "blur(0px)", duration: 0.35, ease: "power4.out" }, 0.72);
+
+    // Staggered live checkpoint triggers synced to SFX pings at 42.0s / 43.8s / 45.6s (local 1.6s / 3.4s / 5.2s)
+    tl.fromTo("#s06-cp1", { opacity: 0, x: 80 }, { opacity: 1, x: 0, duration: 0.35, ease: "power4.out" }, 1.55);
+    tl.fromTo("#s06-cp2", { opacity: 0, x: 80 }, { opacity: 1, x: 0, duration: 0.35, ease: "power4.out" }, 3.35);
+    tl.fromTo("#s06-cp3", { opacity: 0, x: 80 }, { opacity: 1, x: 0, duration: 0.35, ease: "power4.out" }, 5.15);
+
+    tl.fromTo("#s06-stage", { opacity: 1 }, { opacity: 0, duration: 0.28, ease: "power2.in", immediateRender: false }, 7.18);
+
+    drawFx();
+    window.__timelines["s06-gps-surge"] = tl;
+  </script>
+</template>

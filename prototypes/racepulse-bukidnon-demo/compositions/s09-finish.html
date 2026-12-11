@@ -1,0 +1,167 @@
+<template>
+  <style>
+    #root {
+      position: absolute;
+      inset: 0;
+      overflow: hidden;
+      background: transparent;
+    }
+    .s09-stage {
+      position: absolute;
+      inset: 0;
+      overflow: hidden;
+    }
+    .s09-plate-wrap {
+      position: absolute;
+      inset: 0;
+    }
+    .s09-plate {
+      position: absolute;
+      left: 0;
+      top: 0;
+      width: 1920px;
+      height: 1080px;
+      object-fit: cover;
+      display: block;
+    }
+    .s09-vignette {
+      position: absolute;
+      inset: 0;
+      background:
+        linear-gradient(180deg, rgba(10, 10, 10, 0.58) 0%, rgba(10, 10, 10, 0.04) 30%, rgba(10, 10, 10, 0.14) 70%, rgba(10, 10, 10, 0.84) 100%);
+      pointer-events: none;
+    }
+    .s09-fx {
+      position: absolute;
+      inset: 0;
+      width: 1920px;
+      height: 1080px;
+      pointer-events: none;
+    }
+    .s09-hud {
+      position: absolute;
+      left: 192px;
+      right: 192px;
+      bottom: 120px;
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-end;
+      z-index: 6;
+    }
+    .s09-title {
+      font-family: "Montserrat", sans-serif;
+      font-size: 76px;
+      font-weight: 900;
+      line-height: 1.0;
+      color: #f8f8fa;
+      text-transform: uppercase;
+      text-shadow: 0 10px 36px rgba(0, 0, 0, 0.94);
+    }
+    .s09-badge {
+      padding: 18px 30px;
+      border-radius: 14px;
+      background: rgba(10, 16, 14, 0.92);
+      border: 3px solid #10b981;
+      font-family: "JetBrains Mono", monospace;
+      font-size: 34px;
+      font-weight: 800;
+      color: #34d399;
+      letter-spacing: 0.08em;
+    }
+    .s09-emerald-flash {
+      position: absolute;
+      inset: 0;
+      background: radial-gradient(circle at 38% 85%, rgba(52, 211, 153, 0.95) 0%, rgba(16, 185, 129, 0.55) 45%, rgba(10, 10, 10, 0.94) 92%);
+      pointer-events: none;
+      z-index: 8;
+    }
+  </style>
+  <div id="root" data-composition-id="s09-finish" data-width="1920" data-height="1080">
+    <div id="s09-stage" class="s09-stage" data-beat="kaamulan-finish-climax">
+      <div id="s09-plate-wrap" class="s09-plate-wrap" data-layout-allow-overflow>
+        <img
+          id="s09-plate"
+          class="s09-plate"
+          src="assets/frames/06-finish-arch.jpg"
+          alt="Runner snapping crimson finish tape across RFID finish mat under Bukidnon woven pine arch"
+        />
+      </div>
+      <div class="s09-vignette" data-layout-ignore></div>
+      <canvas id="s09-fx" class="s09-fx" width="1920" height="1080" data-layout-ignore></canvas>
+
+      <div class="s09-hud">
+        <h2 id="s09-title" class="s09-title">FINISH LINE CONQUERED</h2>
+        <div id="s09-badge" class="s09-badge">RFID FINISH · 00:15:08</div>
+      </div>
+      <div id="s09-emerald-flash" class="s09-emerald-flash" data-layout-ignore></div>
+    </div>
+  </div>
+  <script>
+    const tl = gsap.timeline({ paused: true });
+    const canvas = document.getElementById("s09-fx");
+    const ctx = canvas.getContext("2d");
+    const sparks = [];
+    let seed = 6402;
+    function rand() {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      return seed / 4294967296;
+    }
+    for (let i = 0; i < 64; i++) {
+      sparks.push({
+        x: 320 + rand() * 1280,
+        y: 300 + rand() * 720,
+        vx: (rand() - 0.5) * 140,
+        vy: -55 - rand() * 110,
+        r: 2.5 + rand() * 5.5,
+        kind: i % 3,
+        a: 0.35 + rand() * 0.55,
+      });
+    }
+    const fx = { t: 0 };
+
+    function drawFx() {
+      ctx.clearRect(0, 0, 1920, 1080);
+      const t = fx.t;
+      // Slow-mo golden dust, crimson ribbon embers & emerald RFID capture sparks
+      for (const s of sparks) {
+        const px = ((s.x + t * s.vx) % 1920 + 1920) % 1920;
+        const py = ((s.y + t * s.vy) % 1080 + 1080) % 1080;
+        const col = s.kind === 0 ? "253, 210, 96" : s.kind === 1 ? "255, 59, 48" : "52, 211, 153";
+        ctx.fillStyle = `rgba(${col}, ${s.a})`;
+        ctx.beginPath();
+        ctx.arc(px, py, s.r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      // Expanding emerald RFID mat capture wave on climax peak (local t = 1.1s)
+      const dt = t - 1.1;
+      if (dt >= 0 && dt <= 1.6) {
+        const p = dt / 1.6;
+        ctx.strokeStyle = `rgba(52, 211, 153, ${(1 - p) * 0.85})`;
+        ctx.lineWidth = 8 * (1 - p * 0.6);
+        ctx.beginPath();
+        ctx.ellipse(900, 920, 160 + p * 840, 32 + p * 120, 0, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+    }
+
+    // Explosive slow-motion finish push locked to final -13.6 dB peak (global 62.0s => local 1.1s)
+    tl.fromTo("#s09-stage", { opacity: 0 }, { opacity: 1, duration: 0.25, ease: "power2.out" }, 0);
+    tl.fromTo(
+      "#s09-plate-wrap",
+      { scale: 1.02, y: 12 },
+      { scale: 1.19, y: -22, duration: 6.6, ease: "power2.out" },
+      0
+    );
+    tl.to(fx, { t: 7.0, duration: 7.0, ease: "none", onUpdate: drawFx }, 0);
+
+    tl.fromTo("#s09-title", { opacity: 0, filter: "blur(10px)" }, { opacity: 1, filter: "blur(0px)", duration: 0.35, ease: "power4.out" }, 0.95);
+    tl.fromTo("#s09-badge", { opacity: 0, scale: 0.9 }, { opacity: 1, scale: 1, duration: 0.35, ease: "power4.out" }, 1.25);
+
+    // T10 Emerald Flash-Frame Wipe into 6/6 Official Pass & RP Brand End Card
+    tl.fromTo("#s09-emerald-flash", { opacity: 0 }, { opacity: 0.94, duration: 0.38, ease: "power3.in" }, 6.4);
+    tl.fromTo("#s09-stage", { opacity: 1 }, { opacity: 0, duration: 0.24, ease: "power2.in", immediateRender: false }, 6.74);
+
+    drawFx();
+    window.__timelines["s09-finish"] = tl;
+  </script>
+</template>

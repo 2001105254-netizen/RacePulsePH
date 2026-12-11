@@ -39,6 +39,7 @@ import type {
   RoutePreset,
   RoutePresetVersion,
 } from './types';
+import type { SavedStudioRouteOption } from './savedRoutes';
 
 export interface RouteWorkspaceStore {
   presets: Record<string, RoutePreset>;
@@ -2538,12 +2539,15 @@ export function bindAndPublishRaceRouteCommand(input: {
   checkpointLinks?: Record<string, string>;
   overrideFreeze?: boolean;
   reason?: string;
+  resetForeignCheckpointLinks?: boolean;
+  skipAutoCloudSync?: boolean;
 }): { binding: RaceRouteBinding; publication: PublishedRaceRoute; catalogEntry: RaceRouteCatalogEntry } {
   const store = structuredClone(getRouteStoreSnapshot());
   const version = store.versions[input.versionId];
   if (!version || version.presetId !== input.presetId) {
     throw new Error('Selected preset version does not exist.');
   }
+  const sourcePreset = store.presets[input.presetId];
   const distance = input.race.distances.find((d) => d.id === input.distanceId);
   if (!distance) {
     throw new Error('Selected race distance category was not found.');
@@ -2563,10 +2567,13 @@ export function bindAndPublishRaceRouteCommand(input: {
     throw new Error('A written correction reason is required to override the race-day freeze.');
   }
 
+  const shouldResetForeignLinks = Boolean(
+    input.resetForeignCheckpointLinks || (sourcePreset?.raceId && sourcePreset.raceId !== input.race.id),
+  );
   const requestedLinks = input.checkpointLinks || {};
   const candidateMarkers: RouteMarker[] = version.markers.map((m) => ({
     ...m,
-    timingCheckpointId: requestedLinks[m.id] || m.timingCheckpointId,
+    timingCheckpointId: requestedLinks[m.id] || (shouldResetForeignLinks ? undefined : m.timingCheckpointId),
     visibility: 'public',
     reviewedBy: input.actorUid,
     reviewedAt: new Date().toISOString(),
@@ -2698,8 +2705,152 @@ export function bindAndPublishRaceRouteCommand(input: {
   });
 
   saveToStorage(store);
-  void syncPublicationToCloud({ publication, catalogEntry, binding });
+  if (!input.skipAutoCloudSync) {
+    void syncPublicationToCloud({ publication, catalogEntry, binding });
+  }
   return { binding, publication, catalogEntry };
+}
+
+export async function attachSavedStudioRouteToRace(input: {
+  actorUid: string;
+  actorName: string;
+  race: Race;
+  distanceId: string;
+  option: SavedStudioRouteOption;
+  overrideFreeze?: boolean;
+  reason?: string;
+}): Promise<{
+  binding: RaceRouteBinding;
+  publication: PublishedRaceRoute;
+  catalogEntry: RaceRouteCatalogEntry;
+  cloudSync: PublicationCloudSyncResult;
+}> {
+  const { option } = input;
+  if (!option.readyToAttach) {
+    throw new Error(option.readinessIssue || 'Route needs Start and Finish markers in Route Studio before attaching.');
+  }
+
+  let targetPresetId: string;
+  let targetVersionId: string;
+  let resetForeignCheckpointLinks = false;
+
+  if (option.source === 'preset') {
+    if (!option.presetId) throw new Error('Saved route preset was not found.');
+    const snapshot = getRouteStoreSnapshot();
+    const preset = snapshot.presets[option.presetId];
+    if (!preset || preset.archived) {
+      throw new Error('Saved route preset was not found.');
+    }
+
+    const draft = snapshot.drafts[`${preset.id}::${preset.latestDraftId}`];
+    const latestVersion = preset.latestVersionId ? snapshot.versions[preset.latestVersionId] : undefined;
+    const draftHasGeometry = Boolean(draft && !draft.canonicalGeometry.isCanvasCleared && draft.distanceM > 0);
+    const shouldCreateVersion =
+      !latestVersion ||
+      (draftHasGeometry && draft!.updatedAt > latestVersion.createdAt);
+
+    if (shouldCreateVersion) {
+      if (!draft || !draftHasGeometry) {
+        throw new Error('Saved route draft has no valid geometry.');
+      }
+      const createdVersion = createPresetVersionCommand({
+        actorUid: input.actorUid,
+        actorName: input.actorName,
+        presetId: preset.id,
+        draftId: preset.latestDraftId,
+        expectedRevision: draft.revision,
+        reviewNotes: `Attached to ${input.race.name}`,
+      });
+      targetVersionId = createdVersion.id;
+    } else {
+      targetVersionId = latestVersion!.id;
+    }
+    targetPresetId = preset.id;
+    resetForeignCheckpointLinks = Boolean(preset.raceId && preset.raceId !== input.race.id);
+  } else {
+    const pubId = option.publicationId;
+    if (!pubId) throw new Error('Saved published course could not be loaded.');
+    let sourcePub: PublishedRaceRoute | null = getRouteStoreSnapshot().publications[pubId] || null;
+    if (!sourcePub) {
+      try {
+        const loaded = await loadPublishedCourse(option.originRaceId || '', option.originDistanceId || '', pubId);
+        sourcePub = loaded.publication;
+      } catch {
+        sourcePub = null;
+      }
+    }
+    if (!sourcePub) {
+      try {
+        const snap = await withFirestoreTimeout(
+          getDoc(doc(db, 'publishedRaceRoutes', toValidFirestoreId(pubId, 'pub'))),
+          4000,
+        );
+        if (snap.exists()) {
+          sourcePub = hydrateCloudPublication({ ...(snap.data() as Record<string, unknown>), id: snap.id });
+        }
+      } catch {
+        sourcePub = null;
+      }
+    }
+    if (!sourcePub) {
+      throw new Error('Saved published course could not be loaded.');
+    }
+
+    const distance = input.race.distances.find((d) => d.id === input.distanceId);
+    const copiedMarkers = sourcePub.markers.map((marker) =>
+      sourcePub!.raceId !== input.race.id
+        ? { ...marker, timingCheckpointId: undefined }
+        : { ...marker },
+    );
+    const cloned = createPresetDraftCommand({
+      actorUid: input.actorUid,
+      actorName: input.actorName,
+      title: `${option.title || sourcePub.raceName}${distance ? ` (${distance.label})` : ''}`,
+      region: option.region || 'Philippines',
+      activity: (distance?.km ?? sourcePub.advertisedKm) >= 21 ? 'trail' : 'road',
+      raceId: input.race.id,
+      distanceId: input.distanceId,
+      geometry: structuredClone(sourcePub.canonicalGeometry),
+      markers: copiedMarkers,
+    });
+    const clonedVersion = createPresetVersionCommand({
+      actorUid: input.actorUid,
+      actorName: input.actorName,
+      presetId: cloned.preset.id,
+      draftId: cloned.draft.id,
+      expectedRevision: cloned.draft.revision,
+      reviewNotes: `Cloned and attached to ${input.race.name}`,
+    });
+    targetPresetId = cloned.preset.id;
+    targetVersionId = clonedVersion.id;
+    resetForeignCheckpointLinks = sourcePub.raceId !== input.race.id;
+  }
+
+  const published = bindAndPublishRaceRouteCommand({
+    actorUid: input.actorUid,
+    actorName: input.actorName,
+    race: input.race,
+    distanceId: input.distanceId,
+    presetId: targetPresetId,
+    versionId: targetVersionId,
+    overrideFreeze: input.overrideFreeze,
+    reason: input.reason,
+    resetForeignCheckpointLinks,
+    skipAutoCloudSync: true,
+  });
+
+  const cloudSync = await syncPublicationToCloud({
+    publication: published.publication,
+    catalogEntry: published.catalogEntry,
+    binding: published.binding,
+  });
+
+  return {
+    binding: published.binding,
+    publication: published.publication,
+    catalogEntry: published.catalogEntry,
+    cloudSync,
+  };
 }
 
 export function withdrawPublicationCommand(input: {
@@ -3051,8 +3202,33 @@ export async function refreshRemotePresets(): Promise<void> {
     const snap = await getDocs(collection(db, 'routePresets'));
     if (snap.empty) return;
     const store = structuredClone(getRouteStoreSnapshot());
+    const hydrateTasks: Promise<void>[] = [];
     for (const d of snap.docs) {
-      store.presets[d.id] = { ...(d.data() as RoutePreset), id: d.id };
+      const preset = { ...(d.data() as RoutePreset), id: d.id };
+      store.presets[d.id] = preset;
+      const draftKey = `${d.id}::${preset.latestDraftId}`;
+      if (preset.latestDraftId && !store.drafts[draftKey]) {
+        hydrateTasks.push(
+          getDoc(doc(db, 'routePresets', d.id, 'drafts', preset.latestDraftId)).then((draftSnap) => {
+            if (draftSnap.exists()) {
+              store.drafts[draftKey] = { ...(draftSnap.data() as RouteDraft), id: draftSnap.id };
+            }
+          }),
+        );
+      }
+      if (preset.latestVersionId && !store.versions[preset.latestVersionId]) {
+        const verId = preset.latestVersionId;
+        hydrateTasks.push(
+          getDoc(doc(db, 'routePresets', d.id, 'versions', verId)).then((verSnap) => {
+            if (verSnap.exists()) {
+              store.versions[verId] = { ...(verSnap.data() as RoutePresetVersion), id: verSnap.id };
+            }
+          }),
+        );
+      }
+    }
+    if (hydrateTasks.length > 0) {
+      await Promise.allSettled(hydrateTasks);
     }
     saveToStorage(store);
   } catch {

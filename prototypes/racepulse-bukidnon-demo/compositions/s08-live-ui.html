@@ -1,0 +1,149 @@
+<template>
+  <style>
+    #root {
+      position: absolute;
+      inset: 0;
+      overflow: hidden;
+      background: #0a0a0a;
+    }
+    .s08-stage {
+      position: absolute;
+      inset: 0;
+      background: radial-gradient(ellipse at 26% 50%, #1d1112 0%, #0a0a0a 65%);
+      overflow: hidden;
+    }
+    .s08-wrap {
+      position: absolute;
+      left: 192px;
+      right: 192px;
+      top: 112px;
+      bottom: 112px;
+      display: flex;
+      gap: 44px;
+      align-items: center;
+    }
+    .s08-screen-box {
+      flex: 1.28;
+      height: 760px;
+      border-radius: 22px;
+      border: 3px solid rgba(255, 59, 48, 0.55);
+      background: #121316;
+      overflow: hidden;
+      position: relative;
+      box-shadow: 0 28px 80px rgba(0, 0, 0, 0.85);
+    }
+    .s08-screen-img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+    }
+    .s08-side {
+      flex: 0.72;
+      display: flex;
+      flex-direction: column;
+      gap: 24px;
+    }
+    .s08-kicker {
+      font-family: "JetBrains Mono", monospace;
+      font-size: 30px;
+      font-weight: 700;
+      letter-spacing: 0.12em;
+      color: #34d399;
+    }
+    .s08-title {
+      font-family: "Montserrat", sans-serif;
+      font-size: 56px;
+      font-weight: 900;
+      line-height: 1.06;
+      color: #f8f8fa;
+      text-transform: uppercase;
+    }
+    .s08-stat {
+      padding: 20px 26px;
+      border-radius: 16px;
+      background: #121316;
+      border: 2px solid rgba(255, 255, 255, 0.16);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .s08-stat-green {
+      border-color: rgba(16, 185, 129, 0.8);
+    }
+    .s08-stat-red {
+      border-color: rgba(255, 59, 48, 0.8);
+    }
+    .s08-stat-label {
+      font-family: "JetBrains Mono", monospace;
+      font-size: 28px;
+      font-weight: 700;
+      color: #d4d4dc;
+    }
+    .s08-stat-val {
+      font-family: "Montserrat", sans-serif;
+      font-size: 36px;
+      font-weight: 900;
+      color: #f8f8fa;
+    }
+    .s08-green { color: #34d399; }
+    .s08-red { color: #ff6259; }
+    .s08-strobe {
+      position: absolute;
+      inset: 0;
+      background: linear-gradient(90deg, rgba(204, 37, 28, 0) 0%, rgba(255, 59, 48, 0.85) 50%, rgba(10, 10, 10, 0.98) 90%);
+      pointer-events: none;
+      z-index: 9;
+    }
+  </style>
+  <div id="root" data-composition-id="s08-live-ui" data-width="1920" data-height="1080">
+    <div id="s08-stage" class="s08-stage" data-beat="real-racepulse-live-ui">
+      <div class="s08-wrap">
+        <div id="s08-screen-box" class="s08-screen-box" data-layout-allow-overflow>
+          <img
+            id="s08-screen-img"
+            class="s08-screen-img"
+            src="assets/ui/live-map.png"
+            alt="Verified RacePulsePH live map tracking Malaybalay Bukidnon course and checkpoints"
+          />
+        </div>
+        <div class="s08-side">
+          <div id="s08-kicker" class="s08-kicker">VERIFIED LIVE DATA</div>
+          <h2 id="s08-title" class="s08-title">ZERO MISSED CHECKPOINTS</h2>
+          <div id="s08-st1" class="s08-stat s08-stat-green">
+            <div class="s08-stat-label">HYBRID VERIFICATION</div>
+            <div class="s08-stat-val s08-green">2 RFID · 3 GPS/GPX</div>
+          </div>
+          <div id="s08-st2" class="s08-stat s08-stat-red">
+            <div class="s08-stat-label">BUKIDNON COURSE</div>
+            <div class="s08-stat-val s08-red">3.54 KM · CLOUD LIVE</div>
+          </div>
+          <div id="s08-st3" class="s08-stat">
+            <div class="s08-stat-label">TIMING INTEGRITY</div>
+            <div class="s08-stat-val">ALERTS: 0 · 200 OK</div>
+          </div>
+        </div>
+      </div>
+      <div id="s08-strobe" class="s08-strobe" data-layout-allow-overflow data-layout-ignore></div>
+    </div>
+  </div>
+  <script>
+    const tl = gsap.timeline({ paused: true });
+
+    tl.fromTo("#s08-stage", { opacity: 0 }, { opacity: 1, duration: 0.28, ease: "power2.out" }, 0);
+    tl.fromTo("#s08-screen-box", { scale: 0.94, opacity: 0 }, { scale: 1, opacity: 1, duration: 0.45, ease: "power4.out" }, 0.1);
+    tl.fromTo("#s08-screen-img", { scale: 1.0, x: 0 }, { scale: 1.09, x: -24, duration: 6.4, ease: "power1.inOut" }, 0.2);
+
+    tl.fromTo("#s08-kicker", { opacity: 0, filter: "blur(8px)" }, { opacity: 1, filter: "blur(0px)", duration: 0.22, ease: "power4.out" }, 0.35);
+    tl.fromTo("#s08-title", { opacity: 0, filter: "blur(10px)" }, { opacity: 1, filter: "blur(0px)", duration: 0.3, ease: "power4.out" }, 0.58);
+    tl.fromTo("#s08-st1", { opacity: 0, x: 50 }, { opacity: 1, x: 0, duration: 0.32, ease: "power4.out" }, 1.05);
+    tl.fromTo("#s08-st2", { opacity: 0, x: 50 }, { opacity: 1, x: 0, duration: 0.32, ease: "power4.out" }, 2.05);
+    tl.fromTo("#s08-st3", { opacity: 0, x: 50 }, { opacity: 1, x: 0, duration: 0.32, ease: "power4.out" }, 3.15);
+
+    // T9 Drum-locked crimson strobe wipe into Kaamulan Finish Arch Climax!
+    tl.fromTo("#s08-strobe", { x: -2100, opacity: 0.95 }, { x: 2100, opacity: 0.95, duration: 0.55, ease: "power3.inOut" }, 6.32);
+    tl.fromTo("#s08-stage", { opacity: 1 }, { opacity: 0, duration: 0.22, ease: "power2.in", immediateRender: false }, 6.72);
+
+    window.__timelines["s08-live-ui"] = tl;
+  </script>
+</template>

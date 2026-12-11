@@ -1,0 +1,140 @@
+<template>
+  <style>
+    #root {
+      position: absolute;
+      inset: 0;
+      overflow: hidden;
+      background: transparent;
+    }
+    .s05a-stage {
+      position: absolute;
+      inset: 0;
+      overflow: hidden;
+    }
+    .s05a-plate-wrap {
+      position: absolute;
+      inset: 0;
+    }
+    .s05a-plate {
+      position: absolute;
+      left: 0;
+      top: 0;
+      width: 1920px;
+      height: 1080px;
+      object-fit: cover;
+      display: block;
+    }
+    .s05a-vignette {
+      position: absolute;
+      inset: 0;
+      background:
+        radial-gradient(ellipse at 56% 42%, rgba(10, 10, 10, 0) 36%, rgba(8, 10, 14, 0.78) 100%),
+        linear-gradient(180deg, rgba(10, 10, 10, 0.25) 0%, rgba(10, 10, 10, 0) 45%, rgba(10, 10, 10, 0.84) 100%);
+      pointer-events: none;
+    }
+    .s05a-fx {
+      position: absolute;
+      inset: 0;
+      width: 1920px;
+      height: 1080px;
+      pointer-events: none;
+    }
+    .s05a-copy {
+      position: absolute;
+      left: 192px;
+      bottom: 132px;
+      max-width: 1460px;
+      z-index: 5;
+    }
+    .s05a-line {
+      font-family: "Montserrat", sans-serif;
+      font-size: 62px;
+      font-weight: 800;
+      letter-spacing: -0.02em;
+      color: #f8f8fa;
+      text-transform: uppercase;
+      text-shadow: 0 8px 32px rgba(0, 0, 0, 0.92);
+    }
+    .s05a-dip {
+      position: absolute;
+      inset: 0;
+      background: #0a0a0a;
+      pointer-events: none;
+      z-index: 8;
+    }
+  </style>
+  <div id="root" data-composition-id="s05a-gasp" data-width="1920" data-height="1080">
+    <div id="s05a-stage" class="s05a-stage" data-beat="side-face-gasp">
+      <div id="s05a-plate-wrap" class="s05a-plate-wrap" data-layout-allow-overflow>
+        <img
+          id="s05a-plate"
+          class="s05a-plate"
+          src="assets/frames/04a-side-gasp.jpg"
+          alt="Side profile zoom-in on female trail runner mid-gasp"
+        />
+      </div>
+      <div class="s05a-vignette" data-layout-ignore></div>
+      <canvas id="s05a-fx" class="s05a-fx" width="1920" height="1080" data-layout-ignore></canvas>
+      <div class="s05a-copy">
+        <h2 id="s05a-line" class="s05a-line">WHEN THE CLIMB BREAKS YOUR BREATH</h2>
+      </div>
+      <div id="s05a-dip" class="s05a-dip" data-layout-ignore></div>
+    </div>
+  </div>
+  <script>
+    const tl = gsap.timeline({ paused: true });
+    const canvas = document.getElementById("s05a-fx");
+    const ctx = canvas.getContext("2d");
+    const fx = { t: 0 };
+
+    function drawFx() {
+      ctx.clearRect(0, 0, 1920, 1080);
+      const t = fx.t;
+      // Cold mountain breath vapor plumes drifting out from her parted lips (~1240, 650)
+      for (let b = 0; b < 4; b++) {
+        const p = (t * 0.55 + b * 0.25) % 1;
+        const bx = 1210 + p * 280;
+        const by = 640 + Math.sin(p * 3.1 + b) * 26 - p * 45;
+        const r = 45 + p * 120;
+        const alpha = Math.sin(p * Math.PI) * 0.22;
+        const grad = ctx.createRadialGradient(bx, by, 10, bx, by, r);
+        grad.addColorStop(0, `rgba(224, 236, 245, ${alpha})`);
+        grad.addColorStop(1, "rgba(224, 236, 245, 0)");
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.arc(bx, by, r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    // Tight emotional zoom-in onto her side-profile face mid-gasp
+    tl.fromTo("#s05a-stage", { opacity: 0 }, { opacity: 1, duration: 0.25, ease: "power2.out" }, 0);
+    tl.fromTo(
+      "#s05a-plate-wrap",
+      { scale: 1.03, x: 25, y: 12 },
+      { scale: 1.24, x: -72, y: -24, duration: 5.7, ease: "power1.inOut" },
+      0
+    );
+    tl.to(fx, { t: 5.8, duration: 5.8, ease: "none", onUpdate: drawFx }, 0);
+
+    tl.fromTo(
+      "#s05a-line",
+      { opacity: 0, filter: "blur(8px)" },
+      { opacity: 1, filter: "blur(0px)", duration: 0.4, ease: "power4.out" },
+      0.85
+    );
+    tl.fromTo(
+      "#s05a-line",
+      { opacity: 1, filter: "blur(0px)" },
+      { opacity: 0, filter: "blur(6px)", duration: 0.25, ease: "power2.in", immediateRender: false },
+      4.95
+    );
+
+    // T5 Heartbeat dip-cut into upper-camera eye smile
+    tl.fromTo("#s05a-dip", { opacity: 0 }, { opacity: 0.72, duration: 0.18, ease: "power2.in" }, 5.42);
+    tl.fromTo("#s05a-stage", { opacity: 1 }, { opacity: 0, duration: 0.18, ease: "power2.in", immediateRender: false }, 5.58);
+
+    drawFx();
+    window.__timelines["s05a-gasp"] = tl;
+  </script>
+</template>

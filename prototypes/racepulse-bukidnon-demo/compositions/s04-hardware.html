@@ -1,0 +1,220 @@
+<template>
+  <style>
+    #root {
+      position: absolute;
+      inset: 0;
+      overflow: hidden;
+      background: transparent;
+    }
+    .s04-stage {
+      position: absolute;
+      inset: 0;
+      overflow: hidden;
+    }
+    .s04-plate-wrap {
+      position: absolute;
+      inset: 0;
+    }
+    .s04-plate {
+      position: absolute;
+      left: 0;
+      top: 0;
+      width: 1920px;
+      height: 1080px;
+      object-fit: cover;
+      display: block;
+    }
+    .s04-vignette {
+      position: absolute;
+      inset: 0;
+      background:
+        linear-gradient(180deg, rgba(10, 10, 10, 0.72) 0%, rgba(10, 10, 10, 0.08) 28%, rgba(10, 10, 10, 0.08) 70%, rgba(10, 10, 10, 0.82) 100%);
+      pointer-events: none;
+    }
+    .s04-fx {
+      position: absolute;
+      inset: 0;
+      width: 1920px;
+      height: 1080px;
+      pointer-events: none;
+    }
+    .s04-header {
+      position: absolute;
+      left: 192px;
+      top: 108px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      z-index: 5;
+    }
+    .s04-kicker {
+      font-family: "JetBrains Mono", monospace;
+      font-size: 30px;
+      font-weight: 700;
+      letter-spacing: 0.14em;
+      color: #38bdf8;
+      text-shadow: 0 3px 14px rgba(0, 0, 0, 0.9);
+    }
+    .s04-title {
+      font-family: "Montserrat", sans-serif;
+      font-size: 62px;
+      font-weight: 900;
+      color: #f8f8fa;
+      letter-spacing: -0.02em;
+      text-shadow: 0 6px 28px rgba(0, 0, 0, 0.9);
+    }
+    .s04-badges {
+      position: absolute;
+      left: 192px;
+      right: 192px;
+      bottom: 48px;
+      display: flex;
+      justify-content: space-between;
+      gap: 16px;
+      z-index: 6;
+    }
+    .s04-card {
+      flex: 1;
+      padding: 12px 18px;
+      border-radius: 12px;
+      background: rgba(12, 15, 20, 0.92);
+      border: 2px solid rgba(255, 255, 255, 0.16);
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+    .s04-card-blue {
+      border-color: rgba(56, 189, 248, 0.8);
+    }
+    .s04-card-red {
+      border-color: rgba(255, 59, 48, 0.8);
+    }
+    .s04-card-green {
+      border-color: rgba(16, 185, 129, 0.85);
+    }
+    .s04-label {
+      font-family: "JetBrains Mono", monospace;
+      font-size: 28px;
+      font-weight: 700;
+      color: #d4d4dc;
+      letter-spacing: 0.06em;
+    }
+    .s04-val {
+      font-family: "Montserrat", sans-serif;
+      font-size: 32px;
+      font-weight: 800;
+      color: #f8f8fa;
+    }
+    .s04-val-blue { color: #60a5fa; }
+    .s04-val-red { color: #ff6259; }
+    .s04-val-green { color: #34d399; }
+  </style>
+  <div id="root" data-composition-id="s04-hardware" data-width="1920" data-height="1080">
+    <div id="s04-stage" class="s04-stage" data-beat="hardware-rfid-gps-link">
+      <div id="s04-plate-wrap" class="s04-plate-wrap" data-layout-allow-overflow>
+        <img
+          id="s04-plate"
+          class="s04-plate"
+          src="assets/frames/03b-rfid-blue-mat-4antennas.jpg"
+          alt="Runner wearing race bib 5-001 crossing blue RFID mat flanked by 4 UHF antennas linked to mountain GPS checkpoints"
+        />
+      </div>
+      <div class="s04-vignette" data-layout-ignore></div>
+      <canvas id="s04-fx" class="s04-fx" width="1920" height="1080" data-layout-ignore></canvas>
+
+      <div class="s04-header">
+        <div id="s04-kicker" class="s04-kicker">HYBRID TIMING ARCHITECTURE</div>
+        <h2 id="s04-title" class="s04-title">RFID GATE TO MOUNTAIN GPS</h2>
+      </div>
+
+      <div class="s04-badges">
+        <div id="s04-c1" class="s04-card s04-card-blue">
+          <div class="s04-label">START / FINISH</div>
+          <div class="s04-val s04-val-blue">BLUE RFID MAT</div>
+        </div>
+        <div id="s04-c2" class="s04-card s04-card-blue">
+          <div class="s04-label">GATE ARRAY</div>
+          <div class="s04-val s04-val-blue">4× UHF ANTENNAS</div>
+        </div>
+        <div id="s04-c3" class="s04-card s04-card-red">
+          <div class="s04-label">CHIP TAG</div>
+          <div class="s04-val s04-val-red">RACE BIB #5-001</div>
+        </div>
+        <div id="s04-c4" class="s04-card s04-card-green">
+          <div class="s04-label">TRAIL LOCK</div>
+          <div class="s04-val s04-val-green">LIVE GPS SYNC</div>
+        </div>
+      </div>
+    </div>
+  </div>
+  <script>
+    const tl = gsap.timeline({ paused: true });
+    const canvas = document.getElementById("s04-fx");
+    const ctx = canvas.getContext("2d");
+    const fx = { t: 0 };
+
+    function drawFx() {
+      ctx.clearRect(0, 0, 1920, 1080);
+      const t = fx.t;
+      // Expanding cyan/emerald UHF RF rings radiating from left & right 4-antenna stacks toward bib center (960, 440)
+      const sources = [
+        { x: 355, y: 310, dir: 1 },
+        { x: 355, y: 545, dir: 1 },
+        { x: 1580, y: 310, dir: -1 },
+        { x: 1580, y: 545, dir: -1 },
+      ];
+      for (const s of sources) {
+        for (let k = 0; k < 3; k++) {
+          const phase = ((t * 1.15 + k * 0.33) % 1);
+          const rad = 40 + phase * 320;
+          const alpha = (1 - phase) * 0.52;
+          ctx.strokeStyle = k % 2 === 0 ? `rgba(56, 189, 248, ${alpha})` : `rgba(16, 185, 129, ${alpha})`;
+          ctx.lineWidth = 4;
+          ctx.beginPath();
+          if (s.dir > 0) {
+            ctx.arc(s.x, s.y, rad, -0.58, 0.58);
+          } else {
+            ctx.arc(s.x, s.y, rad, Math.PI - 0.58, Math.PI + 0.58);
+          }
+          ctx.stroke();
+        }
+      }
+      // Glowing GPS pulse ring rippling along the blue mat & up the mountain trail
+      const matPhase = (t * 0.9) % 1;
+      ctx.strokeStyle = `rgba(56, 189, 248, ${(1 - matPhase) * 0.48})`;
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.ellipse(960, 815, 140 + matPhase * 420, 26 + matPhase * 46, 0, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    tl.fromTo("#s04-stage", { opacity: 0 }, { opacity: 1, duration: 0.25, ease: "power2.out" }, 0);
+    tl.fromTo(
+      "#s04-plate-wrap",
+      { scale: 1.16, x: 75, y: 0 },
+      { scale: 1.04, x: 0, y: -10, duration: 1.1, ease: "power3.out" },
+      0
+    );
+    tl.to("#s04-plate-wrap", { scale: 1.12, y: -18, duration: 5.3, ease: "power1.inOut" }, 1.1);
+    tl.to(fx, { t: 6.7, duration: 6.7, ease: "none", onUpdate: drawFx }, 0);
+
+    tl.fromTo("#s04-kicker", { opacity: 0, filter: "blur(8px)" }, { opacity: 1, filter: "blur(0px)", duration: 0.22, ease: "power4.out" }, 0.4);
+    tl.fromTo("#s04-title", { opacity: 0, filter: "blur(10px)" }, { opacity: 1, filter: "blur(0px)", duration: 0.3, ease: "power4.out" }, 0.65);
+
+    const cards = ["#s04-c1", "#s04-c2", "#s04-c3", "#s04-c4"];
+    cards.forEach((sel, idx) => {
+      tl.fromTo(
+        sel,
+        { opacity: 0, y: 28, scale: 0.96 },
+        { opacity: 1, y: 0, scale: 1, duration: 0.32, ease: "power4.out" },
+        0.95 + idx * 0.28
+      );
+    });
+
+    // T4 Audio-Vacuum Smash-Cut darkening before Scene 5A Mid-Gasp
+    tl.fromTo("#s04-stage", { opacity: 1 }, { opacity: 0, duration: 0.25, ease: "power3.in", immediateRender: false }, 6.4);
+
+    drawFx();
+    window.__timelines["s04-hardware"] = tl;
+  </script>
+</template>

@@ -5,8 +5,23 @@ import { getDownloadURL, ref as storageRef, uploadBytes } from 'firebase/storage
 import { auth, db } from '../firebase';
 import { storage } from '../firebaseStorage';
 import { dataUrlToImageBlob, imageExtensionForMime, resizeImageToDataUrl, resizeImageToDataUrlContain } from '../lib/image';
-import { subscribeRacePublishedCourses } from '../lib/routes/routeStore';
-import type { PublishedRaceRoute } from '../lib/routes/types';
+import {
+  attachSavedStudioRouteToRace,
+  getPublishedCoursesForRace,
+  getRouteStoreSnapshot,
+  refreshRemotePresets,
+  subscribePublishedCatalog,
+  subscribeRacePublishedCourses,
+  subscribeRouteStore,
+  type RouteWorkspaceStore,
+} from '../lib/routes/routeStore';
+import {
+  collectSavedStudioRoutes,
+  formatSavedRouteOptionLabel,
+  sortSavedRoutesForDistance,
+  type SavedStudioRouteOption,
+} from '../lib/routes/savedRoutes';
+import type { PublishedRaceRoute, RaceRouteCatalogEntry } from '../lib/routes/types';
 import { AgeCategory, Checkpoint, CheckpointType, Gender, Race, RaceBibCustomFont, RaceBibFont, RaceBibTemplate, RaceDistance, RaceDistanceCoupon, RaceEntryCategory, RunnerProfile, UserProfile, UserRole } from '../types';
 import {
   buildCouponBatchOperations,
@@ -417,6 +432,13 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
   const [qrRace, setQrRace] = useState<Race | null>(null);
   const [freeSlotRace, setFreeSlotRace] = useState<Race | null>(null);
   const [attachedCourses, setAttachedCourses] = useState<PublishedRaceRoute[]>([]);
+  const [routeStoreState, setRouteStoreState] = useState<RouteWorkspaceStore>(() => getRouteStoreSnapshot());
+  const [publishedCatalog, setPublishedCatalog] = useState<RaceRouteCatalogEntry[]>([]);
+  const [selectedSavedRouteByDistance, setSelectedSavedRouteByDistance] = useState<Record<string, string>>({});
+  const [pendingCourseAttachments, setPendingCourseAttachments] = useState<Record<string, string>>({});
+  const [replacingCourseDistanceId, setReplacingCourseDistanceId] = useState<string | null>(null);
+  const [attachingDistanceId, setAttachingDistanceId] = useState<string | null>(null);
+  const [courseFreezeReason, setCourseFreezeReason] = useState('');
   const [raceSearch, setRaceSearch] = useState('');
 
   const setupSnapshot = useMemo<RaceSetupDraftData>(
@@ -652,13 +674,41 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
     },
   });
 
+  const canViewRoutes = can('routes.view');
+
   useEffect(() => {
-    if (isE2e || !editingId) {
+    if (!canViewRoutes) return;
+    const unsubStore = subscribeRouteStore(setRouteStoreState);
+    if (isE2e) {
+      return unsubStore;
+    }
+    const unsubCatalog = subscribePublishedCatalog(setPublishedCatalog);
+    void refreshRemotePresets();
+    return () => {
+      unsubStore();
+      unsubCatalog();
+    };
+  }, [canViewRoutes, isE2e]);
+
+  useEffect(() => {
+    if (!editingId) {
       setAttachedCourses([]);
       return;
     }
+    if (isE2e) {
+      setAttachedCourses(getPublishedCoursesForRace(editingId));
+      return;
+    }
     return subscribeRacePublishedCourses(editingId, setAttachedCourses);
-  }, [editingId, isE2e]);
+  }, [editingId, isE2e, routeStoreState]);
+
+  useEffect(() => {
+    const validIds = new Set(distances.map((d) => d.id));
+    setPendingCourseAttachments((prev) => {
+      const next = Object.fromEntries(Object.entries(prev).filter(([distanceId]) => validIds.has(distanceId)));
+      return Object.keys(next).length === Object.keys(prev).length ? prev : next;
+    });
+  }, [distances]);
 
   useEffect(() => {
     if (isE2e || !editingId || !can('payment.configure')) {
@@ -1022,6 +1072,10 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
     setRunnerNameStrokeWidth(0);
     setBibNumberFont('mono');
     setRunnerNameFont('display');
+    setSelectedSavedRouteByDistance({});
+    setPendingCourseAttachments({});
+    setReplacingCourseDistanceId(null);
+    setCourseFreezeReason('');
     setError('');
     setCleanSnapshotJson(
       JSON.stringify({
@@ -1262,6 +1316,10 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
     setRunnerNameStrokeWidth(editSnapshot.runnerNameStrokeWidth);
     setBibNumberFont(editSnapshot.bibNumberFont);
     setRunnerNameFont(editSnapshot.runnerNameFont);
+    setSelectedSavedRouteByDistance({});
+    setPendingCourseAttachments({});
+    setReplacingCourseDistanceId(null);
+    setCourseFreezeReason('');
     setError('');
     setCleanSnapshotJson(JSON.stringify(editSnapshot));
   };
@@ -1831,6 +1889,52 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
         }
       }
 
+      if (canAttachSavedCourses) {
+        const savedDistanceIds = new Set(savedDistances.map((distance) => distance.id));
+        const queuedEntries = Object.entries(pendingCourseAttachments)
+          .filter(([distanceId, optionKey]) => savedDistanceIds.has(distanceId) && savedRouteByKey.get(optionKey)?.readyToAttach);
+        if (queuedEntries.length > 0) {
+          let attachedCount = 0;
+          const attachFailures: string[] = [];
+          const targetStarted = Boolean(
+            existing &&
+              (existing.gunStartTime || existing.completedAt || (existing.waveStartTimes && Object.keys(existing.waveStartTimes).length > 0)),
+          );
+          for (const [distanceId, optionKey] of queuedEntries) {
+            const option = savedRouteByKey.get(optionKey);
+            if (!option) continue;
+            try {
+              await attachSavedStudioRouteToRace({
+                actorUid,
+                actorName: actorDisplayName?.trim() || 'Organizer',
+                race: record,
+                distanceId,
+                option,
+                overrideFreeze: targetStarted,
+                reason: courseFreezeReason.trim() || undefined,
+              });
+              attachedCount += 1;
+            } catch (attachErr) {
+              const distLabel = savedDistances.find((d) => d.id === distanceId)?.label || distanceId;
+              attachFailures.push(`${distLabel}: ${attachErr instanceof Error ? attachErr.message : 'Attach failed'}`);
+            }
+          }
+          setPendingCourseAttachments({});
+          setSelectedSavedRouteByDistance({});
+          setCourseFreezeReason('');
+          if (attachedCount > 0 || attachFailures.length > 0) {
+            notify({
+              tone: attachFailures.length > 0 ? 'info' : 'success',
+              title: attachFailures.length > 0 ? 'Race saved with course warnings' : 'Saved routes attached',
+              message:
+                attachFailures.length > 0
+                  ? `${attachedCount} course(s) attached. Could not attach: ${attachFailures.join('; ')}`
+                  : `${attachedCount} saved Route Studio ${attachedCount === 1 ? 'course was' : 'courses were'} attached and published.`,
+            });
+          }
+        }
+      }
+
       raceSetupDraft.clearCurrentDraft();
       if (!existing) {
         loadForEdit(record, 'courses');
@@ -2015,6 +2119,94 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
   };
 
   const editingRace = editingId ? races.find((race) => race.id === editingId) : undefined;
+  const canAttachSavedCourses = can('routes.view') && can('routes.assign') && can('routes.publish');
+  const savedStudioRoutes = useMemo<SavedStudioRouteOption[]>(
+    () => collectSavedStudioRoutes(routeStoreState, publishedCatalog),
+    [routeStoreState, publishedCatalog],
+  );
+  const savedRouteByKey = useMemo(
+    () => new Map(savedStudioRoutes.map((route) => [route.key, route])),
+    [savedStudioRoutes],
+  );
+  const editingRaceTimingStarted = Boolean(
+    editingRace &&
+      (editingRace.gunStartTime ||
+        editingRace.completedAt ||
+        (editingRace.waveStartTimes && Object.keys(editingRace.waveStartTimes).length > 0)),
+  );
+  const sortedDraftDistances = useMemo(
+    () => [...distances].sort((a, b) => a.km - b.km),
+    [distances],
+  );
+  const unsavedDraftDistances = useMemo(() => {
+    if (!editingRace) return sortedDraftDistances;
+    const savedIds = new Set(editingRace.distances.map((distance) => distance.id));
+    return sortedDraftDistances.filter((distance) => !savedIds.has(distance.id));
+  }, [editingRace, sortedDraftDistances]);
+
+  const handleAttachSavedCourseNow = async (distanceId: string, optionKey: string) => {
+    if (!editingRace || !canAttachSavedCourses || attachingDistanceId) return;
+    const option = savedRouteByKey.get(optionKey);
+    if (!option) {
+      notify({ tone: 'error', title: 'Select a saved route', message: 'Choose a valid Route Studio course first.' });
+      return;
+    }
+    if (!option.readyToAttach) {
+      notify({
+        tone: 'error',
+        title: 'Route is incomplete',
+        message: option.readinessIssue || 'Open this route in Route Studio and add Start and Finish markers first.',
+      });
+      return;
+    }
+    if (editingRaceTimingStarted && !courseFreezeReason.trim()) {
+      notify({
+        tone: 'error',
+        title: 'Override reason required',
+        message: 'Race timing has started. Enter a short correction reason before attaching or replacing a course.',
+      });
+      return;
+    }
+
+    setAttachingDistanceId(distanceId);
+    try {
+      const res = await attachSavedStudioRouteToRace({
+        actorUid,
+        actorName: actorDisplayName?.trim() || 'Organizer',
+        race: editingRace,
+        distanceId,
+        option,
+        overrideFreeze: editingRaceTimingStarted,
+        reason: courseFreezeReason.trim() || undefined,
+      });
+      setReplacingCourseDistanceId(null);
+      setCourseFreezeReason('');
+      setSelectedSavedRouteByDistance((prev) => {
+        const next = { ...prev };
+        delete next[distanceId];
+        return next;
+      });
+      if (isE2e) {
+        setAttachedCourses(getPublishedCoursesForRace(editingRace.id));
+      }
+      notify({
+        tone: res.cloudSync.state === 'failed' ? 'info' : 'success',
+        title: res.cloudSync.state === 'failed' ? 'Attached locally (sync warning)' : 'Course attached and published',
+        message:
+          res.cloudSync.state === 'failed'
+            ? res.cloudSync.message || `Attached "${option.title}" to ${res.publication.distanceLabel}, but cloud sync failed.`
+            : `"${option.title}" is now published on ${res.publication.distanceLabel} (v${res.publication.versionNumber}).`,
+      });
+    } catch (attachErr) {
+      notify({
+        tone: 'error',
+        title: 'Could not attach route',
+        message: attachErr instanceof Error ? attachErr.message : 'Try again or inspect the route in Route Studio.',
+      });
+    } finally {
+      setAttachingDistanceId(null);
+    }
+  };
   const redirectValidationState = useMemo(
     () => validateRegistrationRedirectConfig(registrationRedirectEnabled, registrationRedirectUrl),
     [registrationRedirectEnabled, registrationRedirectUrl],
@@ -2652,54 +2844,334 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
               )}
             </div>
             <p className="mt-3 text-xs text-[var(--text-secondary)]">GPS lock: within 45 to 55 m of the route, with an exit buffer up to 68 m. Checkpoints use a 35 to 60 m detection zone and require the correct section of the course.</p>
-            {!editingId && <p className="mt-3 text-sm font-semibold text-[var(--text-primary)]">Save the event and its distances first to attach published courses.</p>}
-            {editingId && (
-              <div className="mt-3 space-y-2">
-                {attachedCourses.length > 0 ? (
-                  attachedCourses.map((course) => (
-                    <div
-                      key={course.id}
-                      className="flex flex-wrap items-center justify-between gap-2 rounded-[12px] border border-emerald-500/25 bg-emerald-500/5 px-3 py-2.5 text-xs"
-                    >
-                      <div className="min-w-0">
-                        <p className="font-semibold text-[var(--text-primary)]">
-                          {course.distanceLabel} · {(course.measuredDistanceM / 1000).toFixed(2)} km · +{Math.round(course.elevationGainM)} m gain
-                        </p>
-                        <p className="text-[var(--text-secondary)]">
-                          Published v{course.versionNumber} · Visible to all runners on event details
-                        </p>
-                      </div>
-                      {can('routes.view') && (can('routes.assign') || can('routes.edit')) && (
-                        <a
-                          href={`/route-studio?raceId=${encodeURIComponent(editingId)}&distanceId=${encodeURIComponent(course.distanceId)}`}
-                          onClick={(e) => {
-                            e.preventDefault();
-                            window.dispatchEvent(
-                              new CustomEvent('racepulse:navigate', {
-                                detail: {
-                                  url: `/route-studio?raceId=${encodeURIComponent(editingId)}&distanceId=${encodeURIComponent(course.distanceId)}`,
-                                },
-                              }),
-                            );
-                          }}
-                          className="inline-flex min-h-9 items-center rounded-lg border border-[var(--border-default)] bg-[var(--surface-card)] px-2.5 font-semibold text-[var(--text-primary)] hover:border-red-600/50"
-                        >
-                          Edit course
-                        </a>
-                      )}
+            {!editingId && (
+              <div className="mt-3 space-y-2.5">
+                {canAttachSavedCourses && savedStudioRoutes.length > 0 ? (
+                  <>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <p className="text-sm font-semibold text-[var(--text-primary)]">Saved Route Studio routes</p>
+                      <span className="text-xs text-[var(--text-secondary)]">
+                        {savedStudioRoutes.length} {savedStudioRoutes.length === 1 ? 'route' : 'routes'} available. Selected routes attach automatically when you create the race.
+                      </span>
                     </div>
-                  ))
+                    {sortedDraftDistances.length > 0 ? (
+                      <div className="space-y-2">
+                        {sortedDraftDistances.map((distance) => {
+                          const distLabel = `${distance.km}K`;
+                          const sortedOptions = sortSavedRoutesForDistance(savedStudioRoutes, distance.km);
+                          const queuedKey = pendingCourseAttachments[distance.id] || '';
+                          const queuedRoute = queuedKey ? savedRouteByKey.get(queuedKey) : undefined;
+                          const selectedKey = selectedSavedRouteByDistance[distance.id] ?? queuedKey ?? '';
+                          const selectedOption = selectedKey ? savedRouteByKey.get(selectedKey) : undefined;
+                          const isQueuedSame = Boolean(queuedKey && queuedKey === selectedKey);
+                          return (
+                            <div
+                              key={distance.id}
+                              className="flex flex-col gap-2.5 rounded-[12px] border border-[var(--border-default)] bg-[var(--surface-card)] p-3 sm:flex-row sm:items-center sm:justify-between"
+                            >
+                              <div className="min-w-0">
+                                <p className="text-sm font-semibold text-[var(--text-primary)]">{distLabel}</p>
+                                {queuedRoute ? (
+                                  <p className="text-xs font-medium text-emerald-700 dark:text-emerald-400">
+                                    Queued for creation: {queuedRoute.title} ({(queuedRoute.distanceM / 1000).toFixed(2)} km)
+                                  </p>
+                                ) : (
+                                  <p className="text-xs text-[var(--text-secondary)]">No saved route queued yet</p>
+                                )}
+                              </div>
+                              <div className="flex flex-wrap items-center gap-2 sm:flex-nowrap">
+                                <select
+                                  aria-label={`Saved route for ${distLabel}`}
+                                  value={selectedKey}
+                                  onChange={(event) => {
+                                    const nextKey = event.target.value;
+                                    setSelectedSavedRouteByDistance((prev) => ({ ...prev, [distance.id]: nextKey }));
+                                  }}
+                                  className="min-h-11 w-full rounded-lg border border-[var(--border-default)] bg-[var(--surface-page)] px-3 text-xs text-[var(--text-primary)] sm:w-64"
+                                >
+                                  <option value="">Choose saved Route Studio course...</option>
+                                  {sortedOptions.map((option) => (
+                                    <option key={option.key} value={option.key} disabled={!option.readyToAttach}>
+                                      {formatSavedRouteOptionLabel(option)}
+                                    </option>
+                                  ))}
+                                </select>
+                                {queuedRoute && (isQueuedSame || !selectedKey) ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setPendingCourseAttachments((prev) => {
+                                        const next = { ...prev };
+                                        delete next[distance.id];
+                                        return next;
+                                      });
+                                      setSelectedSavedRouteByDistance((prev) => {
+                                        const next = { ...prev };
+                                        delete next[distance.id];
+                                        return next;
+                                      });
+                                    }}
+                                    className="inline-flex min-h-11 shrink-0 items-center rounded-lg border border-red-500/35 px-3 text-xs font-semibold text-red-700 hover:bg-red-500/10 dark:text-red-400"
+                                  >
+                                    Remove
+                                  </button>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    disabled={!selectedOption?.readyToAttach}
+                                    onClick={() => {
+                                      if (!selectedOption?.readyToAttach) return;
+                                      setPendingCourseAttachments((prev) => ({ ...prev, [distance.id]: selectedOption.key }));
+                                    }}
+                                    className="inline-flex min-h-11 shrink-0 items-center rounded-lg border border-red-600/40 bg-red-600/10 px-3 text-xs font-semibold text-red-700 transition hover:bg-red-700 hover:text-white disabled:cursor-not-allowed disabled:opacity-50 dark:text-red-400"
+                                  >
+                                    Queue route
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <p className="rounded-[12px] border border-[var(--border-subtle)] bg-[var(--surface-card)] px-3 py-2 text-xs text-[var(--text-secondary)]">
+                        Add race distances in Distances &amp; categories first, then attach any of your {savedStudioRoutes.length} saved Route Studio {savedStudioRoutes.length === 1 ? 'route' : 'routes'} before creating the event.
+                      </p>
+                    )}
+                  </>
                 ) : (
-                  <p className="rounded-[12px] border border-[var(--border-subtle)] bg-[var(--surface-card)] px-3 py-2 text-xs text-[var(--text-secondary)]">
-                    No Route Studio course attached yet. Open Route Studio above to draw or import a route, tag ground surfaces (road, dirt, grass, rocky), and click Attach &amp; Publish to Event.
+                  <p className="text-sm font-semibold text-[var(--text-primary)]">
+                    Save the event and its distances first to attach published courses, or save a reusable course in Route Studio to attach it during setup.
                   </p>
                 )}
-                {editingRace?.distances.filter((distance) => !attachedCourses.some((course) => course.distanceId === distance.id)).map((distance) => (
-                  <div key={distance.id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border-default)] bg-[var(--surface-card)] p-3">
-                    <div><p className="text-sm font-semibold text-[var(--text-primary)]">{distance.label}</p><p className="text-xs text-[var(--text-secondary)]">No published course</p></div>
-                    {can('routes.view') && (can('routes.assign') || can('routes.edit') || can('routes.create')) && <a href={`/route-studio?raceId=${encodeURIComponent(editingId)}&distanceId=${encodeURIComponent(distance.id)}`} onClick={(event) => { event.preventDefault(); window.dispatchEvent(new CustomEvent('racepulse:navigate', { detail: { url: event.currentTarget.getAttribute('href') } })); }} className="inline-flex items-center min-h-11 rounded-lg border border-[var(--border-default)] px-3 text-sm font-semibold text-red-700 dark:text-red-400">Attach course</a>}
+              </div>
+            )}
+            {editingId && (
+              <div className="mt-3 space-y-2">
+                {editingRaceTimingStarted && canAttachSavedCourses && savedStudioRoutes.length > 0 && (
+                  <div className="rounded-[12px] border border-amber-500/35 bg-amber-500/10 p-3 text-xs space-y-2">
+                    <p className="font-semibold text-amber-800 dark:text-amber-300">
+                      Race timing has started. Enter an override reason before attaching or swapping a saved course.
+                    </p>
+                    <input
+                      type="text"
+                      value={courseFreezeReason}
+                      onChange={(event) => setCourseFreezeReason(event.target.value)}
+                      placeholder="Override reason (for example, pre-gun route fix)"
+                      className="min-h-11 w-full rounded-lg border border-amber-500/40 bg-[var(--surface-page)] px-3 text-xs text-[var(--text-primary)]"
+                    />
                   </div>
-                ))}
+                )}
+                {attachedCourses.length > 0 ? (
+                  attachedCourses.map((course) => {
+                    const isReplacing = replacingCourseDistanceId === course.distanceId;
+                    const sortedOptions = sortSavedRoutesForDistance(savedStudioRoutes, course.advertisedKm, editingId);
+                    const selectedReplaceKey = selectedSavedRouteByDistance[course.distanceId] || '';
+                    const selectedReplaceOption = selectedReplaceKey ? savedRouteByKey.get(selectedReplaceKey) : undefined;
+                    const isBusy = attachingDistanceId === course.distanceId;
+                    return (
+                      <div
+                        key={course.id}
+                        className="space-y-2 rounded-[12px] border border-emerald-500/25 bg-emerald-500/5 px-3 py-2.5 text-xs"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="min-w-0">
+                            <p className="font-semibold text-[var(--text-primary)]">
+                              {course.distanceLabel} · {(course.measuredDistanceM / 1000).toFixed(2)} km · +{Math.round(course.elevationGainM)} m gain
+                            </p>
+                            <p className="text-[var(--text-secondary)]">
+                              Published v{course.versionNumber} · Visible to all runners on event details
+                            </p>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            {canAttachSavedCourses && savedStudioRoutes.length > 0 && (
+                              <button
+                                type="button"
+                                disabled={Boolean(attachingDistanceId)}
+                                onClick={() => setReplacingCourseDistanceId((prev) => (prev === course.distanceId ? null : course.distanceId))}
+                                className="inline-flex min-h-9 items-center rounded-lg border border-[var(--border-default)] bg-[var(--surface-card)] px-2.5 font-semibold text-[var(--text-primary)] hover:border-red-600/50 disabled:opacity-50"
+                              >
+                                {isReplacing ? 'Close picker' : 'Replace route'}
+                              </button>
+                            )}
+                            {can('routes.view') && (can('routes.assign') || can('routes.edit')) && (
+                              <a
+                                href={`/route-studio?raceId=${encodeURIComponent(editingId)}&distanceId=${encodeURIComponent(course.distanceId)}`}
+                                onClick={(e) => {
+                                  e.preventDefault();
+                                  window.dispatchEvent(
+                                    new CustomEvent('racepulse:navigate', {
+                                      detail: {
+                                        url: `/route-studio?raceId=${encodeURIComponent(editingId)}&distanceId=${encodeURIComponent(course.distanceId)}`,
+                                      },
+                                    }),
+                                  );
+                                }}
+                                className="inline-flex min-h-9 items-center rounded-lg border border-[var(--border-default)] bg-[var(--surface-card)] px-2.5 font-semibold text-[var(--text-primary)] hover:border-red-600/50"
+                              >
+                                Edit course
+                              </a>
+                            )}
+                          </div>
+                        </div>
+                        {isReplacing && canAttachSavedCourses && savedStudioRoutes.length > 0 && (
+                          <div className="flex flex-wrap items-center gap-2 border-t border-emerald-500/20 pt-2">
+                            <select
+                              aria-label={`Replace saved route for ${course.distanceLabel}`}
+                              value={selectedReplaceKey}
+                              onChange={(event) => {
+                                const nextKey = event.target.value;
+                                setSelectedSavedRouteByDistance((prev) => ({ ...prev, [course.distanceId]: nextKey }));
+                              }}
+                              className="min-h-11 min-w-0 flex-1 rounded-lg border border-[var(--border-default)] bg-[var(--surface-page)] px-3 text-xs text-[var(--text-primary)]"
+                            >
+                              <option value="">Choose replacement Route Studio course...</option>
+                              {sortedOptions.map((option) => (
+                                <option key={option.key} value={option.key} disabled={!option.readyToAttach}>
+                                  {formatSavedRouteOptionLabel(option)}
+                                </option>
+                              ))}
+                            </select>
+                            <button
+                              type="button"
+                              disabled={!selectedReplaceOption?.readyToAttach || isBusy}
+                              onClick={() => void handleAttachSavedCourseNow(course.distanceId, selectedReplaceKey)}
+                              className="inline-flex min-h-11 shrink-0 items-center rounded-lg border border-red-600/40 bg-red-600 px-3 text-xs font-semibold text-white transition hover:bg-red-700 disabled:cursor-not-allowed disabled:opacity-50"
+                            >
+                              {isBusy ? 'Attaching...' : 'Apply route'}
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })
+                ) : (
+                  <p className="rounded-[12px] border border-[var(--border-subtle)] bg-[var(--surface-card)] px-3 py-2 text-xs text-[var(--text-secondary)]">
+                    No Route Studio course attached yet. {canAttachSavedCourses && savedStudioRoutes.length > 0 ? 'Attach a saved Route Studio route below or open Route Studio to draw a new one.' : 'Open Route Studio above to draw or import a route, tag ground surfaces (road, dirt, grass, rocky), and click Attach & Publish to Event.'}
+                  </p>
+                )}
+                {editingRace?.distances.filter((distance) => !attachedCourses.some((course) => course.distanceId === distance.id)).map((distance) => {
+                  const sortedOptions = sortSavedRoutesForDistance(savedStudioRoutes, distance.km, editingId);
+                  const selectedKey = selectedSavedRouteByDistance[distance.id] || '';
+                  const selectedOption = selectedKey ? savedRouteByKey.get(selectedKey) : undefined;
+                  const isBusy = attachingDistanceId === distance.id;
+                  return (
+                    <div key={distance.id} className="flex flex-col gap-2.5 rounded-lg border border-[var(--border-default)] bg-[var(--surface-card)] p-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <p className="text-sm font-semibold text-[var(--text-primary)]">{distance.label}</p>
+                          <p className="text-xs text-[var(--text-secondary)]">No published course</p>
+                        </div>
+                        {can('routes.view') && (can('routes.assign') || can('routes.edit') || can('routes.create')) && (
+                          <a
+                            href={`/route-studio?raceId=${encodeURIComponent(editingId)}&distanceId=${encodeURIComponent(distance.id)}`}
+                            onClick={(event) => {
+                              event.preventDefault();
+                              window.dispatchEvent(new CustomEvent('racepulse:navigate', { detail: { url: event.currentTarget.getAttribute('href') } }));
+                            }}
+                            className="inline-flex min-h-11 items-center rounded-lg border border-[var(--border-default)] px-3 text-sm font-semibold text-red-700 hover:border-red-600/50 dark:text-red-400"
+                          >
+                            Route Studio
+                          </a>
+                        )}
+                      </div>
+                      {canAttachSavedCourses && savedStudioRoutes.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-2 border-t border-[var(--border-subtle)] pt-2">
+                          <select
+                            aria-label={`Saved route for ${distance.label}`}
+                            value={selectedKey}
+                            onChange={(event) => {
+                              const nextKey = event.target.value;
+                              setSelectedSavedRouteByDistance((prev) => ({ ...prev, [distance.id]: nextKey }));
+                            }}
+                            className="min-h-11 min-w-0 flex-1 rounded-lg border border-[var(--border-default)] bg-[var(--surface-page)] px-3 text-xs text-[var(--text-primary)]"
+                          >
+                            <option value="">Attach saved Route Studio course...</option>
+                            {sortedOptions.map((option) => (
+                              <option key={option.key} value={option.key} disabled={!option.readyToAttach}>
+                                {formatSavedRouteOptionLabel(option)}
+                              </option>
+                            ))}
+                          </select>
+                          <button
+                            type="button"
+                            disabled={!selectedOption?.readyToAttach || Boolean(attachingDistanceId)}
+                            onClick={() => void handleAttachSavedCourseNow(distance.id, selectedKey)}
+                            className="inline-flex min-h-11 shrink-0 items-center rounded-lg border border-red-600/40 bg-red-600/10 px-3 text-xs font-semibold text-red-700 transition hover:bg-red-700 hover:text-white disabled:cursor-not-allowed disabled:opacity-50 dark:text-red-400"
+                          >
+                            {isBusy ? 'Attaching...' : 'Attach route'}
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+                {canAttachSavedCourses && savedStudioRoutes.length > 0 && unsavedDraftDistances.map((distance) => {
+                  const distLabel = `${distance.km}K`;
+                  const sortedOptions = sortSavedRoutesForDistance(savedStudioRoutes, distance.km, editingId);
+                  const queuedKey = pendingCourseAttachments[distance.id] || '';
+                  const queuedRoute = queuedKey ? savedRouteByKey.get(queuedKey) : undefined;
+                  const selectedKey = selectedSavedRouteByDistance[distance.id] ?? queuedKey ?? '';
+                  const selectedOption = selectedKey ? savedRouteByKey.get(selectedKey) : undefined;
+                  const isQueuedSame = Boolean(queuedKey && queuedKey === selectedKey);
+                  return (
+                    <div key={distance.id} className="flex flex-col gap-2 rounded-lg border border-dashed border-[var(--border-default)] bg-[var(--surface-card)] p-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <p className="text-sm font-semibold text-[var(--text-primary)]">{distLabel} (unsaved distance)</p>
+                          <p className="text-xs text-[var(--text-secondary)]">
+                            {queuedRoute ? `Queued to attach on save: ${queuedRoute.title}` : 'Select a saved route to attach when you click Save Changes.'}
+                          </p>
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <select
+                          aria-label={`Saved route for unsaved ${distLabel}`}
+                          value={selectedKey}
+                          onChange={(event) => {
+                            const nextKey = event.target.value;
+                            setSelectedSavedRouteByDistance((prev) => ({ ...prev, [distance.id]: nextKey }));
+                          }}
+                          className="min-h-11 min-w-0 flex-1 rounded-lg border border-[var(--border-default)] bg-[var(--surface-page)] px-3 text-xs text-[var(--text-primary)]"
+                        >
+                          <option value="">Choose saved Route Studio course...</option>
+                          {sortedOptions.map((option) => (
+                            <option key={option.key} value={option.key} disabled={!option.readyToAttach}>
+                              {formatSavedRouteOptionLabel(option)}
+                            </option>
+                          ))}
+                        </select>
+                        {queuedRoute && (isQueuedSame || !selectedKey) ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setPendingCourseAttachments((prev) => {
+                                const next = { ...prev };
+                                delete next[distance.id];
+                                return next;
+                              });
+                            }}
+                            className="inline-flex min-h-11 shrink-0 items-center rounded-lg border border-red-500/35 px-3 text-xs font-semibold text-red-700 hover:bg-red-500/10 dark:text-red-400"
+                          >
+                            Remove
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={!selectedOption?.readyToAttach}
+                            onClick={() => {
+                              if (!selectedOption?.readyToAttach) return;
+                              setPendingCourseAttachments((prev) => ({ ...prev, [distance.id]: selectedOption.key }));
+                            }}
+                            className="inline-flex min-h-11 shrink-0 items-center rounded-lg border border-red-600/40 bg-red-600/10 px-3 text-xs font-semibold text-red-700 transition hover:bg-red-700 hover:text-white disabled:cursor-not-allowed disabled:opacity-50 dark:text-red-400"
+                          >
+                            Queue for save
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
             )}
             <div className="border-t border-[var(--border-default)] mt-4 pt-4"><p className="text-sm font-semibold text-[var(--text-primary)]">GPX download for event page</p><p className="text-xs text-[var(--text-secondary)] mt-1">Optional file for runners to download. GPS race tracking uses the published distance course above.</p></div>

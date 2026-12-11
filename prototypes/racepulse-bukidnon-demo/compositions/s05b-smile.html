@@ -1,0 +1,163 @@
+<template>
+  <style>
+    #root {
+      position: absolute;
+      inset: 0;
+      overflow: hidden;
+      background: transparent;
+    }
+    .s05b-stage {
+      position: absolute;
+      inset: 0;
+      overflow: hidden;
+    }
+    .s05b-plate-wrap {
+      position: absolute;
+      inset: 0;
+    }
+    .s05b-plate {
+      position: absolute;
+      left: 0;
+      top: 0;
+      width: 1920px;
+      height: 1080px;
+      object-fit: cover;
+      display: block;
+    }
+    .s05b-vignette {
+      position: absolute;
+      inset: 0;
+      background:
+        radial-gradient(ellipse at 50% 42%, rgba(10, 10, 10, 0) 34%, rgba(10, 10, 10, 0.72) 100%),
+        linear-gradient(180deg, rgba(10, 10, 10, 0.2) 0%, rgba(10, 10, 10, 0) 48%, rgba(10, 10, 10, 0.84) 100%);
+      pointer-events: none;
+    }
+    .s05b-fx {
+      position: absolute;
+      inset: 0;
+      width: 1920px;
+      height: 1080px;
+      pointer-events: none;
+    }
+    .s05b-copy {
+      position: absolute;
+      left: 192px;
+      right: 192px;
+      bottom: 132px;
+      text-align: center;
+      z-index: 5;
+    }
+    .s05b-line {
+      font-family: "Montserrat", sans-serif;
+      font-size: 66px;
+      font-weight: 900;
+      letter-spacing: -0.02em;
+      color: #f8f8fa;
+      text-transform: uppercase;
+      text-shadow: 0 8px 34px rgba(0, 0, 0, 0.92);
+    }
+    .s05b-red {
+      color: #ff3b30;
+    }
+    .s05b-iris-bloom {
+      position: absolute;
+      inset: 0;
+      background: radial-gradient(circle at 50% 40%, rgba(255, 224, 150, 0.96) 0%, rgba(245, 158, 11, 0.65) 38%, rgba(10, 10, 10, 0) 78%);
+      pointer-events: none;
+      z-index: 8;
+    }
+  </style>
+  <div id="root" data-composition-id="s05b-smile" data-width="1920" data-height="1080">
+    <div id="s05b-stage" class="s05b-stage" data-beat="upper-eyes-subtle-smile">
+      <div id="s05b-plate-wrap" class="s05b-plate-wrap" data-layout-allow-overflow>
+        <img
+          id="s05b-plate"
+          class="s05b-plate"
+          src="assets/frames/04b-upper-smile.jpg"
+          alt="Upper camera looking down at runner eyes with subtle smile"
+        />
+      </div>
+      <div class="s05b-vignette" data-layout-ignore></div>
+      <canvas id="s05b-fx" class="s05b-fx" width="1920" height="1080" data-layout-ignore></canvas>
+      <div class="s05b-copy">
+        <h2 id="s05b-line" class="s05b-line">
+          YOU SMILE. <span class="s05b-red">YOU KEEP GOING.</span>
+        </h2>
+      </div>
+      <div id="s05b-iris-bloom" class="s05b-iris-bloom" data-layout-ignore></div>
+    </div>
+  </div>
+  <script>
+    const tl = gsap.timeline({ paused: true });
+    const canvas = document.getElementById("s05b-fx");
+    const ctx = canvas.getContext("2d");
+    const motes = [];
+    let seed = 3194;
+    function rand() {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      return seed / 4294967296;
+    }
+    for (let i = 0; i < 36; i++) {
+      motes.push({
+        x: 180 + rand() * 1560,
+        y: 80 + rand() * 880,
+        r: 2 + rand() * 4.5,
+        vy: -14 - rand() * 22,
+        vx: (rand() - 0.5) * 18,
+        a: 0.2 + rand() * 0.45,
+      });
+    }
+    const fx = { t: 0, glow: 0.15 };
+
+    function drawFx() {
+      ctx.clearRect(0, 0, 1920, 1080);
+      const t = fx.t;
+      // Soft golden sunbeam warmth breaking onto her upturned eyes
+      const g = ctx.createRadialGradient(960, 380, 40, 960, 380, 740);
+      g.addColorStop(0, `rgba(252, 211, 77, ${0.26 * fx.glow})`);
+      g.addColorStop(1, "rgba(252, 211, 77, 0)");
+      ctx.fillStyle = g;
+      ctx.fillRect(0, 0, 1920, 1080);
+      for (const m of motes) {
+        const px = ((m.x + t * m.vx) % 1920 + 1920) % 1920;
+        const py = ((m.y + t * m.vy) % 1080 + 1080) % 1080;
+        ctx.fillStyle = `rgba(253, 224, 130, ${m.a * (0.5 + fx.glow * 0.6)})`;
+        ctx.beginPath();
+        ctx.arc(px, py, m.r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    tl.fromTo("#s05b-stage", { opacity: 0 }, { opacity: 1, duration: 0.25, ease: "power2.out" }, 0);
+    // Intimate upper-camera push into her glistening eyes & subtle smile, then rapid pull cue into the trees
+    tl.fromTo(
+      "#s05b-plate-wrap",
+      { scale: 1.05, y: 18 },
+      { scale: 1.19, y: -26, duration: 5.05, ease: "power1.inOut" },
+      0
+    );
+    tl.to("#s05b-plate-wrap", { scale: 1.32, duration: 0.55, ease: "power3.in" }, 5.1);
+    tl.to(fx, { t: 5.8, duration: 5.8, ease: "none", onUpdate: drawFx }, 0);
+    tl.fromTo(fx, { glow: 0.15 }, { glow: 1.15, duration: 4.8, ease: "power2.in", onUpdate: drawFx }, 0.4);
+
+    tl.fromTo(
+      "#s05b-line",
+      { opacity: 0, filter: "blur(8px)" },
+      { opacity: 1, filter: "blur(0px)", duration: 0.38, ease: "power4.out" },
+      1.0
+    );
+    tl.fromTo(
+      "#s05b-line",
+      { opacity: 1, filter: "blur(0px)" },
+      { opacity: 0, filter: "blur(8px)", duration: 0.22, ease: "power2.in", immediateRender: false },
+      4.95
+    );
+
+    // T6 Iris Golden Light-Flare blooming onto the -12.4 dB chorus explosion!
+    tl.fromTo("#s05b-iris-bloom", { opacity: 0, scale: 0.85 }, { opacity: 0.92, scale: 1.15, duration: 0.48, ease: "power3.in" }, 5.15);
+    tl.fromTo("#s05b-stage", { opacity: 1 }, { opacity: 0, duration: 0.22, ease: "power2.in", immediateRender: false }, 5.55);
+
+    drawFx();
+    window.__timelines["s05b-smile"] = tl;
+  </script>
+</template>

@@ -1,0 +1,437 @@
+<!doctype html>
+<html
+  lang="en"
+  data-resolution="landscape"
+  data-composition-variables='[
+    {"id":"brandName","type":"string","label":"Brand Name","default":"RACEPULSEPH"},
+    {"id":"tagline","type":"string","label":"Tagline","default":"Built for the hardest miles."},
+    {"id":"communitySignoff","type":"string","label":"Community Sign-off","default":"Happy running ka Racepulse!"},
+    {"id":"accentRed","type":"color","label":"Brand Crimson","default":"#cc251c"},
+    {"id":"accentEmerald","type":"color","label":"Checkpoint Emerald","default":"#10b981"},
+    {"id":"accentAmber","type":"color","label":"Bukidnon Gold","default":"#f59e0b"}
+  ]'
+>
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=1920, height=1080" />
+    <script src="https://cdn.jsdelivr.net/npm/gsap@3.15.0/dist/gsap.min.js"></script>
+    <style>
+      :root {
+        --ground: #0a0a0a;
+        --card: #121316;
+        --ink: #f8f8fa;
+        --muted: #d4d4dc;
+        --accentRed: #cc251c;
+        --accentRedBright: #ff3b30;
+        --accentEmerald: #10b981;
+        --accentAmber: #f59e0b;
+        --accentBlue: #2563eb;
+        --font-display: "Montserrat", sans-serif;
+        --font-ui: "Inter", sans-serif;
+        --font-mono: "JetBrains Mono", monospace;
+      }
+      * {
+        margin: 0;
+        padding: 0;
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        margin: 0;
+        width: 1920px;
+        height: 1080px;
+        overflow: hidden;
+        background: var(--ground);
+      }
+      #root {
+        position: relative;
+        width: 1920px;
+        height: 1080px;
+        overflow: hidden;
+        background: var(--ground);
+      }
+      .stage-bg {
+        position: absolute;
+        inset: 0;
+        background: #0a0a0a;
+        z-index: 1;
+      }
+      .scene-host {
+        position: absolute;
+        inset: 0;
+        width: 1920px;
+        height: 1080px;
+      }
+    </style>
+  </head>
+  <body>
+    <div
+      id="root"
+      data-composition-id="main"
+      data-start="0"
+      data-duration="74"
+      data-width="1920"
+      data-height="1080"
+    >
+      <div class="stage-bg" data-layout-ignore></div>
+
+      <!-- ACT 1 & 2: Bukidnon Pan -> RFID Boots -> Smirk Launch -> 4-Antenna Blue Mat + GPS Link -->
+      <div
+        id="s01-bukidnon"
+        class="clip scene-host"
+        data-composition-id="s01-bukidnon"
+        data-composition-src="compositions/s01-bukidnon.html"
+        data-track-kind="graphics"
+        data-start="0"
+        data-duration="6.8"
+        data-track-index="0"
+        data-width="1920"
+        data-height="1080"
+        style="z-index: 10;"
+      ></div>
+
+      <div
+        id="s02-boots"
+        class="clip scene-host"
+        data-composition-id="s02-boots"
+        data-composition-src="compositions/s02-boots.html"
+        data-track-kind="graphics"
+        data-start="6.3"
+        data-duration="6.0"
+        data-track-index="1"
+        data-width="1920"
+        data-height="1080"
+        style="z-index: 11;"
+      ></div>
+
+      <div
+        id="s03-smirk"
+        class="clip scene-host"
+        data-composition-id="s03-smirk"
+        data-composition-src="compositions/s03-smirk.html"
+        data-track-kind="graphics"
+        data-start="11.9"
+        data-duration="5.2"
+        data-track-index="0"
+        data-width="1920"
+        data-height="1080"
+        style="z-index: 12;"
+      ></div>
+
+      <div
+        id="s04-hardware"
+        class="clip scene-host"
+        data-composition-id="s04-hardware"
+        data-composition-src="compositions/s04-hardware.html"
+        data-track-kind="graphics"
+        data-start="16.7"
+        data-duration="6.7"
+        data-track-index="1"
+        data-width="1920"
+        data-height="1080"
+        style="z-index: 13;"
+      ></div>
+
+      <!-- ACT 3: The Wall (Mid-Gasp -> Upper Camera Subtle Smile -> Zoom-Out Between Two Trees) -->
+      <div
+        id="s05a-gasp"
+        class="clip scene-host"
+        data-composition-id="s05a-gasp"
+        data-composition-src="compositions/s05a-gasp.html"
+        data-track-kind="graphics"
+        data-start="23.0"
+        data-duration="5.8"
+        data-track-index="0"
+        data-width="1920"
+        data-height="1080"
+        style="z-index: 14;"
+      ></div>
+
+      <div
+        id="s05b-smile"
+        class="clip scene-host"
+        data-composition-id="s05b-smile"
+        data-composition-src="compositions/s05b-smile.html"
+        data-track-kind="graphics"
+        data-start="28.5"
+        data-duration="5.8"
+        data-track-index="1"
+        data-width="1920"
+        data-height="1080"
+        style="z-index: 15;"
+      ></div>
+
+      <div
+        id="s05c-trees"
+        class="clip scene-host"
+        data-composition-id="s05c-trees"
+        data-composition-src="compositions/s05c-trees.html"
+        data-track-kind="graphics"
+        data-start="33.9"
+        data-duration="7.0"
+        data-track-index="0"
+        data-width="1920"
+        data-height="1080"
+        style="z-index: 16;"
+      ></div>
+
+      <!-- ACT 4: GPS Surge -> 5-Person Team Station -> Real RacePulsePH Live UI -> Finish Arch -> 6/6 RP Finale -->
+      <div
+        id="s06-gps-surge"
+        class="clip scene-host"
+        data-composition-id="s06-gps-surge"
+        data-composition-src="compositions/s06-gps-surge.html"
+        data-track-kind="graphics"
+        data-start="40.4"
+        data-duration="7.5"
+        data-track-index="1"
+        data-width="1920"
+        data-height="1080"
+        style="z-index: 17;"
+      ></div>
+
+      <div
+        id="s07-team-station"
+        class="clip scene-host"
+        data-composition-id="s07-team-station"
+        data-composition-src="compositions/s07-team-station.html"
+        data-track-kind="graphics"
+        data-start="47.4"
+        data-duration="7.5"
+        data-track-index="0"
+        data-width="1920"
+        data-height="1080"
+        style="z-index: 18;"
+      ></div>
+
+      <div
+        id="s08-live-ui"
+        class="clip scene-host"
+        data-composition-id="s08-live-ui"
+        data-composition-src="compositions/s08-live-ui.html"
+        data-track-kind="graphics"
+        data-start="54.4"
+        data-duration="7.0"
+        data-track-index="1"
+        data-width="1920"
+        data-height="1080"
+        style="z-index: 19;"
+      ></div>
+
+      <div
+        id="s09-finish"
+        class="clip scene-host"
+        data-composition-id="s09-finish"
+        data-composition-src="compositions/s09-finish.html"
+        data-track-kind="graphics"
+        data-start="60.9"
+        data-duration="7.0"
+        data-track-index="0"
+        data-width="1920"
+        data-height="1080"
+        style="z-index: 20;"
+      ></div>
+
+      <div
+        id="s10-outro"
+        class="clip scene-host"
+        data-composition-id="s10-outro"
+        data-composition-src="compositions/s10-outro.html"
+        data-track-kind="graphics"
+        data-start="67.4"
+        data-duration="6.6"
+        data-track-index="1"
+        data-width="1920"
+        data-height="1080"
+        style="z-index: 21;"
+      ></div>
+
+      <!-- SCORE: "Shoulders of Giants" by Scott Buckley (CC-BY 4.0) -->
+      <audio
+        id="bgm-shoulders"
+        class="clip"
+        src="assets/audio/score-74s.mp3"
+        data-start="0"
+        data-duration="74"
+        data-track-index="2"
+        data-volume="0.88"
+        data-fade-in="0.8"
+        data-fade-out="3.2"
+      ></audio>
+
+      <!-- SFX LANE A (Track 3): Transitions, Impacts & Risers (Non-overlapping) -->
+      <audio
+        id="sfx-mist-whoosh"
+        class="clip"
+        src="assets/sfx/whoosh-cinematic.mp3"
+        data-start="5.6"
+        data-duration="3.2"
+        data-track-index="3"
+        data-volume="0.52"
+        data-fade-out="0.6"
+      ></audio>
+      <audio
+        id="sfx-launch-impact"
+        class="clip"
+        src="assets/sfx/impact-bass-1.mp3"
+        data-start="11.95"
+        data-duration="2.1"
+        data-track-index="3"
+        data-volume="0.72"
+      ></audio>
+      <audio
+        id="sfx-whip-hardware"
+        class="clip"
+        src="assets/sfx/whoosh.mp3"
+        data-start="16.7"
+        data-duration="0.57"
+        data-track-index="3"
+        data-volume="0.62"
+      ></audio>
+      <audio
+        id="sfx-wall-drop"
+        class="clip"
+        src="assets/sfx/impact-bass-2.mp3"
+        data-start="23.02"
+        data-duration="2.4"
+        data-track-index="3"
+        data-volume="0.58"
+      ></audio>
+      <audio id="sfx-smile-riser" class="clip" src="assets/sfx/riser.mp3" data-start="29.0" data-duration="5.0" data-track-index="3" data-volume="0.56" data-fade-in="0.8"></audio>
+      <audio
+        id="sfx-trees-impact"
+        class="clip"
+        src="assets/sfx/impact-bass-1.mp3"
+        data-start="34.02"
+        data-duration="2.1"
+        data-track-index="3"
+        data-volume="0.84"
+      ></audio>
+      <audio
+        id="sfx-surge-whoosh"
+        class="clip"
+        src="assets/sfx/whoosh-short.mp3"
+        data-start="40.42"
+        data-duration="0.57"
+        data-track-index="3"
+        data-volume="0.64"
+      ></audio>
+      <audio
+        id="sfx-team-whoosh"
+        class="clip"
+        src="assets/sfx/whoosh.mp3"
+        data-start="47.42"
+        data-duration="0.57"
+        data-track-index="3"
+        data-volume="0.62"
+      ></audio>
+      <audio
+        id="sfx-ui-whoosh"
+        class="clip"
+        src="assets/sfx/whoosh-short.mp3"
+        data-start="54.42"
+        data-duration="0.57"
+        data-track-index="3"
+        data-volume="0.60"
+      ></audio>
+      <audio
+        id="sfx-finish-impact"
+        class="clip"
+        src="assets/sfx/impact-bass-2.mp3"
+        data-start="61.95"
+        data-duration="2.55"
+        data-track-index="3"
+        data-volume="0.86"
+      ></audio>
+      <audio
+        id="sfx-stamp-outro"
+        class="clip"
+        src="assets/sfx/impact-bass-1.mp3"
+        data-start="70.18"
+        data-duration="2.1"
+        data-track-index="3"
+        data-volume="0.74"
+      ></audio>
+
+      <!-- SFX LANE B (Track 4): Telemetry & Checkpoint Sync Pings (Non-overlapping) -->
+      <audio
+        id="sfx-rfid-ping"
+        class="clip"
+        src="assets/sfx/ping.mp3"
+        data-start="17.85"
+        data-duration="1.2"
+        data-track-index="4"
+        data-volume="0.55"
+      ></audio>
+      <audio
+        id="sfx-smile-sparkle"
+        class="clip"
+        src="assets/sfx/sparkle.mp3"
+        data-start="30.6"
+        data-duration="1.8"
+        data-track-index="4"
+        data-volume="0.45"
+      ></audio>
+      <audio
+        id="sfx-cp1-ping"
+        class="clip"
+        src="assets/sfx/ping.mp3"
+        data-start="42.05"
+        data-duration="1.2"
+        data-track-index="4"
+        data-volume="0.64"
+      ></audio>
+      <audio
+        id="sfx-cp2-ping"
+        class="clip"
+        src="assets/sfx/ping.mp3"
+        data-start="43.85"
+        data-duration="1.2"
+        data-track-index="4"
+        data-volume="0.64"
+      ></audio>
+      <audio
+        id="sfx-cp3-chime"
+        class="clip"
+        src="assets/sfx/chime.mp3"
+        data-start="45.65"
+        data-duration="2.2"
+        data-track-index="4"
+        data-volume="0.62"
+      ></audio>
+      <audio
+        id="sfx-ui-pop1"
+        class="clip"
+        src="assets/sfx/pop.mp3"
+        data-start="55.45"
+        data-duration="0.7"
+        data-track-index="4"
+        data-volume="0.52"
+      ></audio>
+      <audio
+        id="sfx-ui-pop2"
+        class="clip"
+        src="assets/sfx/pop.mp3"
+        data-start="57.05"
+        data-duration="0.7"
+        data-track-index="4"
+        data-volume="0.52"
+      ></audio>
+      <audio
+        id="sfx-finish-chime"
+        class="clip"
+        src="assets/sfx/chime.mp3"
+        data-start="67.55"
+        data-duration="2.2"
+        data-track-index="4"
+        data-volume="0.60"
+      ></audio>
+    </div>
+    <script>
+      const tl = gsap.timeline({ paused: true });
+      tl.to({}, { duration: 74 }, 0);
+      window.__timelines["main"] = tl;
+      tl.seek(0);
+    </script>
+  </body>
+</html>

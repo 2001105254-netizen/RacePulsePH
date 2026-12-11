@@ -57,3 +57,7 @@ signing/
 # Local IDE settings and Firebase Android config
 .vscode/
 android/app/google-services.json
+
+# HyperFrames local cache and large rendered video binaries
+prototypes/**/.hyperframes/
+prototypes/**/renders/*.mp4

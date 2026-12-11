@@ -1,0 +1,154 @@
+<template>
+  <style>
+    #root {
+      position: absolute;
+      inset: 0;
+      overflow: hidden;
+      background: transparent;
+    }
+    .s05c-stage {
+      position: absolute;
+      inset: 0;
+      overflow: hidden;
+    }
+    .s05c-plate-wrap {
+      position: absolute;
+      inset: 0;
+    }
+    .s05c-plate {
+      position: absolute;
+      left: 0;
+      top: 0;
+      width: 1920px;
+      height: 1080px;
+      object-fit: cover;
+      display: block;
+    }
+    .s05c-vignette {
+      position: absolute;
+      inset: 0;
+      background:
+        linear-gradient(180deg, rgba(10, 10, 10, 0.62) 0%, rgba(10, 10, 10, 0.06) 30%, rgba(10, 10, 10, 0.14) 72%, rgba(10, 10, 10, 0.82) 100%);
+      pointer-events: none;
+    }
+    .s05c-fx {
+      position: absolute;
+      inset: 0;
+      width: 1920px;
+      height: 1080px;
+      pointer-events: none;
+    }
+    .s05c-hud {
+      position: absolute;
+      left: 192px;
+      top: 112px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      z-index: 5;
+    }
+    .s05c-meta {
+      font-family: "JetBrains Mono", monospace;
+      font-size: 30px;
+      font-weight: 700;
+      letter-spacing: 0.14em;
+      color: #f59e0b;
+      text-shadow: 0 4px 16px rgba(0, 0, 0, 0.92);
+    }
+    .s05c-title {
+      font-family: "Montserrat", sans-serif;
+      font-size: 78px;
+      font-weight: 900;
+      line-height: 1.02;
+      letter-spacing: -0.025em;
+      color: #f8f8fa;
+      text-transform: uppercase;
+      text-shadow: 0 8px 34px rgba(0, 0, 0, 0.92);
+    }
+    .s05c-crimson-wipe {
+      position: absolute;
+      inset: 0;
+      background: linear-gradient(135deg, rgba(255, 59, 48, 0) 20%, rgba(255, 59, 48, 0.72) 55%, rgba(10, 10, 10, 0.96) 92%);
+      pointer-events: none;
+      z-index: 8;
+    }
+  </style>
+  <div id="root" data-composition-id="s05c-trees" data-width="1920" data-height="1080">
+    <div id="s05c-stage" class="s05c-stage" data-beat="zoom-out-steep-mountain-two-trees">
+      <div id="s05c-plate-wrap" class="s05c-plate-wrap" data-layout-allow-overflow>
+        <img
+          id="s05c-plate"
+          class="s05c-plate"
+          src="assets/frames/04c-two-trees.jpg"
+          alt="Dramatic zoom-out revealing lone runner on a steep Bukidnon ridge framed between two towering pine trees"
+        />
+      </div>
+      <div class="s05c-vignette" data-layout-ignore></div>
+      <canvas id="s05c-fx" class="s05c-fx" width="1920" height="1080" data-layout-ignore></canvas>
+      <div class="s05c-hud">
+        <div id="s05c-meta" class="s05c-meta">STEEP HIGHLAND RIDGE · +66M CLIMB</div>
+        <h2 id="s05c-title" class="s05c-title">BUILT FOR RESILIENCE</h2>
+      </div>
+      <div id="s05c-crimson-wipe" class="s05c-crimson-wipe" data-layout-allow-overflow data-layout-ignore></div>
+    </div>
+  </div>
+  <script>
+    const tl = gsap.timeline({ paused: true });
+    const canvas = document.getElementById("s05c-fx");
+    const ctx = canvas.getContext("2d");
+    const embers = [];
+    let seed = 5509;
+    function rand() {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      return seed / 4294967296;
+    }
+    for (let i = 0; i < 44; i++) {
+      embers.push({
+        x: 340 + rand() * 1240,
+        y: 260 + rand() * 780,
+        vx: (rand() - 0.35) * 65,
+        vy: -45 - rand() * 85,
+        r: 2 + rand() * 4.5,
+        crimson: rand() > 0.6,
+        a: 0.25 + rand() * 0.5,
+      });
+    }
+    const fx = { t: 0 };
+    function drawFx() {
+      ctx.clearRect(0, 0, 1920, 1080);
+      const t = fx.t;
+      for (const e of embers) {
+        const px = ((e.x + t * e.vx) % 1920 + 1920) % 1920;
+        const py = ((e.y + t * e.vy) % 1080 + 1080) % 1080;
+        ctx.fillStyle = e.crimson
+          ? `rgba(255, 72, 58, ${e.a})`
+          : `rgba(253, 210, 96, ${e.a})`;
+        ctx.beginPath();
+        ctx.arc(px, py, e.r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    // Explosive -12.4 dB arrival: DRAMATIC ZOOM-OUT from the lone runner out between the TWO TOWERING TREES!
+    tl.fromTo("#s05c-stage", { opacity: 0 }, { opacity: 1, duration: 0.28, ease: "power2.out" }, 0);
+    tl.fromTo(
+      "#s05c-plate-wrap",
+      { scale: 1.56, y: -135, x: 18 },
+      { scale: 1.02, y: 0, x: 0, duration: 6.2, ease: "power3.out" },
+      0
+    );
+    tl.to(fx, { t: 7.0, duration: 7.0, ease: "none", onUpdate: drawFx }, 0);
+
+    tl.fromTo("#s05c-meta", { opacity: 0, filter: "blur(8px)" }, { opacity: 1, filter: "blur(0px)", duration: 0.3, ease: "power4.out" }, 0.7);
+    tl.fromTo("#s05c-title", { opacity: 0, filter: "blur(10px)" }, { opacity: 1, filter: "blur(0px)", duration: 0.4, ease: "power4.out" }, 1.0);
+    tl.fromTo("#s05c-meta", { opacity: 1 }, { opacity: 0, duration: 0.22, ease: "power2.in", immediateRender: false }, 5.95);
+    tl.fromTo("#s05c-title", { opacity: 1 }, { opacity: 0, duration: 0.22, ease: "power2.in", immediateRender: false }, 6.0);
+
+    // T7 Crimson trail-ribbon leading-line surge into Shot 6 storm GPS checkpoint
+    tl.fromTo("#s05c-crimson-wipe", { x: -2100, opacity: 0.95 }, { x: 2100, opacity: 0.95, duration: 0.65, ease: "power3.inOut" }, 6.25);
+    tl.fromTo("#s05c-stage", { opacity: 1 }, { opacity: 0, duration: 0.25, ease: "power2.in", immediateRender: false }, 6.72);
+
+    drawFx();
+    window.__timelines["s05c-trees"] = tl;
+  </script>
+</template>

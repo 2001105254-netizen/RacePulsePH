@@ -1,0 +1,158 @@
+<template>
+  <style>
+    #root {
+      position: absolute;
+      inset: 0;
+      overflow: hidden;
+      background: transparent;
+    }
+    .s07-stage {
+      position: absolute;
+      inset: 0;
+      overflow: hidden;
+    }
+    .s07-plate-wrap {
+      position: absolute;
+      inset: 0;
+    }
+    .s07-plate {
+      position: absolute;
+      left: 0;
+      top: 0;
+      width: 1920px;
+      height: 1080px;
+      object-fit: cover;
+      display: block;
+    }
+    .s07-vignette {
+      position: absolute;
+      inset: 0;
+      background:
+        linear-gradient(180deg, rgba(10, 10, 10, 0.72) 0%, rgba(10, 10, 10, 0.06) 24%, rgba(10, 10, 10, 0.08) 72%, rgba(10, 10, 10, 0.88) 100%);
+      pointer-events: none;
+    }
+    .s07-header {
+      position: absolute;
+      left: 192px;
+      top: 108px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      z-index: 5;
+    }
+    .s07-kicker {
+      font-family: "JetBrains Mono", monospace;
+      font-size: 30px;
+      font-weight: 700;
+      letter-spacing: 0.14em;
+      color: #f59e0b;
+      text-shadow: 0 3px 16px rgba(0, 0, 0, 0.92);
+    }
+    .s07-title {
+      font-family: "Montserrat", sans-serif;
+      font-size: 62px;
+      font-weight: 900;
+      color: #f8f8fa;
+      letter-spacing: -0.02em;
+      text-transform: uppercase;
+      text-shadow: 0 6px 28px rgba(0, 0, 0, 0.92);
+    }
+    .s07-crew {
+      position: absolute;
+      left: 192px;
+      right: 192px;
+      bottom: 52px;
+      display: flex;
+      justify-content: space-between;
+      gap: 16px;
+      z-index: 6;
+    }
+    .s07-role {
+      flex: 1;
+      padding: 12px 18px;
+      border-radius: 12px;
+      background: rgba(14, 16, 20, 0.92);
+      border-top: 4px solid #cc251c;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+    .s07-role-title {
+      font-family: "Montserrat", sans-serif;
+      font-size: 30px;
+      font-weight: 800;
+      color: #f8f8fa;
+    }
+    .s07-role-sub {
+      font-family: "JetBrains Mono", monospace;
+      font-size: 28px;
+      font-weight: 700;
+      color: #34d399;
+    }
+  </style>
+  <div id="root" data-composition-id="s07-team-station" data-width="1920" data-height="1080">
+    <div id="s07-stage" class="s07-stage" data-beat="team-timing-station">
+      <div id="s07-plate-wrap" class="s07-plate-wrap" data-layout-allow-overflow>
+        <img
+          id="s07-plate"
+          class="s07-plate"
+          src="assets/frames/05b-team-timing-station.jpg"
+          alt="RacePulsePH five-person timing team cheering and monitoring laptops beside the blue RFID mat and 4 antennas"
+        />
+      </div>
+      <div class="s07-vignette" data-layout-ignore></div>
+
+      <div class="s07-header">
+        <div id="s07-kicker" class="s07-kicker">TIMING STATION · BLUE MAT &amp; 4× ANTENNAS LIVE</div>
+        <h2 id="s07-title" class="s07-title">CHEERING EVERY RUNNER HOME</h2>
+      </div>
+
+      <div class="s07-crew">
+        <div id="s07-r1" class="s07-role">
+          <div class="s07-role-title">LAYOUT DESIGNER</div>
+          <div class="s07-role-sub">BIB &amp; UI</div>
+        </div>
+        <div id="s07-r2" class="s07-role">
+          <div class="s07-role-title">DEVELOPERS (2)</div>
+          <div class="s07-role-sub">LIVE TIMING</div>
+        </div>
+        <div id="s07-r3" class="s07-role">
+          <div class="s07-role-title">ASSISTANT</div>
+          <div class="s07-role-sub">GATE &amp; CHEER</div>
+        </div>
+        <div id="s07-r4" class="s07-role">
+          <div class="s07-role-title">THE BOSS</div>
+          <div class="s07-role-sub">RACE OPS</div>
+        </div>
+      </div>
+    </div>
+  </div>
+  <script>
+    const tl = gsap.timeline({ paused: true });
+
+    tl.fromTo("#s07-stage", { opacity: 0 }, { opacity: 1, duration: 0.25, ease: "power2.out" }, 0);
+    // Keep all 5 team members (Layout Designer, 2 Developers, Assistant, and The Boss) 100% framed throughout!
+    tl.fromTo(
+      "#s07-plate-wrap",
+      { scale: 1.08, x: 28, y: 8 },
+      { scale: 1.01, x: -24, y: -4, duration: 7.2, ease: "power1.inOut" },
+      0
+    );
+
+    tl.fromTo("#s07-kicker", { opacity: 0, filter: "blur(8px)" }, { opacity: 1, filter: "blur(0px)", duration: 0.25, ease: "power4.out" }, 0.4);
+    tl.fromTo("#s07-title", { opacity: 0, filter: "blur(10px)" }, { opacity: 1, filter: "blur(0px)", duration: 0.35, ease: "power4.out" }, 0.65);
+
+    ["#s07-r1", "#s07-r2", "#s07-r3", "#s07-r4"].forEach((sel, i) => {
+      tl.fromTo(
+        sel,
+        { opacity: 0, y: 26 },
+        { opacity: 1, y: 0, duration: 0.32, ease: "power4.out" },
+        1.1 + i * 0.45
+      );
+    });
+
+    tl.fromTo("#s07-stage", { opacity: 1 }, { opacity: 0, duration: 0.28, ease: "power2.in", immediateRender: false }, 7.18);
+
+    window.__timelines["s07-team-station"] = tl;
+  </script>
+</template>
