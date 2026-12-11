@@ -4,6 +4,10 @@ import path from 'path';
 import {defineConfig} from 'vite';
 import {LOCAL_RUNTIME_WATCH_IGNORE} from './src/lib/viteWatchIgnore';
 
+const NON_WEB_WATCH_IGNORE: RegExp[] = [
+  /[\\/](?:\.worktrees|android|gpx-studio|output|prototypes|release|rfid-bridge|rfid-station|functions|tmp|dist|my-app|signing)[\\/]/i,
+];
+
 const PKG_PATTERNS = {
   terraDraw: /[\\/]node_modules[\\/](?:terra-draw|terra-draw-maplibre-gl-adapter)[\\/]/,
   maplibre: /[\\/]node_modules[\\/]maplibre-gl[\\/]/,
@@ -15,25 +19,55 @@ const PKG_PATTERNS = {
   pdf: /[\\/]node_modules[\\/](?:jspdf|jspdf-autotable|dompurify|canvg)[\\/]/,
   html2canvas: /[\\/]node_modules[\\/]html2canvas[\\/]/,
   qr: /[\\/]node_modules[\\/](?:html5-qrcode|qrcode(?:\.react)?|jsqr|zxing-wasm)[\\/]/,
-  ui: /[\\/]node_modules[\\/](?:lucide-react|motion|framer-motion)[\\/]/,
+  ui: /[\\/]node_modules[\\/]lucide-react[\\/]/,
   reactServer: /[\\/]node_modules[\\/]react-dom[\\/](?:server|cjs[\\/]react-dom-server)/,
   react: /[\\/]node_modules[\\/](?:react|react-dom|scheduler)[\\/]/,
 };
 
+/**
+ * Keeps the inline `.startup-screen` first paint independent of the main app
+ * stylesheet by preloading the built entry CSS and letting `src/main.tsx`
+ * activate it before mounting React (CSP-safe: zero inline scripts or onload attrs).
+ */
+function nonBlockingEntryCss() {
+  return {
+    name: 'racepulse-non-blocking-entry-css',
+    apply: 'build' as const,
+    transformIndexHtml: {
+      order: 'post' as const,
+      handler(html: string) {
+        return html.replace(
+          /<link\s+rel="stylesheet"\s+(crossorigin\s+)?href="(\/assets\/index-[^"]+\.css)"\s*\/?>/i,
+          '<link id="app-entry-css" rel="preload" as="style" $1href="$2">',
+        );
+      },
+    },
+  };
+}
+
 export default defineConfig(() => {
   return {
-    plugins: [react(), tailwindcss()],
+    plugins: [react(), tailwindcss(), nonBlockingEntryCss()],
     optimizeDeps: {
       entries: ['index.html'],
       include: [
         'react',
         'react-dom',
         'react-dom/client',
+        'react/jsx-runtime',
+        'react/jsx-dev-runtime',
         'lucide-react',
         'motion/react',
+        'clsx',
+        'tailwind-merge',
+        'class-variance-authority',
         'firebase/app',
         'firebase/auth',
         'firebase/firestore',
+        '@capacitor/core',
+        '@capacitor/app',
+        '@capacitor/geolocation',
+        'qrcode.react',
       ],
       exclude: ['zxing-wasm'],
     },
@@ -76,11 +110,26 @@ export default defineConfig(() => {
       fs: {
         deny: ['.env', '.env.*', '*.{crt,pem}', '**/.git/**', '**/.secret*'],
       },
+      // Pre-transform critical entry and workspace shells on dev server boot to avoid cold waterfalls.
+      warmup: {
+        clientFiles: [
+          './index.html',
+          './src/main.tsx',
+          './src/App.tsx',
+          './src/index.css',
+          './src/components/PublicRaceLanding.tsx',
+          './src/components/AuthorizedWorkspace.tsx',
+          './src/components/RunnerDashboard.tsx',
+        ],
+      },
       // HMR is disabled in AI Studio via DISABLE_HMR env var.
       // Do not modify: file watching is disabled to prevent flickering during agent edits.
       hmr: process.env.DISABLE_HMR !== 'true',
       // Disable file watching when DISABLE_HMR is true to save CPU during agent edits.
-      watch: process.env.DISABLE_HMR === 'true' ? null : {ignored: LOCAL_RUNTIME_WATCH_IGNORE},
+      watch:
+        process.env.DISABLE_HMR === 'true'
+          ? null
+          : { ignored: [...LOCAL_RUNTIME_WATCH_IGNORE, ...NON_WEB_WATCH_IGNORE] },
     },
   };
 });

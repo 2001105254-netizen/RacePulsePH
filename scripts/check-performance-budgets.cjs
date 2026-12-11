@@ -51,7 +51,8 @@ async function main() {
 
   const indexHtml = fs.readFileSync(indexHtmlPath, 'utf8');
   const entryJsMatch = /<script[^>]+type="module"[^>]+src="\/assets\/([^"]+\.js)"/i.exec(indexHtml);
-  const entryCssMatch = /<link[^>]+rel="stylesheet"[^>]+href="\/assets\/([^"]+\.css)"/i.exec(indexHtml);
+  const entryCssMatch =
+    /<link[^>]+(?:rel="stylesheet"|id="app-entry-css")[^>]+href="\/assets\/([^"]+\.css)"/i.exec(indexHtml);
   const budgetResult = evaluateDistAssetBudgets(assetMetrics, {
     entryJsFileName: entryJsMatch?.[1],
     entryCssFileName: entryCssMatch?.[1],

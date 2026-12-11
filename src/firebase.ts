@@ -6,20 +6,22 @@ import {
   persistentSingleTabManager,
 } from 'firebase/firestore';
 import {
-  getAuth,
-  setPersistence,
   browserLocalPersistence,
+  browserPopupRedirectResolver,
   createUserWithEmailAndPassword,
+  EmailAuthProvider,
+  getAuth,
+  GoogleAuthProvider,
+  initializeAuth,
+  reauthenticateWithCredential,
+  reauthenticateWithPopup,
+  signInWithCredential,
   signInWithEmailAndPassword,
   signInWithPopup,
-  signInWithCredential,
-  reauthenticateWithPopup,
-  reauthenticateWithCredential,
-  EmailAuthProvider,
-  updatePassword,
-  GoogleAuthProvider,
   signOut as firebaseSignOut,
+  updatePassword,
   updateProfile,
+  type Auth,
   type User,
 } from 'firebase/auth';
 import { Capacitor } from '@capacitor/core';
@@ -53,14 +55,21 @@ export const db = typeof window !== 'undefined'
       }),
     })
   : initializeFirestore(app, {});
-export const auth = getAuth(app);
-
-// Auth setup - individual accounts for Admin / Organizer / Runner roles
-if (typeof window !== 'undefined') {
-  setPersistence(auth, browserLocalPersistence).catch((err) => {
-    console.warn('Firebase Auth persistence failed to configure:', err);
-  });
+function createClientAuth(): Auth {
+  if (typeof window === 'undefined') {
+    return getAuth(app);
+  }
+  try {
+    return initializeAuth(app, {
+      persistence: browserLocalPersistence,
+    });
+  } catch {
+    // Fallback when Vite HMR re-evaluates this module after Auth is already initialized.
+    return getAuth(app);
+  }
 }
+
+export const auth = createClientAuth();
 
 export async function signUpWithEmail(email: string, password: string, displayName: string): Promise<User> {
   const credential = await createUserWithEmailAndPassword(auth, email.trim(), password);
@@ -124,7 +133,6 @@ export async function changeAccountPassword(currentPassword: string, newPassword
 }
 
 const GOOGLE_WEB_CLIENT_ID = '720035436658-3e4k16l8op866qja6updrf2dlptg89t9.apps.googleusercontent.com';
-export const googleProvider = new GoogleAuthProvider();
 let socialLoginInitPromise: Promise<void> | null = null;
 
 async function getSocialLogin() {
@@ -183,7 +191,7 @@ export async function signInWithGoogle(): Promise<User> {
     const userCredential = await signInWithCredential(auth, credential);
     return userCredential.user;
   }
-  const credential = await signInWithPopup(auth, googleProvider);
+  const credential = await signInWithPopup(auth, new GoogleAuthProvider(), browserPopupRedirectResolver);
   return credential.user;
 }
 
@@ -193,7 +201,7 @@ export async function reauthenticateWithGoogle(user: User): Promise<void> {
     await reauthenticateWithCredential(user, credential);
     return;
   }
-  await reauthenticateWithPopup(user, new GoogleAuthProvider());
+  await reauthenticateWithPopup(user, new GoogleAuthProvider(), browserPopupRedirectResolver);
 }
 
 export async function signOutUser(): Promise<void> {

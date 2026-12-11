@@ -231,3 +231,74 @@ test('resolveNextProfileOnAuthTokenChange preserves null/loaded profile on same-
     loadedProfile,
   );
 });
+
+test('canRenderOptimisticGuestLanding renders landing immediately for guests without signed-in hint or pending register redirect', () => {
+  const canRender = (appRouting as Record<string, any>).canRenderOptimisticGuestLanding;
+  assert.equal(typeof canRender, 'function', 'canRenderOptimisticGuestLanding must be exported');
+
+  assert.equal(
+    canRender({ guestScreen: 'landing', hasSignedInHint: false, hasPendingRaceId: false }),
+    true,
+  );
+  // Signed-in users must stay on loading shell until session resolves to prevent a guest landing flash.
+  assert.equal(
+    canRender({ guestScreen: 'landing', hasSignedInHint: true, hasPendingRaceId: false }),
+    false,
+  );
+  // Deep-linked external registration URLs must wait for redirect resolution.
+  assert.equal(
+    canRender({ guestScreen: 'landing', hasSignedInHint: false, hasPendingRaceId: true }),
+    false,
+  );
+  // Non-landing guest routes use isImmediateGuestRoute or wait for routing.
+  assert.equal(
+    canRender({ guestScreen: 'not-found', hasSignedInHint: false, hasPendingRaceId: false }),
+    false,
+  );
+  assert.equal(
+    canRender({ guestScreen: 'login', hasSignedInHint: false, hasPendingRaceId: false }),
+    false,
+  );
+});
+
+test('resolveStartupPreloadTarget predicts guest landing or signed-in workspace chunks at module boot', () => {
+  const resolveTarget = (appRouting as Record<string, any>).resolveStartupPreloadTarget;
+  assert.equal(typeof resolveTarget, 'function', 'resolveStartupPreloadTarget must be exported');
+
+  assert.equal(
+    resolveTarget({ pathname: '/', guestScreen: 'landing', hasSignedInHint: false, workspaceHint: null }),
+    'landing',
+  );
+  assert.equal(
+    resolveTarget({ pathname: '/', guestScreen: 'landing', hasSignedInHint: true, workspaceHint: null }),
+    'runner',
+  );
+  assert.equal(
+    resolveTarget({ pathname: '/', guestScreen: 'landing', hasSignedInHint: true, workspaceHint: 'admin' }),
+    'admin',
+  );
+  assert.equal(
+    resolveTarget({ pathname: '/', guestScreen: 'landing', hasSignedInHint: true, workspaceHint: 'socials' }),
+    'socials',
+  );
+  assert.equal(
+    resolveTarget({ pathname: '/routes', guestScreen: 'landing', hasSignedInHint: true, workspaceHint: 'runner' }),
+    null,
+  );
+  assert.equal(
+    resolveTarget({ pathname: '/privacy-policy', guestScreen: 'privacy', hasSignedInHint: false, workspaceHint: null }),
+    null,
+  );
+});
+
+test('shouldSkipBackgroundPrefetch respects Save-Data and constrained cellular connections', () => {
+  const shouldSkip = (appRouting as Record<string, any>).shouldSkipBackgroundPrefetch;
+  assert.equal(typeof shouldSkip, 'function', 'shouldSkipBackgroundPrefetch must be exported');
+
+  assert.equal(shouldSkip(undefined), false);
+  assert.equal(shouldSkip({ saveData: false, effectiveType: '4g' }), false);
+  assert.equal(shouldSkip({ saveData: false, effectiveType: '3g' }), false);
+  assert.equal(shouldSkip({ saveData: true, effectiveType: '4g' }), true);
+  assert.equal(shouldSkip({ saveData: false, effectiveType: '2g' }), true);
+  assert.equal(shouldSkip({ saveData: false, effectiveType: 'slow-2g' }), true);
+});

@@ -2,6 +2,7 @@ import { Suspense, useCallback, useEffect, useMemo, useRef, useState, useTransit
 import { LayoutGroup } from 'motion/react';
 import { signOutUser } from '../firebase';
 import { useAccess } from '../lib/access';
+import { shouldSkipBackgroundPrefetch, type NetworkConnectionHint } from '../lib/appRouting';
 import { lazyWithRetry } from '../lib/lazyWithRetry';
 import { usePresenceHeartbeat } from '../lib/telemetry/client';
 import { useWorkspaceHeader } from '../lib/workspaceHeader';
@@ -122,7 +123,20 @@ export default function AuthorizedWorkspace({
   }, [setDesktopLocked, setSplitViewportLocked]);
 
   useEffect(() => {
+    if (!workspace || typeof window === 'undefined') return;
+    try {
+      const hint = workspace === 'operations' ? 'admin' : workspace === 'socials' ? 'socials' : 'runner';
+      window.localStorage.setItem('racepulse_workspace_hint', hint);
+    } catch {
+      // Ignore storage restrictions.
+    }
+  }, [workspace]);
+
+  useEffect(() => {
     if (availableModes.length < 2 || typeof window === 'undefined') return undefined;
+    const navConn = (navigator as Navigator & { connection?: NetworkConnectionHint }).connection;
+    if (shouldSkipBackgroundPrefetch(navConn)) return undefined;
+
     const warmPeers = () => {
       availableModes.forEach((mode) => {
         if (mode !== workspace) {
@@ -138,12 +152,19 @@ export default function AuthorizedWorkspace({
       cancelIdleCallback?: (handle: number) => void;
     }).cancelIdleCallback;
 
-    if (typeof ric === 'function') {
-      const handle = ric(warmPeers, { timeout: 900 });
-      return () => cancelRic?.(handle);
-    }
-    const timer = window.setTimeout(warmPeers, 500);
-    return () => window.clearTimeout(timer);
+    // Wait for initial active-workspace hydration to settle before background-warming peer workspaces.
+    let idleHandle: number | null = null;
+    const settleTimer = window.setTimeout(() => {
+      if (typeof ric === 'function') {
+        idleHandle = ric(warmPeers, { timeout: 3000 });
+      } else {
+        warmPeers();
+      }
+    }, 2500);
+    return () => {
+      window.clearTimeout(settleTimer);
+      if (idleHandle !== null) cancelRic?.(idleHandle);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [availableKey, workspace]);
 

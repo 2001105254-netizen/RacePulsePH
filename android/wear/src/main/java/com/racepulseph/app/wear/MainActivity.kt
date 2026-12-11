@@ -44,7 +44,8 @@ class MainActivity : ComponentActivity() {
                 onStartRun = { dispatchServiceAction(WearRunTrackingService.ACTION_START_RUN) },
                 onPauseRun = { dispatchServiceAction(WearRunTrackingService.ACTION_PAUSE_RUN) },
                 onResumeRun = { dispatchServiceAction(WearRunTrackingService.ACTION_RESUME_RUN) },
-                onStopRun = { dispatchServiceAction(WearRunTrackingService.ACTION_STOP_RUN) },
+                onFinishRun = { dispatchServiceAction(WearRunTrackingService.ACTION_FINISH_RUN) },
+                onDismissSummary = { dispatchServiceAction(WearRunTrackingService.ACTION_DISMISS_SUMMARY) },
                 onToggleRouteSnap = { dispatchServiceAction(WearRunTrackingService.ACTION_TOGGLE_ROUTE_SNAP) },
             )
         }
@@ -67,7 +68,10 @@ class MainActivity : ComponentActivity() {
 
     private fun dispatchServiceAction(action: String) {
         val intent = Intent(this, WearRunTrackingService::class.java).setAction(action)
-        if (action == WearRunTrackingService.ACTION_STOP_RUN) {
+        if (action == WearRunTrackingService.ACTION_STOP_RUN ||
+            action == WearRunTrackingService.ACTION_FINISH_RUN ||
+            action == WearRunTrackingService.ACTION_DISMISS_SUMMARY
+        ) {
             startService(intent)
         } else {
             ContextCompat.startForegroundService(this, intent)

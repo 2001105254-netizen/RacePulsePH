@@ -1,4 +1,5 @@
 import { formatClockTime, formatRaceTime } from '../lib/preciseTime';
+import './timing-console.css';
 import { useWorkspaceHeader } from '../lib/workspaceHeader';
 import { useAndroidBackHandler } from '../lib/capacitorAndroid';
 import React, { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';

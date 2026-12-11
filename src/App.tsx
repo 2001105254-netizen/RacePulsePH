@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useCallback, Suspense, lazy } from 'react';
 import { onIdTokenChanged, User } from 'firebase/auth';
 import { doc, getDoc, onSnapshot } from 'firebase/firestore';
-import { AnimatePresence, LazyMotion, LayoutGroup, MotionConfig, domMax, m } from 'motion/react';
+import { AnimatePresence, LazyMotion, LayoutGroup, MotionConfig, m } from 'motion/react';
 import { auth, db, signOutUser } from './firebase';
 import { warmSharedLiveResults } from './lib/liveResultsStore';
 import { getSharedRacesSnapshot, warmSharedRaces } from './lib/racesStore';
@@ -17,6 +17,7 @@ import ErrorBoundary from './components/ui/ErrorBoundary';
 import CookieConsentBanner from './components/CookieConsentBanner';
 import { LEGAL_CONFIG, LEGAL_DOCUMENTS, type LegalDocKey } from './lib/legalConfig';
 import {
+  canRenderOptimisticGuestLanding,
   guestScreenFromLocation,
   isClientNavigationClick,
   isImmediateGuestRoute,
@@ -26,6 +27,7 @@ import {
   registrationRaceIdFromUrl,
   resolveNextProfileOnAuthTokenChange,
   resolveSignedInViewPriority,
+  resolveStartupPreloadTarget,
   utilityViewFromPath,
   type GuestScreen,
   type SignedInUtilityView,
@@ -41,16 +43,45 @@ import TopPulseLoadingBar from './components/ui/TopPulseLoadingBar';
 import { useTrackLoadingTask } from './lib/loadingProgress';
 import { PulseDivider, RedTribalPatternBackdrop } from './components/ui/KineticTelemetry';
 
+const loadMotionFeatures = () => import('./lib/motionFeatures').then((mod) => mod.default);
+
 // Lazy-load signed-in workspaces and authentication screens so public landing
 // visitors do not download admin/operator consoles, QR scanners, or spreadsheet libraries.
 const loadPublicRaceLanding = () => import('./components/PublicRaceLanding');
+const loadAuthorizedSessionModules = () =>
+  Promise.all([import('./lib/access'), import('./components/AuthorizedWorkspace')]);
+const preloadRunnerDashboard = () => import('./components/RunnerDashboard');
+const preloadAdminDashboard = () => import('./components/AdminDashboard');
+const preloadSocialsDashboard = () => import('./components/SocialsDashboard');
+
+function readSignedInHint(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.localStorage.getItem('racepulse_signed_in_hint') === '1';
+  } catch {
+    return false;
+  }
+}
+
 if (typeof window !== 'undefined') {
   try {
-    const pathname = normalizedPathname();
-    const signedInHint = window.localStorage.getItem('racepulse_signed_in_hint') === '1';
-    const guestRoute = guestScreenFromLocation();
-    if (!signedInHint && pathname === '/' && guestRoute === 'landing') {
+    const preloadTarget = resolveStartupPreloadTarget({
+      pathname: normalizedPathname(),
+      guestScreen: guestScreenFromLocation(),
+      hasSignedInHint: window.localStorage.getItem('racepulse_signed_in_hint') === '1',
+      workspaceHint: window.localStorage.getItem('racepulse_workspace_hint'),
+    });
+    if (preloadTarget === 'landing') {
       void loadPublicRaceLanding().catch(() => {});
+    } else if (preloadTarget) {
+      void loadAuthorizedSessionModules().catch(() => {});
+      if (preloadTarget === 'admin') {
+        void preloadAdminDashboard().catch(() => {});
+      } else if (preloadTarget === 'socials') {
+        void preloadSocialsDashboard().catch(() => {});
+      } else {
+        void preloadRunnerDashboard().catch(() => {});
+      }
     }
   } catch {
     // Ignore storage access errors during startup prefetch.
@@ -65,10 +96,6 @@ const PublicNotFoundView = lazy(() =>
   import('./components/PublicInfoPages').then((mod) => ({ default: mod.PublicNotFoundView }))
 );
 const UnsubscribePage = lazy(() => import('./components/UnsubscribePage'));
-const loadAuthorizedSessionModules = () =>
-  Promise.all([import('./lib/access'), import('./components/AuthorizedWorkspace')]);
-const preloadRunnerDashboard = () => import('./components/RunnerDashboard');
-const preloadAdminDashboard = () => import('./components/AdminDashboard');
 
 const AuthorizedSession = lazy(async () => {
   const [{ AccessProvider }, { default: AuthorizedWorkspace }] = await loadAuthorizedSessionModules();
@@ -580,6 +607,7 @@ function AppContent() {
 
   const handleLandingSectionClick = useCallback(
     (event: React.MouseEvent<HTMLAnchorElement>, sectionId: string) => {
+      window.dispatchEvent(new CustomEvent('racepulse:activate-landing-section', { detail: sectionId }));
       const targetEl = document.getElementById(sectionId);
       if (!targetEl) return;
       event.preventDefault();
@@ -809,10 +837,14 @@ function AppContent() {
     window.dispatchEvent(new Event('racepulse:back'));
   };
 
+  const [hasSignedInHint, setHasSignedInHint] = useState<boolean>(() => readSignedInHint());
+
   useEffect(() => {
     if (!routeMatch && guestScreen === 'landing') {
       warmSharedRaces();
-      warmSharedLiveResults();
+      if (!hasSignedInHint) {
+        warmSharedLiveResults();
+      }
     }
     // Warm public catalog snapshots once at initial landing mount without re-running on route shifts.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -846,6 +878,7 @@ function AppContent() {
         setAuthUser(user);
         setEmailVerified(nextEmailVerified);
         if (user) {
+          setHasSignedInHint(true);
           if (typeof window !== 'undefined') {
             try { window.localStorage.setItem('racepulse_signed_in_hint', '1'); } catch { /* ignore */ }
           }
@@ -889,8 +922,12 @@ function AppContent() {
             setProfile(e2e);
             return;
           }
+          setHasSignedInHint(false);
           if (typeof window !== 'undefined') {
-            try { window.localStorage.removeItem('racepulse_signed_in_hint'); } catch { /* ignore */ }
+            try {
+              window.localStorage.removeItem('racepulse_signed_in_hint');
+              window.localStorage.removeItem('racepulse_workspace_hint');
+            } catch { /* ignore */ }
           }
           const registrationRaceId = registrationRaceIdFromUrl();
           clearUserAccessCache();
@@ -972,12 +1009,14 @@ function AppContent() {
         setProfileError(false);
         const nextProfile = docSnap.exists() ? (docSnap.data() as UserProfile) : null;
         if (nextProfile?.role === 'runner') {
+          try { window.localStorage.setItem('racepulse_workspace_hint', 'runner'); } catch { /* ignore */ }
           void preloadRunnerDashboard().catch(() => {});
         } else if (
           nextProfile?.role === 'admin' ||
           nextProfile?.role === 'superadmin' ||
           nextProfile?.role === 'organizer'
         ) {
+          try { window.localStorage.setItem('racepulse_workspace_hint', 'admin'); } catch { /* ignore */ }
           void preloadAdminDashboard().catch(() => {});
         }
         setProfile(nextProfile);
@@ -1044,8 +1083,13 @@ function AppContent() {
   }, [authUser, profile, guestScreen, activeRaceTitle, signedInUtilityView]);
 
   const isImmediateGuest = isImmediateGuestRoute(guestScreen);
+  const optimisticGuestLanding = canRenderOptimisticGuestLanding({
+    guestScreen,
+    hasSignedInHint,
+    hasPendingRaceId: Boolean(pendingRaceId),
+  });
   const holdingPendingRedirect = !activeUtilityForRedirect && shouldHoldForPendingRedirect(pendingRaceId, resolvedRedirectRaceId);
-  const authPending = !authError && !isImmediateGuest && authUser === undefined;
+  const authPending = !authError && !isImmediateGuest && !optimisticGuestLanding && authUser === undefined;
   const profilePending = Boolean(!profileError && authUser && emailVerified && profile === undefined);
   useTrackLoadingTask(holdingPendingRedirect && !authError && !profileError, 'app:redirect', 'Checking event registration');
   useTrackLoadingTask(authPending, 'app:auth', 'Checking session');
@@ -1309,7 +1353,7 @@ function AppContent() {
             : guestScreen;
 
   return (
-    <LazyMotion features={domMax}>
+    <LazyMotion features={loadMotionFeatures}>
       <MotionConfig reducedMotion="user">
         <div
           id="app_root"

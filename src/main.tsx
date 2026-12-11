@@ -11,6 +11,35 @@ installGlobalErrorListeners();
 const appFonts = document.querySelector<HTMLLinkElement>('#app-fonts');
 if (appFonts) appFonts.rel = 'stylesheet';
 
+/**
+ * Promotes the preloaded production entry stylesheet to an active stylesheet and
+ * waits for its rules before React replaces `.startup-screen` (zero FOUC, zero CLS).
+ */
+function ensureEntryStylesheetLoaded(): Promise<void> {
+  const entryCss = document.querySelector<HTMLLinkElement>('#app-entry-css');
+  if (!entryCss || entryCss.rel === 'stylesheet') {
+    return Promise.resolve();
+  }
+  return new Promise<void>((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(fallbackTimer);
+      entryCss.removeEventListener('load', finish);
+      entryCss.removeEventListener('error', finish);
+      resolve();
+    };
+    const fallbackTimer = window.setTimeout(finish, 4000);
+    entryCss.addEventListener('load', finish, { once: true });
+    entryCss.addEventListener('error', finish, { once: true });
+    entryCss.rel = 'stylesheet';
+    if (entryCss.sheet) {
+      finish();
+    }
+  });
+}
+
 // Keep the offline shell out of the local Vite server. This prevents a
 // previously cached module from causing a blank local page after source
 // changes. Any old RacePulse dev cache is removed once.
@@ -33,10 +62,12 @@ if ('serviceWorker' in navigator && !isLocalDevelopment) {
   );
 }
 
-createRoot(document.getElementById('root')!).render(
-  <StrictMode>
-    <ErrorBoundary title="RacePulsePH encountered an unexpected view error">
-      <FeedbackProvider><App /></FeedbackProvider>
-    </ErrorBoundary>
-  </StrictMode>,
-);
+void ensureEntryStylesheetLoaded().then(() => {
+  createRoot(document.getElementById('root')!).render(
+    <StrictMode>
+      <ErrorBoundary title="RacePulsePH encountered an unexpected view error">
+        <FeedbackProvider><App /></FeedbackProvider>
+      </ErrorBoundary>
+    </StrictMode>,
+  );
+});

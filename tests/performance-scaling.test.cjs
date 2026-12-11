@@ -274,6 +274,7 @@ test('dist/index.html does not preload lazy heavy chunks and vendor-react exclud
     'vendor-firebase-storage',
     'vendor-firebase-appcheck',
     'vendor-react-server',
+    'motionFeatures',
   ]) {
     assert.equal(
       distHtml.includes(forbiddenChunk),
@@ -485,4 +486,25 @@ test('social-service /social/feed pushes cursor createdAt to Firestore and signs
     'https://signed.example/social-media%2Fu_friend%2Fp_priv_1%2Ftrail.jpg',
   );
   assert.deepEqual(signedPaths, ['social-media/u_friend/p_priv_1/trail.jpg']);
+});
+
+test('vite.config.ts warms critical client modules and pre-bundles core runtime deps without mid-load re-optimization', () => {
+  const viteCfg = readRepoFile('vite.config.ts');
+  assert.match(viteCfg, /warmup\s*:\s*\{[\s\S]*clientFiles\s*:\s*\[/, 'vite.config.ts must configure server.warmup.clientFiles');
+  assert.match(viteCfg, /NON_WEB_WATCH_IGNORE[\s\S]*android[\s\S]*gpx-studio/, 'vite.config.ts must exclude non-web build trees from Chokidar watch');
+  for (const dep of ['clsx', 'tailwind-merge', 'class-variance-authority', '@capacitor/core', '@capacitor/app', '@capacitor/geolocation', 'qrcode.react']) {
+    assert.ok(
+      viteCfg.includes(`'${dep}'`) || viteCfg.includes(`"${dep}"`),
+      `vite.config.ts optimizeDeps.include must pre-bundle ${dep}`,
+    );
+  }
+});
+
+test('src/index.css scopes Tailwind v4 source scanning to app directories', () => {
+  const indexCss = readRepoFile('src/index.css');
+  assert.match(
+    indexCss,
+    /@import\s+["']tailwindcss["']\s+source\(/,
+    'src/index.css must scope Tailwind v4 scanning via source(...) to avoid crawling unrelated repo folders',
+  );
 });

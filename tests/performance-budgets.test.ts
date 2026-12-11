@@ -15,6 +15,7 @@ test('evaluateDistAssetBudgets validates raw and gzip ceilings and catches over-
   assert.ok(LOADING_SPEED_STANDARDS.computeResults1000RunnersMs <= 50);
   assert.ok(BUNDLE_BUDGETS.length >= 6);
   assert.ok(FORBIDDEN_EAGER_VENDORS.entry.includes('vendor-map'));
+  assert.ok(FORBIDDEN_EAGER_VENDORS.entry.includes('motionFeatures'));
 
   const passingAssets = BUNDLE_BUDGETS.map((budget) => ({
     fileName: budget.sampleFileName,

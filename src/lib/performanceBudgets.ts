@@ -87,6 +87,7 @@ export const FORBIDDEN_EAGER_VENDORS = {
     'vendor-spreadsheet',
     'vendor-zip',
     'vendor-react-server',
+    'motionFeatures',
   ],
   timingConsole: [
     'vendor-map',

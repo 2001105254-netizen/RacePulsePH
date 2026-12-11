@@ -1,9 +1,8 @@
 /* Fonts loaded non-blocking via <link> in index.html */
-@import "tailwindcss";
+@import "tailwindcss" source(".");
+@source "../index.html";
 @import './styles/ui-primitives.css';
 @import './components/public-landing.css';
-@import './components/timing-console.css';
-@import './components/runner/runner-portal.css';
 
 /* Toggle-driven (not OS-preference-driven) dark mode: .dark class on root element */
 @custom-variant dark (&:where(.dark, .dark *));

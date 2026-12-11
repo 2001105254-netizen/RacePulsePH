@@ -244,6 +244,55 @@ export default function PublicRaceLanding({
   const nextBtnRef = useRef<HTMLButtonElement>(null);
   const didInitialUrlScrollRef = useRef(false);
   const didAutoSelectTabRef = useRef(false);
+  const ageStatsAnchorRef = useRef<HTMLElement | null>(null);
+  const [ageStatsActivated, setAgeStatsActivated] = useState<boolean>(() =>
+    typeof window !== 'undefined' && window.location.hash === '#age-stats',
+  );
+  const [podiumActivated, setPodiumActivated] = useState<boolean>(() =>
+    typeof window !== 'undefined' && window.location.hash === '#podium-highlights',
+  );
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const activateFromTarget = (sectionId: string) => {
+      if (sectionId === 'age-stats') setAgeStatsActivated(true);
+      if (sectionId === 'podium-highlights') setPodiumActivated(true);
+    };
+    const onActivateEvent = (event: Event) => {
+      const detail = (event as CustomEvent<string>).detail;
+      if (typeof detail === 'string') activateFromTarget(detail);
+    };
+    const onHashChange = () => {
+      const hash = window.location.hash.replace(/^#/, '');
+      if (hash) activateFromTarget(hash);
+    };
+    window.addEventListener('racepulse:activate-landing-section', onActivateEvent);
+    window.addEventListener('hashchange', onHashChange);
+    return () => {
+      window.removeEventListener('racepulse:activate-landing-section', onActivateEvent);
+      window.removeEventListener('hashchange', onHashChange);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (ageStatsActivated) return;
+    const anchor = ageStatsAnchorRef.current;
+    if (!anchor || typeof IntersectionObserver === 'undefined') {
+      setAgeStatsActivated(true);
+      return;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setAgeStatsActivated(true);
+          observer.disconnect();
+        }
+      },
+      { rootMargin: '500px 0px' },
+    );
+    observer.observe(anchor);
+    return () => observer.disconnect();
+  }, [ageStatsActivated]);
 
   useEffect(() => {
     return () => {
@@ -1217,13 +1266,22 @@ export default function PublicRaceLanding({
       {/* ============================================================
           SECTION 2: PODIUM HIGHLIGHTS (Inserted directly above Upcoming races)
           ============================================================ */}
-      <Suspense fallback={null}>
-        <PodiumPulseReel
-          searchFocused={searchQuery.trim().length > 0 || bibQuery.trim().length > 0}
-          onViewLeaderboard={handleViewHighlightLeaderboard}
-          staticCompanion={podiumStaticCompanion}
+      {loadState !== 'loading' || podiumActivated ? (
+        <Suspense fallback={null}>
+          <PodiumPulseReel
+            searchFocused={searchQuery.trim().length > 0 || bibQuery.trim().length > 0}
+            onViewLeaderboard={handleViewHighlightLeaderboard}
+            staticCompanion={podiumStaticCompanion}
+          />
+        </Suspense>
+      ) : (
+        <section
+          id="podium-highlights"
+          tabIndex={-1}
+          aria-label="Podium highlights"
+          className="scroll-mt-[84px]"
         />
-      </Suspense>
+      )}
 
       {/* ============================================================
           SECTION 3: UPCOMING & COMPLETED RACES CATALOG
@@ -2007,14 +2065,24 @@ export default function PublicRaceLanding({
       {/* ============================================================
           SECTION 3: AGE-CATEGORY STATISTICS
           ============================================================ */}
-      <Suspense fallback={null}>
-        <PublicAgeStatsSection
-          races={races}
-          resultsByRaceId={resultsByRaceId}
-          loadState={loadState}
-          resultsLoadState={resultsLoadState}
+      {ageStatsActivated ? (
+        <Suspense fallback={null}>
+          <PublicAgeStatsSection
+            races={races}
+            resultsByRaceId={resultsByRaceId}
+            loadState={loadState}
+            resultsLoadState={resultsLoadState}
+          />
+        </Suspense>
+      ) : (
+        <section
+          ref={ageStatsAnchorRef}
+          id="age-stats"
+          tabIndex={-1}
+          aria-label="Age category standings"
+          className="landing-below-fold min-h-[12rem] pt-8 border-t border-[var(--border-default)] scroll-mt-[84px]"
         />
-      </Suspense>
+      )}
 
       {/* Full-Resolution Uncropped Race Poster Lightbox (Android back handled by DialogSurface) */}
       {lightboxRace && !isMysteryRace(lightboxRace) && lightboxRace.posterImage && (

@@ -45,6 +45,8 @@ import com.racepulseph.app.wear.domain.GeoPoint
 import com.racepulseph.app.wear.domain.GpsRouteMatcher
 import com.racepulseph.app.wear.domain.RouteProjection
 import com.racepulseph.app.wear.domain.WatchBeaconCadence
+import com.racepulseph.app.wear.domain.WearRunFlow
+import com.racepulseph.app.wear.domain.WearRunSummary
 import com.racepulseph.app.wear.domain.WearWatchBeacon
 import com.racepulseph.app.wear.sync.WearDataLayerRepository
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -56,6 +58,7 @@ enum class WearRunPhase {
     CALIBRATING,
     RECORDING,
     PAUSED,
+    SUMMARY,
 }
 
 data class WearRunUiState(
@@ -72,6 +75,7 @@ data class WearRunUiState(
     val speedMps: Double = 0.0,
     val passedCheckpointIds: Set<String> = emptySet(),
     val lastCheckpointBanner: String? = null,
+    val summary: WearRunSummary? = null,
 )
 
 class WearRunTrackingService : Service(), SensorEventListener {
@@ -82,6 +86,8 @@ class WearRunTrackingService : Service(), SensorEventListener {
         const val ACTION_START_RUN = "com.racepulseph.app.wear.START_RUN"
         const val ACTION_PAUSE_RUN = "com.racepulseph.app.wear.PAUSE_RUN"
         const val ACTION_RESUME_RUN = "com.racepulseph.app.wear.RESUME_RUN"
+        const val ACTION_FINISH_RUN = "com.racepulseph.app.wear.FINISH_RUN"
+        const val ACTION_DISMISS_SUMMARY = "com.racepulseph.app.wear.DISMISS_SUMMARY"
         const val ACTION_STOP_RUN = "com.racepulseph.app.wear.STOP_RUN"
         const val ACTION_TOGGLE_ROUTE_SNAP = "com.racepulseph.app.wear.TOGGLE_ROUTE_SNAP"
 
@@ -152,6 +158,12 @@ class WearRunTrackingService : Service(), SensorEventListener {
                 val next = !_uiState.value.routeSnapEnabled
                 _uiState.value = _uiState.value.copy(routeSnapEnabled = next)
             }
+            ACTION_FINISH_RUN -> finishRecordingToSummary()
+            ACTION_DISMISS_SUMMARY -> {
+                stopTrackingCompletely()
+                stopSelf()
+                return START_NOT_STICKY
+            }
             ACTION_STOP_RUN -> {
                 stopTrackingCompletely()
                 stopSelf()
@@ -212,6 +224,7 @@ class WearRunTrackingService : Service(), SensorEventListener {
             trailPoints = trailBuffer.toList(),
             passedCheckpointIds = emptySet(),
             lastCheckpointBanner = null,
+            summary = null,
         )
         WearDataLayerRepository.sendWatchCommand(this, "start")
     }
@@ -237,6 +250,36 @@ class WearRunTrackingService : Service(), SensorEventListener {
         WearDataLayerRepository.sendWatchCommand(this, "resume")
     }
 
+    private fun finishRecordingToSummary() {
+        val state = _uiState.value
+        if (state.phase != WearRunPhase.RECORDING && state.phase != WearRunPhase.PAUSED) return
+        val finalElapsed = if (state.phase == WearRunPhase.PAUSED) state.elapsedMs else computeElapsedMs(SystemClock.elapsedRealtime())
+        if (locationActive) {
+            fusedClient.removeLocationUpdates(locationCallback)
+            locationActive = false
+        }
+        sensorManager?.unregisterListener(this)
+        releaseWakeLock()
+        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+
+        val course = WearDataLayerRepository.course.value
+        val summary = WearRunFlow.buildSummary(
+            courseName = course?.raceName,
+            distanceLabel = course?.distanceLabel,
+            distanceM = state.distanceM,
+            elapsedMs = finalElapsed,
+            passedCheckpointCount = state.passedCheckpointIds.size,
+            totalCheckpointCount = course?.checkpoints?.size ?: 0,
+            pendingSyncCount = WearDataLayerRepository.pendingCheckpointCount.value,
+        )
+        _uiState.value = state.copy(
+            phase = WearRunPhase.SUMMARY,
+            elapsedMs = finalElapsed,
+            summary = summary,
+        )
+        WearDataLayerRepository.sendWatchCommand(this, "finish")
+    }
+
     private fun stopTrackingCompletely() {
         if (locationActive) {
             fusedClient.removeLocationUpdates(locationCallback)
@@ -245,7 +288,7 @@ class WearRunTrackingService : Service(), SensorEventListener {
         sensorManager?.unregisterListener(this)
         releaseWakeLock()
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
-        _uiState.value = _uiState.value.copy(phase = WearRunPhase.CALIBRATING)
+        _uiState.value = _uiState.value.copy(phase = WearRunPhase.CALIBRATING, summary = null)
     }
 
     private fun handleLocation(location: Location) {

@@ -56,6 +56,62 @@ export function isImmediateGuestRoute(screen: GuestScreen): boolean {
   return screen === 'login' || screen === 'signup' || isPublicUtilityScreen(screen);
 }
 
+export type StartupWorkspaceHint = 'runner' | 'admin' | 'socials';
+export type StartupPreloadTarget = 'landing' | StartupWorkspaceHint | null;
+
+/**
+ * Allows signed-out visitors on `/` to paint the public landing page immediately
+ * without blocking behind Firebase Auth hydration, while keeping signed-in sessions
+ * and `?register=` redirect links gated to prevent UI flash.
+ */
+export function canRenderOptimisticGuestLanding(params: {
+  guestScreen: GuestScreen;
+  hasSignedInHint: boolean;
+  hasPendingRaceId: boolean;
+}): boolean {
+  return (
+    params.guestScreen === 'landing' &&
+    !params.hasSignedInHint &&
+    !params.hasPendingRaceId
+  );
+}
+
+/**
+ * Predicts the first lazy chunk to speculatively preload at module boot so
+ * both guest landing and returning signed-in workspaces collapse serial waterfalls.
+ */
+export function resolveStartupPreloadTarget(params: {
+  pathname: string;
+  guestScreen: GuestScreen;
+  hasSignedInHint: boolean;
+  workspaceHint: string | null | undefined;
+}): StartupPreloadTarget {
+  const path = normalizedPathname(params.pathname);
+  if (path !== '/' && path !== '/index.html') return null;
+  if (!params.hasSignedInHint) {
+    return params.guestScreen === 'landing' ? 'landing' : null;
+  }
+  if (params.workspaceHint === 'admin') return 'admin';
+  if (params.workspaceHint === 'socials') return 'socials';
+  return 'runner';
+}
+
+export interface NetworkConnectionHint {
+  saveData?: boolean;
+  effectiveType?: string;
+}
+
+/**
+ * Skips speculative off-critical-path background prefetching when the user enables
+ * Save-Data or is on a severely constrained 2G link.
+ */
+export function shouldSkipBackgroundPrefetch(connection?: NetworkConnectionHint | null): boolean {
+  if (!connection) return false;
+  if (connection.saveData === true) return true;
+  const eff = String(connection.effectiveType || '').toLowerCase();
+  return eff === 'slow-2g' || eff === '2g';
+}
+
 export function resolveSignedInViewPriority(params: {
   hasAuthUser: boolean;
   emailVerified: boolean;
