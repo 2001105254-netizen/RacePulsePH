@@ -1,0 +1,317 @@
+[
+  {
+    "folder": "00-brand",
+    "name": "app-icon-512x512.png",
+    "width": 512,
+    "height": 512,
+    "bytes": 80424
+  },
+  {
+    "folder": "00-brand",
+    "name": "feature-graphic-1024x500.png",
+    "width": 1024,
+    "height": 500,
+    "bytes": 404871
+  },
+  {
+    "folder": "01-phone",
+    "name": "01-runner-live-trail-gps.png",
+    "width": 1080,
+    "height": 1920,
+    "bytes": 952281
+  },
+  {
+    "folder": "01-phone",
+    "name": "02-runner-off-course-guidance.png",
+    "width": 1080,
+    "height": 1920,
+    "bytes": 842159
+  },
+  {
+    "folder": "01-phone",
+    "name": "03-runner-course-map-frames.png",
+    "width": 1080,
+    "height": 1920,
+    "bytes": 790543
+  },
+  {
+    "folder": "01-phone",
+    "name": "04-runner-clubs.png",
+    "width": 1080,
+    "height": 1920,
+    "bytes": 118564
+  },
+  {
+    "folder": "01-phone",
+    "name": "05-organizer-route-studio.png",
+    "width": 1080,
+    "height": 1920,
+    "bytes": 809624
+  },
+  {
+    "folder": "01-phone",
+    "name": "06-organizer-timing-console.png",
+    "width": 1080,
+    "height": 1920,
+    "bytes": 170924
+  },
+  {
+    "folder": "01-phone",
+    "name": "07-organizer-live-tracking.png",
+    "width": 1080,
+    "height": 1920,
+    "bytes": 705862
+  },
+  {
+    "folder": "01-phone",
+    "name": "08-organizer-race-setup.png",
+    "width": 1080,
+    "height": 1920,
+    "bytes": 155000
+  },
+  {
+    "folder": "02-tablet-7-inch",
+    "name": "01-runner-live-trail-gps.png",
+    "width": 1920,
+    "height": 1080,
+    "bytes": 1296578
+  },
+  {
+    "folder": "02-tablet-7-inch",
+    "name": "02-runner-off-course-guidance.png",
+    "width": 1920,
+    "height": 1080,
+    "bytes": 1235556
+  },
+  {
+    "folder": "02-tablet-7-inch",
+    "name": "03-runner-course-map-frames.png",
+    "width": 1920,
+    "height": 1080,
+    "bytes": 1044089
+  },
+  {
+    "folder": "02-tablet-7-inch",
+    "name": "04-runner-clubs.png",
+    "width": 1920,
+    "height": 1080,
+    "bytes": 77226
+  },
+  {
+    "folder": "02-tablet-7-inch",
+    "name": "05-organizer-route-studio.png",
+    "width": 1920,
+    "height": 1080,
+    "bytes": 737048
+  },
+  {
+    "folder": "02-tablet-7-inch",
+    "name": "06-organizer-timing-console.png",
+    "width": 1920,
+    "height": 1080,
+    "bytes": 128720
+  },
+  {
+    "folder": "02-tablet-7-inch",
+    "name": "07-organizer-live-tracking.png",
+    "width": 1920,
+    "height": 1080,
+    "bytes": 658248
+  },
+  {
+    "folder": "02-tablet-7-inch",
+    "name": "08-organizer-race-rankings.png",
+    "width": 1920,
+    "height": 1080,
+    "bytes": 125701
+  },
+  {
+    "folder": "03-tablet-10-inch",
+    "name": "01-runner-live-trail-gps.png",
+    "width": 1920,
+    "height": 1080,
+    "bytes": 1302474
+  },
+  {
+    "folder": "03-tablet-10-inch",
+    "name": "02-runner-off-course-guidance.png",
+    "width": 1920,
+    "height": 1080,
+    "bytes": 1299241
+  },
+  {
+    "folder": "03-tablet-10-inch",
+    "name": "03-runner-course-map-frames.png",
+    "width": 1920,
+    "height": 1080,
+    "bytes": 1320065
+  },
+  {
+    "folder": "03-tablet-10-inch",
+    "name": "04-runner-clubs.png",
+    "width": 1920,
+    "height": 1080,
+    "bytes": 149278
+  },
+  {
+    "folder": "03-tablet-10-inch",
+    "name": "05-organizer-route-studio.png",
+    "width": 1920,
+    "height": 1080,
+    "bytes": 485709
+  },
+  {
+    "folder": "03-tablet-10-inch",
+    "name": "06-organizer-timing-console.png",
+    "width": 1920,
+    "height": 1080,
+    "bytes": 257066
+  },
+  {
+    "folder": "03-tablet-10-inch",
+    "name": "07-organizer-live-tracking.png",
+    "width": 1920,
+    "height": 1080,
+    "bytes": 918705
+  },
+  {
+    "folder": "03-tablet-10-inch",
+    "name": "08-organizer-race-rankings.png",
+    "width": 1920,
+    "height": 1080,
+    "bytes": 195597
+  },
+  {
+    "folder": "04-desktop-chromebook",
+    "name": "01-runner-live-trail-gps.png",
+    "width": 1920,
+    "height": 1080,
+    "bytes": 1379297
+  },
+  {
+    "folder": "04-desktop-chromebook",
+    "name": "02-runner-off-course-guidance.png",
+    "width": 1920,
+    "height": 1080,
+    "bytes": 1379160
+  },
+  {
+    "folder": "04-desktop-chromebook",
+    "name": "03-runner-course-map-frames.png",
+    "width": 1920,
+    "height": 1080,
+    "bytes": 1166604
+  },
+  {
+    "folder": "04-desktop-chromebook",
+    "name": "04-runner-clubs.png",
+    "width": 1920,
+    "height": 1080,
+    "bytes": 127674
+  },
+  {
+    "folder": "04-desktop-chromebook",
+    "name": "05-organizer-route-studio.png",
+    "width": 1920,
+    "height": 1080,
+    "bytes": 607193
+  },
+  {
+    "folder": "04-desktop-chromebook",
+    "name": "06-organizer-timing-console.png",
+    "width": 1920,
+    "height": 1080,
+    "bytes": 269987
+  },
+  {
+    "folder": "04-desktop-chromebook",
+    "name": "07-organizer-live-tracking.png",
+    "width": 1920,
+    "height": 1080,
+    "bytes": 836803
+  },
+  {
+    "folder": "04-desktop-chromebook",
+    "name": "08-organizer-race-rankings.png",
+    "width": 1920,
+    "height": 1080,
+    "bytes": 183702
+  },
+  {
+    "folder": "05-wear-os",
+    "name": "01-wear-start-launch.png",
+    "width": 512,
+    "height": 512,
+    "bytes": 247596
+  },
+  {
+    "folder": "05-wear-os",
+    "name": "02-wear-live-trail-map.png",
+    "width": 512,
+    "height": 512,
+    "bytes": 267899
+  },
+  {
+    "folder": "05-wear-os",
+    "name": "03-wear-stats-checkpoints.png",
+    "width": 512,
+    "height": 512,
+    "bytes": 99396
+  },
+  {
+    "folder": "05-wear-os",
+    "name": "04-wear-controls-strava.png",
+    "width": 512,
+    "height": 512,
+    "bytes": 87241
+  },
+  {
+    "folder": "05-wear-os",
+    "name": "05-wear-run-summary.png",
+    "width": 512,
+    "height": 512,
+    "bytes": 116255
+  },
+  {
+    "folder": "06-foldables",
+    "name": "01-1200x1200-runner-live-trail.png",
+    "width": 1200,
+    "height": 1200,
+    "bytes": 930238
+  },
+  {
+    "folder": "06-foldables",
+    "name": "02-1200x1200-organizer-live-tracking.png",
+    "width": 1200,
+    "height": 1200,
+    "bytes": 263013
+  },
+  {
+    "folder": "06-foldables",
+    "name": "03-1200x1920-runner-course-map.png",
+    "width": 1200,
+    "height": 1920,
+    "bytes": 917535
+  },
+  {
+    "folder": "06-foldables",
+    "name": "04-1200x1920-organizer-route-studio.png",
+    "width": 1200,
+    "height": 1920,
+    "bytes": 1227656
+  },
+  {
+    "folder": "06-foldables",
+    "name": "05-1600x1200-organizer-timing-console.png",
+    "width": 1600,
+    "height": 1200,
+    "bytes": 135648
+  },
+  {
+    "folder": "06-foldables",
+    "name": "06-1600x1200-runner-live-trail.png",
+    "width": 1600,
+    "height": 1200,
+    "bytes": 1197286
+  }
+]

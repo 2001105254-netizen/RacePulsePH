@@ -1,18 +1,29 @@
-import React, { useCallback, useEffect, useId, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
+import React, {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type PointerEvent as ReactPointerEvent,
+} from 'react';
 import {
   AlertTriangle,
   Camera,
   CheckCircle2,
-  Flashlight,
-  FlashlightOff,
-  Focus,
+  ChevronDown,
+  ClipboardList,
+  CloudOff,
   Image as ImageIcon,
   Keyboard,
   RefreshCw,
+  Search,
   ShieldAlert,
+  Sparkles,
   SwitchCamera,
+  Volume2,
+  VolumeX,
   X,
-  ZoomIn,
+  Zap,
 } from 'lucide-react';
 import {
   buildOptimalVideoConstraints,
@@ -25,12 +36,31 @@ import {
   type ZoomCapabilities,
 } from '../lib/qrScannerEngine';
 import {
+  QR_SCANNER_VIEWFINDER_SPEC,
+  countStationScans,
+  evaluateMarshalScan,
+  formatMarshalWallClock,
+  normalizeMarshalCode,
+  parseQrBibPayload,
+  readScannerSoundEnabled,
+  writeScannerSoundEnabled,
+  type MarshalScanEvaluation,
+} from '../lib/qrScannerMarshal';
+import {
   createQrLiveScannerSession,
   decodeQrFromImageFile,
   playQrScanFeedback,
   type QrLiveScannerSession,
 } from '../lib/qrScannerRuntime';
+import { isUnnamedFreeSlot } from '../lib/raceEntry';
+import type { ChipRead, RunnerProfile } from '../types';
+import QrScannerMarshalDetails, {
+  type QrScannerMarshalContext,
+} from './QrScannerMarshalDetails';
 import DialogSurface from './ui/DialogSurface';
+import './qr-scanner.css';
+
+export type { QrScannerMarshalContext };
 
 interface QrScannerModalProps {
   onClose: () => void;
@@ -41,6 +71,7 @@ interface QrScannerModalProps {
   subtitle?: string;
   instructions?: string;
   manualPlaceholder?: string;
+  marshalContext?: QrScannerMarshalContext;
 }
 
 interface ExtendedTrackCapabilities extends MediaTrackCapabilities {
@@ -51,7 +82,7 @@ interface ExtendedTrackCapabilities extends MediaTrackCapabilities {
 
 const DIGITAL_FALLBACK_CAPS: ZoomCapabilities = { min: 1, max: 3, step: 0.1 };
 const MIN_SCAN_INTERVAL_MS = 65;
-const DUPLICATE_SCAN_COOLDOWN_MS = 2200;
+const LIVE_FRAME_DEBOUNCE_MS = 2200;
 const AUTO_ZOOM_IDLE_RESET_MS = 2600;
 const RETICLE_FADE_MS = 480;
 const LOW_LIGHT_LUMA_THRESHOLD = 52;
@@ -66,18 +97,29 @@ export default function QrScannerModal({
   subtitle = 'READY TO SCAN',
   instructions = 'Point your camera at the QR code. Auto-zoom magnifies distant runner bibs automatically.',
   manualPlaceholder = 'Paste race link or QR text (e.g. RPCHIPv1|...)',
+  marshalContext,
 }: QrScannerModalProps) {
-  const maskId = useId();
+  const isMarshalMode = Boolean(marshalContext);
+
   const [cameraActive, setCameraActive] = useState(false);
   const [permissionError, setPermissionError] = useState(false);
   const [cameraError, setCameraError] = useState('');
   const [scannerAttempt, setScannerAttempt] = useState(0);
   const [localFileError, setLocalFileError] = useState('');
   const [scanningFile, setScanningFile] = useState(false);
-  const [manualOpen, setManualOpen] = useState(false);
+
+  const [activeDockTool, setActiveDockTool] = useState<'none' | 'manual' | 'roster'>('none');
   const [manualValue, setManualValue] = useState('');
   const [submittingManual, setSubmittingManual] = useState(false);
+  const [rosterQuery, setRosterQuery] = useState('');
+  const [checkpointMenuOpen, setCheckpointMenuOpen] = useState(false);
 
+  const [soundEnabled, setSoundEnabled] = useState<boolean>(() => readScannerSoundEnabled());
+  const [browserOnline, setBrowserOnline] = useState<boolean>(() =>
+    typeof navigator === 'undefined' ? true : navigator.onLine,
+  );
+
+  const [activeScan, setActiveScan] = useState<MarshalScanEvaluation | null>(null);
   const [engineBadge, setEngineBadge] = useState('');
   const [autoZoomEnabled, setAutoZoomEnabled] = useState(true);
   const [hardwareZoomCaps, setHardwareZoomCaps] = useState<ZoomCapabilities | null>(null);
@@ -102,9 +144,19 @@ export default function QrScannerModal({
   const trackRef = useRef<MediaStreamTrack | null>(null);
   const sessionRef = useRef<QrLiveScannerSession | null>(null);
   const manualInputRef = useRef<HTMLInputElement | null>(null);
+  const rosterSearchRef = useRef<HTMLInputElement | null>(null);
 
   const onScanSuccessRef = useRef(onScanSuccess);
   onScanSuccessRef.current = onScanSuccess;
+
+  const marshalContextRef = useRef(marshalContext);
+  marshalContextRef.current = marshalContext;
+
+  const soundEnabledRef = useRef(soundEnabled);
+  soundEnabledRef.current = soundEnabled;
+
+  const browserOnlineRef = useRef(browserOnline);
+  browserOnlineRef.current = browserOnline;
 
   const autoZoomEnabledRef = useRef(autoZoomEnabled);
   autoZoomEnabledRef.current = autoZoomEnabled;
@@ -122,13 +174,108 @@ export default function QrScannerModal({
   const lowLightSinceRef = useRef<number>(0);
   const preferredSwitchDoneRef = useRef(false);
 
-  // Touch pinch-to-zoom & double-tap zoom tracking on viewfinder
   const activePointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
   const pinchRef = useRef<{ startDist: number; startZoom: number } | null>(null);
   const lastTapAtRef = useRef<number>(0);
 
   const effectiveZoomCaps = hardwareZoomCaps || DIGITAL_FALLBACK_CAPS;
   const usesDigitalZoom = !hardwareZoomCaps;
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const handleOnline = () => setBrowserOnline(true);
+    const handleOffline = () => setBrowserOnline(false);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (activeDockTool === 'manual') {
+      window.setTimeout(() => manualInputRef.current?.focus(), 50);
+    } else if (activeDockTool === 'roster') {
+      window.setTimeout(() => rosterSearchRef.current?.focus(), 50);
+    }
+  }, [activeDockTool]);
+
+  const effectiveOnline =
+    (marshalContext?.isOnline ?? true) && browserOnline;
+
+  const pendingScanCount = marshalContext?.pendingScanCount ?? 0;
+
+  const activeCheckpoint = useMemo(
+    () =>
+      marshalContext?.checkpoints.find(
+        (cp) => cp.id === marshalContext.activeCheckpointId,
+      ),
+    [marshalContext?.checkpoints, marshalContext?.activeCheckpointId],
+  );
+
+  const activeCheckpointLabel = (
+    activeCheckpoint?.label ||
+    (isMarshalMode ? 'Checkpoint' : title)
+  ).trim();
+
+  const stationScanCount = useMemo(
+    () =>
+      marshalContext
+        ? countStationScans(marshalContext.chipReads, marshalContext.activeCheckpointId)
+        : 0,
+    [marshalContext],
+  );
+
+  const canSwitchCheckpoint = Boolean(
+    marshalContext
+    && marshalContext.checkpoints.length > 1
+    && marshalContext.onSelectCheckpoint,
+  );
+
+  const processScannedCode = useCallback(async (rawText: string): Promise<boolean> => {
+    const ctx = marshalContextRef.current;
+    if (!ctx) {
+      if (soundEnabledRef.current) playQrScanFeedback();
+      return onScanSuccessRef.current(rawText);
+    }
+
+    const parsed = parseQrBibPayload(rawText, ctx.raceId);
+    if (!parsed.ok) {
+      setLocalFileError(parsed.message);
+      setSrAnnouncement(parsed.message);
+      return false;
+    }
+
+    setLocalFileError('');
+    const evaluation = evaluateMarshalScan({
+      scannedValue: parsed.value,
+      runners: ctx.runners,
+      chipReads: ctx.chipReads,
+      checkpoints: ctx.checkpoints,
+      activeCheckpointId: ctx.activeCheckpointId,
+      gearPenaltiesByBib: ctx.gearPenaltiesByBib,
+      nowMs: Date.now(),
+      isOnline: (ctx.isOnline ?? true) && browserOnlineRef.current,
+    });
+
+    setActiveScan(evaluation);
+    setActiveDockTool('none');
+    setSrAnnouncement(evaluation.bannerText);
+
+    if (soundEnabledRef.current) {
+      playQrScanFeedback();
+    }
+
+    if (!evaluation.shouldRecord || !evaluation.runner) {
+      return evaluation.kind === 'duplicate-cooldown';
+    }
+
+    if (ctx.onRecordRunner) {
+      return ctx.onRecordRunner(evaluation.runner);
+    }
+    return onScanSuccessRef.current(rawText);
+  }, []);
 
   const applyZoomLevel = useCallback(async (nextZoom: number, fromAutoZoom: boolean) => {
     const caps = hardwareZoomCapsRef.current || DIGITAL_FALLBACK_CAPS;
@@ -169,12 +316,6 @@ export default function QrScannerModal({
   }, []);
 
   useEffect(() => {
-    if (manualOpen) {
-      window.setTimeout(() => manualInputRef.current?.focus(), 60);
-    }
-  }, [manualOpen]);
-
-  useEffect(() => {
     let cancelled = false;
     let frameHandle = 0;
     let usingVfc = false;
@@ -195,7 +336,7 @@ export default function QrScannerModal({
       setLastFillRatio(0);
 
       if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
-        setCameraError('Live camera feed is unavailable on this device. Use Camera Photo or Gallery below.');
+        setCameraError('Live camera feed is unavailable on this device. Use Enter Bib # or Photo below.');
         return;
       }
 
@@ -214,7 +355,6 @@ export default function QrScannerModal({
         const videoTrack = stream.getVideoTracks()[0] || null;
         trackRef.current = videoTrack;
 
-        // Enumerate devices post-permission to select the sharpest primary rear lens.
         try {
           const allDevices = await navigator.mediaDevices.enumerateDevices();
           const videoInputs = allDevices.filter((d) => d.kind === 'videoinput');
@@ -238,7 +378,6 @@ export default function QrScannerModal({
           // Optional on restricted webviews
         }
 
-        // Apply continuous autofocus + inspect hardware zoom & torch capabilities.
         if (videoTrack && typeof videoTrack.getCapabilities === 'function') {
           const caps = videoTrack.getCapabilities() as ExtendedTrackCapabilities;
           if (Array.isArray(caps.focusMode) && caps.focusMode.includes('continuous')) {
@@ -247,7 +386,12 @@ export default function QrScannerModal({
               .catch(() => undefined);
           }
 
-          if (caps.zoom && Number.isFinite(caps.zoom.min) && Number.isFinite(caps.zoom.max) && caps.zoom.max > caps.zoom.min) {
+          if (
+            caps.zoom
+            && Number.isFinite(caps.zoom.min)
+            && Number.isFinite(caps.zoom.max)
+            && caps.zoom.max > caps.zoom.min
+          ) {
             const zoomCaps: ZoomCapabilities = {
               min: caps.zoom.min,
               max: caps.zoom.max,
@@ -292,7 +436,7 @@ export default function QrScannerModal({
             : session.offMainThread ? 'ZXing WASM Worker' : 'ZXing WASM',
         );
         setCameraActive(true);
-        setSrAnnouncement('QR camera active. Point camera at a runner bib QR code.');
+        setSrAnnouncement('QR camera active. Align runner bib QR inside the square.');
 
         const scheduleNextFrame = (cb: (now: number) => void) => {
           const v = videoRef.current;
@@ -320,7 +464,6 @@ export default function QrScannerModal({
             setLastFillRatio(0);
           }
 
-          // Smoothly glide back to wide 1x after runner steps away.
           if (autoZoomEnabledRef.current && lastDetectionAtRef.current > 0) {
             const caps = hardwareZoomCapsRef.current || DIGITAL_FALLBACK_CAPS;
             if (
@@ -341,7 +484,6 @@ export default function QrScannerModal({
           frameCounter += 1;
           decodingFrame = true;
 
-          // Schedule alternating ROI crop assist, 1:1:3:1:1 finder pre-detection, and ambient luma metering.
           const includeCenterCropAssist = frameCounter % 2 === 0;
           const includeFinderPreDetect = autoZoomEnabledRef.current && frameCounter % 3 === 1;
           const measureLuminance = frameCounter % 10 === 1;
@@ -403,7 +545,6 @@ export default function QrScannerModal({
                 }
               }
 
-              // Pre-decode candidate (1:1:3:1:1 finder pattern or partial ZXing hit): lock reticle & zoom in first!
               if (detection.kind === 'candidate') {
                 setCandidateDetected(true);
                 setReticleLocked(false);
@@ -416,7 +557,7 @@ export default function QrScannerModal({
               if (
                 lastScannedRef.current
                 && lastScannedRef.current.code === normalized
-                && wallNow - lastScannedRef.current.at < DUPLICATE_SCAN_COOLDOWN_MS
+                && wallNow - lastScannedRef.current.at < LIVE_FRAME_DEBOUNCE_MS
               ) {
                 return;
               }
@@ -425,10 +566,8 @@ export default function QrScannerModal({
               lastScannedRef.current = { code: normalized, at: wallNow };
               setCandidateDetected(false);
               setReticleLocked(true);
-              setSrAnnouncement('QR code scanned successfully.');
-              playQrScanFeedback();
               try {
-                await onScanSuccessRef.current(normalized);
+                await processScannedCode(normalized);
               } finally {
                 inFlightCallbackRef.current = false;
               }
@@ -452,7 +591,7 @@ export default function QrScannerModal({
         ) {
           setPermissionError(true);
         } else {
-          setCameraError('Could not start the rear camera. Retry below, or capture a photo of the QR code.');
+          setCameraError('Rear camera unavailable. Retry or use Enter Bib # / Photo below.');
         }
       }
     };
@@ -475,7 +614,7 @@ export default function QrScannerModal({
       }
       stopMediaStream();
     };
-  }, [activeDeviceId, applyZoomLevel, scannerAttempt, stopMediaStream]);
+  }, [activeDeviceId, applyZoomLevel, processScannedCode, scannerAttempt, stopMediaStream]);
 
   const handleToggleTorch = async () => {
     const track = trackRef.current;
@@ -489,6 +628,14 @@ export default function QrScannerModal({
     } catch {
       setTorchSupported(false);
     }
+  };
+
+  const handleToggleSound = () => {
+    setSoundEnabled((prev) => {
+      const next = !prev;
+      writeScannerSoundEnabled(next);
+      return next;
+    });
   };
 
   const handleSwitchCamera = () => {
@@ -508,7 +655,7 @@ export default function QrScannerModal({
 
   const handleViewportPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
     if (!cameraActive) return;
-    if ((e.target as HTMLElement | null)?.closest('button, input, label, a')) return;
+    if ((e.target as HTMLElement | null)?.closest('button, input, label, a, [role="listbox"]')) return;
     activePointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
     if (activePointersRef.current.size === 2) {
@@ -520,7 +667,6 @@ export default function QrScannerModal({
       return;
     }
 
-    // Double-tap viewfinder toggles between 1x and 2x zoom cleanly.
     const now = performance.now();
     if (activePointersRef.current.size === 1 && now - lastTapAtRef.current < 280) {
       lastTapAtRef.current = 0;
@@ -566,10 +712,9 @@ export default function QrScannerModal({
         setLocalFileError('No QR code found in that photo. Move closer and avoid glare.');
         return;
       }
-      playQrScanFeedback();
       setSrAnnouncement('QR code read from image.');
-      const success = await onScanSuccessRef.current(decoded);
-      if (!success) {
+      const success = await processScannedCode(decoded);
+      if (!success && !isMarshalMode) {
         setLocalFileError('QR code scanned, but it does not match this event format.');
       }
     } catch {
@@ -583,21 +728,82 @@ export default function QrScannerModal({
     e.preventDefault();
     const trimmed = manualValue.trim();
     if (!trimmed) {
-      setLocalFileError('Enter a RacePulse link or QR text first.');
+      setLocalFileError(isMarshalMode ? 'Enter a bib number or QR text first.' : 'Enter a RacePulse link or QR text first.');
       return;
     }
     setLocalFileError('');
     setSubmittingManual(true);
     try {
-      const ok = await onScanSuccessRef.current(trimmed);
-      if (ok) {
-        setManualValue('');
-        setManualOpen(false);
-      }
+      await processScannedCode(trimmed);
+      setManualValue('');
+      setActiveDockTool('none');
     } finally {
       setSubmittingManual(false);
     }
   };
+
+  const handleSelectRecentRunner = (runner: RunnerProfile, read: ChipRead) => {
+    if (!marshalContext) return;
+    const bibKey = normalizeMarshalCode(runner.bibNumber);
+    const gearPenalty = marshalContext.gearPenaltiesByBib?.get(bibKey);
+    const cpLabel = activeCheckpointLabel;
+    setActiveScan({
+      kind: gearPenalty ? 'missing-gear' : 'recorded',
+      shouldRecord: false,
+      bibNumber: runner.bibNumber,
+      runner,
+      priorRead: read,
+      missingStart: false,
+      gearPenalty,
+      queuedOffline: false,
+      checkpointId: read.checkpointId,
+      checkpointLabel: cpLabel,
+      timestampIso: read.timestamp,
+      bannerText: `RECORDED AT ${cpLabel.toUpperCase()} · ${formatMarshalWallClock(read.timestamp)}`,
+      squareBadgeText: 'QR CAPTURED',
+    });
+    setActiveDockTool('none');
+  };
+
+  const manualSuggestions = useMemo(() => {
+    if (!marshalContext) return [];
+    const term = normalizeMarshalCode(manualValue);
+    if (!term) return [];
+    return marshalContext.runners
+      .filter((r) =>
+        normalizeMarshalCode(r.bibNumber).includes(term)
+        || (!isUnnamedFreeSlot(r) && r.fullName.toUpperCase().includes(term)),
+      )
+      .sort((a, b) => a.bibNumber.localeCompare(b.bibNumber, undefined, { numeric: true }))
+      .slice(0, 5);
+  }, [manualValue, marshalContext]);
+
+  const filteredRoster = useMemo(() => {
+    if (!marshalContext) return [];
+    const term = normalizeMarshalCode(rosterQuery);
+    const sorted = [...marshalContext.runners].sort((a, b) =>
+      a.bibNumber.localeCompare(b.bibNumber, undefined, { numeric: true }),
+    );
+    if (!term) return sorted.slice(0, 60);
+    return sorted
+      .filter((r) =>
+        normalizeMarshalCode(r.bibNumber).includes(term)
+        || (!isUnnamedFreeSlot(r) && r.fullName.toUpperCase().includes(term))
+        || (r.chipId ? normalizeMarshalCode(r.chipId).includes(term) : false),
+      )
+      .slice(0, 60);
+  }, [marshalContext, rosterQuery]);
+
+  const scannedBibSetAtStation = useMemo(() => {
+    const set = new Set<string>();
+    if (!marshalContext) return set;
+    for (const read of marshalContext.chipReads) {
+      if (read.checkpointId === marshalContext.activeCheckpointId) {
+        set.add(normalizeMarshalCode(read.bibNumber));
+      }
+    }
+    return set;
+  }, [marshalContext]);
 
   const hudState = resolveScannerHudState({
     reticleLocked,
@@ -615,41 +821,73 @@ export default function QrScannerModal({
   );
   const polygonPointsAttr = reticlePoints.map((pt) => `${pt.x},${pt.y}`).join(' ');
 
-  const bracketToneClass =
-    hudState.phase === 'decoded'
-      ? 'border-emerald-400 scale-95'
-      : hudState.phase === 'locking' || hudState.phase === 'too-close'
-        ? 'border-amber-400 scale-[0.98]'
-        : 'border-white/90 scale-100';
+  // Determine target square frame visual state
+  const squareTone: 'idle' | 'emerald' | 'amber' | 'crimson' = (() => {
+    if (activeScan && activeScan.kind !== 'standby') {
+      if (activeScan.kind === 'unregistered' || activeScan.kind === 'missing-gear') return 'crimson';
+      if (activeScan.kind === 'duplicate-cooldown' || activeScan.kind === 'missing-start') return 'amber';
+      return 'emerald';
+    }
+    if (hudState.phase === 'decoded') return 'emerald';
+    if (hudState.phase === 'locking' || hudState.phase === 'too-close' || hudState.phase === 'low-light') {
+      return 'amber';
+    }
+    return 'idle';
+  })();
 
-  const statusDotClass =
-    !cameraActive
-      ? permissionError || cameraError
-        ? 'bg-red-500'
-        : 'bg-zinc-400'
-      : hudState.phase === 'decoded'
-        ? 'bg-emerald-400'
-        : hudState.phase === 'locking' || hudState.phase === 'low-light'
-          ? 'bg-amber-400'
-          : 'bg-emerald-400';
+  const bracketToneClass =
+    squareTone === 'emerald'
+      ? 'border-emerald-400'
+      : squareTone === 'amber'
+        ? 'border-amber-400'
+        : squareTone === 'crimson'
+          ? 'border-red-500'
+          : 'border-white/90';
+
+  const squareGlowClass =
+    squareTone === 'emerald'
+      ? 'ring-2 ring-emerald-400/70 shadow-[0_0_26px_rgba(16,185,129,0.34)]'
+      : squareTone === 'amber'
+        ? 'ring-2 ring-amber-400/70 shadow-[0_0_24px_rgba(245,158,11,0.30)]'
+        : squareTone === 'crimson'
+          ? 'ring-2 ring-red-500/75 shadow-[0_0_24px_rgba(239,68,68,0.32)]'
+          : 'ring-1 ring-white/20';
+
+  const squareBottomBadge = (() => {
+    if (activeScan && activeScan.kind !== 'standby') {
+      return {
+        text: activeScan.squareBadgeText,
+        tone: squareTone === 'idle' ? 'emerald' : squareTone,
+      };
+    }
+    if (hudState.phase === 'decoded') {
+      return { text: 'QR CAPTURED', tone: 'emerald' as const };
+    }
+    return null;
+  })();
+
+  const topGuideLabel =
+    hudState.phase === 'locking' || hudState.phase === 'too-close' || hudState.phase === 'low-light'
+      ? hudState.label.toUpperCase()
+      : 'ALIGN BIB QR INSIDE SQUARE';
 
   return (
     <DialogSurface
-      variant="sheet"
+      variant="modal"
       dismissOnBackdropClick
-      maxWidthCss="30rem"
       titleId="qr-scanner-modal-title"
       onRequestClose={onClose}
-      className="sm:!h-fit"
-      bodyClassName="flex flex-col p-0 overflow-hidden"
+      className="rp-qr-scanner-dialog"
     >
-      {/* Screen-reader live region for scan feedback */}
       <span className="sr-only" role="status" aria-live="assertive">
         {srAnnouncement}
       </span>
+      <h1 id="qr-scanner-modal-title" className="sr-only">
+        {isMarshalMode ? `${activeCheckpointLabel} QR Scanner` : title}
+      </h1>
 
-      <div className="flex flex-col bg-[var(--surface-card)]">
-        {/* Full-Bleed Camera-Native Viewfinder Stage */}
+      <div className="flex flex-col h-full min-h-0 bg-[var(--surface-card)]">
+        {/* UPPER OPTICAL STAGE: Floating Header + 28px Clearance + 184x184 Square Target + Optical Controls */}
         <div
           ref={viewportRef}
           aria-label="QR code camera viewfinder"
@@ -658,326 +896,672 @@ export default function QrScannerModal({
           onPointerUp={handleViewportPointerUp}
           onPointerCancel={handleViewportPointerUp}
           style={cameraActive ? { touchAction: 'none' } : undefined}
-          className="relative w-full aspect-[4/3] sm:aspect-[16/12] bg-zinc-950 overflow-hidden select-none"
+          className="relative shrink-0 bg-[#090a0c] text-white overflow-hidden select-none"
         >
+          {/* Live Camera Video Layer */}
           <video
             ref={videoRef}
             playsInline
             muted
             autoPlay
-            className="w-full h-full object-cover transition-transform duration-200 ease-out motion-reduce:transition-none"
-            style={usesDigitalZoom && currentZoom > 1 ? { transform: `scale(${currentZoom})` } : undefined}
+            className={`absolute inset-0 w-full h-full object-cover transition-transform duration-200 ease-out motion-reduce:transition-none ${
+              cameraActive ? 'opacity-100' : 'opacity-0'
+            }`}
+            style={
+              usesDigitalZoom && currentZoom > 1
+                ? { transform: `scale(${currentZoom})` }
+                : undefined
+            }
           />
 
-          {/* Top Scrim + Floating Camera Header */}
-          <div className="pointer-events-none absolute inset-x-0 top-0 z-20 bg-gradient-to-b from-zinc-950/85 via-zinc-950/45 to-transparent px-4 pt-3 pb-6 flex items-start justify-between gap-3">
-            <div className="min-w-0">
-              <div className="flex items-center gap-2">
-                <span className={`w-2 h-2 rounded-full shrink-0 ${statusDotClass}`} aria-hidden="true" />
-                <h2
-                  id="qr-scanner-modal-title"
-                  className="text-sm sm:text-base font-display font-semibold tracking-tight text-white truncate"
+          {/* Exact Detected QR Polygon Overlay */}
+          {cameraActive && reticlePoints.length >= 4 && (
+            <svg
+              className="pointer-events-none absolute inset-0 z-20 w-full h-full"
+              aria-hidden="true"
+            >
+              <polygon
+                points={polygonPointsAttr}
+                fill={reticleLocked ? 'rgba(16, 185, 129, 0.24)' : 'rgba(245, 158, 11, 0.18)'}
+                stroke={reticleLocked ? '#34d399' : '#fbbf24'}
+                strokeWidth="3"
+                strokeLinejoin="round"
+              />
+            </svg>
+          )}
+
+          {/* Top Floating Header Bar */}
+          <div className="rp-qr-optical-header relative z-30 px-3 pb-1 flex items-center justify-between gap-2 bg-gradient-to-b from-[#090a0c]/90 via-[#090a0c]/60 to-transparent">
+            {/* Left: Checkpoint Selector Pill (or Title Pill in generic mode) */}
+            <div className="relative min-w-0">
+              {canSwitchCheckpoint ? (
+                <button
+                  type="button"
+                  aria-haspopup="listbox"
+                  aria-expanded={checkpointMenuOpen}
+                  onClick={() => setCheckpointMenuOpen((prev) => !prev)}
+                  className="min-h-10 max-w-[152px] rounded-full border border-white/15 bg-zinc-900/90 hover:bg-zinc-800 px-3 py-1.5 text-xs font-display font-semibold uppercase tracking-wider text-white inline-flex items-center gap-1.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-500"
                 >
-                  {title}
-                </h2>
-              </div>
-              <p className="mt-0.5 text-xs font-mono text-zinc-300 truncate">
-                {subtitle}
-              </p>
+                  <span className="w-2 h-2 rounded-full bg-emerald-400 shrink-0" aria-hidden="true" />
+                  <span className="truncate text-xs font-semibold">
+                    {activeCheckpointLabel}
+                  </span>
+                  <ChevronDown
+                    className={`w-3.5 h-3.5 shrink-0 text-zinc-300 transition-transform ${
+                      checkpointMenuOpen ? 'rotate-180' : ''
+                    }`}
+                    aria-hidden="true"
+                  />
+                </button>
+              ) : (
+                <div className="min-h-10 max-w-[180px] rounded-full border border-white/15 bg-zinc-900/90 px-3 py-1.5 inline-flex items-center gap-2">
+                  <span
+                    className={`w-2 h-2 rounded-full shrink-0 ${
+                      isMarshalMode || cameraActive
+                        ? 'bg-emerald-400'
+                        : permissionError || cameraError
+                          ? 'bg-red-500'
+                          : 'bg-zinc-400'
+                    }`}
+                    aria-hidden="true"
+                  />
+                  <span
+                    className="text-xs font-display font-semibold uppercase tracking-wider text-white truncate"
+                  >
+                    {activeCheckpointLabel}
+                  </span>
+                </div>
+              )}
+
+              {checkpointMenuOpen && canSwitchCheckpoint && marshalContext && (
+                <div
+                  role="listbox"
+                  aria-label="Select scanning checkpoint"
+                  className="absolute left-0 top-full mt-1.5 w-52 rounded-2xl border border-white/15 bg-zinc-950/98 p-1.5 shadow-xl z-40 space-y-1"
+                >
+                  {marshalContext.checkpoints.map((cp) => {
+                    const selected = cp.id === marshalContext.activeCheckpointId;
+                    return (
+                      <button
+                        key={cp.id}
+                        type="button"
+                        role="option"
+                        aria-selected={selected}
+                        onClick={() => {
+                          marshalContext.onSelectCheckpoint?.(cp.id);
+                          setCheckpointMenuOpen(false);
+                          setActiveScan(null);
+                        }}
+                        className={`w-full min-h-10 rounded-xl px-3 py-1.5 text-left text-xs font-semibold flex items-center justify-between gap-2 transition-colors ${
+                          selected
+                            ? 'bg-red-600 text-white'
+                            : 'text-zinc-200 hover:bg-zinc-800'
+                        }`}
+                      >
+                        <span className="truncate">{cp.label}</span>
+                        <span className="font-mono text-[11px] opacity-80 tabular-nums shrink-0">
+                          {countStationScans(marshalContext.chipReads, cp.id)}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </div>
 
+            {/* Center: Station Count + Sync Status Pill */}
+            {isMarshalMode ? (
+              effectiveOnline && pendingScanCount === 0 ? (
+                <div
+                  data-sync-status="synced"
+                  className="min-h-10 rounded-full border border-white/15 bg-zinc-900/90 px-3 py-1.5 text-xs font-mono font-semibold inline-flex items-center gap-1.5 tabular-nums shrink-0"
+                >
+                  <span className="text-white">{stationScanCount}</span>
+                  <span className="text-zinc-500" aria-hidden="true">·</span>
+                  <Zap className="w-3.5 h-3.5 text-emerald-400 shrink-0" aria-hidden="true" />
+                  <span className="text-emerald-300">Synced</span>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  data-sync-status="offline"
+                  disabled={!marshalContext?.onRetrySync}
+                  onClick={() => marshalContext?.onRetrySync?.()}
+                  aria-label="Offline queue status"
+                  className="min-h-10 rounded-full border border-amber-400/45 bg-amber-950/90 hover:bg-amber-900/90 px-3 py-1.5 text-xs font-mono font-semibold inline-flex items-center gap-1.5 tabular-nums text-amber-200 shrink-0 disabled:cursor-default"
+                >
+                  <span className="text-white">{stationScanCount}</span>
+                  <span className="text-amber-400/70" aria-hidden="true">·</span>
+                  <CloudOff className="w-3.5 h-3.5 text-amber-300 shrink-0" aria-hidden="true" />
+                  <span>
+                    {pendingScanCount > 0 ? `${pendingScanCount} Queued` : 'Offline'}
+                  </span>
+                </button>
+              )
+            ) : (
+              <span className="text-[11px] font-mono uppercase tracking-wider text-zinc-300 truncate">
+                {subtitle}
+              </span>
+            )}
+
+            {/* Right: Circular Close Button */}
             <button
               type="button"
               onClick={onClose}
               aria-label="Close QR scanner"
-              className="pointer-events-auto min-h-12 min-w-12 rounded-xl bg-zinc-950/80 border border-white/15 hover:bg-zinc-900 text-white flex items-center justify-center shrink-0 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-500"
+              className="min-h-11 min-w-11 w-11 h-11 rounded-full border border-white/15 bg-zinc-900/90 hover:bg-zinc-800 text-white flex items-center justify-center shrink-0 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-500"
             >
               <X className="w-5 h-5" aria-hidden="true" />
             </button>
           </div>
 
-          {/* Precision Vignette Mask & Dynamic Target Reticle (Live Feed) */}
-          {cameraActive && (
-            <>
-              <svg
-                className="pointer-events-none absolute inset-0 z-10 w-full h-full"
-                viewBox="0 0 100 100"
-                preserveAspectRatio="none"
-                aria-hidden="true"
+          {/* 28px Safe Clearance + Centered 184x184 1:1 Square Target + Right Optical Rail + Zoom Strip */}
+          <div
+            className="relative z-20 flex flex-col items-center px-3 pb-2.5"
+            style={{ paddingTop: `${QR_SCANNER_VIEWFINDER_SPEC.SAFE_TOP_CLEARANCE_PX}px` }}
+            data-safe-clearance={QR_SCANNER_VIEWFINDER_SPEC.SAFE_TOP_CLEARANCE_PX}
+          >
+            {/* Micro alignment caption */}
+            <p className="mb-1.5 text-[11px] font-mono font-semibold uppercase tracking-[0.14em] text-zinc-300 text-center">
+              {topGuideLabel}
+            </p>
+
+            {/* Target Square Row with Right-Side Vertical Camera Controls */}
+            <div className="relative w-full flex items-center justify-center">
+              {/* Exact 184x184px 1:1 Square QR Viewfinder */}
+              <div
+                data-qr-target-square="184"
+                style={{
+                  width: `${QR_SCANNER_VIEWFINDER_SPEC.SQUARE_TARGET_SIZE_PX}px`,
+                  height: `${QR_SCANNER_VIEWFINDER_SPEC.SQUARE_TARGET_SIZE_PX}px`,
+                }}
+                className={`relative rounded-2xl shrink-0 transition-shadow duration-200 ${squareGlowClass} ${
+                  cameraActive ? 'shadow-[0_0_0_9999px_rgba(9,10,12,0.52)]' : 'bg-zinc-950/90'
+                }`}
               >
-                <defs>
-                  <mask id={maskId}>
-                    <rect width="100" height="100" fill="white" />
-                    <rect x="21" y="16" width="58" height="48" rx="6" ry="6" fill="black" />
-                  </mask>
-                </defs>
-                <rect width="100" height="100" fill="rgba(9, 9, 11, 0.44)" mask={`url(#${maskId})`} />
-              </svg>
+                {/* Corner L-Brackets */}
+                <span className={`pointer-events-none absolute -top-0.5 -left-0.5 w-7 h-7 border-t-[3px] border-l-[3px] rounded-tl-2xl transition-colors duration-200 ${bracketToneClass}`} />
+                <span className={`pointer-events-none absolute -top-0.5 -right-0.5 w-7 h-7 border-t-[3px] border-r-[3px] rounded-tr-2xl transition-colors duration-200 ${bracketToneClass}`} />
+                <span className={`pointer-events-none absolute -bottom-0.5 -left-0.5 w-7 h-7 border-b-[3px] border-l-[3px] rounded-bl-2xl transition-colors duration-200 ${bracketToneClass}`} />
+                <span className={`pointer-events-none absolute -bottom-0.5 -right-0.5 w-7 h-7 border-b-[3px] border-r-[3px] rounded-br-2xl transition-colors duration-200 ${bracketToneClass}`} />
 
-              {/* Corner L-Brackets */}
-              <div className="pointer-events-none absolute inset-x-0 top-[16%] h-[48%] z-10 flex items-center justify-center">
-                <div
-                  className={`relative w-[58%] h-full transition-transform duration-200 ease-out motion-reduce:transition-none ${
-                    hudState.phase === 'decoded' ? 'scale-95' : 'scale-100'
-                  }`}
-                >
-                  <span className={`absolute top-0 left-0 w-7 h-7 border-t-[3px] border-l-[3px] rounded-tl-xl transition-colors duration-200 ${bracketToneClass}`} />
-                  <span className={`absolute top-0 right-0 w-7 h-7 border-t-[3px] border-r-[3px] rounded-tr-xl transition-colors duration-200 ${bracketToneClass}`} />
-                  <span className={`absolute bottom-0 left-0 w-7 h-7 border-b-[3px] border-l-[3px] rounded-bl-xl transition-colors duration-200 ${bracketToneClass}`} />
-                  <span className={`absolute bottom-0 right-0 w-7 h-7 border-b-[3px] border-r-[3px] rounded-br-xl transition-colors duration-200 ${bracketToneClass}`} />
-                </div>
-              </div>
+                {/* Animated Scan Laser inside Square */}
+                {cameraActive && (
+                  <div className="pointer-events-none absolute inset-3 overflow-hidden flex items-center justify-center">
+                    <span
+                      className={`rp-qr-scan-laser block w-full h-[2px] rounded-full ${
+                        squareTone === 'amber'
+                          ? 'bg-amber-400'
+                          : squareTone === 'crimson'
+                            ? 'bg-red-500'
+                            : 'bg-emerald-400'
+                      }`}
+                    />
+                  </div>
+                )}
 
-              {/* Exact Detected QR Polygon Overlay */}
-              {reticlePoints.length >= 4 && (
-                <svg className="pointer-events-none absolute inset-0 z-20 w-full h-full" aria-hidden="true">
-                  <polygon
-                    points={polygonPointsAttr}
-                    fill={reticleLocked ? 'rgba(16, 185, 129, 0.24)' : 'rgba(245, 158, 11, 0.18)'}
-                    stroke={reticleLocked ? '#34d399' : '#fbbf24'}
-                    strokeWidth="3"
-                    strokeLinejoin="round"
-                  />
-                </svg>
-              )}
+                {/* Camera Offline / Permission Fallback neatly contained inside 184x184 Square */}
+                {!cameraActive && (
+                  <div className="absolute inset-2 rounded-xl bg-zinc-950/92 flex flex-col items-center justify-center text-center px-3 gap-2">
+                    {permissionError ? (
+                      <ShieldAlert className="w-6 h-6 text-red-400 shrink-0" aria-hidden="true" />
+                    ) : (
+                      <Camera className="w-6 h-6 text-zinc-300 shrink-0" aria-hidden="true" />
+                    )}
+                    <p className="text-xs font-semibold text-white leading-snug">
+                      {permissionError
+                        ? 'Camera blocked'
+                        : cameraError
+                          ? 'Camera off'
+                          : 'Starting camera...'}
+                    </p>
+                    {(cameraError || permissionError) && (
+                      <button
+                        type="button"
+                        onClick={() => setScannerAttempt((attempt) => attempt + 1)}
+                        className="min-h-8 rounded-lg bg-red-600 hover:bg-red-700 px-2.5 text-[11px] font-semibold text-white inline-flex items-center gap-1 transition-colors"
+                      >
+                        <RefreshCw className="w-3 h-3" aria-hidden="true" />
+                        <span>Retry</span>
+                      </button>
+                    )}
+                  </div>
+                )}
 
-              {/* Bottom Scrim + Dynamic Guidance Chip + Thumb-Zone Camera Controls */}
-              <div className="absolute inset-x-0 bottom-0 z-20 bg-gradient-to-t from-zinc-950/90 via-zinc-950/55 to-transparent px-3 pt-8 pb-3 space-y-2.5">
-                <div className="flex justify-center pointer-events-none">
-                  <span
-                    className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-semibold tabular-nums ${
-                      hudState.phase === 'decoded'
-                        ? 'bg-emerald-950/90 border-emerald-400/50 text-emerald-200'
-                        : hudState.phase === 'locking' || hudState.phase === 'low-light' || hudState.phase === 'too-close'
-                          ? 'bg-amber-950/90 border-amber-400/50 text-amber-200'
-                          : 'bg-zinc-950/85 border-white/15 text-white'
-                    }`}
-                  >
-                    {hudState.phase === 'decoded' && <CheckCircle2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />}
-                    {hudState.phase === 'locking' && <ZoomIn className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />}
-                    <span>{hudState.label}</span>
-                  </span>
-                </div>
-
-                {/* Floating Thumb-Zone Controls */}
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5 min-w-0">
-                    <button
-                      type="button"
-                      aria-pressed={autoZoomEnabled}
-                      onClick={() => {
-                        const next = !autoZoomEnabled;
-                        setAutoZoomEnabled(next);
-                        if (next) {
-                          void applyZoomLevel(effectiveZoomCaps.min, false);
-                        }
-                      }}
-                      className={`min-h-11 rounded-xl border px-3 text-xs font-semibold inline-flex items-center gap-1.5 tabular-nums transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-500 ${
-                        autoZoomEnabled
-                          ? 'border-red-500/70 bg-red-700 text-white'
-                          : 'border-white/20 bg-zinc-950/80 text-zinc-200 hover:bg-zinc-900'
+                {/* Bottom-Edge Capture Status Pill */}
+                {squareBottomBadge && (
+                  <div className="pointer-events-none absolute inset-x-0 -bottom-3 flex justify-center z-20">
+                    <span
+                      className={`inline-flex items-center gap-1 rounded-full px-3 py-1 text-[11px] font-mono font-semibold uppercase tracking-wider shadow-md ${
+                        squareBottomBadge.tone === 'amber'
+                          ? 'bg-amber-400 text-zinc-950'
+                          : squareBottomBadge.tone === 'crimson'
+                            ? 'bg-red-600 text-white'
+                            : 'bg-emerald-500 text-zinc-950'
                       }`}
                     >
-                      <Focus className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                      <span>{autoZoomEnabled ? `Auto ${currentZoom.toFixed(1)}x` : `Manual ${currentZoom.toFixed(1)}x`}</span>
-                    </button>
-
-                    <div role="group" aria-label="Zoom presets" className="flex items-center gap-1">
-                      {zoomPresets.map((preset) => {
-                        const active = Math.abs(currentZoom - preset) < 0.15;
-                        return (
-                          <button
-                            key={preset}
-                            type="button"
-                            aria-pressed={active}
-                            onClick={() => handleManualZoom(preset)}
-                            className={`min-h-11 min-w-11 rounded-xl border px-2 text-xs font-mono font-semibold tabular-nums transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-500 ${
-                              active
-                                ? 'border-white/60 bg-white text-zinc-950'
-                                : 'border-white/15 bg-zinc-950/75 text-zinc-200 hover:bg-zinc-900'
-                            }`}
-                          >
-                            {preset}x
-                          </button>
-                        );
-                      })}
-                    </div>
+                      {squareBottomBadge.tone === 'emerald' && (
+                        <CheckCircle2 className="w-3 h-3 shrink-0" aria-hidden="true" />
+                      )}
+                      {squareBottomBadge.tone === 'amber' && (
+                        <AlertTriangle className="w-3 h-3 shrink-0" aria-hidden="true" />
+                      )}
+                      {squareBottomBadge.tone === 'crimson' && (
+                        <ShieldAlert className="w-3 h-3 shrink-0" aria-hidden="true" />
+                      )}
+                      <span>{squareBottomBadge.text}</span>
+                    </span>
                   </div>
-
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    {torchSupported && (
-                      <button
-                        type="button"
-                        onClick={() => { void handleToggleTorch(); }}
-                        aria-label={torchOn ? 'Turn flashlight off' : 'Turn flashlight on'}
-                        aria-pressed={torchOn}
-                        className={`min-h-12 min-w-12 rounded-xl border flex items-center justify-center transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 ${
-                          torchOn
-                            ? 'bg-amber-400 border-amber-300 text-zinc-950'
-                            : hudState.suggestTorch
-                              ? 'bg-amber-500/25 border-amber-400 text-amber-200 hover:bg-amber-500/35'
-                              : 'bg-zinc-950/80 border-white/15 text-white hover:bg-zinc-900'
-                        }`}
-                      >
-                        {torchOn ? <Flashlight className="w-5 h-5" aria-hidden="true" /> : <FlashlightOff className="w-5 h-5" aria-hidden="true" />}
-                      </button>
-                    )}
-
-                    {cameras.length > 1 && (
-                      <button
-                        type="button"
-                        onClick={handleSwitchCamera}
-                        aria-label="Switch camera lens"
-                        className="min-h-12 min-w-12 rounded-xl border border-white/15 bg-zinc-950/80 hover:bg-zinc-900 text-white flex items-center justify-center transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-500"
-                      >
-                        <SwitchCamera className="w-5 h-5" aria-hidden="true" />
-                      </button>
-                    )}
-                  </div>
-                </div>
-              </div>
-            </>
-          )}
-
-          {/* Startup / Permission Denied / Error State Overlay */}
-          {!cameraActive && (
-            <div className="absolute inset-0 z-10 flex flex-col items-center justify-center text-center px-6 pt-12 pb-4 bg-zinc-950/90">
-              <div className="mb-3 flex items-center justify-center w-12 h-12 rounded-2xl bg-zinc-900 border border-white/15">
-                {permissionError ? (
-                  <ShieldAlert className="w-6 h-6 text-red-400" aria-hidden="true" />
-                ) : (
-                  <Camera className="w-6 h-6 text-zinc-200" aria-hidden="true" />
                 )}
               </div>
-              {permissionError ? (
-                <div className="space-y-2 max-w-xs">
-                  <p className="text-sm font-semibold text-white">Camera access is blocked</p>
-                  <p className="text-xs text-zinc-300 leading-relaxed">
-                    Allow camera access in your device or browser settings to scan live, or choose Camera Photo or Gallery below.
-                  </p>
-                </div>
-              ) : (
-                <div className="space-y-2 max-w-xs">
-                  <p className="text-sm font-semibold text-white">
-                    {cameraError ? 'Camera unavailable' : 'Starting rear camera...'}
-                  </p>
-                  <p className="text-xs text-zinc-300 leading-relaxed">
-                    {cameraError || instructions}
-                  </p>
-                  {cameraError && (
-                    <button
-                      type="button"
-                      onClick={() => setScannerAttempt((attempt) => attempt + 1)}
-                      className="mt-2 min-h-11 rounded-xl bg-red-700 hover:bg-red-600 px-4 text-xs font-semibold text-white inline-flex items-center gap-2 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-400"
-                    >
-                      <RefreshCw className="w-4 h-4" aria-hidden="true" />
-                      <span>Retry camera</span>
-                    </button>
+
+              {/* Right-Side Floating Vertical Optical Rail (Torch / Sound / Switch Camera) */}
+              <div className="absolute right-0 top-1/2 -translate-y-1/2 flex flex-col items-center gap-2 z-30">
+                <button
+                  type="button"
+                  disabled={!torchSupported}
+                  onClick={() => { void handleToggleTorch(); }}
+                  aria-label={
+                    !torchSupported
+                      ? 'Flashlight unavailable on this lens'
+                      : torchOn
+                        ? 'Turn flashlight off'
+                        : 'Turn flashlight on'
+                  }
+                  aria-pressed={torchOn}
+                  className={`w-11 h-11 rounded-full border flex items-center justify-center transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 disabled:opacity-40 disabled:cursor-not-allowed ${
+                    torchOn
+                      ? 'bg-amber-400 border-amber-300 text-zinc-950'
+                      : hudState.suggestTorch
+                        ? 'bg-amber-500/25 border-amber-400 text-amber-200 hover:bg-amber-500/35'
+                        : 'bg-zinc-900/90 border-white/15 text-white hover:bg-zinc-800'
+                  }`}
+                >
+                  <Zap className="w-4 h-4" aria-hidden="true" />
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleToggleSound}
+                  aria-label={soundEnabled ? 'Mute scan beep' : 'Enable scan beep'}
+                  aria-pressed={soundEnabled}
+                  className={`w-11 h-11 rounded-full border flex items-center justify-center transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 ${
+                    soundEnabled
+                      ? 'bg-zinc-900/90 border-emerald-400/50 text-emerald-400 hover:bg-zinc-800'
+                      : 'bg-zinc-900/90 border-white/15 text-zinc-400 hover:bg-zinc-800'
+                  }`}
+                >
+                  {soundEnabled ? (
+                    <Volume2 className="w-4 h-4" aria-hidden="true" />
+                  ) : (
+                    <VolumeX className="w-4 h-4" aria-hidden="true" />
                   )}
+                </button>
+
+                <button
+                  type="button"
+                  disabled={cameras.length < 2}
+                  onClick={handleSwitchCamera}
+                  aria-label={cameras.length < 2 ? 'Only one camera lens available' : 'Switch camera lens'}
+                  className="w-11 h-11 rounded-full border border-white/15 bg-zinc-900/90 hover:bg-zinc-800 text-white flex items-center justify-center transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-500 disabled:opacity-40 disabled:cursor-not-allowed"
+                >
+                  <SwitchCamera className="w-4 h-4" aria-hidden="true" />
+                </button>
+              </div>
+            </div>
+
+            {/* Zoom Control Pill Bar Below 184x184 Square */}
+            <div className="mt-4 inline-flex items-center gap-1 rounded-full border border-white/12 bg-zinc-950/90 p-1">
+              <div role="group" aria-label="Zoom presets" className="inline-flex items-center gap-0.5">
+                {zoomPresets.map((preset) => {
+                  const active = !autoZoomEnabled && Math.abs(currentZoom - preset) < 0.15;
+                  return (
+                    <button
+                      key={preset}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => handleManualZoom(preset)}
+                      className={`min-h-9 min-w-10 rounded-full px-2.5 text-xs font-mono font-semibold tabular-nums transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-500 ${
+                        active
+                          ? 'bg-zinc-700 text-white'
+                          : 'text-zinc-300 hover:bg-zinc-800 hover:text-white'
+                      }`}
+                    >
+                      {preset}x
+                    </button>
+                  );
+                })}
+              </div>
+
+              <button
+                type="button"
+                aria-pressed={autoZoomEnabled}
+                onClick={() => {
+                  const next = !autoZoomEnabled;
+                  setAutoZoomEnabled(next);
+                  if (next) {
+                    void applyZoomLevel(effectiveZoomCaps.min, false);
+                  }
+                }}
+                className={`min-h-9 rounded-full px-3 text-xs font-mono font-semibold inline-flex items-center gap-1.5 tabular-nums transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-400 ${
+                  autoZoomEnabled
+                    ? 'bg-red-600 text-white hover:bg-red-700'
+                    : 'bg-zinc-800 text-zinc-200 hover:bg-zinc-700'
+                }`}
+              >
+                <Sparkles className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                <span>Auto {currentZoom.toFixed(1)}x</span>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {/* PERMANENT BELOW-TARGET STAGE: Scanned Runner Details, Inline Drawers, or Standard Feedback */}
+        <div className="rp-qr-details-scroll flex-1 min-h-0 overflow-y-auto overscroll-y-contain border-t border-[var(--border-default)] bg-[var(--surface-page)]">
+          {/* Global Scan / Photo Decode Error Alerts */}
+          {(localFileError || (!isMarshalMode && (errorMessage || successMessage))) && (
+            <div className="px-3.5 pt-3 space-y-2">
+              {!isMarshalMode && successMessage && (
+                <div
+                  role="status"
+                  className="w-full text-xs text-emerald-800 dark:text-emerald-300 font-semibold px-3 py-2.5 bg-emerald-500/10 border border-emerald-700/30 rounded-xl flex items-center gap-2"
+                >
+                  <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
+                  <span>{successMessage}</span>
                 </div>
               )}
+              {!isMarshalMode && errorMessage && (
+                <div
+                  role="alert"
+                  className="w-full text-xs text-red-700 dark:text-red-400 font-semibold px-3 py-2.5 bg-red-500/10 border border-red-700/30 rounded-xl flex items-center gap-2"
+                >
+                  <AlertTriangle className="w-4 h-4 shrink-0" aria-hidden="true" />
+                  <span>{errorMessage}</span>
+                </div>
+              )}
+              {localFileError && (
+                <div
+                  role="alert"
+                  className="w-full text-xs text-amber-900 dark:text-amber-300 font-semibold px-3 py-2.5 bg-amber-500/10 border border-amber-700/30 rounded-xl flex items-center gap-2"
+                >
+                  <AlertTriangle className="w-4 h-4 shrink-0" aria-hidden="true" />
+                  <span>{localFileError}</span>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Inline Manual Bib / QR Code Drawer */}
+          {activeDockTool === 'manual' && (
+            <div className="p-3.5 border-b border-[var(--border-default)] bg-[var(--surface-card)] space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs font-semibold uppercase tracking-wider text-[var(--text-primary)]">
+                  {isMarshalMode ? `Enter Bib # (${activeCheckpointLabel})` : 'Enter QR Code or Race Link'}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setActiveDockTool('none')}
+                  aria-label="Close manual entry"
+                  className="min-h-8 min-w-8 rounded-lg border border-[var(--border-default)] bg-[var(--surface-inset)] text-[var(--text-secondary)] inline-flex items-center justify-center"
+                >
+                  <X className="w-3.5 h-3.5" aria-hidden="true" />
+                </button>
+              </div>
+              <form onSubmit={handleManualSubmit} className="flex gap-2">
+                <input
+                  ref={manualInputRef}
+                  type="text"
+                  value={manualValue}
+                  onChange={(e) => setManualValue(e.target.value)}
+                  placeholder={isMarshalMode ? 'Bib # (e.g. 104) or RFID / QR text' : manualPlaceholder}
+                  aria-label={isMarshalMode ? 'Runner bib number or QR text' : 'Manual QR code text or registration link'}
+                  className="min-w-0 flex-1 min-h-11 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] px-3 py-2 text-xs font-mono font-semibold text-[var(--text-primary)] placeholder-[var(--text-secondary)] focus:outline-none focus:ring-2 focus:ring-red-600/50"
+                />
+                <button
+                  type="submit"
+                  disabled={submittingManual}
+                  className="min-h-11 shrink-0 rounded-xl bg-red-600 hover:bg-red-700 text-white px-4 text-xs font-semibold disabled:opacity-60 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
+                >
+                  {submittingManual ? 'Checking...' : isMarshalMode ? 'Record' : 'Submit'}
+                </button>
+              </form>
+              {manualSuggestions.length > 0 && (
+                <ul role="list" className="space-y-1">
+                  {manualSuggestions.map((runner) => (
+                    <li key={`${runner.uid}_${runner.bibNumber}`}>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setManualValue('');
+                          void processScannedCode(runner.bibNumber);
+                        }}
+                        className="w-full min-h-10 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] hover:bg-[var(--surface-hover)] hover:border-red-600/45 px-3 py-1.5 flex items-center justify-between gap-2 text-left text-xs transition-colors"
+                      >
+                        <span className="font-mono font-semibold text-[var(--text-primary)] shrink-0">
+                          #{runner.bibNumber}
+                        </span>
+                        <span className="min-w-0 flex-1 truncate font-semibold text-[var(--text-primary)]">
+                          {isUnnamedFreeSlot(runner) ? `Free Slot #${runner.bibNumber}` : runner.fullName}
+                        </span>
+                        <span className="text-[11px] font-semibold text-[var(--text-secondary)] shrink-0">
+                          {runner.distance}
+                        </span>
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+
+          {/* In-Scanner Searchable Roster Drawer (Marshal Mode) */}
+          {isMarshalMode && marshalContext && activeDockTool === 'roster' ? (
+            <div className="p-3.5 space-y-2.5" data-scanner-drawer="roster">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs font-semibold uppercase tracking-wider text-[var(--text-primary)]">
+                  Race Roster ({marshalContext.runners.length})
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setActiveDockTool('none')}
+                  className="min-h-9 rounded-lg border border-[var(--border-default)] bg-[var(--surface-card)] px-2.5 text-xs font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                >
+                  Back to Details
+                </button>
+              </div>
+              <div className="relative">
+                <Search
+                  className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-[var(--text-secondary)]"
+                  aria-hidden="true"
+                />
+                <input
+                  ref={rosterSearchRef}
+                  type="search"
+                  value={rosterQuery}
+                  onChange={(e) => setRosterQuery(e.target.value)}
+                  placeholder="Search bib #, runner name, or RFID hex"
+                  aria-label="Search race roster"
+                  className="w-full min-h-11 rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] pl-9 pr-3 py-2 text-xs font-semibold text-[var(--text-primary)] placeholder-[var(--text-secondary)] focus:outline-none focus:ring-2 focus:ring-red-600/50"
+                />
+              </div>
+              {filteredRoster.length === 0 ? (
+                <p className="py-6 text-center text-xs text-[var(--text-secondary)]">
+                  No runner matches &ldquo;{rosterQuery}&rdquo;.
+                </p>
+              ) : (
+                <ul role="list" className="space-y-1.5">
+                  {filteredRoster.map((runner) => {
+                    const bibKey = normalizeMarshalCode(runner.bibNumber);
+                    const alreadyScanned = scannedBibSetAtStation.has(bibKey);
+                    return (
+                      <li key={`${runner.uid}_${runner.bibNumber}`}>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void processScannedCode(runner.bibNumber);
+                          }}
+                          className={`w-full min-h-11 rounded-xl border px-3 py-2 flex items-center justify-between gap-2.5 text-left transition-colors ${
+                            alreadyScanned
+                              ? 'border-emerald-700/35 bg-emerald-500/10 hover:bg-emerald-500/15'
+                              : 'border-[var(--border-default)] bg-[var(--surface-card)] hover:border-red-600/45 hover:bg-[var(--surface-hover)]'
+                          }`}
+                        >
+                          <span className="font-mono text-xs font-semibold text-[var(--text-primary)] shrink-0">
+                            #{runner.bibNumber}
+                          </span>
+                          <div className="min-w-0 flex-1">
+                            <p className="text-xs font-semibold text-[var(--text-primary)] truncate">
+                              {isUnnamedFreeSlot(runner) ? `Free Slot #${runner.bibNumber}` : runner.fullName}
+                            </p>
+                            <p className="text-[11px] text-[var(--text-secondary)] truncate">
+                              {runner.distance}
+                            </p>
+                          </div>
+                          <span
+                            className={`text-[11px] font-semibold uppercase tracking-wider shrink-0 ${
+                              alreadyScanned
+                                ? 'text-emerald-700 dark:text-emerald-400'
+                                : 'text-red-700 dark:text-red-400'
+                            }`}
+                          >
+                            {alreadyScanned ? 'Recorded' : 'Scan'}
+                          </span>
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </div>
+          ) : isMarshalMode && marshalContext ? (
+            <QrScannerMarshalDetails
+              context={marshalContext}
+              activeScan={activeScan}
+              onSelectRecentRunner={handleSelectRecentRunner}
+              onClearToStandby={() => setActiveScan(null)}
+              onRunnerCreated={(created) => {
+                void processScannedCode(created.bibNumber);
+              }}
+              onRunnerUpdated={(nextBib) => {
+                setActiveScan((prev) => (prev ? { ...prev, bibNumber: nextBib } : prev));
+              }}
+            />
+          ) : (
+            /* Standard Non-Marshal Scanner Details Panel (Runner / Engraving / Kit Desk) */
+            <div className="p-4 space-y-3">
+              <div className="rounded-2xl border border-[var(--border-default)] bg-[var(--surface-card)] p-3.5 space-y-1.5">
+                <p className="text-xs font-semibold uppercase tracking-wider text-[var(--text-primary)]">
+                  {title}
+                </p>
+                <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
+                  {instructions}
+                </p>
+                {cameraActive && (
+                  <p className="pt-1 text-[11px] font-mono text-[var(--text-secondary)]">
+                    {engineBadge ? `${engineBadge} · ` : ''}
+                    {usesDigitalZoom ? 'Digital' : 'Optical'} {currentZoom.toFixed(1)}x · Pinch or double-tap to zoom
+                  </p>
+                )}
+              </div>
             </div>
           )}
         </div>
 
-        {/* Bottom Dock: Alerts + 3 Ergonomic Quick Actions + Inline Manual Entry */}
-        <div className="p-4 space-y-3 bg-[var(--surface-card)] border-t border-[var(--border-default)]">
-          {/* Status / Error Feedback Banners */}
-          {successMessage && (
-            <div role="status" className="w-full text-xs text-emerald-800 dark:text-emerald-300 font-semibold px-3 py-2.5 bg-emerald-500/10 border border-emerald-700/30 rounded-xl flex items-center gap-2">
-              <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
-              <span>{successMessage}</span>
-            </div>
-          )}
-
-          {errorMessage && (
-            <div role="alert" className="w-full text-xs text-red-700 dark:text-red-400 font-semibold px-3 py-2.5 bg-red-500/10 border border-red-700/30 rounded-xl flex items-center gap-2">
-              <AlertTriangle className="w-4 h-4 shrink-0" aria-hidden="true" />
-              <span>{errorMessage}</span>
-            </div>
-          )}
-
-          {localFileError && (
-            <div role="alert" className="w-full text-xs text-amber-900 dark:text-amber-300 font-semibold px-3 py-2.5 bg-amber-500/10 border border-amber-700/30 rounded-xl flex items-center gap-2">
-              <AlertTriangle className="w-4 h-4 shrink-0" aria-hidden="true" />
-              <span>{localFileError}</span>
-            </div>
-          )}
-
-          {/* Ergonomic 3-Tool Action Dock (48px+ WCAG Touch Targets) */}
-          <div className="grid grid-cols-3 gap-2">
-            <label className="min-h-12 flex flex-col sm:flex-row items-center justify-center gap-1.5 rounded-xl border border-red-700/35 bg-red-600/10 hover:bg-red-600/15 px-2.5 py-2 cursor-pointer transition-colors select-none text-center">
-              <Camera className="w-4 h-4 text-red-700 dark:text-red-400 shrink-0" aria-hidden="true" />
-              <span className="text-xs font-semibold text-red-700 dark:text-red-300 leading-tight">
-                {scanningFile ? 'Reading...' : 'Camera Photo'}
-              </span>
-              <input
-                type="file"
-                accept="image/*"
-                capture="environment"
-                disabled={scanningFile}
-                onChange={handleFileUpload}
-                className="sr-only"
-              />
-            </label>
-
-            <label className="min-h-12 flex flex-col sm:flex-row items-center justify-center gap-1.5 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] hover:bg-[var(--surface-hover)] px-2.5 py-2 cursor-pointer transition-colors select-none text-center">
-              <ImageIcon className="w-4 h-4 text-[var(--text-secondary)] shrink-0" aria-hidden="true" />
-              <span className="text-xs font-semibold text-[var(--text-primary)] leading-tight">
-                Gallery
-              </span>
-              <input
-                type="file"
-                accept="image/*"
-                disabled={scanningFile}
-                onChange={handleFileUpload}
-                className="sr-only"
-              />
-            </label>
-
-            <button
-              type="button"
-              aria-expanded={manualOpen}
-              onClick={() => setManualOpen((prev) => !prev)}
-              className={`min-h-12 flex flex-col sm:flex-row items-center justify-center gap-1.5 rounded-xl border px-2.5 py-2 transition-colors text-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 ${
-                manualOpen
-                  ? 'border-red-700 bg-red-700 text-white'
-                  : 'border-[var(--border-default)] bg-[var(--surface-inset)] hover:bg-[var(--surface-hover)] text-[var(--text-primary)]'
-              }`}
-            >
-              <Keyboard className="w-4 h-4 shrink-0" aria-hidden="true" />
-              <span className="text-xs font-semibold leading-tight">Type Code</span>
-            </button>
-          </div>
-
-          {/* Inline Manual Entry Drawer */}
-          {manualOpen && (
-            <form onSubmit={handleManualSubmit} className="flex flex-col sm:flex-row gap-2 pt-1">
-              <input
-                ref={manualInputRef}
-                type="text"
-                value={manualValue}
-                onChange={(e) => setManualValue(e.target.value)}
-                placeholder={manualPlaceholder}
-                aria-label="Manual QR code text or registration link"
-                className="min-w-0 flex-1 min-h-11 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] px-3 py-2 text-xs text-[var(--text-primary)] placeholder-[var(--text-secondary)] focus:outline-none focus:ring-2 focus:ring-red-600/50"
-              />
+        {/* STICKY BOTTOM UTILITY DOCK */}
+        <div className="rp-qr-dock shrink-0 border-t border-[var(--border-default)] bg-[var(--surface-card)] pt-2.5">
+          {isMarshalMode ? (
+            <div className="grid grid-cols-3 gap-2">
               <button
-                type="submit"
-                disabled={submittingManual}
-                className="min-h-11 shrink-0 rounded-xl bg-red-700 hover:bg-red-600 text-white px-4 text-xs font-semibold disabled:opacity-60 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
+                type="button"
+                aria-expanded={activeDockTool === 'manual'}
+                onClick={() =>
+                  setActiveDockTool((prev) => (prev === 'manual' ? 'none' : 'manual'))
+                }
+                className={`min-h-11 rounded-xl border px-2.5 py-2 text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 ${
+                  activeDockTool === 'manual'
+                    ? 'border-red-600 bg-red-600 text-white'
+                    : 'border-[var(--border-default)] bg-[var(--surface-inset)] hover:bg-[var(--surface-hover)] text-[var(--text-primary)]'
+                }`}
               >
-                {submittingManual ? 'Checking...' : 'Submit'}
+                <Keyboard
+                  className={`w-4 h-4 shrink-0 ${activeDockTool === 'manual' ? 'text-white' : 'text-red-600 dark:text-red-400'}`}
+                  aria-hidden="true"
+                />
+                <span className="truncate">Enter Bib #</span>
               </button>
-            </form>
-          )}
 
-          {/* Concise Contextual Footer Readout */}
-          <p className="text-xs text-[var(--text-secondary)] text-center leading-normal">
-            {cameraActive
-              ? `${engineBadge ? `${engineBadge} · ` : ''}${usesDigitalZoom ? 'Digital' : 'Optical'} ${currentZoom.toFixed(1)}x · Pinch or double-tap to zoom`
-              : instructions}
-          </p>
+              <label className="min-h-11 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] hover:bg-[var(--surface-hover)] px-2.5 py-2 text-xs font-semibold text-[var(--text-primary)] inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors select-none">
+                <ImageIcon className="w-4 h-4 shrink-0 text-[var(--text-secondary)]" aria-hidden="true" />
+                <span className="truncate">{scanningFile ? 'Reading...' : 'Photo'}</span>
+                <input
+                  type="file"
+                  accept="image/*"
+                  disabled={scanningFile}
+                  onChange={handleFileUpload}
+                  className="sr-only"
+                />
+              </label>
+
+              <button
+                type="button"
+                aria-expanded={activeDockTool === 'roster'}
+                onClick={() =>
+                  setActiveDockTool((prev) => (prev === 'roster' ? 'none' : 'roster'))
+                }
+                className={`min-h-11 rounded-xl border px-2.5 py-2 text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 ${
+                  activeDockTool === 'roster'
+                    ? 'border-red-600 bg-red-600 text-white'
+                    : 'border-[var(--border-default)] bg-[var(--surface-inset)] hover:bg-[var(--surface-hover)] text-[var(--text-primary)]'
+                }`}
+              >
+                <ClipboardList className="w-4 h-4 shrink-0" aria-hidden="true" />
+                <span className="truncate">Roster</span>
+              </button>
+            </div>
+          ) : (
+            <div className="grid grid-cols-3 gap-2">
+              <label className="min-h-11 rounded-xl border border-red-600/35 bg-red-600/10 hover:bg-red-600/15 px-2.5 py-2 text-xs font-semibold text-red-700 dark:text-red-300 inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors select-none">
+                <Camera className="w-4 h-4 shrink-0" aria-hidden="true" />
+                <span className="truncate">{scanningFile ? 'Reading...' : 'Camera Photo'}</span>
+                <input
+                  type="file"
+                  accept="image/*"
+                  capture="environment"
+                  disabled={scanningFile}
+                  onChange={handleFileUpload}
+                  className="sr-only"
+                />
+              </label>
+
+              <label className="min-h-11 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] hover:bg-[var(--surface-hover)] px-2.5 py-2 text-xs font-semibold text-[var(--text-primary)] inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors select-none">
+                <ImageIcon className="w-4 h-4 shrink-0 text-[var(--text-secondary)]" aria-hidden="true" />
+                <span className="truncate">Gallery</span>
+                <input
+                  type="file"
+                  accept="image/*"
+                  disabled={scanningFile}
+                  onChange={handleFileUpload}
+                  className="sr-only"
+                />
+              </label>
+
+              <button
+                type="button"
+                aria-expanded={activeDockTool === 'manual'}
+                onClick={() =>
+                  setActiveDockTool((prev) => (prev === 'manual' ? 'none' : 'manual'))
+                }
+                className={`min-h-11 rounded-xl border px-2.5 py-2 text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 ${
+                  activeDockTool === 'manual'
+                    ? 'border-red-600 bg-red-600 text-white'
+                    : 'border-[var(--border-default)] bg-[var(--surface-inset)] hover:bg-[var(--surface-hover)] text-[var(--text-primary)]'
+                }`}
+              >
+                <Keyboard className="w-4 h-4 shrink-0" aria-hidden="true" />
+                <span className="truncate">Type Code</span>
+              </button>
+            </div>
+          )}
         </div>
       </div>
     </DialogSurface>

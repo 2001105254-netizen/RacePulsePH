@@ -33,6 +33,7 @@ import {
 import { entryCategoryLabels, parseFreeSlotNames, raceEntryCategories } from '../lib/raceEntry';
 import {
   MAX_REGISTRATION_REDIRECT_URL_LENGTH,
+  RACE_SETUP_OPERATIONAL_KEYS,
   buildRaceSetupUpdatePatch,
   getRaceRegistrationRedirectUrl,
   validateRegistrationRedirectConfig,
@@ -1619,7 +1620,7 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
   // Existing base64 artwork is migrated the next time its race is saved.
   const storeRaceImage = async (image: string, raceId: string, assetName: string, existingImage = ''): Promise<string> => {
     const permission = assetName.startsWith('bib-') ? 'race.bibs' : assetName === 'payment-qr' ? 'payment.configure' : 'race.artwork';
-    if (editingId && !can(permission)) return image;
+    if (!can(permission) && (editingId || permission === 'payment.configure')) return image;
     // Legacy races can still contain a base64 image in Firestore. Do not try
     // to migrate that image again when the organizer only changes a price,
     // date, or another non-artwork setting. It stays untouched until they
@@ -1804,11 +1805,11 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
         ...(Object.keys(savedEntryCategoryBibTemplates).length ? { raceBibTemplatesByEntryCategory: savedEntryCategoryBibTemplates } : {}),
       };
       if (existing) {
-        // Patch only changed settings; never overwrite a concurrent start, finish or publication,
-        // and never patch payment.configure-owned keys when the caller lacks payment.configure.
-        const operational = ['gunStartTime','waveStartTimes','completedAt','liveBroadcastEnabled','livestreamUrl','routeMapUrl','finishReviewWindowMs','disqualifiedBibs','gearPenalties','femaleOverallRankOverrides','id','createdBy','createdAt'];
+        // Patch only changed settings; never overwrite a concurrent start, finish,
+        // timing penalty/ineligibility map, or publication, and never patch
+        // payment.configure-owned keys when the caller lacks payment.configure.
         const patch = buildRaceSetupUpdatePatch(existing, record, {
-          operationalKeys: operational,
+          operationalKeys: RACE_SETUP_OPERATIONAL_KEYS,
           canConfigurePayments: can('payment.configure'),
           deleteSentinel: deleteField(),
         });
@@ -1824,7 +1825,7 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
         });
       } else await setDoc(doc(db, 'races', raceId), record);
 
-      const canSaveCoupons = !editingId || can('payment.configure');
+      const canSaveCoupons = can('payment.configure');
       if (canSaveCoupons && !isE2e) {
         const couponOps = buildCouponBatchOperations({
           raceId,
@@ -2682,7 +2683,7 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
                 <span className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-primary)]">Online payment</span>
                 <span className="block text-xs text-[var(--text-secondary)] mt-1">Collect paid registrations securely through PayMongo. A bib is issued only after payment is confirmed.</span>
               </span>
-              <input disabled={registrationRedirectEnabled || (!!editingId && !can('payment.configure'))}
+              <input disabled={registrationRedirectEnabled || !can('payment.configure')}
                 type="checkbox"
                 checked={onlinePaymentEnabled}
                 onChange={(e) => {
@@ -2697,7 +2698,7 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
                 <label htmlFor="race-setup-fee-mode" className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-primary)]">Payment processing fee</label>
                 <Select
                   id="race-setup-fee-mode"
-                  disabled={(!!editingId && !can('payment.configure'))}
+                  disabled={!can('payment.configure')}
                   value={paymentFeeMode}
                   onChange={(value) => setPaymentFeeMode(value as 'absorbed' | 'passed_on')}
                   surface="card"
@@ -2730,7 +2731,7 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
                   <span className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-primary)]">Manual payment</span>
                   <span className="block text-xs text-[var(--text-secondary)] mt-1">For Cash, GCash, or bank transfer while PayMongo is pending. Runners register as pending until you mark payment received.</span>
                 </span>
-                <input disabled={registrationRedirectEnabled || (!!editingId && !can('payment.configure'))}
+                <input disabled={registrationRedirectEnabled || !can('payment.configure')}
                   type="checkbox"
                   checked={manualPaymentEnabled}
                   onChange={(e) => {
@@ -2745,7 +2746,7 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
                   <label htmlFor="race-setup-manual-instructions" className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-primary)] mb-2">Instructions shown to runners</label>
                   <textarea
                     id="race-setup-manual-instructions"
-                    disabled={(!!editingId && !can('payment.configure'))}
+                    disabled={!can('payment.configure')}
                     value={manualPaymentInstructions}
                     onChange={(e) => setManualPaymentInstructions(e.target.value)}
                     maxLength={500}
@@ -2757,15 +2758,15 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
                   <div className="border-t border-[var(--border-default)] pt-3">
                     <label className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-primary)] mb-2">GCash / QRPh code <span className="normal-case font-normal text-[var(--text-secondary)]">(optional)</span></label>
                     <p className="text-xs text-[var(--text-secondary)] mb-2">Upload the organizer’s official payment QR. Runners can scan it directly during registration.</p>
-                    <input disabled={(!!editingId && !can('payment.configure'))} ref={manualPaymentQrInputRef} type="file" accept="image/*" onChange={handleManualPaymentQrSelected} className="hidden" />
+                    <input disabled={!can('payment.configure')} ref={manualPaymentQrInputRef} type="file" accept="image/*" onChange={handleManualPaymentQrSelected} className="hidden" />
                     {manualPaymentQrImage ? (
                       <div className="relative w-44 max-w-full rounded-[16px] overflow-hidden border border-[var(--border-default)] bg-white p-2">
                         <img src={manualPaymentQrImage} alt="Manual payment QR code preview" className="w-full aspect-square object-contain" />
-                        <button disabled={(!!editingId && !can('payment.configure'))} type="button" onClick={() => setManualPaymentQrImage('')} className="absolute top-2 right-2 min-h-11 min-w-11 rounded-full bg-black/75 hover:bg-black/90 text-white flex items-center justify-center transition" aria-label="Remove payment QR" title="Remove payment QR"><X className="w-4 h-4" aria-hidden="true" /></button>
-                        <button disabled={(!!editingId && !can('payment.configure'))} type="button" onClick={() => manualPaymentQrInputRef.current?.click()} className="absolute bottom-2 right-2 min-h-11 text-xs font-semibold uppercase tracking-wide px-3 py-2 rounded-full bg-black/75 hover:bg-black/90 text-white flex items-center gap-1 transition"><ImagePlus className="w-3.5 h-3.5" aria-hidden="true" /> Change</button>
+                        <button disabled={!can('payment.configure')} type="button" onClick={() => setManualPaymentQrImage('')} className="absolute top-2 right-2 min-h-11 min-w-11 rounded-full bg-black/75 hover:bg-black/90 text-white flex items-center justify-center transition" aria-label="Remove payment QR" title="Remove payment QR"><X className="w-4 h-4" aria-hidden="true" /></button>
+                        <button disabled={!can('payment.configure')} type="button" onClick={() => manualPaymentQrInputRef.current?.click()} className="absolute bottom-2 right-2 min-h-11 text-xs font-semibold uppercase tracking-wide px-3 py-2 rounded-full bg-black/75 hover:bg-black/90 text-white flex items-center gap-1 transition"><ImagePlus className="w-3.5 h-3.5" aria-hidden="true" /> Change</button>
                       </div>
                     ) : (
-                      <button type="button" onClick={() => manualPaymentQrInputRef.current?.click()} disabled={(manualPaymentQrUploading) || (!!editingId && !can('payment.configure'))} className="w-full max-w-xs aspect-square rounded-[16px] border-2 border-dashed border-[var(--border-default)] flex flex-col items-center justify-center gap-2 text-[var(--text-secondary)] hover:text-amber-700 dark:hover:text-amber-400 hover:border-amber-500/40 transition disabled:opacity-60">
+                      <button type="button" onClick={() => manualPaymentQrInputRef.current?.click()} disabled={manualPaymentQrUploading || !can('payment.configure')} className="w-full max-w-xs aspect-square rounded-[16px] border-2 border-dashed border-[var(--border-default)] flex flex-col items-center justify-center gap-2 text-[var(--text-secondary)] hover:text-amber-700 dark:hover:text-amber-400 hover:border-amber-500/40 transition disabled:opacity-60">
                         {manualPaymentQrUploading ? <RefreshCw className="w-6 h-6 animate-spin" /> : <ImagePlus className="w-6 h-6" />}
                         <span className="text-xs font-semibold uppercase tracking-wide">{manualPaymentQrUploading ? 'Processing...' : 'Upload GCash / QRPh Code'}</span>
                       </button>
@@ -3604,7 +3605,7 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
                       const distLabel = draftToDistance(d).label;
                       const isCouponDrawerOpen = Boolean(expandedCouponDistanceIds[d.id]);
                       const activeCouponCount = d.coupons.filter((c) => c.active && c.code.trim().length >= 3).length;
-                      const couponEditDisabled = Boolean(editingId && !can('payment.configure'));
+                      const couponEditDisabled = !can('payment.configure');
                       return (
                         <div className="border-t border-[var(--border-subtle)] pt-2.5 space-y-2.5">
                           <div className="flex flex-wrap items-center justify-between gap-2">

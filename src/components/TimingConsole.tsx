@@ -4099,6 +4099,14 @@ export function TimingConsoleForRace({
       }
     : undefined;
 
+  const persistFixtureRunnerCreate = fixtureRunners
+    ? async (newRunner: RunnerProfile) => {
+        const nextProfiles = [...runnerProfiles, newRunner];
+        setRunnerProfiles(nextProfiles);
+        onFixtureRunnersChange?.(nextProfiles);
+      }
+    : undefined;
+
   const syncCompletedRaceAfterRunnerEdit = async (
     payload: RunnerEditPersistPayload,
   ): Promise<'live' | 'republished' | 'needs-republish'> => {
@@ -4723,13 +4731,17 @@ export function TimingConsoleForRace({
         <div className="flex flex-col px-0 py-0 lg:flex-1 lg:min-h-0 lg:p-4 lg:overflow-hidden">
           <Suspense fallback={<ViewLoadingSkeleton label="Loading check-in tracker" compact />}>
             <MobileCheckInPanel
+              race={effectiveRace}
               raceId={race.id}
               raceName={race.name}
               raceDistances={race.distances}
+              checkpoints={orderedCheckpoints}
               runners={effectiveCheckInRunners}
               chipReads={chipReads}
               checkInCheckpoint={checkInCheckpoint}
               checkedInCount={checkInCount}
+              pendingScanCount={pendingScanCount}
+              onRetrySync={() => { void retryScanSync(); }}
               raceCompleted={isRaceCompleted}
               checkingBib={mobileCheckInBib}
               claimingKitBib={claimingKitBib}
@@ -4750,6 +4762,9 @@ export function TimingConsoleForRace({
               }}
               canUndoCheckIn={authority || can('timing.correct')}
               onUndoCheckIn={undoTimingRead}
+              onPersistRunnerEdit={persistFixtureRunnerEdit}
+              onRunnerEditSaved={syncCompletedRaceAfterRunnerEdit}
+              onPersistRunnerCreate={persistFixtureRunnerCreate}
             />
           </Suspense>
         </div>
@@ -5910,6 +5925,45 @@ export function TimingConsoleForRace({
                 title="Checkpoint Bib Scanner"
                 subtitle={`RECORDING AT ${checkpointLabel(selectedCheckpointId).toUpperCase()}`}
                 instructions="Scan the runner's race bib QR code to log their time at this checkpoint."
+                marshalContext={{
+                  race: effectiveRace,
+                  raceId: race.id,
+                  checkpoints: orderedCheckpoints,
+                  activeCheckpointId: selectedCheckpointId,
+                  onSelectCheckpoint: (cpId) => {
+                    setSelectedCheckpointId(cpId);
+                    setScannerArmed(false);
+                    setFeedback(null);
+                  },
+                  runners: runnerProfiles,
+                  chipReads,
+                  gearPenaltiesByBib,
+                  pendingScanCount,
+                  onRetrySync: () => { void retryScanSync(); },
+                  raceCompleted: isRaceCompleted,
+                  canUndo: authority || can('timing.correct'),
+                  onUndoRead: undoTimingRead,
+                  canEditGearPenalty: (can('timing.scan') || can('timing.correct')) && !isRaceCompleted,
+                  onUpdateGearPenalty: async (runner, enabled, note, penaltyMinutes) => {
+                    if (enabled) {
+                      await applyGearPenalty(runner.bibNumber, runner, note, selectedCheckpointId, {
+                        penaltySeconds: penaltyMinutesToSeconds(penaltyMinutes),
+                      });
+                    } else {
+                      await removeGearPenalty(runner.bibNumber, runner);
+                    }
+                  },
+                  canEditRunner: can('roster.edit') || can('roster.bibs'),
+                  canEditBib: can('roster.bibs'),
+                  canAdvanceBibCounter: can('roster.bibs'),
+                  canAddRunner: can('roster.add'),
+                  canManageKits: can('roster.kits') && !isRaceCompleted,
+                  onToggleKitClaim: toggleKitClaimFromMobile,
+                  onPersistRunnerEdit: persistFixtureRunnerEdit,
+                  onRunnerEditSaved: syncCompletedRaceAfterRunnerEdit,
+                  onPersistRunnerCreate: persistFixtureRunnerCreate,
+                  onRecordRunner: async (runner) => handleQrScan(runner.bibNumber),
+                }}
               />
             </Suspense>
           )}

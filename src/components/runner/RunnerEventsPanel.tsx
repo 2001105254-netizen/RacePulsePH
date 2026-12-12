@@ -1,5 +1,5 @@
 import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
-import { collection, doc, getDoc, onSnapshot, query, runTransaction, setDoc, where } from 'firebase/firestore';
+import { collection, doc, getDoc, onSnapshot, query, runTransaction, setDoc, updateDoc, where } from 'firebase/firestore';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -55,6 +55,7 @@ import { computeBackoffMs } from '../../lib/resilientFetch';
 import TurnstileChallenge from '../TurnstileChallenge';
 import { entryCategoryLabels, entryMemberCount, raceEntryCategories, runnerEntryCategory } from '../../lib/raceEntry';
 import {
+  buildRunnerProfileUpdatePatch,
   getRaceRegistrationRedirectUrl,
   isRaceRegistrationOpen,
   openExternalRegistrationUrl,
@@ -1808,7 +1809,10 @@ export default function RunnerEventsPanel({
       let record: RunnerProfile;
       if (existingForRace) {
         record = buildRecord(existingForRace.bibNumber);
-        await setDoc(runnerRef, record, { merge: true });
+        const updatePatch = buildRunnerProfileUpdatePatch(existingForRace, record);
+        if (Object.keys(updatePatch).length > 0) {
+          await updateDoc(runnerRef, updatePatch);
+        }
       } else {
         const counterRef = doc(db, 'bibCounters', bibCounterDocId(selectedRace.id, finalDistance, entryCategory));
         record = await runTransaction(db, async (tx) => {
@@ -1817,10 +1821,14 @@ export default function RunnerEventsPanel({
             tx.get(counterRef),
           ]);
           if (existingSnap.exists()) {
-            const existingBib = String(existingSnap.data().bibNumber || '');
+            const existingData = existingSnap.data() as RunnerProfile;
+            const existingBib = String(existingData.bibNumber || '');
             const merged = buildRecord(existingBib || formatGeneratedBib(selectedDistanceKm, entryCategory, 1));
-            tx.set(runnerRef, merged, { merge: true });
-            return merged;
+            const updatePatch = buildRunnerProfileUpdatePatch(existingData, merged);
+            if (Object.keys(updatePatch).length > 0) {
+              tx.update(runnerRef, updatePatch);
+            }
+            return { ...existingData, ...updatePatch };
           }
           const next = (counterSnap.exists() ? Number(counterSnap.data().count || 0) : 0) + 1;
           const nextBib = formatGeneratedBib(selectedDistanceKm, entryCategory, next);
@@ -3742,42 +3750,54 @@ export default function RunnerEventsPanel({
                           className="min-h-11 w-full px-4 rounded-xl border border-[var(--border-button)] bg-[var(--surface-card)] hover:border-red-600 text-xs font-semibold text-[var(--text-primary)] inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
                         >
                           <QrCode className="w-4 h-4 text-red-700 dark:text-red-400" aria-hidden="true" />
-                          <span>Scan Race / Bib QR</span>
+                          <span>Join via Event QR</span>
                         </button>
                       </div>
                     )}
                   </div>
                 ) : (
                   <div id="runner_events_table" className="@container bg-[var(--surface-page)]">
-                    <div
-                      role="group"
-                      aria-label="Sort open events"
-                      className="sticky top-0 z-10 px-4 py-2 border-b border-[var(--border-default)] bg-[var(--surface-card)] flex flex-wrap items-center gap-2 text-xs"
-                    >
-                      <span className="font-semibold text-[var(--text-secondary)] mr-1">Sort by:</span>
-                      {(
-                        [
-                          { key: 'date', label: 'Date' },
-                          { key: 'name', label: 'Event name' },
-                          { key: 'distances', label: 'Distances' },
-                          { key: 'fee', label: 'Entry fee' },
-                        ] as const
-                      ).map((col) => (
+                    <div className="sticky top-0 z-10 px-4 py-2 border-b border-[var(--border-default)] bg-[var(--surface-card)] flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <div
+                        role="group"
+                        aria-label="Sort open events"
+                        className="flex flex-wrap items-center gap-2"
+                      >
+                        <span className="font-semibold text-[var(--text-secondary)] mr-1">Sort by:</span>
+                        {(
+                          [
+                            { key: 'date', label: 'Date' },
+                            { key: 'name', label: 'Event name' },
+                            { key: 'distances', label: 'Distances' },
+                            { key: 'fee', label: 'Entry fee' },
+                          ] as const
+                        ).map((col) => (
+                          <button
+                            key={col.key}
+                            type="button"
+                            onClick={() => toggleSort(col.key)}
+                            aria-pressed={sortKey === col.key}
+                            className={`min-h-8 px-2.5 rounded-lg border text-xs font-semibold inline-flex items-center cursor-pointer transition-colors ${
+                              sortKey === col.key
+                                ? 'border-red-600 bg-red-500/10 text-red-700 dark:text-red-400'
+                                : 'border-[var(--border-default)] bg-[var(--surface-inset)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                            }`}
+                          >
+                            <span>{col.label}</span>
+                            {renderSortMarker(col.key)}
+                          </button>
+                        ))}
+                      </div>
+                      {onScanQr && (
                         <button
-                          key={col.key}
                           type="button"
-                          onClick={() => toggleSort(col.key)}
-                          aria-pressed={sortKey === col.key}
-                          className={`min-h-8 px-2.5 rounded-lg border text-xs font-semibold inline-flex items-center cursor-pointer transition-colors ${
-                            sortKey === col.key
-                              ? 'border-red-600 bg-red-500/10 text-red-700 dark:text-red-400'
-                              : 'border-[var(--border-default)] bg-[var(--surface-inset)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                          }`}
+                          onClick={onScanQr}
+                          className="min-h-8 px-2.5 rounded-lg border border-[var(--border-default)] bg-[var(--surface-inset)] hover:border-red-600/45 hover:text-[var(--text-primary)] text-xs font-semibold text-[var(--text-secondary)] inline-flex items-center gap-1.5 cursor-pointer transition-colors"
                         >
-                          <span>{col.label}</span>
-                          {renderSortMarker(col.key)}
+                          <QrCode className="w-3.5 h-3.5 text-red-700 dark:text-red-400 shrink-0" aria-hidden="true" />
+                          <span>Join via Event QR</span>
                         </button>
-                      ))}
+                      )}
                     </div>
 
                     <div className="p-4 grid grid-cols-1 @xl:grid-cols-2 gap-4">

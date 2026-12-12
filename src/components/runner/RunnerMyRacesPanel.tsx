@@ -1267,7 +1267,7 @@ export default function RunnerMyRacesPanel({
           <div className="space-y-1">
             <h2 className="text-base font-display font-semibold text-[var(--text-primary)]">No race passes yet</h2>
             <p className="text-xs text-[var(--text-secondary)]">
-              Register for an open event or scan your printed race bib QR to track live splits and certificates.
+              Register for an open event or claim your printed race bib by QR to track live splits and certificates.
             </p>
           </div>
           <div className="flex flex-col sm:flex-row gap-2">
@@ -1281,11 +1281,12 @@ export default function RunnerMyRacesPanel({
             </button>
             <button
               type="button"
+              data-tour-target="runner-scan-qr-btn"
               onClick={onScanQr}
               className="min-h-11 flex-1 px-4 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-primary)] inline-flex items-center justify-center gap-2 transition-colors"
             >
               <QrCode className="w-4 h-4 text-red-700 dark:text-red-400" aria-hidden="true" />
-              <span>Scan Bib QR</span>
+              <span>Claim Printed Bib</span>
             </button>
           </div>
         </div>
@@ -1393,18 +1394,17 @@ export default function RunnerMyRacesPanel({
                 })}
               </div>
             )}
-            {!isDesktop && (
-              <div className="p-3 bg-[var(--surface-page)] border-t border-[var(--border-subtle)]">
-                <button
-                  type="button"
-                  onClick={onScanQr}
-                  className="min-h-11 w-full px-4 rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] hover:border-red-600 text-xs font-semibold text-[var(--text-primary)] inline-flex items-center justify-center gap-2 transition-colors"
-                >
-                  <QrCode className="w-4 h-4 text-red-700 dark:text-red-400" aria-hidden="true" />
-                  <span>Scan Race / Bib QR</span>
-                </button>
-              </div>
-            )}
+            <div className="p-3 bg-[var(--surface-page)] border-t border-[var(--border-subtle)]">
+              <button
+                type="button"
+                data-tour-target="runner-scan-qr-btn"
+                onClick={onScanQr}
+                className="min-h-11 w-full px-4 rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] hover:border-red-600 text-xs font-semibold text-[var(--text-primary)] inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
+              >
+                <QrCode className="w-4 h-4 text-red-700 dark:text-red-400" aria-hidden="true" />
+                <span>Claim Printed Bib</span>
+              </button>
+            </div>
           </div>
         </section>
 

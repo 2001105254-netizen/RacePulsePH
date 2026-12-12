@@ -410,7 +410,7 @@ export default function PublicRunnerProfileDialog({
                   </div>
                   {isUnclaimedOfficial && (
                     <p className="text-xs text-[var(--text-secondary)]">
-                      Is this your result? Open Scan Race / Bib QR to claim your bib and link official finishes to your personal RacePulsePH account.
+                      Is this your result? Open My Passes and choose Claim Printed Bib to link official finishes to your personal RacePulsePH account.
                     </p>
                   )}
                 </div>

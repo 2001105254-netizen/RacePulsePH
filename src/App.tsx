@@ -49,7 +49,7 @@ const loadMotionFeatures = () => import('./lib/motionFeatures').then((mod) => mo
 // visitors do not download admin/operator consoles, QR scanners, or spreadsheet libraries.
 const loadPublicRaceLanding = () => import('./components/PublicRaceLanding');
 const loadAuthorizedSessionModules = () =>
-  Promise.all([import('./lib/access'), import('./components/AuthorizedWorkspace')]);
+  Promise.all([import('./lib/AccessProvider'), import('./components/AuthorizedWorkspace')]);
 const preloadRunnerDashboard = () => import('./components/RunnerDashboard');
 const preloadAdminDashboard = () => import('./components/AdminDashboard');
 const preloadSocialsDashboard = () => import('./components/SocialsDashboard');
@@ -122,7 +122,8 @@ const EmailVerificationScreen = lazy(() =>
 );
 const RouteExplorerPage = lazy(() => import('./components/routes/RouteExplorerPage'));
 const RouteExplorerAuthWrapper = lazy(async () => {
-  const [{ AccessProvider, useAccess }, { default: RouteExplorer }] = await Promise.all([
+  const [{ AccessProvider }, { useAccess }, { default: RouteExplorer }] = await Promise.all([
+    import('./lib/AccessProvider'),
     import('./lib/access'),
     import('./components/routes/RouteExplorerPage'),
   ]);
@@ -168,7 +169,8 @@ const RouteExplorerAuthWrapper = lazy(async () => {
   };
 });
 const RouteStudioWrapper = lazy(async () => {
-  const [{ AccessProvider, useAccess }, { default: RouteStudioPanel }] = await Promise.all([
+  const [{ AccessProvider }, { useAccess }, { default: RouteStudioPanel }] = await Promise.all([
+    import('./lib/AccessProvider'),
     import('./lib/access'),
     import('./components/routes/RouteStudioPanel'),
   ]);

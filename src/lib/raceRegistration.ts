@@ -1,9 +1,43 @@
-import { Race } from '../types';
+import { Race, RunnerProfile } from '../types';
 import { safeExternalUrl } from './liveBroadcast';
 
 export const MAX_REGISTRATION_REDIRECT_URL_LENGTH = 2048;
 
 const RACE_DOC_ID_PATTERN = /^[a-zA-Z0-9_-]{1,64}$/;
+
+export const RACE_SETUP_OPERATIONAL_KEYS = [
+  'gunStartTime',
+  'waveStartTimes',
+  'waveTimingSettings',
+  'completedAt',
+  'liveBroadcastEnabled',
+  'livestreamUrl',
+  'routeMapUrl',
+  'finishReviewWindowMs',
+  'disqualifiedBibs',
+  'podiumIneligibleBibs',
+  'gearPenalties',
+  'femaleOverallRankOverrides',
+  'id',
+  'createdBy',
+  'createdAt',
+] as const;
+
+export const RUNNER_SELF_EDITABLE_KEYS = [
+  'fullName',
+  'firstName',
+  'middleInitial',
+  'lastName',
+  'gender',
+  'age',
+  'shirtSize',
+  'emergencyContactName',
+  'emergencyContactPhone',
+  'entryCategory',
+  'teamName',
+  'teamMembers',
+  'distance',
+] as const;
 
 export const PAYMENT_CONFIG_PATCH_KEYS = [
   'onlinePaymentEnabled',
@@ -158,4 +192,20 @@ export function buildRaceSetupUpdatePatch<TDelete>(
     }
   }
   return patch;
+}
+
+export function buildRunnerProfileUpdatePatch(
+  existing: RunnerProfile,
+  next: RunnerProfile,
+): Partial<RunnerProfile> {
+  const existingMap = existing as unknown as Record<string, unknown>;
+  const nextMap = next as unknown as Record<string, unknown>;
+  const patch: Record<string, unknown> = {};
+  for (const key of RUNNER_SELF_EDITABLE_KEYS) {
+    const nextVal = nextMap[key];
+    if (nextVal !== undefined && JSON.stringify(existingMap[key]) !== JSON.stringify(nextVal)) {
+      patch[key] = nextVal;
+    }
+  }
+  return patch as Partial<RunnerProfile>;
 }

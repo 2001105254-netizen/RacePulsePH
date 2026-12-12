@@ -1,0 +1,67 @@
+[
+  {
+    "dir": "01-phone",
+    "fname": "fresh-badges.png",
+    "w": 432,
+    "h": 768,
+    "theme": "light",
+    "metrics": {
+      "scrollWidth": 432,
+      "innerWidth": 432,
+      "bodyText": "RACEPULSEPH\nOperations\nMy participation\nSocials\nLevel 1: Pacer\n\n0 / 100 XP to Level 2\n\n0 Total XP\n\nEarned\n\n0/37\n\nRun Streak\n\n0w\n\nGrace Left\n\n0\n\nReady to Claim (4)\n\nYou have already"
+    },
+    "errors": []
+  },
+  {
+    "dir": "01-phone",
+    "fname": "fresh-rankings.png",
+    "w": 432,
+    "h": 768,
+    "theme": "light",
+    "metrics": {
+      "scrollWidth": 432,
+      "innerWidth": 432,
+      "bodyText": "RACEPULSEPH\nOperations\nMy participation\nSocials\nRankings\n\n5 km+ verified pace across verified public runs.\n\nPrivacy\nFastest KM\nDistance\nElevation\nOverall Level\n1K Split\n3K\n5K\n10K\n1"
+    },
+    "errors": []
+  },
+  {
+    "dir": "02-tablet-7-inch",
+    "fname": "fresh-rankings.png",
+    "w": 960,
+    "h": 540,
+    "theme": "light",
+    "metrics": {
+      "scrollWidth": 960,
+      "innerWidth": 960,
+      "bodyText": "RACEPULSEPH\nRankings\n\n5 km+ verified pace across verified public runs.\n\nPrivacy\nFastest KM\nDistance\nElevation\nOverall Level\n1K Split\n3K\n5K\n10K\n15K\n16K\n21K\n32K\n42K\n50K\n100K\nAll-Time"
+    },
+    "errors": []
+  },
+  {
+    "dir": "03-tablet-10-inch",
+    "fname": "fresh-rankings.png",
+    "w": 1280,
+    "h": 720,
+    "theme": "light",
+    "metrics": {
+      "scrollWidth": 1280,
+      "innerWidth": 1280,
+      "bodyText": "RACEPULSEPH\nRUNNER SPACE\nOperations\nMy participation\nSocials\nRace Setup\nBib Studio\nFrame Studio\nHighlights Studio\nBadge Studio\nClub Studio\nModeration Queue\nOrganizers\nRunners\nRunne"
+    },
+    "errors": []
+  },
+  {
+    "dir": "04-chromebook",
+    "fname": "fresh-rankings.png",
+    "w": 1440,
+    "h": 810,
+    "theme": "light",
+    "metrics": {
+      "scrollWidth": 1440,
+      "innerWidth": 1440,
+      "bodyText": "RACEPULSEPH\nRUNNER SPACE\nOperations\nMy participation\nSocials\nRace Setup\nBib Studio\nFrame Studio\nHighlights Studio\nBadge Studio\nClub Studio\nModeration Queue\nOrganizers\nRunners\nRunne"
+    },
+    "errors": []
+  }
+]

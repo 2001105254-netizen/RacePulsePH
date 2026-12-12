@@ -67,19 +67,19 @@ export const ANDROID_GUIDE_STEPS: readonly AndroidGuideStep[] = [
   {
     id: 'home',
     stepNumber: 1,
-    shortLabel: 'Home & QR',
-    title: 'Your Runner home, alerts, and QR scanner',
+    shortLabel: 'Home',
+    title: 'Your Runner home, alerts, and quick shortcuts',
     body: 'Start from Home to see race-week countdowns, your Starter Trail progress, and quick shortcuts across the Runner portal.',
     mode: 'spotlight',
     targetSelector: '[data-tour-target="nav-home"]',
-    fallbackSelector: '[data-tour-target="runner-scan-qr-btn"]',
+    fallbackSelector: '[data-tour-target="nav-explore"]',
     actionLabel: 'Next: Events',
     previewItems: [
       {
         id: 'home-qr',
-        title: 'Scan Race or Bib QR',
-        badge: 'Quick Scan',
-        summary: 'Scan an organizer event QR to open sign-up, or scan the QR printed on your bib to link that race to My Passes.',
+        title: 'Claim Printed Bib or Event QR',
+        badge: 'My Passes',
+        summary: 'Claim a printed race bib by QR in My Passes to link live splits, or open an organizer event QR in Events.',
         icon: 'qr',
       },
       {

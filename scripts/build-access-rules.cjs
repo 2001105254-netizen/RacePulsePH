@@ -26,9 +26,11 @@ const helpers = `${markerStart}
       return accessForCaller(callerDoc().data);
     }
     function presetForRole(role, action) {
-      return role == 'superadmin' || (role == 'admin' && action != 'highlights.playlist' && action != 'bibs.studio')
-        || (role == 'organizer' && !action.matches('engraving[.].*') && !action.matches('highlights[.].*') && !action.matches('badges[.].*') && !action.matches('clubs[.].*') && !action.matches('moderation[.].*') && action != 'users.view' && action != 'timing.correct' && action != 'bibs.studio')
-        || (role == 'runner' && action.matches('personal[.].*'));
+      let parts = action.split('[.]');
+      return role == 'superadmin'
+        || (role == 'admin' && !(action in ['highlights.playlist', 'bibs.studio']))
+        || (role == 'organizer' && !(parts[0] in ['engraving', 'highlights', 'badges', 'clubs', 'moderation']) && !(action in ['users.view', 'timing.correct', 'bibs.studio']))
+        || (role == 'runner' && parts.size() >= 2 && parts[0] == 'personal');
     }
     function preset(action) {
       return presetForRole(callerDoc().data.role, action);
@@ -37,9 +39,21 @@ const helpers = `${markerStart}
       let val = o.get(action, p.get(action, null));
       return val != null ? val == true : presetForRole(role, action);
     }
+    function rolePerm(action, role, p, o) {
+      return role == 'superadmin' || directAction(p, o, role, action);
+    }
+    function racePerm(action, role, p, o) {
+      let val = o.get(action, p.get(action, null));
+      return role == 'superadmin' || (val != null ? val == true : (role == 'admin' || (role == 'organizer' && action != 'timing.correct')));
+    }
+    function runnerPerm(action, role, approved, p, o) {
+      let val = o.get(action, p.get(action, null));
+      return (role != 'organizer' || approved || action == 'personal.register')
+        && (role == 'superadmin' || (val != null ? val == true : (action == 'personal.register' || role == 'admin' || role == 'organizer')));
+    }
     function permBase(action, role, approved, p, o) {
       return (role != 'organizer' || approved || action == 'personal.register')
-        && (role == 'superadmin' || directAction(p, o, role, action));
+        && rolePerm(action, role, p, o);
     }
     function actionDepsOk(p, o, role, action) {
       return (action == 'highlights.manage' || action == 'highlights.settings') ? directAction(p, o, role, 'highlights.view')
@@ -189,47 +203,63 @@ block('match /races/{raceId}',`function isValidWaveTimingSettings(settings) {
         && (!(data.get('registrationRedirectEnabled', false) == true) || isSafeHttpUrl(data.get('registrationRedirectUrl', '')));
     }
 
+    function raceCreateAllowed(raceId) {
+      let callerSnap = request.auth != null ? get(/databases/$(database)/documents/users/$(request.auth.uid)) : null;
+      return callerSnap != null && raceCreateAllowedWithCaller(raceId, callerSnap.data);
+    }
+
+    function raceCreateAllowedWithCaller(raceId, caller) {
+      let acc = accessForCaller(caller);
+      let role = caller.role;
+      let p = acc.get('permissions', {});
+      let o = acc.get('overrides', {});
+      let data = request.resource.data;
+      return acc.status == 'active'
+        && caller.get('accessRemoved', false) != true
+        && (role != 'organizer' || caller.get('approved', false) == true)
+        && racePerm('race.create', role, p, o)
+        && data.createdBy == request.auth.uid && data.id == raceId
+        && data.get('createdAt', '') is string
+        && (!('livestreamUrl' in data) || data.livestreamUrl == '' || isSafeHttpUrl(data.livestreamUrl))
+        && (!('routeMapUrl' in data) || data.routeMapUrl == '' || isSafeHttpUrl(data.routeMapUrl))
+        && isValidRaceRedirect(data)
+        && (!(data.get('registrationRedirectEnabled', false) == true) || racePerm('race.registration', role, p, o))
+        && (!('routeGpxUrl' in data) || data.routeGpxUrl == '' || isSafeStorageOrHttpsUrl(data.routeGpxUrl))
+        && !('gunStartTime' in data) && !('waveStartTimes' in data) && !('completedAt' in data)
+        && !('disqualifiedBibs' in data) && !('podiumIneligibleBibs' in data) && !('gearPenalties' in data)
+        && (!('penaltyAffectsCutoff' in data) || data.penaltyAffectsCutoff is bool)
+        && (!('isMysteryRace' in data) || data.isMysteryRace is bool)
+        && (!('isTestRace' in data) || data.isTestRace is bool)
+        && (!('testRunnerUid' in data) || (data.testRunnerUid is string && isValidId(data.testRunnerUid) && data.get('isTestRace', false) == true))
+        && (!('waveTimingSettings' in data) || isValidWaveTimingSettings(data.waveTimingSettings))
+        && (!data.keys().hasAny(['posterImage','inclusionImage','routeGpxUrl','routeGpxFileName','routeGpxUploadedAt']) || racePerm('race.artwork', role, p, o))
+        && (!data.keys().hasAny(['raceBibTemplateImage','raceBibCustomFont','raceBibLayout','raceBibTemplatesByDistance','raceBibTemplatesByEntryCategory','raceBibShowRaffleNumber','raceBibShowQrCode']) || racePerm('race.bibs', role, p, o))
+        && (data.get('organizerIds', []).size() == 0 || racePerm('race.team', role, p, o))
+        && (!(data.get('onlinePaymentEnabled', false) || data.get('manualPaymentEnabled', false)) || racePerm('payment.configure', role, p, o));
+    }
+
     match /races/{raceId} {
       allow read: if true;
-      allow create: if permission('race.create') && request.resource.data.createdBy == request.auth.uid && request.resource.data.id == raceId
-        && request.resource.data.get('createdAt', '') is string
-        && (!('livestreamUrl' in request.resource.data) || request.resource.data.livestreamUrl == '' || isSafeHttpUrl(request.resource.data.livestreamUrl))
-        && (!('routeMapUrl' in request.resource.data) || request.resource.data.routeMapUrl == '' || isSafeHttpUrl(request.resource.data.routeMapUrl))
-        && isValidRaceRedirect(request.resource.data)
-        && (!(request.resource.data.get('registrationRedirectEnabled', false) == true) || permission('race.registration'))
-        && (!('routeGpxUrl' in request.resource.data) || request.resource.data.routeGpxUrl == '' || isSafeStorageOrHttpsUrl(request.resource.data.routeGpxUrl))
-        && !('gunStartTime' in request.resource.data) && !('waveStartTimes' in request.resource.data) && !('completedAt' in request.resource.data)
-        && !('disqualifiedBibs' in request.resource.data) && !('podiumIneligibleBibs' in request.resource.data) && !('gearPenalties' in request.resource.data)
-        && (!('penaltyAffectsCutoff' in request.resource.data) || request.resource.data.penaltyAffectsCutoff is bool)
-        && (!('isMysteryRace' in request.resource.data) || request.resource.data.isMysteryRace is bool)
-        && (!('isTestRace' in request.resource.data) || request.resource.data.isTestRace is bool)
-        && (!('testRunnerUid' in request.resource.data) || (request.resource.data.testRunnerUid is string && isValidId(request.resource.data.testRunnerUid) && request.resource.data.get('isTestRace', false) == true))
-        && (!('waveTimingSettings' in request.resource.data) || isValidWaveTimingSettings(request.resource.data.waveTimingSettings))
-        && ((!('posterImage' in request.resource.data) && !('inclusionImage' in request.resource.data)) || permission('race.artwork'))
-        && ((!('routeGpxUrl' in request.resource.data) && !('routeGpxFileName' in request.resource.data) && !('routeGpxUploadedAt' in request.resource.data)) || permission('race.artwork'))
-        && (!request.resource.data.keys().hasAny(['raceBibTemplateImage','raceBibCustomFont','raceBibLayout','raceBibTemplatesByDistance','raceBibTemplatesByEntryCategory','raceBibShowRaffleNumber','raceBibShowQrCode']) || permission('race.bibs'))
-        && (request.resource.data.get('organizerIds', []).size() == 0 || permission('race.team'))
-        && (!(request.resource.data.get('onlinePaymentEnabled', false) || request.resource.data.get('manualPaymentEnabled', false)) || permission('payment.configure'));
+      allow create: if raceCreateAllowed(raceId);
       allow update: if raceScope(raceId) && request.resource.data.createdBy == resource.data.createdBy && request.resource.data.createdAt == resource.data.createdAt
         && (!changed(['livestreamUrl']) || request.resource.data.get('livestreamUrl', '') == '' || isSafeHttpUrl(request.resource.data.livestreamUrl))
         && (!changed(['routeMapUrl']) || request.resource.data.get('routeMapUrl', '') == '' || isSafeHttpUrl(request.resource.data.routeMapUrl))
-        && (!changed(['registrationRedirectEnabled','registrationRedirectUrl']) || (permission('race.registration') && isValidRaceRedirect(request.resource.data)))
+        && (!changed(['registrationRedirectEnabled','registrationRedirectUrl']) || isValidRaceRedirect(request.resource.data))
         && (!changed(['routeGpxUrl']) || request.resource.data.get('routeGpxUrl', '') == '' || isSafeStorageOrHttpsUrl(request.resource.data.routeGpxUrl))
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name','date','inclusions','checkpoints','ageCategories','youngestRunnerAwardEnabled','oldestRunnerAwardEnabled','distances','entryCategories','registrationOpen','registrationCloseDate','registrationRedirectEnabled','registrationRedirectUrl','onlinePaymentEnabled','paymentFeeMode','manualPaymentEnabled','manualPaymentInstructions','manualPaymentQrImage','posterImage','inclusionImage','routeGpxUrl','routeGpxFileName','routeGpxUploadedAt','raceBibTemplateImage','raceBibCustomFont','raceBibLayout','raceBibTemplatesByDistance','raceBibTemplatesByEntryCategory','raceBibShowRaffleNumber','raceBibShowQrCode','organizerIds','gunStartTime','waveStartTimes','waveTimingSettings','completedAt','liveBroadcastEnabled','livestreamUrl','routeMapUrl','finishReviewWindowMs','disqualifiedBibs','podiumIneligibleBibs','gearPenalties','penaltyAffectsCutoff','isMysteryRace','isTestRace','testRunnerUid'])
-        && (!changed(['isMysteryRace']) || (permission('race.edit') && (!('isMysteryRace' in request.resource.data) || request.resource.data.isMysteryRace is bool)))
-        && (!changed(['isTestRace']) || (permission('race.edit') && (!('isTestRace' in request.resource.data) || request.resource.data.isTestRace is bool) && (!('testRunnerUid' in request.resource.data) || request.resource.data.get('isTestRace', false) == true)))
-        && (!changed(['testRunnerUid']) || (permission('race.edit') && (!('testRunnerUid' in request.resource.data) || (request.resource.data.testRunnerUid is string && isValidId(request.resource.data.testRunnerUid) && request.resource.data.get('isTestRace', false) == true))))
+        && (!changed(['name','date','inclusions','isMysteryRace','isTestRace','testRunnerUid']) || permission('race.edit'))
+        && (!changed(['isMysteryRace']) || !('isMysteryRace' in request.resource.data) || request.resource.data.isMysteryRace is bool)
+        && (!changed(['isTestRace','testRunnerUid']) || ((!('isTestRace' in request.resource.data) || request.resource.data.isTestRace is bool) && (!('testRunnerUid' in request.resource.data) || (request.resource.data.testRunnerUid is string && isValidId(request.resource.data.testRunnerUid) && request.resource.data.get('isTestRace', false) == true))))
         && (!changed(['finishReviewWindowMs']) || (permission('timing.correct') && request.resource.data.finishReviewWindowMs is number && request.resource.data.finishReviewWindowMs >= 0 && request.resource.data.finishReviewWindowMs <= 60000))
-        && (!changed(['disqualifiedBibs']) || ((permission('timing.correct') || permission('timing.scan')) && request.resource.data.disqualifiedBibs is map && request.resource.data.disqualifiedBibs.size() <= 500))
-        && (!changed(['podiumIneligibleBibs']) || ((permission('timing.correct') || permission('timing.scan')) && request.resource.data.podiumIneligibleBibs is map && request.resource.data.podiumIneligibleBibs.size() <= 500))
-        && (!changed(['gearPenalties']) || ((permission('timing.correct') || permission('timing.scan')) && request.resource.data.gearPenalties is map && request.resource.data.gearPenalties.size() <= 500))
+        && (!changed(['disqualifiedBibs','podiumIneligibleBibs','gearPenalties']) || permission('timing.correct') || permission('timing.scan'))
+        && (!changed(['disqualifiedBibs']) || !('disqualifiedBibs' in request.resource.data) || (request.resource.data.disqualifiedBibs is map && request.resource.data.disqualifiedBibs.size() <= 500))
+        && (!changed(['podiumIneligibleBibs']) || !('podiumIneligibleBibs' in request.resource.data) || (request.resource.data.podiumIneligibleBibs is map && request.resource.data.podiumIneligibleBibs.size() <= 500))
+        && (!changed(['gearPenalties']) || !('gearPenalties' in request.resource.data) || (request.resource.data.gearPenalties is map && request.resource.data.gearPenalties.size() <= 500))
         && (!changed(['penaltyAffectsCutoff']) || ((permission('race.categories') || permission('timing.correct')) && request.resource.data.penaltyAffectsCutoff is bool))
         && (!changed(['waveTimingSettings']) || ((permission('timing.start') || permission('timing.correct') || permission('race.categories')) && (!('waveTimingSettings' in request.resource.data) || isValidWaveTimingSettings(request.resource.data.waveTimingSettings))))
-        && (!changed(['name','date','inclusions']) || permission('race.edit'))
-        && (!changed(['checkpoints','ageCategories','youngestRunnerAwardEnabled','oldestRunnerAwardEnabled','entryCategories']) || permission('race.categories'))
-        && (!changed(['distances']) || (permission('race.categories') && permission('payment.configure')))
-        && (!changed(['registrationOpen','registrationCloseDate']) || permission('race.registration') || (permission('timing.finish') && changed(['completedAt']) && request.resource.data.registrationOpen == false))
-        && (!changed(['onlinePaymentEnabled','paymentFeeMode','manualPaymentEnabled','manualPaymentInstructions','manualPaymentQrImage']) || permission('payment.configure'))
+        && (!changed(['checkpoints','ageCategories','youngestRunnerAwardEnabled','oldestRunnerAwardEnabled','entryCategories','distances']) || permission('race.categories'))
+        && (!changed(['registrationRedirectEnabled','registrationRedirectUrl','registrationOpen','registrationCloseDate']) || permission('race.registration') || (!changed(['registrationRedirectEnabled','registrationRedirectUrl','registrationCloseDate']) && permission('timing.finish') && changed(['completedAt']) && request.resource.data.registrationOpen == false))
+        && (!changed(['distances','onlinePaymentEnabled','paymentFeeMode','manualPaymentEnabled','manualPaymentInstructions','manualPaymentQrImage']) || permission('payment.configure'))
         && (!changed(['posterImage','inclusionImage','routeGpxUrl','routeGpxFileName','routeGpxUploadedAt']) || permission('race.artwork'))
         && (!changed(['raceBibTemplateImage','raceBibCustomFont','raceBibLayout','raceBibTemplatesByDistance','raceBibTemplatesByEntryCategory','raceBibShowRaffleNumber','raceBibShowQrCode']) || permission('race.bibs'))
         && (!changed(['organizerIds']) || (permission('race.team') && (resource.data.createdBy == request.auth.uid || isSuperAdmin())))
@@ -591,13 +621,15 @@ source=source.slice(0,invitesStart)+source.slice(invitesStart,invitesEnd).replac
 for (const [path,name] of [['races','raceUpdateAllowed'],['runners','runnerUpdateAllowed']]) {
  const begin=source.indexOf(`match /${path}/`),allow=source.indexOf('allow update: if ',begin),end=source.indexOf(';',allow);
  const original=source.slice(allow+'allow update: if '.length,end);
+ const permCall=path==='races'?"racePerm('$1', role, p, o)":"runnerPerm('$1', role, approved, p, o)";
  const expression=original.replaceAll('request.resource.data.diff(resource.data).affectedKeys()', 'fields')
    .replace(/changed\((\[[^\]]*\])\)/g,'fields.hasAny($1)')
-   .replace(/racePermission\('([^']+)', resource.data.raceId\)/g,"(permBase('$1', role, approved, p, o) && scoped)")
-   .replace(/permission\('([^']+)'\)/g,"permBase('$1', role, approved, p, o)")
+   .replace(/racePermission\('([^']+)', resource.data.raceId\)/g,"(runnerPerm('$1', role, approved, p, o) && scoped)")
+   .replace(/permission\('([^']+)'\)/g,permCall)
    .replace(/raceScope\(([^)]+)\)/g,"raceScopeForCaller($1, caller, acc)")
    .replace(/isSuperAdmin\(\)/g,"(role == 'superadmin')");
  const parameter=path==='races'?'raceId':'regId';
+ const approvalGate=path==='races'?"(role != 'organizer' || approved) && ":'';
  const helper=`function ${name}(${parameter}) {
       let callerSnap = request.auth != null ? get(/databases/$(database)/documents/users/$(request.auth.uid)) : null;
       return callerSnap != null && ${name}WithCaller(${parameter}, callerSnap.data);
@@ -609,8 +641,7 @@ for (const [path,name] of [['races','raceUpdateAllowed'],['runners','runnerUpdat
       let p = acc.get('permissions', {});
       let o = acc.get('overrides', {});
       let fields = request.resource.data.diff(resource.data).affectedKeys();
-      let scoped = ${path==='runners'?'raceScopeForCaller(resource.data.raceId, caller, acc)':'true'};
-      return acc.status == 'active' && caller.get('accessRemoved', false) != true && ${expression};
+      ${path==='runners'?'let scoped = raceScopeForCaller(resource.data.raceId, caller, acc);\n      ':''}return acc.status == 'active' && caller.get('accessRemoved', false) != true && ${approvalGate}${expression};
     }
     `;
  source=source.slice(0,allow)+`allow update: if ${name}(${parameter})`+source.slice(end);
@@ -621,8 +652,8 @@ for (const [path,name] of [['races','raceUpdateAllowed'],['runners','runnerUpdat
  const original=source.slice(allow+'allow create: if '.length,end);
  const trimmedOriginal=original.replace("isValidRunnerProfile(request.resource.data) && hasValidRegistrationId(regId, request.resource.data)\n        && !('kitClaimedAt' in request.resource.data) && !('chipId' in request.resource.data) && !('startsAfterBib' in request.resource.data)\n        && ",'');
  const expression=trimmedOriginal
-   .replace(/racePermission\('([^']+)', ([^)]+)\)/g,"(permBase('$1', role, approved, p, o) && raceScopeForCaller($2, caller, acc))")
-   .replace(/permission\('([^']+)'\)/g,"permBase('$1', role, approved, p, o)");
+   .replace(/racePermission\('([^']+)', ([^)]+)\)/g,"(runnerPerm('$1', role, approved, p, o) && raceScopeForCaller($2, caller, acc))")
+   .replace(/permission\('([^']+)'\)/g,"runnerPerm('$1', role, approved, p, o)");
  const helper=`function runnerCreateAllowed(regId) {
       let callerSnap = request.auth != null ? get(/databases/$(database)/documents/users/$(request.auth.uid)) : null;
       return callerSnap != null

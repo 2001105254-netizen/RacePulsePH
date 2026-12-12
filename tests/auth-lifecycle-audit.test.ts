@@ -95,13 +95,17 @@ test('only src/firebase.ts calls signInWithPopup or reauthenticateWithPopup dire
   assert.deepEqual(violations, [], `Files calling raw Firebase Auth popup APIs outside src/firebase.ts: ${violations.join(', ')}`);
 });
 
-test('AccessProvider includes watchdog timeout, session dedupe, active unmount guard, and sign-out escape hatch', () => {
-  const accessSource = fs.readFileSync(path.join(rootDir, 'src/lib/access.tsx'), 'utf8');
-  assert.match(accessSource, /window\.setTimeout\(/);
-  assert.match(accessSource, /window\.clearTimeout\(/);
-  assert.match(accessSource, /sessionRequested/);
-  assert.match(accessSource, /let active\s*=\s*true/);
-  assert.match(accessSource, /signOutUser/);
+test('AccessProvider includes watchdog timeout, session dedupe, active unmount guard, sign-out escape hatch, and Fast Refresh module isolation', () => {
+  const providerSource = fs.readFileSync(path.join(rootDir, 'src/lib/AccessProvider.tsx'), 'utf8');
+  assert.match(providerSource, /window\.setTimeout\(/);
+  assert.match(providerSource, /window\.clearTimeout\(/);
+  assert.match(providerSource, /sessionRequested/);
+  assert.match(providerSource, /let active\s*=\s*true/);
+  assert.match(providerSource, /signOutUser/);
+  // Keep AccessProvider isolated from AccessContext/hooks so Vite React Fast Refresh stays compatible.
+  assert.doesNotMatch(providerSource, /export\s+(const|function)\s+(AccessContext|useAccess|authenticatedFetch|accessCommand)\b/);
+  const accessSource = fs.readFileSync(path.join(rootDir, 'src/lib/access.ts'), 'utf8');
+  assert.doesNotMatch(accessSource, /export\s+function\s+AccessProvider\b/);
 });
 
 test('AuthGate and AccountPrivacyModal use shared auth error mapping, submit lock, and draft cleanup', () => {

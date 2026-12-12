@@ -17,9 +17,11 @@ service cloud.firestore {
       return accessForCaller(callerDoc().data);
     }
     function presetForRole(role, action) {
-      return role == 'superadmin' || (role == 'admin' && action != 'highlights.playlist' && action != 'bibs.studio')
-        || (role == 'organizer' && !action.matches('engraving[.].*') && !action.matches('highlights[.].*') && !action.matches('badges[.].*') && !action.matches('clubs[.].*') && !action.matches('moderation[.].*') && action != 'users.view' && action != 'timing.correct' && action != 'bibs.studio')
-        || (role == 'runner' && action.matches('personal[.].*'));
+      let parts = action.split('[.]');
+      return role == 'superadmin'
+        || (role == 'admin' && !(action in ['highlights.playlist', 'bibs.studio']))
+        || (role == 'organizer' && !(parts[0] in ['engraving', 'highlights', 'badges', 'clubs', 'moderation']) && !(action in ['users.view', 'timing.correct', 'bibs.studio']))
+        || (role == 'runner' && parts.size() >= 2 && parts[0] == 'personal');
     }
     function preset(action) {
       return presetForRole(callerDoc().data.role, action);
@@ -28,9 +30,21 @@ service cloud.firestore {
       let val = o.get(action, p.get(action, null));
       return val != null ? val == true : presetForRole(role, action);
     }
+    function rolePerm(action, role, p, o) {
+      return role == 'superadmin' || directAction(p, o, role, action);
+    }
+    function racePerm(action, role, p, o) {
+      let val = o.get(action, p.get(action, null));
+      return role == 'superadmin' || (val != null ? val == true : (role == 'admin' || (role == 'organizer' && action != 'timing.correct')));
+    }
+    function runnerPerm(action, role, approved, p, o) {
+      let val = o.get(action, p.get(action, null));
+      return (role != 'organizer' || approved || action == 'personal.register')
+        && (role == 'superadmin' || (val != null ? val == true : (action == 'personal.register' || role == 'admin' || role == 'organizer')));
+    }
     function permBase(action, role, approved, p, o) {
       return (role != 'organizer' || approved || action == 'personal.register')
-        && (role == 'superadmin' || directAction(p, o, role, action));
+        && rolePerm(action, role, p, o);
     }
     function actionDepsOk(p, o, role, action) {
       return (action == 'highlights.manage' || action == 'highlights.settings') ? directAction(p, o, role, 'highlights.view')
@@ -521,6 +535,41 @@ service cloud.firestore {
         && (!(data.get('registrationRedirectEnabled', false) == true) || isSafeHttpUrl(data.get('registrationRedirectUrl', '')));
     }
 
+    function raceCreateAllowed(raceId) {
+      let callerSnap = request.auth != null ? get(/databases/$(database)/documents/users/$(request.auth.uid)) : null;
+      return callerSnap != null && raceCreateAllowedWithCaller(raceId, callerSnap.data);
+    }
+
+    function raceCreateAllowedWithCaller(raceId, caller) {
+      let acc = accessForCaller(caller);
+      let role = caller.role;
+      let p = acc.get('permissions', {});
+      let o = acc.get('overrides', {});
+      let data = request.resource.data;
+      return acc.status == 'active'
+        && caller.get('accessRemoved', false) != true
+        && (role != 'organizer' || caller.get('approved', false) == true)
+        && racePerm('race.create', role, p, o)
+        && data.createdBy == request.auth.uid && data.id == raceId
+        && data.get('createdAt', '') is string
+        && (!('livestreamUrl' in data) || data.livestreamUrl == '' || isSafeHttpUrl(data.livestreamUrl))
+        && (!('routeMapUrl' in data) || data.routeMapUrl == '' || isSafeHttpUrl(data.routeMapUrl))
+        && isValidRaceRedirect(data)
+        && (!(data.get('registrationRedirectEnabled', false) == true) || racePerm('race.registration', role, p, o))
+        && (!('routeGpxUrl' in data) || data.routeGpxUrl == '' || isSafeStorageOrHttpsUrl(data.routeGpxUrl))
+        && !('gunStartTime' in data) && !('waveStartTimes' in data) && !('completedAt' in data)
+        && !('disqualifiedBibs' in data) && !('podiumIneligibleBibs' in data) && !('gearPenalties' in data)
+        && (!('penaltyAffectsCutoff' in data) || data.penaltyAffectsCutoff is bool)
+        && (!('isMysteryRace' in data) || data.isMysteryRace is bool)
+        && (!('isTestRace' in data) || data.isTestRace is bool)
+        && (!('testRunnerUid' in data) || (data.testRunnerUid is string && isValidId(data.testRunnerUid) && data.get('isTestRace', false) == true))
+        && (!('waveTimingSettings' in data) || isValidWaveTimingSettings(data.waveTimingSettings))
+        && (!data.keys().hasAny(['posterImage','inclusionImage','routeGpxUrl','routeGpxFileName','routeGpxUploadedAt']) || racePerm('race.artwork', role, p, o))
+        && (!data.keys().hasAny(['raceBibTemplateImage','raceBibCustomFont','raceBibLayout','raceBibTemplatesByDistance','raceBibTemplatesByEntryCategory','raceBibShowRaffleNumber','raceBibShowQrCode']) || racePerm('race.bibs', role, p, o))
+        && (data.get('organizerIds', []).size() == 0 || racePerm('race.team', role, p, o))
+        && (!(data.get('onlinePaymentEnabled', false) || data.get('manualPaymentEnabled', false)) || racePerm('payment.configure', role, p, o));
+    }
+
     function raceUpdateAllowed(raceId) {
       let callerSnap = request.auth != null ? get(/databases/$(database)/documents/users/$(request.auth.uid)) : null;
       return callerSnap != null && raceUpdateAllowedWithCaller(raceId, callerSnap.data);
@@ -532,56 +581,36 @@ service cloud.firestore {
       let p = acc.get('permissions', {});
       let o = acc.get('overrides', {});
       let fields = request.resource.data.diff(resource.data).affectedKeys();
-      let scoped = true;
-      return acc.status == 'active' && caller.get('accessRemoved', false) != true && raceScopeForCaller(raceId, caller, acc) && request.resource.data.createdBy == resource.data.createdBy && request.resource.data.createdAt == resource.data.createdAt
+      return acc.status == 'active' && caller.get('accessRemoved', false) != true && (role != 'organizer' || approved) && raceScopeForCaller(raceId, caller, acc) && request.resource.data.createdBy == resource.data.createdBy && request.resource.data.createdAt == resource.data.createdAt
         && (!fields.hasAny(['livestreamUrl']) || request.resource.data.get('livestreamUrl', '') == '' || isSafeHttpUrl(request.resource.data.livestreamUrl))
         && (!fields.hasAny(['routeMapUrl']) || request.resource.data.get('routeMapUrl', '') == '' || isSafeHttpUrl(request.resource.data.routeMapUrl))
-        && (!fields.hasAny(['registrationRedirectEnabled','registrationRedirectUrl']) || (permBase('race.registration', role, approved, p, o) && isValidRaceRedirect(request.resource.data)))
+        && (!fields.hasAny(['registrationRedirectEnabled','registrationRedirectUrl']) || isValidRaceRedirect(request.resource.data))
         && (!fields.hasAny(['routeGpxUrl']) || request.resource.data.get('routeGpxUrl', '') == '' || isSafeStorageOrHttpsUrl(request.resource.data.routeGpxUrl))
         && fields.hasOnly(['name','date','inclusions','checkpoints','ageCategories','youngestRunnerAwardEnabled','oldestRunnerAwardEnabled','distances','entryCategories','registrationOpen','registrationCloseDate','registrationRedirectEnabled','registrationRedirectUrl','onlinePaymentEnabled','paymentFeeMode','manualPaymentEnabled','manualPaymentInstructions','manualPaymentQrImage','posterImage','inclusionImage','routeGpxUrl','routeGpxFileName','routeGpxUploadedAt','raceBibTemplateImage','raceBibCustomFont','raceBibLayout','raceBibTemplatesByDistance','raceBibTemplatesByEntryCategory','raceBibShowRaffleNumber','raceBibShowQrCode','organizerIds','gunStartTime','waveStartTimes','waveTimingSettings','completedAt','liveBroadcastEnabled','livestreamUrl','routeMapUrl','finishReviewWindowMs','disqualifiedBibs','podiumIneligibleBibs','gearPenalties','penaltyAffectsCutoff','isMysteryRace','isTestRace','testRunnerUid'])
-        && (!fields.hasAny(['isMysteryRace']) || (permBase('race.edit', role, approved, p, o) && (!('isMysteryRace' in request.resource.data) || request.resource.data.isMysteryRace is bool)))
-        && (!fields.hasAny(['isTestRace']) || (permBase('race.edit', role, approved, p, o) && (!('isTestRace' in request.resource.data) || request.resource.data.isTestRace is bool) && (!('testRunnerUid' in request.resource.data) || request.resource.data.get('isTestRace', false) == true)))
-        && (!fields.hasAny(['testRunnerUid']) || (permBase('race.edit', role, approved, p, o) && (!('testRunnerUid' in request.resource.data) || (request.resource.data.testRunnerUid is string && isValidId(request.resource.data.testRunnerUid) && request.resource.data.get('isTestRace', false) == true))))
-        && (!fields.hasAny(['finishReviewWindowMs']) || (permBase('timing.correct', role, approved, p, o) && request.resource.data.finishReviewWindowMs is number && request.resource.data.finishReviewWindowMs >= 0 && request.resource.data.finishReviewWindowMs <= 60000))
-        && (!fields.hasAny(['disqualifiedBibs']) || ((permBase('timing.correct', role, approved, p, o) || permBase('timing.scan', role, approved, p, o)) && request.resource.data.disqualifiedBibs is map && request.resource.data.disqualifiedBibs.size() <= 500))
-        && (!fields.hasAny(['podiumIneligibleBibs']) || ((permBase('timing.correct', role, approved, p, o) || permBase('timing.scan', role, approved, p, o)) && request.resource.data.podiumIneligibleBibs is map && request.resource.data.podiumIneligibleBibs.size() <= 500))
-        && (!fields.hasAny(['gearPenalties']) || ((permBase('timing.correct', role, approved, p, o) || permBase('timing.scan', role, approved, p, o)) && request.resource.data.gearPenalties is map && request.resource.data.gearPenalties.size() <= 500))
-        && (!fields.hasAny(['penaltyAffectsCutoff']) || ((permBase('race.categories', role, approved, p, o) || permBase('timing.correct', role, approved, p, o)) && request.resource.data.penaltyAffectsCutoff is bool))
-        && (!fields.hasAny(['waveTimingSettings']) || ((permBase('timing.start', role, approved, p, o) || permBase('timing.correct', role, approved, p, o) || permBase('race.categories', role, approved, p, o)) && (!('waveTimingSettings' in request.resource.data) || isValidWaveTimingSettings(request.resource.data.waveTimingSettings))))
-        && (!fields.hasAny(['name','date','inclusions']) || permBase('race.edit', role, approved, p, o))
-        && (!fields.hasAny(['checkpoints','ageCategories','youngestRunnerAwardEnabled','oldestRunnerAwardEnabled','entryCategories']) || permBase('race.categories', role, approved, p, o))
-        && (!fields.hasAny(['distances']) || (permBase('race.categories', role, approved, p, o) && permBase('payment.configure', role, approved, p, o)))
-        && (!fields.hasAny(['registrationOpen','registrationCloseDate']) || permBase('race.registration', role, approved, p, o) || (permBase('timing.finish', role, approved, p, o) && fields.hasAny(['completedAt']) && request.resource.data.registrationOpen == false))
-        && (!fields.hasAny(['onlinePaymentEnabled','paymentFeeMode','manualPaymentEnabled','manualPaymentInstructions','manualPaymentQrImage']) || permBase('payment.configure', role, approved, p, o))
-        && (!fields.hasAny(['posterImage','inclusionImage','routeGpxUrl','routeGpxFileName','routeGpxUploadedAt']) || permBase('race.artwork', role, approved, p, o))
-        && (!fields.hasAny(['raceBibTemplateImage','raceBibCustomFont','raceBibLayout','raceBibTemplatesByDistance','raceBibTemplatesByEntryCategory','raceBibShowRaffleNumber','raceBibShowQrCode']) || permBase('race.bibs', role, approved, p, o))
-        && (!fields.hasAny(['organizerIds']) || (permBase('race.team', role, approved, p, o) && (resource.data.createdBy == request.auth.uid || (role == 'superadmin'))))
-        && (!fields.hasAny(['liveBroadcastEnabled']) || permBase('hub.publish', role, approved, p, o))
-        && (!fields.hasAny(['livestreamUrl','routeMapUrl']) || permBase('hub.manage', role, approved, p, o))
-        && (!fields.hasAny(['completedAt']) || (request.resource.data.get('completedAt', null) == null ? permBase('timing.reopen', role, approved, p, o) : permBase('timing.finish', role, approved, p, o) && getAfter(/databases/$(database)/documents/liveResults/$(raceId)).data.updatedAt == request.resource.data.completedAt))
-        && (!fields.hasAny(['gunStartTime','waveStartTimes']) || permBase('timing.reset', role, approved, p, o) || (permBase('timing.start', role, approved, p, o) && !resource.data.get('waveStartTimes', {}).diff(request.resource.data.get('waveStartTimes', {})).affectedKeys().hasAny(resource.data.get('waveStartTimes', {}).keys()) && (!fields.hasAny(['gunStartTime']) || resource.data.get('gunStartTime', null) == null || resource.data.get('gunStartTime', '') == '')));
+        && (!fields.hasAny(['name','date','inclusions','isMysteryRace','isTestRace','testRunnerUid']) || racePerm('race.edit', role, p, o))
+        && (!fields.hasAny(['isMysteryRace']) || !('isMysteryRace' in request.resource.data) || request.resource.data.isMysteryRace is bool)
+        && (!fields.hasAny(['isTestRace','testRunnerUid']) || ((!('isTestRace' in request.resource.data) || request.resource.data.isTestRace is bool) && (!('testRunnerUid' in request.resource.data) || (request.resource.data.testRunnerUid is string && isValidId(request.resource.data.testRunnerUid) && request.resource.data.get('isTestRace', false) == true))))
+        && (!fields.hasAny(['finishReviewWindowMs']) || (racePerm('timing.correct', role, p, o) && request.resource.data.finishReviewWindowMs is number && request.resource.data.finishReviewWindowMs >= 0 && request.resource.data.finishReviewWindowMs <= 60000))
+        && (!fields.hasAny(['disqualifiedBibs','podiumIneligibleBibs','gearPenalties']) || racePerm('timing.correct', role, p, o) || racePerm('timing.scan', role, p, o))
+        && (!fields.hasAny(['disqualifiedBibs']) || !('disqualifiedBibs' in request.resource.data) || (request.resource.data.disqualifiedBibs is map && request.resource.data.disqualifiedBibs.size() <= 500))
+        && (!fields.hasAny(['podiumIneligibleBibs']) || !('podiumIneligibleBibs' in request.resource.data) || (request.resource.data.podiumIneligibleBibs is map && request.resource.data.podiumIneligibleBibs.size() <= 500))
+        && (!fields.hasAny(['gearPenalties']) || !('gearPenalties' in request.resource.data) || (request.resource.data.gearPenalties is map && request.resource.data.gearPenalties.size() <= 500))
+        && (!fields.hasAny(['penaltyAffectsCutoff']) || ((racePerm('race.categories', role, p, o) || racePerm('timing.correct', role, p, o)) && request.resource.data.penaltyAffectsCutoff is bool))
+        && (!fields.hasAny(['waveTimingSettings']) || ((racePerm('timing.start', role, p, o) || racePerm('timing.correct', role, p, o) || racePerm('race.categories', role, p, o)) && (!('waveTimingSettings' in request.resource.data) || isValidWaveTimingSettings(request.resource.data.waveTimingSettings))))
+        && (!fields.hasAny(['checkpoints','ageCategories','youngestRunnerAwardEnabled','oldestRunnerAwardEnabled','entryCategories','distances']) || racePerm('race.categories', role, p, o))
+        && (!fields.hasAny(['registrationRedirectEnabled','registrationRedirectUrl','registrationOpen','registrationCloseDate']) || racePerm('race.registration', role, p, o) || (!fields.hasAny(['registrationRedirectEnabled','registrationRedirectUrl','registrationCloseDate']) && racePerm('timing.finish', role, p, o) && fields.hasAny(['completedAt']) && request.resource.data.registrationOpen == false))
+        && (!fields.hasAny(['distances','onlinePaymentEnabled','paymentFeeMode','manualPaymentEnabled','manualPaymentInstructions','manualPaymentQrImage']) || racePerm('payment.configure', role, p, o))
+        && (!fields.hasAny(['posterImage','inclusionImage','routeGpxUrl','routeGpxFileName','routeGpxUploadedAt']) || racePerm('race.artwork', role, p, o))
+        && (!fields.hasAny(['raceBibTemplateImage','raceBibCustomFont','raceBibLayout','raceBibTemplatesByDistance','raceBibTemplatesByEntryCategory','raceBibShowRaffleNumber','raceBibShowQrCode']) || racePerm('race.bibs', role, p, o))
+        && (!fields.hasAny(['organizerIds']) || (racePerm('race.team', role, p, o) && (resource.data.createdBy == request.auth.uid || (role == 'superadmin'))))
+        && (!fields.hasAny(['liveBroadcastEnabled']) || racePerm('hub.publish', role, p, o))
+        && (!fields.hasAny(['livestreamUrl','routeMapUrl']) || racePerm('hub.manage', role, p, o))
+        && (!fields.hasAny(['completedAt']) || (request.resource.data.get('completedAt', null) == null ? racePerm('timing.reopen', role, p, o) : racePerm('timing.finish', role, p, o) && getAfter(/databases/$(database)/documents/liveResults/$(raceId)).data.updatedAt == request.resource.data.completedAt))
+        && (!fields.hasAny(['gunStartTime','waveStartTimes']) || racePerm('timing.reset', role, p, o) || (racePerm('timing.start', role, p, o) && !resource.data.get('waveStartTimes', {}).diff(request.resource.data.get('waveStartTimes', {})).affectedKeys().hasAny(resource.data.get('waveStartTimes', {}).keys()) && (!fields.hasAny(['gunStartTime']) || resource.data.get('gunStartTime', null) == null || resource.data.get('gunStartTime', '') == '')));
     }
     match /races/{raceId} {
       allow read: if true;
-      allow create: if permission('race.create') && request.resource.data.createdBy == request.auth.uid && request.resource.data.id == raceId
-        && request.resource.data.get('createdAt', '') is string
-        && (!('livestreamUrl' in request.resource.data) || request.resource.data.livestreamUrl == '' || isSafeHttpUrl(request.resource.data.livestreamUrl))
-        && (!('routeMapUrl' in request.resource.data) || request.resource.data.routeMapUrl == '' || isSafeHttpUrl(request.resource.data.routeMapUrl))
-        && isValidRaceRedirect(request.resource.data)
-        && (!(request.resource.data.get('registrationRedirectEnabled', false) == true) || permission('race.registration'))
-        && (!('routeGpxUrl' in request.resource.data) || request.resource.data.routeGpxUrl == '' || isSafeStorageOrHttpsUrl(request.resource.data.routeGpxUrl))
-        && !('gunStartTime' in request.resource.data) && !('waveStartTimes' in request.resource.data) && !('completedAt' in request.resource.data)
-        && !('disqualifiedBibs' in request.resource.data) && !('podiumIneligibleBibs' in request.resource.data) && !('gearPenalties' in request.resource.data)
-        && (!('penaltyAffectsCutoff' in request.resource.data) || request.resource.data.penaltyAffectsCutoff is bool)
-        && (!('isMysteryRace' in request.resource.data) || request.resource.data.isMysteryRace is bool)
-        && (!('isTestRace' in request.resource.data) || request.resource.data.isTestRace is bool)
-        && (!('testRunnerUid' in request.resource.data) || (request.resource.data.testRunnerUid is string && isValidId(request.resource.data.testRunnerUid) && request.resource.data.get('isTestRace', false) == true))
-        && (!('waveTimingSettings' in request.resource.data) || isValidWaveTimingSettings(request.resource.data.waveTimingSettings))
-        && ((!('posterImage' in request.resource.data) && !('inclusionImage' in request.resource.data)) || permission('race.artwork'))
-        && ((!('routeGpxUrl' in request.resource.data) && !('routeGpxFileName' in request.resource.data) && !('routeGpxUploadedAt' in request.resource.data)) || permission('race.artwork'))
-        && (!request.resource.data.keys().hasAny(['raceBibTemplateImage','raceBibCustomFont','raceBibLayout','raceBibTemplatesByDistance','raceBibTemplatesByEntryCategory','raceBibShowRaffleNumber','raceBibShowQrCode']) || permission('race.bibs'))
-        && (request.resource.data.get('organizerIds', []).size() == 0 || permission('race.team'))
-        && (!(request.resource.data.get('onlinePaymentEnabled', false) || request.resource.data.get('manualPaymentEnabled', false)) || permission('payment.configure'));
+      allow create: if raceCreateAllowed(raceId);
       allow update: if raceUpdateAllowed(raceId);
       allow delete: if (isSuperAdmin() && raceScope(raceId)) || canDeleteTestRaceDoc(raceId, resource.data);
     }
@@ -1028,17 +1057,17 @@ service cloud.firestore {
       let scoped = raceScopeForCaller(resource.data.raceId, caller, acc);
       return acc.status == 'active' && caller.get('accessRemoved', false) != true && isValidRunnerCore(request.resource.data) && hasValidRegistrationId(regId, request.resource.data)
         && request.resource.data.uid == resource.data.uid && request.resource.data.raceId == resource.data.raceId && request.resource.data.createdAt == resource.data.createdAt
-        && ((resource.data.get('paymentStatus', '') == 'pending' && request.resource.data.get('paymentStatus', '') == 'paid' && hasValidPaymentMetadata(request.resource.data) && organizerConfirmsManualPaymentWithFields((permBase('payment.confirm', role, approved, p, o) && scoped), fields)) || (fields.hasOnly(['fullName','firstName','middleInitial','lastName','gender','age','ageNotProvided','shirtSize','emergencyContactName','emergencyContactPhone','entryCategory','teamName','teamMembers','distance','bibNumber','chipId','startsAfterBib','kitClaimedAt'])
-          && (!fields.hasAny(['chipId']) || (permBase('roster.chips', role, approved, p, o) && scoped))
-          && (!fields.hasAny(['bibNumber']) || (permBase('roster.bibs', role, approved, p, o) && scoped))
-          && (!fields.hasAny(['startsAfterBib']) || (permBase('roster.edit', role, approved, p, o) && scoped))
-          && (!fields.hasAny(['kitClaimedAt']) || (permBase('roster.kits', role, approved, p, o) && scoped))
+        && ((resource.data.get('paymentStatus', '') == 'pending' && request.resource.data.get('paymentStatus', '') == 'paid' && hasValidPaymentMetadata(request.resource.data) && organizerConfirmsManualPaymentWithFields((runnerPerm('payment.confirm', role, approved, p, o) && scoped), fields)) || (fields.hasOnly(['fullName','firstName','middleInitial','lastName','gender','age','ageNotProvided','shirtSize','emergencyContactName','emergencyContactPhone','entryCategory','teamName','teamMembers','distance','bibNumber','chipId','startsAfterBib','kitClaimedAt'])
+          && (!fields.hasAny(['chipId']) || (runnerPerm('roster.chips', role, approved, p, o) && scoped))
+          && (!fields.hasAny(['bibNumber']) || (runnerPerm('roster.bibs', role, approved, p, o) && scoped))
+          && (!fields.hasAny(['startsAfterBib']) || (runnerPerm('roster.edit', role, approved, p, o) && scoped))
+          && (!fields.hasAny(['kitClaimedAt']) || (runnerPerm('roster.kits', role, approved, p, o) && scoped))
           && (fields.hasOnly(['chipId','bibNumber','startsAfterBib','kitClaimedAt'])
-            || (resource.data.uid == request.auth.uid && permBase('personal.register', role, approved, p, o)
+            || (resource.data.uid == request.auth.uid && runnerPerm('personal.register', role, approved, p, o)
               && (!fields.hasAny(['distance','entryCategory']) || resource.data.get('paymentStatus', '') == '')
               && (fields.hasOnly(['shirtSize','emergencyContactName','emergencyContactPhone','chipId','bibNumber','startsAfterBib','kitClaimedAt'])
                 || (!('kitClaimedAt' in resource.data) && !('chipId' in resource.data) && !raceTimingLocked(resource.data.raceId))))
-            || (permBase('roster.edit', role, approved, p, o) && scoped))));
+            || (runnerPerm('roster.edit', role, approved, p, o) && scoped))));
     }
     function runnerCreateAllowed(regId) {
       let callerSnap = request.auth != null ? get(/databases/$(database)/documents/users/$(request.auth.uid)) : null;
@@ -1053,9 +1082,9 @@ service cloud.firestore {
       let approved = caller.get('approved', false) == true;
       let p = acc.get('permissions', {});
       let o = acc.get('overrides', {});
-      return acc.status == 'active' && caller.get('accessRemoved', false) != true && ((permBase('personal.register', role, approved, p, o) && request.resource.data.uid == request.auth.uid && !request.resource.data.get('isFreeSlot', false) && selfRegistrationAllowedWithRole(request.resource.data, role))
-          || (((permBase('roster.add', role, approved, p, o) && raceScopeForCaller(request.resource.data.raceId, caller, acc)) || (permBase('roster.import', role, approved, p, o) && raceScopeForCaller(request.resource.data.raceId, caller, acc)) || (request.resource.data.get('isFreeSlot', false) && (permBase('roster.slots', role, approved, p, o) && raceScopeForCaller(request.resource.data.raceId, caller, acc)))) && (hasNoPaymentMetadata(request.resource.data) || createsManualPaymentReservation(request.resource.data)))
-          || (request.resource.data.get('isTestRunner', false) == true && permBase('race.create', role, approved, p, o) && exists(/databases/$(database)/documents/races/$(request.resource.data.raceId)) && get(/databases/$(database)/documents/races/$(request.resource.data.raceId)).data.get('isTestRace', false) == true && get(/databases/$(database)/documents/races/$(request.resource.data.raceId)).data.createdBy == request.auth.uid && request.resource.data.uid == get(/databases/$(database)/documents/races/$(request.resource.data.raceId)).data.get('testRunnerUid', request.auth.uid) && hasNoPaymentMetadata(request.resource.data)));
+      return acc.status == 'active' && caller.get('accessRemoved', false) != true && ((runnerPerm('personal.register', role, approved, p, o) && request.resource.data.uid == request.auth.uid && !request.resource.data.get('isFreeSlot', false) && selfRegistrationAllowedWithRole(request.resource.data, role))
+          || (((runnerPerm('roster.add', role, approved, p, o) && raceScopeForCaller(request.resource.data.raceId, caller, acc)) || (runnerPerm('roster.import', role, approved, p, o) && raceScopeForCaller(request.resource.data.raceId, caller, acc)) || (request.resource.data.get('isFreeSlot', false) && (runnerPerm('roster.slots', role, approved, p, o) && raceScopeForCaller(request.resource.data.raceId, caller, acc)))) && (hasNoPaymentMetadata(request.resource.data) || createsManualPaymentReservation(request.resource.data)))
+          || (request.resource.data.get('isTestRunner', false) == true && runnerPerm('race.create', role, approved, p, o) && exists(/databases/$(database)/documents/races/$(request.resource.data.raceId)) && get(/databases/$(database)/documents/races/$(request.resource.data.raceId)).data.get('isTestRace', false) == true && get(/databases/$(database)/documents/races/$(request.resource.data.raceId)).data.createdBy == request.auth.uid && request.resource.data.uid == get(/databases/$(database)/documents/races/$(request.resource.data.raceId)).data.get('testRunnerUid', request.auth.uid) && hasNoPaymentMetadata(request.resource.data)));
     }
     match /runners/{regId} {
       allow read: if racePermission('roster.view', resource.data.raceId) || (isSignedIn() && resource.data.uid == request.auth.uid && (permission('personal.register') || permission('personal.results') || permission('personal.bibs') || permission('personal.certificates')));
@@ -1609,8 +1638,10 @@ service cloud.firestore {
     }
 
     match /frameTemplates/{frameId} {
-      allow read: if (resource.data.visibility == 'runners' && resource.data.archived == false)
-        || isBuiltInFrameId(frameId)
+      allow get: if isBuiltInFrameId(frameId)
+        || (resource != null && resource.data.visibility == 'runners' && resource.data.archived == false)
+        || permission('race.artwork');
+      allow list: if (resource.data.visibility == 'runners' && resource.data.archived == false)
         || permission('race.artwork');
       allow create: if isValidId(frameId)
         && permission('race.artwork')

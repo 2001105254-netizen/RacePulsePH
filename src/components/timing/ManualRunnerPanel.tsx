@@ -11,17 +11,26 @@ import { Select } from '../ui/Select';
 interface ManualRunnerPanelProps {
   race: Race;
   runnerProfiles: RunnerProfile[];
+  initialBibNumber?: string;
+  onPersistRunnerCreate?: (runner: RunnerProfile) => Promise<void>;
+  onRunnerCreated?: (runner: RunnerProfile) => void;
 }
 
 /**
  * Compact desk-registration form for late entries, paper-form corrections,
  * and walk-in athletes omitted from an uploaded spreadsheet roster.
  */
-export default function ManualRunnerPanel({ race, runnerProfiles }: ManualRunnerPanelProps) {
+export default function ManualRunnerPanel({
+  race,
+  runnerProfiles,
+  initialBibNumber = '',
+  onPersistRunnerCreate,
+  onRunnerCreated,
+}: ManualRunnerPanelProps) {
   const { can } = useAccess();
   const categories = raceEntryCategories(race);
   const [fullName, setFullName] = useState('');
-  const [bibNumber, setBibNumber] = useState('');
+  const [bibNumber, setBibNumber] = useState(() => normalizeImportBib(initialBibNumber));
   const [distance, setDistance] = useState(race.distances[0]?.label || '');
   const [entryCategory, setEntryCategory] = useState<RaceEntryCategory>(categories[0] || 'solo');
   const [gender, setGender] = useState<RunnerProfile['gender']>('male');
@@ -31,6 +40,12 @@ export default function ManualRunnerPanel({ race, runnerProfiles }: ManualRunner
   const [teamMembers, setTeamMembers] = useState<string[]>(['', '', '', '']);
   const [saving, setSaving] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+
+  useEffect(() => {
+    if (initialBibNumber) {
+      setBibNumber(normalizeImportBib(initialBibNumber));
+    }
+  }, [initialBibNumber]);
 
   useEffect(() => {
     if (!categories.includes(entryCategory)) setEntryCategory(categories[0] || 'solo');
@@ -101,7 +116,11 @@ export default function ManualRunnerPanel({ race, runnerProfiles }: ManualRunner
         ...(shirtSize.trim() ? { shirtSize: shirtSize.trim().toUpperCase() } : {}),
         ...(entryCategory !== 'solo' ? { teamName: normalizedTeamName, teamMembers: normalizedMembers } : {}),
       };
-      await setDoc(doc(db, 'runners', `${uid}_${race.id}`), record);
+      if (onPersistRunnerCreate) {
+        await onPersistRunnerCreate(record);
+      } else {
+        await setDoc(doc(db, 'runners', `${uid}_${race.id}`), record);
+      }
       setFeedback({
         type: 'success',
         text: `${entryCategory === 'solo' ? normalizedName : normalizedTeamName} added to ${distance} ${entryCategoryLabels[entryCategory]} with bib #${normalizedBib}.`,
@@ -112,6 +131,7 @@ export default function ManualRunnerPanel({ race, runnerProfiles }: ManualRunner
       setShirtSize('');
       setTeamName('');
       setTeamMembers(['', '', '', '']);
+      onRunnerCreated?.(record);
     } catch (error: unknown) {
       setFeedback({ type: 'error', text: error instanceof Error ? error.message : 'Could not add the runner.' });
     } finally {

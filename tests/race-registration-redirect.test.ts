@@ -1,9 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import type { Race } from '../src/types';
+import type { Race, RunnerProfile } from '../src/types';
 import {
   MAX_REGISTRATION_REDIRECT_URL_LENGTH,
+  RACE_SETUP_OPERATIONAL_KEYS,
   buildRaceSetupUpdatePatch,
+  buildRunnerProfileUpdatePatch,
   getRaceRegistrationRedirectUrl,
   isRaceRegistrationOpen,
   isValidRaceDocId,
@@ -336,4 +338,85 @@ test('summarizeRacePaymentMode reports external link mode only for valid redirec
     registrationRedirectUrl: 'https://partner.example.ph/register',
   });
   assert.equal(summarizeRacePaymentMode(disabledRedirectPaidRace, 850).mode, 'online');
+});
+
+test('RACE_SETUP_OPERATIONAL_KEYS preserves podiumIneligibleBibs and waveTimingSettings when saving payment settings', () => {
+  const existingRace = makeRace({
+    id: 'race_asturias',
+    onlinePaymentEnabled: false,
+    manualPaymentEnabled: false,
+    podiumIneligibleBibs: { '8K-001': 'Sub-runner' },
+    waveTimingSettings: {
+      '8K': {
+        autoArmStartRfid: true,
+        autoArmLeadSeconds: 5,
+        lateStartWindowMinutes: 10,
+        autoArmFinishAfterLateWindow: true,
+      },
+    },
+    disqualifiedBibs: { '8K-099': 'Cut course' },
+    gearPenalties: { '8K-012': { penaltySeconds: 1800, penaltyLabel: 'Without Mandatory Gear', missingGearNote: 'Headlamp' } },
+  });
+  // RaceSetupPanel constructs a record without timing-owned operational maps.
+  const nextRecord = makeRace({
+    id: 'race_asturias',
+    onlinePaymentEnabled: false,
+    manualPaymentEnabled: true,
+    manualPaymentInstructions: 'Pay via GCash',
+    paymentFeeMode: 'absorbed',
+  });
+
+  const sentinel = Symbol('deleteField');
+  const patch = buildRaceSetupUpdatePatch(existingRace, nextRecord, {
+    operationalKeys: RACE_SETUP_OPERATIONAL_KEYS,
+    canConfigurePayments: true,
+    deleteSentinel: sentinel,
+  });
+
+  assert.equal('podiumIneligibleBibs' in patch, false);
+  assert.equal('waveTimingSettings' in patch, false);
+  assert.equal('disqualifiedBibs' in patch, false);
+  assert.equal('gearPenalties' in patch, false);
+  assert.equal(patch.manualPaymentEnabled, true);
+  assert.equal(patch.manualPaymentInstructions, 'Pay via GCash');
+});
+
+test('buildRunnerProfileUpdatePatch emits only changed runner-editable fields and never touches consent or payment metadata', () => {
+  const existing: RunnerProfile = {
+    uid: 'runner_1',
+    raceId: 'race_kibalabag',
+    fullName: 'JUAN DELA CRUZ',
+    firstName: 'JUAN',
+    lastName: 'DELA CRUZ',
+    bibNumber: '70-001',
+    distance: '70K',
+    entryCategory: 'solo',
+    gender: 'male',
+    age: 30,
+    emergencyContactName: 'MARIA',
+    emergencyContactPhone: '09171234567',
+    shirtSize: 'M',
+    createdAt: '2026-12-01T00:00:00.000Z',
+    paymentStatus: 'pending',
+    paymentMethod: 'manual',
+    paymentAmount: 4700,
+    paymentReference: 'GCASH12345',
+  };
+  const next: RunnerProfile = {
+    ...existing,
+    shirtSize: 'L',
+    emergencyContactPhone: '09189998888',
+    termsAcceptedAt: '2026-12-12T00:00:00.000Z',
+    marketingOptIn: true,
+  };
+
+  const patch = buildRunnerProfileUpdatePatch(existing, next);
+  assert.deepEqual(patch, {
+    shirtSize: 'L',
+    emergencyContactPhone: '09189998888',
+  });
+  assert.equal('termsAcceptedAt' in patch, false);
+  assert.equal('marketingOptIn' in patch, false);
+  assert.equal('paymentStatus' in patch, false);
+  assert.equal('distance' in patch, false);
 });

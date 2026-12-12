@@ -6,7 +6,6 @@ import {
   ArrowLeft,
   Award,
   BellRing,
-  Camera,
   ClipboardList,
   Compass,
   Eye,
@@ -1977,11 +1976,15 @@ export default function RunnerDashboard({
     </div>
   );
 
-  const headerRightMarkup = (
+  const showExploreRacesHeaderFilter = tab === 'explore' && exploreSection === 'races' && !eventsInFormFlow;
+  const showPassesHeaderFilter = tab === 'you' && youSection === 'passes';
+  const showHeaderAlerts = (runnerProfiles?.length ?? 0) > 0;
+  const hasHeaderRightFilter = showExploreRacesHeaderFilter || showPassesHeaderFilter;
+  const hasHeaderRightControls = hasHeaderRightFilter || showHeaderAlerts;
+
+  const headerRightMarkup = hasHeaderRightControls ? (
     <div className="flex items-center gap-2" role="toolbar" aria-label="Runner view controls">
-      {tab === 'explore' &&
-        exploreSection === 'races' &&
-        !eventsInFormFlow &&
+      {showExploreRacesHeaderFilter &&
         renderSegmentedHeaderFilter<ExploreRacesFilter>(
           'Filter explore races by status',
           [
@@ -1995,8 +1998,7 @@ export default function RunnerDashboard({
           setExploreRacesFilter,
         )}
 
-      {tab === 'you' &&
-        youSection === 'passes' &&
+      {showPassesHeaderFilter &&
         renderSegmentedHeaderFilter<MyPassesFilter>(
           'Filter my passes by status',
           [
@@ -2008,7 +2010,15 @@ export default function RunnerDashboard({
           setMyPassesFilter,
         )}
 
-      {(runnerProfiles?.length ?? 0) > 0 && (
+      {hasHeaderRightFilter && showHeaderAlerts && (
+        <span
+          role="separator"
+          aria-orientation="vertical"
+          className="h-5 border-l border-white/15 shrink-0"
+        />
+      )}
+
+      {showHeaderAlerts && (
         <button
           type="button"
           onClick={() => setAlertsOpen((open) => !open)}
@@ -2028,18 +2038,8 @@ export default function RunnerDashboard({
           <span className="font-mono text-xs tabular-nums">{reminders.length}</span>
         </button>
       )}
-
-      <button
-        type="button"
-        data-tour-target="runner-scan-qr-btn"
-        onClick={openQrScanner}
-        className="min-h-11 px-3 rounded-lg bg-red-700 hover:bg-red-600 text-white border border-red-500/30 text-xs font-semibold inline-flex items-center gap-2 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-400 whitespace-nowrap"
-      >
-        <Camera className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-        <span>Scan Race / Bib QR</span>
-      </button>
     </div>
-  );
+  ) : null;
 
   const exploreRacesMode = mapExploreRacesMode(exploreRacesFilter);
   const telemetryContextSummary =
@@ -2311,7 +2311,9 @@ export default function RunnerDashboard({
       onOpenProfile={() => setShowProfile(true)}
     >
       {isDesktop && headerCtx?.leftSlotEl?.isConnected ? createPortal(headerLeftMarkup, headerCtx.leftSlotEl) : null}
-      {isDesktop && headerCtx?.rightSlotEl?.isConnected ? createPortal(headerRightMarkup, headerCtx.rightSlotEl) : null}
+      {isDesktop && headerRightMarkup && headerCtx?.rightSlotEl?.isConnected
+        ? createPortal(headerRightMarkup, headerCtx.rightSlotEl)
+        : null}
       {!isDesktop && showCompactHeader && headerCtx?.leftSlotEl?.isConnected
         ? createPortal(mobileHeaderLeftMarkup, headerCtx.leftSlotEl)
         : null}
@@ -2721,9 +2723,6 @@ export default function RunnerDashboard({
                   friendFeed={friendFeed}
                   recordedRuns={recordedRuns}
                   athleteProgression={athleteProgression}
-                  remindersCount={reminders.length}
-                  alertsOpen={alertsOpen}
-                  onToggleAlerts={() => setAlertsOpen((open) => !open)}
                   canSocial={canSocial}
                   canRegister={canRegister && allowedTabs.includes('explore')}
                   canFriends={canFriends && allowedTabs.includes('you')}
@@ -3132,9 +3131,9 @@ export default function RunnerDashboard({
             onScanSuccess={scanEventQr}
             successMessage={eventQrMessage}
             errorMessage={eventQrError}
-            title="Scan Race or Bib QR"
-            subtitle="OPEN EVENT OR ADD MY RACE"
-            instructions="Scan an organizer event QR to open registration, or scan the QR printed on your race bib to add that event and its result to My Passes."
+            title="Claim Bib / Event"
+            subtitle="BIB OR EVENT QR"
+            instructions="Scan the QR printed on your race bib to add it to My Passes, or scan an organizer event QR to open registration."
           />
         </Suspense>
       )}

@@ -129,6 +129,11 @@ const syntheticRunners: RunnerProfile[] = Array.from({ length: 36 }, (_, idx) =>
     paymentReference: `GCASH-${88492000 + idx}`,
     paymentPaidAt: isPaid ? '2026-11-28T12:00:00.000Z' : undefined,
     startsAfterBib: idx === 4 ? '5-101' : undefined,
+    emergencyContactName: idx === 2 || idx === 28 ? 'Maria Dela Cruz' : undefined,
+    emergencyContactPhone: idx === 2 || idx === 28 ? '0917-555-0142' : undefined,
+    medicalNotes: idx === 2 || idx === 28 ? 'Asthma Inhaler' : undefined,
+    termsAcceptedAt: idx % 2 === 0 ? '2026-11-20T08:00:00.000Z' : undefined,
+    teamName: idx === 28 ? 'Bukidnon Trail Club' : undefined,
     createdAt: `2026-11-${String(1 + (idx % 20)).padStart(2, '0')}T08:00:00.000Z`,
   };
 });

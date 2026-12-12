@@ -1205,8 +1205,10 @@ service cloud.firestore {
     }
 
     match /frameTemplates/{frameId} {
-      allow read: if (resource.data.visibility == 'runners' && resource.data.archived == false)
-        || isBuiltInFrameId(frameId)
+      allow get: if isBuiltInFrameId(frameId)
+        || (resource != null && resource.data.visibility == 'runners' && resource.data.archived == false)
+        || permission('race.artwork');
+      allow list: if (resource.data.visibility == 'runners' && resource.data.archived == false)
         || permission('race.artwork');
       allow create: if isValidId(frameId)
         && permission('race.artwork')

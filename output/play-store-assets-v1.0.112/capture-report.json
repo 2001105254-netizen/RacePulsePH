@@ -1,0 +1,302 @@
+[
+  {
+    "dir": "01-phone",
+    "fname": "fresh-trail.png",
+    "w": 432,
+    "h": 768,
+    "theme": "dark",
+    "metrics": {
+      "scrollWidth": 432,
+      "innerWidth": 432,
+      "bodyText": "✓\n✓\n✓\nF\n\n2.31 km left\n\nRoute-snapped · Next: Ridge View\n\nN\n048° NE\nOffline map view.\nRetry basemap\n2D\n2 km\n© OpenStreetMap contributors\nSumilao Trail 10K (10K)\nWear OS watch connec"
+    },
+    "errors": [
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function"
+    ]
+  },
+  {
+    "dir": "01-phone",
+    "fname": "fresh-deviation.png",
+    "w": 432,
+    "h": 768,
+    "theme": "dark",
+    "metrics": {
+      "scrollWidth": 432,
+      "innerWidth": 432,
+      "bodyText": "✓\n✓\n✓\nF\n\nStay on trail: 84 m away\n\nHead 112° E to course\n\nReturn to the marked GPX trail. GPS checkpoints resume when you are back on course.\nN\n048° NE\nOffline map view.\nRetry base"
+    },
+    "errors": [
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function"
+    ]
+  },
+  {
+    "dir": "01-phone",
+    "fname": "fresh-record.png",
+    "w": 432,
+    "h": 768,
+    "theme": "dark",
+    "metrics": {
+      "scrollWidth": 432,
+      "innerWidth": 432,
+      "bodyText": "N\nSatellite or terrain tiles failed to load. GPX course and elevation profile remain usable.\n3D\n200 km\n© OpenStreetMap contributors\nFree Run\n\nRun anywhere from here\n\nStart"
+    },
+    "errors": [
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function"
+    ]
+  },
+  {
+    "dir": "02-tablet-7-inch",
+    "fname": "fresh-trail.png",
+    "w": 960,
+    "h": 540,
+    "theme": "dark",
+    "metrics": {
+      "scrollWidth": 960,
+      "innerWidth": 960,
+      "bodyText": "✓\n✓\n✓\nF\n\n2.31 km left\n\nRoute-snapped · Next: Ridge View\n\nN\n048° NE\nOffline map view.\nRetry basemap\n2D\n2 km\n© OpenStreetMap contributors · Z13.7\nSumilao Trail 10K (10K)\nWear OS watc"
+    },
+    "errors": [
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function"
+    ]
+  },
+  {
+    "dir": "02-tablet-7-inch",
+    "fname": "fresh-deviation.png",
+    "w": 960,
+    "h": 540,
+    "theme": "dark",
+    "metrics": {
+      "scrollWidth": 960,
+      "innerWidth": 960,
+      "bodyText": "✓\n✓\n✓\nF\n\nStay on trail: 84 m away\n\nHead 112° E to course\n\nReturn to the marked GPX trail. GPS checkpoints resume when you are back on course.\nN\n048° NE\nOffline map view.\nRetry base"
+    },
+    "errors": [
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function"
+    ]
+  },
+  {
+    "dir": "03-tablet-10-inch",
+    "fname": "fresh-trail.png",
+    "w": 1280,
+    "h": 720,
+    "theme": "dark",
+    "metrics": {
+      "scrollWidth": 1280,
+      "innerWidth": 1280,
+      "bodyText": "✓\n✓\n✓\nF\n\n2.31 km left\n\nRoute-snapped · Next: Ridge View\n\nN\n048° NE\nOffline map view.\nRetry basemap\n2D\n1 km\n© OpenStreetMap contributors · Z14.1\nSumilao Trail 10K (10K)\nWear OS watc"
+    },
+    "errors": [
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function"
+    ]
+  },
+  {
+    "dir": "03-tablet-10-inch",
+    "fname": "fresh-deviation.png",
+    "w": 1280,
+    "h": 720,
+    "theme": "dark",
+    "metrics": {
+      "scrollWidth": 1280,
+      "innerWidth": 1280,
+      "bodyText": "✓\n✓\n✓\nF\n\nStay on trail: 84 m away\n\nHead 112° E to course\n\nReturn to the marked GPX trail. GPS checkpoints resume when you are back on course.\nN\n048° NE\nOffline map view.\nRetry base"
+    },
+    "errors": [
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function"
+    ]
+  },
+  {
+    "dir": "04-chromebook",
+    "fname": "fresh-trail.png",
+    "w": 1440,
+    "h": 810,
+    "theme": "dark",
+    "metrics": {
+      "scrollWidth": 1440,
+      "innerWidth": 1440,
+      "bodyText": "✓\n✓\n✓\nF\n\n2.31 km left\n\nRoute-snapped · Next: Ridge View\n\nN\n048° NE\nOffline map view.\nRetry basemap\n2D\n1 km\n© OpenStreetMap contributors · Z14.3\nSumilao Trail 10K (10K)\nWear OS watc"
+    },
+    "errors": [
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function"
+    ]
+  },
+  {
+    "dir": "04-chromebook",
+    "fname": "fresh-timing.png",
+    "w": 1440,
+    "h": 810,
+    "theme": "dark",
+    "metrics": {
+      "scrollWidth": 1440,
+      "innerWidth": 1440,
+      "bodyText": "BEFORE RACE\nSTART LINE\nLIVE TIMING\nRESULTS & BROADCAST\n5 stations\n•\n2 runners\n•\n0 in\n•\n1 finished\nRemaining on Course\n0 left\n• 1/2 fin\n10K\n0\n1 exception need review (1 sequence)\nRe"
+    },
+    "errors": []
+  },
+  {
+    "dir": "05-foldables",
+    "fname": "600x600-trail.png",
+    "w": 600,
+    "h": 600,
+    "theme": "dark",
+    "metrics": {
+      "scrollWidth": 600,
+      "innerWidth": 600,
+      "bodyText": "✓\n✓\n✓\nF\n\n2.31 km left\n\nRoute-snapped · Next: Ridge View\n\nN\n048° NE\nOffline map view.\nRetry basemap\n2D\n5 km\n© OpenStreetMap contributors\nSumilao Trail 10K (10K)\nWear OS watch connec"
+    },
+    "errors": [
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function"
+    ]
+  },
+  {
+    "dir": "05-foldables",
+    "fname": "800x600-trail.png",
+    "w": 800,
+    "h": 600,
+    "theme": "dark",
+    "metrics": {
+      "scrollWidth": 800,
+      "innerWidth": 800,
+      "bodyText": "✓\n✓\n✓\nF\n\n2.31 km left\n\nRoute-snapped · Next: Ridge View\n\nN\n048° NE\nOffline map view.\nRetry basemap\n2D\n1 km\n© OpenStreetMap contributors · Z13.3\nSumilao Trail 10K (10K)\nWear OS watc"
+    },
+    "errors": [
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function"
+    ]
+  },
+  {
+    "dir": "05-foldables",
+    "fname": "600x960-trail.png",
+    "w": 600,
+    "h": 960,
+    "theme": "dark",
+    "metrics": {
+      "scrollWidth": 600,
+      "innerWidth": 600,
+      "bodyText": "✓\n✓\n✓\nF\n\n2.31 km left\n\nRoute-snapped · Next: Ridge View\n\nN\n048° NE\nOffline map view.\nRetry basemap\n2D\n2 km\n© OpenStreetMap contributors\nSumilao Trail 10K (10K)\nWear OS watch connec"
+    },
+    "errors": [
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function",
+      "e118.endsWith is not a function"
+    ]
+  }
+]

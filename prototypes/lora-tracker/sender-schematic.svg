@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="780" viewBox="0 0 1100 780">
+<title>RacePulsePH wearable sender wiring schematic, Rev A</title>
+<rect width="1100" height="780" fill="white"/>
+<style>text{font:16px Arial;fill:#152b39}.title{font:bold 30px Arial}.head{font:bold 19px Arial}.note{font:15px Arial}.wire{fill:none;stroke:#096658;stroke-width:3}.box{fill:#f2f7f8;stroke:#233f4c;stroke-width:2}</style>
+<text class="title" x="42" y="52">RacePulsePH | GPS + LoRa runner clip</text>
+<text x="42" y="81">Module wiring schematic   /   Rev A   /   Prototype design, pending bench validation</text>
+<rect class="box" x="35" y="153" width="165" height="105"/><text class="head" x="48" y="180">BT1 · LiPo</text><text x="48" y="204">Protected 1S cell</text><text x="175" y="220">+</text><text x="175" y="246">−</text>
+<path class="wire" d="M200 215 H254 M284 215 H370 M200 241 H370 M254 215 l27 -15"/><g fill="white" stroke="#096658" stroke-width="2"><circle cx="254" cy="215" r="3"/><circle cx="284" cy="215" r="3"/></g><text x="213" y="181">SW1 · SPST</text>
+<rect class="box" x="370" y="135" width="320" height="252"/><text class="head" x="389" y="171">U1 · XIAO ESP32-S3</text>
+<text x="382" y="220">BAT+</text><text x="382" y="247">BAT−</text><text x="382" y="317">USB-C (on board)</text><text x="635" y="220">3V3</text><text x="573" y="257">D7 / RX / IO44</text><text x="631" y="294">GND</text><text x="461" y="374">B2B socket</text>
+<text x="50" y="307">USB host or charger</text><path class="wire" d="M211 312 H370"/>
+<rect class="box" x="813" y="136" width="250" height="210"/><text class="head" x="827" y="169">U2 · GY-NEO6MV2</text><text x="825" y="220">VCC *</text><text x="825" y="257">TX (3.3 V logic) *</text><text x="825" y="294">GND</text><text x="825" y="322">RX · leave open</text>
+<path class="wire" d="M690 215 H813 M690 252 H813 M690 289 H813 M972 346 V393"/><text x="838" y="417">ANT1 · GPS patch and cable</text>
+<path class="wire" d="M505 387 V457 M514 387 V457"/><text class="note" x="534" y="433">Mated kit connector</text>
+<rect class="box" x="370" y="457" width="320" height="78"/><text class="head" x="386" y="487">U3 · Wio-SX1262</text><text x="386" y="513">Kit radio daughterboard</text><path class="wire" d="M690 500 H811"/><text x="824" y="505">ANT2 · matched LoRa antenna</text>
+<path d="M40 565 H1060" stroke="#abc"/>
+<text class="head" x="42" y="598">Assembly notes</text>
+<text class="note" x="42" y="626">* Confirm the exact GPS breakout operates from 3.3 V and its TX uses 3.3 V logic before assembly.</text>
+<text class="note" x="42" y="652">Use the matched XIAO + Wio kit (Seeed 102010611). The mated connector carries radio power and signals.</text>
+<text class="note" x="42" y="678">Use a rechargeable 3.7 V nominal, 4.2 V full cell compatible with the board charger. Verify pad polarity.</text>
+<text class="note" x="42" y="704">SW1 disconnects the cell. Close SW1 for charging. USB can power U1 even with SW1 open.</text>
+<text class="note" x="42" y="730">USB provisions the bib chip ID. Firmware transmits chip ID, longitude and latitude after a fresh GPS fix.</text>
+<text class="note" x="42" y="756">Scope: complete external wiring for the wearable using assembled modules. Module internals are on the vendor boards.</text>
+</svg>

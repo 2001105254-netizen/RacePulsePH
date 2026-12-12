@@ -3,7 +3,6 @@ import { doc, updateDoc } from 'firebase/firestore';
 import {
   ArrowRight,
   Award,
-  BellRing,
   Calendar,
   CheckCircle2,
   ChevronRight,
@@ -70,9 +69,6 @@ export interface RunnerHomePanelProps {
   friendFeed: HomeFriendFeedItem[];
   recordedRuns?: RecordedRunSummary[];
   athleteProgression?: AthleteProgression;
-  remindersCount?: number;
-  alertsOpen?: boolean;
-  onToggleAlerts?: () => void;
   canSocial?: boolean;
   canRegister?: boolean;
   canFriends?: boolean;
@@ -115,9 +111,6 @@ const RunnerHomePanel = memo(function RunnerHomePanel({
   friendFeed,
   recordedRuns = [],
   athleteProgression,
-  remindersCount = 0,
-  alertsOpen = false,
-  onToggleAlerts,
   canSocial = false,
   canRegister = true,
   canFriends = true,
@@ -372,17 +365,6 @@ const RunnerHomePanel = memo(function RunnerHomePanel({
                 </button>
               ) : null}
 
-              {onScanQr && (
-                <button
-                  type="button"
-                  onClick={onScanQr}
-                  className="min-h-11 px-3.5 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-primary)] inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
-                >
-                  <QrCode className="w-3.5 h-3.5 text-red-700 dark:text-red-400 shrink-0" aria-hidden="true" />
-                  <span>Scan Bib QR</span>
-                </button>
-              )}
-
               {onOpenRecord && (
                 <button
                   type="button"
@@ -391,28 +373,6 @@ const RunnerHomePanel = memo(function RunnerHomePanel({
                 >
                   <MapIcon className="w-3.5 h-3.5 text-red-700 dark:text-red-400 shrink-0" aria-hidden="true" />
                   <span>Open Map</span>
-                </button>
-              )}
-
-              {runnerProfiles.length > 0 && onToggleAlerts && (
-                <button
-                  type="button"
-                  onClick={onToggleAlerts}
-                  aria-expanded={alertsOpen}
-                  aria-controls="runner_alerts_drawer"
-                  className={`min-h-11 px-3.5 rounded-xl border text-xs font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400 ${
-                    alertsOpen
-                      ? 'border-red-600 bg-red-600/10 text-red-700 dark:text-red-300'
-                      : 'border-[var(--border-default)] bg-[var(--surface-inset)] hover:bg-[var(--surface-hover)] text-[var(--text-primary)]'
-                  }`}
-                >
-                  <BellRing className="w-3.5 h-3.5 text-red-700 dark:text-red-400 shrink-0" aria-hidden="true" />
-                  <span>Alerts</span>
-                  {remindersCount > 0 && (
-                    <span className="font-mono text-xs font-semibold tabular-nums text-red-700 dark:text-red-400">
-                      {remindersCount}
-                    </span>
-                  )}
                 </button>
               )}
             </div>
@@ -618,7 +578,7 @@ const RunnerHomePanel = memo(function RunnerHomePanel({
                   className="min-h-11 px-4 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-primary)] inline-flex items-center justify-center gap-2 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:focus-visible:ring-red-400"
                 >
                   <QrCode className="w-4 h-4 text-red-700 dark:text-red-400 shrink-0" aria-hidden="true" />
-                  <span>Scan Event QR</span>
+                  <span>Join via Event QR</span>
                 </button>
               )}
             </div>

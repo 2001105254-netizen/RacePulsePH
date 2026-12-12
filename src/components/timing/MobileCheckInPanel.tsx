@@ -26,6 +26,7 @@ import { FreeSlotName } from '../ui/FreeSlotName';
 import DialogSurface from '../ui/DialogSurface';
 import GearPenaltyBadge from '../ui/GearPenaltyBadge';
 import { ChipRead, MandatoryGearPenalty, Race, RunnerProfile } from '../../types';
+import type { RunnerEditPersistPayload } from '../../lib/runnerEdit';
 import { MandatoryGearPenaltyControl } from './MandatoryGearPenaltyControl';
 import { ScanFeedback, normalizeScanValue, runnerTimingName } from './timingConsoleHelpers';
 
@@ -45,13 +46,17 @@ interface RunnerGearDraft {
 }
 
 interface MobileCheckInPanelProps {
+  race?: Race;
   raceId: string;
   raceName: string;
   raceDistances?: Race['distances'];
+  checkpoints?: Race['checkpoints'];
   runners: RunnerProfile[];
   chipReads: ChipRead[];
   checkInCheckpoint?: Race['checkpoints'][number];
   checkedInCount: number;
+  pendingScanCount?: number;
+  onRetrySync?: () => void;
   raceCompleted: boolean;
   checkingBib: string | null;
   claimingKitBib?: string | null;
@@ -64,16 +69,25 @@ interface MobileCheckInPanelProps {
   onUpdateGearPenalty?: (runner: RunnerProfile, enabled: boolean, missingGearNote?: string, penaltyMinutes?: number) => Promise<void>;
   canUndoCheckIn?: boolean;
   onUndoCheckIn?: (read: ChipRead) => Promise<void>;
+  onPersistRunnerEdit?: (payload: RunnerEditPersistPayload) => Promise<void>;
+  onRunnerEditSaved?: (
+    payload: RunnerEditPersistPayload,
+  ) => Promise<'live' | 'republished' | 'needs-republish'>;
+  onPersistRunnerCreate?: (runner: RunnerProfile) => Promise<void>;
 }
 
 export function MobileCheckInPanel({
+  race,
   raceId,
   raceName,
   raceDistances,
+  checkpoints,
   runners,
   chipReads,
   checkInCheckpoint,
   checkedInCount,
+  pendingScanCount = 0,
+  onRetrySync,
   raceCompleted,
   checkingBib,
   claimingKitBib = null,
@@ -86,6 +100,9 @@ export function MobileCheckInPanel({
   onUpdateGearPenalty,
   canUndoCheckIn = false,
   onUndoCheckIn,
+  onPersistRunnerEdit,
+  onRunnerEditSaved,
+  onPersistRunnerCreate,
 }: MobileCheckInPanelProps) {
   const { can } = useAccess();
   const [search, setSearch] = useState('');
@@ -928,7 +945,7 @@ export function MobileCheckInPanel({
         </div>
       </section>
 
-      {showQrScanner && (
+      {showQrScanner && checkInCheckpoint && (
         <Suspense fallback={null}>
           <QrScannerModal
             onClose={() => setShowQrScanner(false)}
@@ -937,7 +954,36 @@ export function MobileCheckInPanel({
             errorMessage={qrScanError}
             title="Mobile Race Bib Scanner"
             subtitle="SCAN TO CHECK IN"
-            instructions="Point the phone camera at the QR code printed on the runner's race bib. Review the runner details, then confirm their check-in."
+            instructions="Align the runner bib QR code inside the 184x184 square to record attendance immediately."
+            marshalContext={{
+              race,
+              raceId,
+              checkpoints: checkpoints && checkpoints.length > 0 ? checkpoints : [checkInCheckpoint],
+              activeCheckpointId: checkInCheckpoint.id,
+              runners,
+              chipReads,
+              gearPenaltiesByBib,
+              pendingScanCount,
+              onRetrySync,
+              raceCompleted,
+              canUndo: canUndoCheckIn,
+              onUndoRead: onUndoCheckIn,
+              canEditGearPenalty: canEditGearFlag,
+              onUpdateGearPenalty,
+              canEditRunner: can('roster.edit') || can('roster.bibs'),
+              canEditBib: can('roster.bibs'),
+              canAdvanceBibCounter: can('roster.bibs'),
+              canAddRunner: can('roster.add'),
+              canManageKits,
+              onToggleKitClaim,
+              onPersistRunnerEdit,
+              onRunnerEditSaved,
+              onPersistRunnerCreate,
+              onRecordRunner: async (runner) => {
+                await onCheckIn(runner);
+                return true;
+              },
+            }}
           />
         </Suspense>
       )}

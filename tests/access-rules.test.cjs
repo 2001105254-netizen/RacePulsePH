@@ -2616,6 +2616,10 @@ test('frameTemplates enforces runner visibility query, race.artwork create/updat
     updatedAt: '2026-12-09T10:06:00.000Z',
   }));
   await assertSucceeds(deleteDoc(doc(db('superadmin'), 'frameTemplates', 'builtin_asturias_trail_quest')));
+  // Non-existent built-in doc get succeeds for runners & staff (before first override is saved); non-existent custom doc fails for runners
+  await assertSucceeds(getDoc(doc(runnerDb, 'frameTemplates', 'builtin_asturias_trail_quest')));
+  await assertSucceeds(getDoc(doc(artworkAdminDb, 'frameTemplates', 'builtin_asturias_trail_quest')));
+  await assertFails(getDoc(doc(runnerDb, 'frameTemplates', 'nonexistent_custom_frame')));
 });
 
 test('timing.start without timing.reset can set gunStartTime when absent, null, or empty string after reset, but cannot overwrite active gunStartTime', async () => {
@@ -4293,6 +4297,80 @@ test('races/{raceId} validates registrationRedirectEnabled/Url, race.registratio
     paymentMethod: 'manual',
     paymentAmount: 850,
     paymentReference: 'GCASH-9999',
+  }));
+});
+
+test('organizer with legacy sparse permissions map can save full multi-field race and payment settings without hitting the 1000-expression limit', async () => {
+  await env.withSecurityRulesDisabled(async (ctx) => {
+    const root = ctx.firestore();
+    await setDoc(doc(root, 'users', 'org_sparse'), {
+      uid: 'org_sparse',
+      role: 'organizer',
+      approved: true,
+      email: 'org_sparse@example.com',
+      displayName: 'Org Sparse',
+      createdAt: '2026-01-01',
+    });
+    // Sparse legacy userAccess with empty permissions map forces presetForRole fallback on every checked permission.
+    await setDoc(doc(root, 'userAccess', 'org_sparse'), {
+      status: 'active',
+      scope: 'owned-assigned',
+      raceIds: [],
+      overrides: {},
+      permissions: {},
+    });
+    await setDoc(doc(root, 'races', 'race_sparse_pay'), {
+      id: 'race_sparse_pay',
+      createdBy: 'org_sparse',
+      createdAt: '2026-12-01T00:00:00Z',
+      name: 'Sparse Perm Race',
+      date: '2027-03-01',
+      registrationOpen: true,
+      onlinePaymentEnabled: false,
+      manualPaymentEnabled: false,
+      paymentFeeMode: 'absorbed',
+      podiumIneligibleBibs: { '10K-001': 'Sub-runner' },
+      distances: [{ id: 'd1', km: 10, label: '10K', price: 1500 }],
+      checkpoints: [
+        { id: 's', label: 'Start', type: 'start', order: 0 },
+        { id: 'f', label: 'Finish', type: 'finish', order: 1 },
+      ],
+      inclusions: ['Medal'],
+    });
+  });
+
+  const orgSparseDb = db('org_sparse');
+  // Full multi-field Race Setup + Payment save must stay well under the 1,000-expression budget.
+  await assertSucceeds(updateDoc(doc(orgSparseDb, 'races', 'race_sparse_pay'), {
+    name: 'Sparse Perm Race Updated',
+    date: '2027-03-02',
+    inclusions: ['Medal', 'Shirt'],
+    onlinePaymentEnabled: false,
+    manualPaymentEnabled: true,
+    manualPaymentInstructions: 'GCash 0917 555 0101',
+    paymentFeeMode: 'passed_on',
+    registrationOpen: true,
+    registrationCloseDate: '2027-02-28',
+    distances: [
+      { id: 'd1', km: 10, label: '10K', price: 1600 },
+      { id: 'd2', km: 21, label: '21K', price: 2100 },
+    ],
+    checkpoints: [
+      { id: 's', label: 'Start Arch', type: 'start', order: 0 },
+      { id: 'f', label: 'Finish Arch', type: 'finish', order: 1 },
+    ],
+    posterImage: 'https://firebasestorage.googleapis.com/v0/b/racepulseph.appspot.com/o/p.jpg',
+    raceBibShowQrCode: true,
+    penaltyAffectsCutoff: false,
+  }));
+
+  // Clearing podiumIneligibleBibs via deleteField() by authorized timing staff succeeds cleanly (no undefined-property crash),
+  // while unauthorized callers still cannot clear or alter it.
+  await assertSucceeds(updateDoc(doc(orgSparseDb, 'races', 'race_sparse_pay'), {
+    podiumIneligibleBibs: deleteField(),
+  }));
+  await assertFails(updateDoc(doc(db('runner'), 'races', 'race_sparse_pay'), {
+    podiumIneligibleBibs: deleteField(),
   }));
 });
 

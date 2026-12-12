@@ -1,5 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import * as runnerShell from '../src/lib/runnerShell.ts';
 import { getWorkspaceNavBadge, type WorkspaceNavItem } from '../src/components/BottomNav.tsx';
 import {
@@ -989,4 +991,36 @@ test('buildFriendActivitySyncFingerprint tracks semantic race entries and ignore
   assert.equal(fpA, fpReordered);
   assert.notEqual(fpA, fpDistanceChanged);
 });
+
+test('runner portal keeps QR actions contextual instead of duplicating header and Home hero scanner buttons', () => {
+  const root = process.cwd();
+  const dashboardSrc = fs.readFileSync(path.join(root, 'src/components/RunnerDashboard.tsx'), 'utf8');
+  const homeSrc = fs.readFileSync(path.join(root, 'src/components/runner/RunnerHomePanel.tsx'), 'utf8');
+  const passesSrc = fs.readFileSync(path.join(root, 'src/components/runner/RunnerMyRacesPanel.tsx'), 'utf8');
+  const eventsSrc = fs.readFileSync(path.join(root, 'src/components/runner/RunnerEventsPanel.tsx'), 'utf8');
+  const youHubSrc = fs.readFileSync(path.join(root, 'src/components/runner/RunnerYouHubPanel.tsx'), 'utf8');
+
+  // Desktop global header must not park a red Scan Race / Bib QR workflow button in the top-right corner.
+  assert.equal(dashboardSrc.includes('Scan Race / Bib QR'), false);
+
+  // Home hero must not duplicate the header Alerts toggle or show a confusing Scan Bib QR button.
+  assert.equal(homeSrc.includes('Scan Bib QR'), false);
+  assert.equal(homeSrc.includes('onToggleAlerts'), false);
+
+  // My Passes exposes Claim Printed Bib contextually on both desktop and mobile (not hidden behind !isDesktop).
+  assert.equal(passesSrc.includes('Claim Printed Bib'), true);
+  assert.equal(passesSrc.includes('Scan Race / Bib QR'), false);
+  assert.equal(passesSrc.includes('Scan Bib QR'), false);
+  assert.equal(/\{!isDesktop && \(\s*<div className="p-3 bg-\[var\(--surface-page\)\] border-t border-\[var\(--border-subtle\)\]/.test(passesSrc), false);
+
+  // Explore -> Races uses runner-centric event QR copy instead of generic Scan Race / Bib QR.
+  assert.equal(eventsSrc.includes('Scan Race / Bib QR'), false);
+  assert.equal(eventsSrc.includes('Join via Event QR'), true);
+
+  // You Hub keeps Claim Printed Bib once in the My Races directory row rather than repeating it on the featured pass.
+  const claimMatches = youHubSrc.match(/Claim Printed Bib|Claim Bib/g) ?? [];
+  assert.equal(claimMatches.length, 1);
+  assert.equal(claimMatches[0], 'Claim Printed Bib');
+});
+
 

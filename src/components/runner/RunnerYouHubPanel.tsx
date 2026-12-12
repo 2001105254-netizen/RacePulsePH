@@ -680,13 +680,6 @@ export default function RunnerYouHubPanel({
                     <QrCode className="w-3.5 h-3.5 text-red-700 dark:text-red-400 shrink-0" aria-hidden="true" />
                     <span>Open Pass</span>
                   </button>
-                  <button
-                    type="button"
-                    onClick={onScanQr}
-                    className="min-h-11 px-3.5 rounded-xl border border-[var(--border-default)] bg-[var(--surface-page)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
-                  >
-                    <span>Claim Bib</span>
-                  </button>
                 </div>
               </section>
             )}
@@ -715,11 +708,12 @@ export default function RunnerYouHubPanel({
                 <div className="flex flex-wrap items-center gap-2 shrink-0 pl-13 sm:pl-0">
                   <button
                     type="button"
+                    data-tour-target="runner-scan-qr-btn"
                     onClick={onScanQr}
                     className="min-h-11 px-3 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-primary)] inline-flex items-center gap-1.5 cursor-pointer transition-colors"
                   >
                     <QrCode className="w-3.5 h-3.5 text-red-700 dark:text-red-400 shrink-0" aria-hidden="true" />
-                    <span>Claim Bib</span>
+                    <span>Claim Printed Bib</span>
                   </button>
                   <button
                     type="button"

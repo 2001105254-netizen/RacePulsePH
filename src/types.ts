@@ -607,6 +607,8 @@ export interface RunnerProfile {
   // organizer has the correct emergency contact for this specific event.
   emergencyContactName?: string;
   emergencyContactPhone?: string;
+  // Optional runner medical note (allergies, asthma inhaler, etc.) visible only to race staff.
+  medicalNotes?: string;
   // Written only by the trusted payment webhook after PayMongo confirms a
   // successful charge. Browser code must never mark its own registration paid.
   paymentStatus?: 'pending' | 'paid';
