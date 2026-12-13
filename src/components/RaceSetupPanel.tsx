@@ -22,7 +22,8 @@ import {
   type SavedStudioRouteOption,
 } from '../lib/routes/savedRoutes';
 import type { PublishedRaceRoute, RaceRouteCatalogEntry } from '../lib/routes/types';
-import { AgeCategory, Checkpoint, CheckpointType, Gender, Race, RaceBibCustomFont, RaceBibFont, RaceBibTemplate, RaceDistance, RaceDistanceCoupon, RaceEntryCategory, RunnerProfile, UserProfile, UserRole } from '../types';
+import { AgeCategory, Checkpoint, CheckpointType, Gender, Race, RaceBibCustomFont, RaceBibFont, RaceBibTemplate, RaceDistance, RaceDistanceCoupon, RaceEntryCategory, RaceMode, RunnerProfile, UserProfile, UserRole } from '../types';
+import { isVirtualRace } from '../lib/virtualRace';
 import {
   buildCouponBatchOperations,
   computeFixedCouponTotals,
@@ -62,7 +63,7 @@ import DraftStatusBanner from './ui/DraftStatusBanner';
 import { useFeedback } from './ui/FeedbackProvider';
 import { Select, type SelectBadgeTone, type SelectOption } from './ui/Select';
 import { QRCodeSVG } from 'qrcode.react';
-import { Flag, Trash2, Plus, Save, Pencil, RefreshCw, Users2, FileDown, ImagePlus, X, QrCode, Copy, Download, MapPinned, Search, Upload, Eye, UserCheck, Tag, ExternalLink } from 'lucide-react';
+import { Flag, Trash2, Plus, Save, Pencil, RefreshCw, Users2, FileDown, ImagePlus, X, QrCode, Copy, Download, MapPinned, Search, Upload, Eye, UserCheck, Tag, ExternalLink, Camera, Radio } from 'lucide-react';
 
 interface CheckpointDraft {
   routeCheckpoint?: Checkpoint['routeCheckpoint'];
@@ -226,6 +227,9 @@ export interface RaceSetupLaunchRequest {
 interface RaceSetupDraftData {
   name: string;
   date: string;
+  raceMode: RaceMode;
+  virtualWindowStart: string;
+  virtualWindowEnd: string;
   registrationOpen: boolean;
   registrationCloseDate: string;
   registrationRedirectEnabled: boolean;
@@ -340,6 +344,9 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
   const [deletingRaceId, setDeletingRaceId] = useState<string | null>(null);
   const [name, setName] = useState('');
   const [date, setDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [raceMode, setRaceMode] = useState<RaceMode>('onsite');
+  const [virtualWindowStart, setVirtualWindowStart] = useState('');
+  const [virtualWindowEnd, setVirtualWindowEnd] = useState('');
   const [registrationOpen, setRegistrationOpen] = useState(true);
   const [registrationCloseDate, setRegistrationCloseDate] = useState('');
   const [registrationRedirectEnabled, setRegistrationRedirectEnabled] = useState(false);
@@ -446,6 +453,9 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
     () => ({
       name,
       date,
+      raceMode,
+      virtualWindowStart,
+      virtualWindowEnd,
       registrationOpen,
       registrationCloseDate,
       registrationRedirectEnabled,
@@ -505,6 +515,9 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
     [
       name,
       date,
+      raceMode,
+      virtualWindowStart,
+      virtualWindowEnd,
       registrationOpen,
       registrationCloseDate,
       registrationRedirectEnabled,
@@ -583,6 +596,9 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
     onRestore: (restored) => {
       setName(restored.name ?? '');
       setDate(restored.date || new Date().toISOString().slice(0, 10));
+      setRaceMode(restored.raceMode === 'virtual' ? 'virtual' : 'onsite');
+      setVirtualWindowStart(restored.virtualWindowStart ?? '');
+      setVirtualWindowEnd(restored.virtualWindowEnd ?? '');
       setRegistrationOpen(restored.registrationOpen !== false);
       setRegistrationCloseDate(restored.registrationCloseDate ?? '');
       setRegistrationRedirectEnabled(restored.registrationRedirectEnabled === true);
@@ -1011,6 +1027,9 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
     setActiveSetupSection('details');
     setName('');
     setDate(freshDate);
+    setRaceMode('onsite');
+    setVirtualWindowStart('');
+    setVirtualWindowEnd('');
     setRegistrationOpen(true);
     setRegistrationCloseDate('');
     setRegistrationRedirectEnabled(false);
@@ -1082,6 +1101,9 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
       JSON.stringify({
         name: '',
         date: freshDate,
+        raceMode: 'onsite',
+        virtualWindowStart: '',
+        virtualWindowEnd: '',
         registrationOpen: true,
         registrationCloseDate: '',
         registrationRedirectEnabled: false,
@@ -1193,6 +1215,9 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
     const editSnapshot: RaceSetupDraftData = {
       name: race.name,
       date: race.date,
+      raceMode: isVirtualRace(race) ? 'virtual' : 'onsite',
+      virtualWindowStart: race.virtualWindowStart || '',
+      virtualWindowEnd: race.virtualWindowEnd || '',
       registrationOpen: race.registrationOpen !== false,
       registrationCloseDate: race.registrationCloseDate || '',
       registrationRedirectEnabled: race.registrationRedirectEnabled === true,
@@ -1254,6 +1279,9 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
     setActiveSetupSection(section);
     setName(editSnapshot.name);
     setDate(editSnapshot.date);
+    setRaceMode(editSnapshot.raceMode);
+    setVirtualWindowStart(editSnapshot.virtualWindowStart);
+    setVirtualWindowEnd(editSnapshot.virtualWindowEnd);
     setRegistrationOpen(editSnapshot.registrationOpen);
     setRegistrationCloseDate(editSnapshot.registrationCloseDate);
     setRegistrationRedirectEnabled(editSnapshot.registrationRedirectEnabled);
@@ -1701,6 +1729,9 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
       setRedirectUrlTouched(true);
       return setError(redirectValidation.error);
     }
+    if (raceMode === 'virtual' && virtualWindowStart && virtualWindowEnd && virtualWindowEnd < virtualWindowStart) {
+      return setError('Virtual run end date cannot be earlier than the start date.');
+    }
     if (!registrationRedirectEnabled && (onlinePaymentEnabled || manualPaymentEnabled) && !distances.some((distance) => distance.price > 0)) return setError('Set a price on at least one distance before enabling payment.');
     if (!registrationRedirectEnabled && manualPaymentEnabled && !manualPaymentInstructions.trim()) return setError('Add payment instructions for runners (for example, Cash, GCash, or bank-transfer details).');
 
@@ -1746,10 +1777,27 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
           }),
       )) as Partial<Record<RaceEntryCategory, RaceBibTemplate>>;
       const effectiveTestRunnerUid = isTestRace ? (testRunnerUid.trim() || actorUid) : '';
+      const effectiveCheckpoints = checkpoints
+        // Virtual runners never pass a staffed Check-In desk.
+        .filter((c) => raceMode !== 'virtual' || c.type !== 'checkin')
+        .map((c, idx) => ({
+          id: c.id,
+          label: c.label.trim(),
+          order: idx,
+          type: c.type,
+          ...(c.routeCheckpoint ? { routeCheckpoint: c.routeCheckpoint } : {}),
+          ...(c.type === 'intermediate' ? { mandatory: c.mandatory !== false } : {}),
+          ...((c.type === 'intermediate' || c.type === 'finish') && c.cutoffMinutes ? { cutoffMinutes: Number(c.cutoffMinutes) } : {}),
+        }));
       const record: Race = {
         id: raceId,
         name: name.trim(),
         date,
+        ...(raceMode === 'virtual' ? {
+          raceMode: 'virtual' as RaceMode,
+          ...(virtualWindowStart ? { virtualWindowStart } : {}),
+          ...(virtualWindowEnd ? { virtualWindowEnd } : {}),
+        } : { raceMode: 'onsite' as RaceMode }),
         registrationOpen,
         ...(registrationRedirectEnabled ? { registrationRedirectEnabled: true } : {}),
         ...(redirectValidation.normalizedUrl ? { registrationRedirectUrl: redirectValidation.normalizedUrl } : {}),
@@ -1763,15 +1811,7 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
           ...(storedManualPaymentQrImage ? { manualPaymentQrImage: storedManualPaymentQrImage } : {}),
         } : {}),
         ...(registrationCloseDate ? { registrationCloseDate } : {}),
-        checkpoints: checkpoints.map((c, idx) => ({
-          id: c.id,
-          label: c.label.trim(),
-          order: idx,
-          type: c.type,
-          ...(c.routeCheckpoint ? { routeCheckpoint: c.routeCheckpoint } : {}),
-          ...(c.type === 'intermediate' ? { mandatory: c.mandatory !== false } : {}),
-          ...((c.type === 'intermediate' || c.type === 'finish') && c.cutoffMinutes ? { cutoffMinutes: Number(c.cutoffMinutes) } : {}),
-        })),
+        checkpoints: effectiveCheckpoints,
         ageCategories: ageCategories.map(draftToAgeCategory),
         ...(youngestRunnerAwardEnabled ? { youngestRunnerAwardEnabled: true } : {}),
         ...(oldestRunnerAwardEnabled ? { oldestRunnerAwardEnabled: true } : {}),
@@ -2336,9 +2376,66 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
               placeholder="Select race date"
             />
           </div>
+          <div className="glass-inset p-3 space-y-3">
+            <div>
+              <p className="text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">Race Format</p>
+              <p className="text-xs text-[var(--text-secondary)] mt-1">Choose whether this event uses the on-site timing system or runs as a Virtual Race with timestamped photo proofs.</p>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2" role="radiogroup" aria-label="Race format">
+              <button
+                type="button"
+                role="radio"
+                aria-checked={raceMode === 'onsite'}
+                disabled={(!!editingId && !can('race.edit'))}
+                onClick={() => setRaceMode('onsite')}
+                className={`min-h-11 rounded-xl border p-3 text-left transition flex items-start gap-3 disabled:opacity-50 ${
+                  raceMode === 'onsite'
+                    ? 'border-red-600 bg-red-600/10 text-[var(--text-primary)]'
+                    : 'border-[var(--border-default)] bg-[var(--surface-card)] text-[var(--text-secondary)] hover:border-red-500/40'
+                }`}
+              >
+                <Radio className={`w-4 h-4 mt-0.5 shrink-0 ${raceMode === 'onsite' ? 'text-red-600 dark:text-red-400' : 'text-[var(--text-secondary)]'}`} aria-hidden="true" />
+                <span className="min-w-0">
+                  <span className="block text-xs font-semibold uppercase tracking-wide text-[var(--text-primary)]">On-Site Race</span>
+                  <span className="block text-xs text-[var(--text-secondary)] mt-0.5">Live timing console, gun start, and RFID or manual checkpoints.</span>
+                </span>
+              </button>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={raceMode === 'virtual'}
+                disabled={(!!editingId && !can('race.edit'))}
+                onClick={() => {
+                  setRaceMode('virtual');
+                  // Virtual runners have no Check-In desk; keep Start, Finish and
+                  // every GPS course checkpoint the organizer already configured.
+                  setCheckpoints((current) => current.filter((cp) => cp.type !== 'checkin'));
+                }}
+                className={`min-h-11 rounded-xl border p-3 text-left transition flex items-start gap-3 disabled:opacity-50 ${
+                  raceMode === 'virtual'
+                    ? 'border-red-600 bg-red-600/10 text-[var(--text-primary)]'
+                    : 'border-[var(--border-default)] bg-[var(--surface-card)] text-[var(--text-secondary)] hover:border-red-500/40'
+                }`}
+              >
+                <Camera className={`w-4 h-4 mt-0.5 shrink-0 ${raceMode === 'virtual' ? 'text-red-600 dark:text-red-400' : 'text-[var(--text-secondary)]'}`} aria-hidden="true" />
+                <span className="min-w-0">
+                  <span className="block text-xs font-semibold uppercase tracking-wide text-[var(--text-primary)]">Virtual Race</span>
+                  <span className="block text-xs text-[var(--text-secondary)] mt-0.5">No timing hardware. Runners run your course on their own time with a Race Bib, timestamped photos and phone GPS.</span>
+                </span>
+              </button>
+            </div>
+            {raceMode === 'virtual' && (
+              <div className="rounded-xl border border-emerald-500/25 bg-emerald-500/5 p-3">
+                <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
+                  Valid only on the <strong className="text-[var(--text-primary)]">Race Date</strong> above (12:00 AM to 11:59 PM PHT). There is no gun start or finish line: runners can start and finish anytime on that day. They must turn on GPS and use the in-app camera for their Start and Finish photos, and any route checkpoints ping automatically as they pass.
+                </p>
+              </div>
+            )}
+          </div>
 
           </SetupSection>
           <SetupSection id="registration" active={activeSetupSection}>
+
           <div className="glass-inset p-3 space-y-3">
             <label className="flex items-center justify-between gap-3 cursor-pointer">
               <span>
@@ -2668,9 +2765,6 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
               <p className="text-xs text-[var(--text-secondary)]">Only you can manage this race right now.</p>
             )}
           </div>
-
-          </SetupSection>
-          <SetupSection id="registration" active={activeSetupSection}>
           <div className="glass-inset p-3 space-y-3">
             {registrationRedirectEnabled && (
               <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2.5 text-xs text-[var(--text-secondary)]">
@@ -3431,6 +3525,17 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
 
           </SetupSection>
           <SetupSection id="courses" active={activeSetupSection}>
+          {raceMode === 'virtual' && (
+            <div className="glass-inset p-3 space-y-2 border border-emerald-500/25 mb-3">
+              <div className="flex items-center gap-2">
+                <Camera className="w-4 h-4 text-emerald-700 dark:text-emerald-400 shrink-0" aria-hidden="true" />
+                <p className="text-xs font-semibold uppercase tracking-wider text-[var(--text-primary)]">Virtual race checkpoints</p>
+              </div>
+              <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
+                Start and Finish use the runner's in-app camera photos with GPS on (valid anytime on {date || 'the race date'}). Intermediate checkpoints published from Route Studio ping automatically when the runner's phone passes them. A missed mandatory checkpoint flags the result for your review.
+              </p>
+            </div>
+          )}
           <div>
             <label className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-primary)] mb-2">Checkpoints (in order)</label>
             <p className="text-sm text-[var(--text-secondary)] mb-3">Route Studio publishes GPS checkpoints with their exact location and distance. Set mandatory timing gates and cutoffs here. Manual timing gates do not have a GPS location until linked to the course.</p>
@@ -4082,6 +4187,11 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
               <div className="min-w-0 space-y-1">
                 <div className="flex flex-wrap items-center gap-1.5 min-w-0">
                   <p className="text-sm font-semibold text-[var(--text-primary)] truncate">{race.name}</p>
+                  {isVirtualRace(race) && (
+                    <span className="shrink-0 inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[11px] font-semibold uppercase tracking-wide text-emerald-700 dark:text-emerald-400">
+                      <Camera className="w-3 h-3" aria-hidden="true" /> Virtual
+                    </span>
+                  )}
                   {race.isMysteryRace && (
                     <span className="inline-flex items-center px-2 py-0.5 rounded-md border border-violet-500/35 bg-violet-500/10 text-[11px] font-semibold text-violet-800 dark:text-violet-300">
                       Mystery
@@ -4100,7 +4210,7 @@ export default function RaceSetupPanel({ uid, actorDisplayName, canSeeAllRaces, 
                   )}
                 </div>
                 <p className="text-xs text-[var(--text-secondary)]">
-                  {race.date} &bull; {(race.distances || []).length} distances &bull; {race.checkpoints.length} checkpoints &bull; {(race.ageCategories || []).length} age categories
+                  {race.date} &bull; {(race.distances || []).length} distances &bull; {isVirtualRace(race) ? 'Photo proof timing' : `${race.checkpoints.length} checkpoints`} &bull; {(race.ageCategories || []).length} age categories
                 </p>
                 <p className="text-xs text-[var(--text-secondary)]">
                   {formatPriceRange(race.distances)} &bull; {(race.inclusions || []).length} inclusions

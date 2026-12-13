@@ -18,7 +18,7 @@ import {
   Search,
 } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
-import { db } from '../../firebase';
+import { auth, db } from '../../firebase';
 import { useAccess } from '../../lib/access';
 import { useAndroidBackHandler } from '../../lib/capacitorAndroid';
 import { evaluateCertificateEligibility } from '../../lib/finisherCertificate';
@@ -31,9 +31,11 @@ import { ensureRaceBibCustomFont, raceBibFontFamily } from '../../lib/raceBibFon
 import { runnerDivisionLabel, runnerEntryCategory } from '../../lib/raceEntry';
 import { checkpointType, computeResults, getWaveStartTime } from '../../lib/timing';
 import { buildRaceFrameDefaultCaption } from '../../lib/frames/frameCompose';
-import { ChipRead, PublicLeaderboardEntry, PublicLiveResults, Race, RunnerProfile } from '../../types';
+import { buildVirtualRaceResults, isVirtualRace, virtualProofDocId } from '../../lib/virtualRace';
+import { ChipRead, PublicLeaderboardEntry, PublicLiveResults, Race, RunnerProfile, VirtualProofSubmission } from '../../types';
 import RaceFramesCard from '../frames/RaceFramesCard';
 import EventCourseRunnerPanel from '../routes/LazyEventCourseRunnerPanel';
+import VirtualRunProofCard from '../virtual/VirtualRunProofCard';
 import { TimingChipDot } from '../ui/KineticTelemetry';
 import RaceTimeText from '../ui/RaceTimeText';
 import {
@@ -102,6 +104,51 @@ function buildProgressSteps(
   const finishSplit = splitFor(finish?.id);
   const certEval = evaluateCertificateEligibility(race, runnerProfile, result);
   const hasOfficialResult = !certEval.isDnf && !!result?.finishTime && (!!result.rank || Boolean(result.podiumIneligible));
+
+  if (isVirtualRace(race)) {
+    return [
+      { id: 'registered', label: 'Registered', detail: 'Race bib issued', completed: true, timestamp: runnerProfile.createdAt },
+      {
+        id: 'start',
+        label: 'Start Proof Photo',
+        detail: startSplit ? 'Timestamped start photo recorded' : 'Take or upload start photo',
+        completed: !!startSplit,
+        timestamp: startSplit?.timestamp,
+      },
+      // GPS course checkpoints the runner's phone pinged between the photos.
+      ...orderedCheckpoints
+        .filter((cp) => cp.type === 'intermediate')
+        .filter((cp) => !cp.routeCheckpoint || cp.routeCheckpoint.distanceLabel === runnerProfile.distance)
+        .map((cp) => {
+          const split = splitFor(cp.id);
+          return {
+            id: `cp_${cp.id}`,
+            label: cp.label,
+            detail: split ? 'GPS checkpoint passed' : cp.mandatory === false ? 'Optional GPS checkpoint' : 'GPS checkpoint',
+            completed: !!split,
+            timestamp: split?.timestamp,
+          };
+        }),
+      {
+        id: 'finish',
+        label: 'Finish Proof Photo',
+        detail: finishSplit ? 'Timestamped finish photo recorded' : 'Take or upload finish photo',
+        completed: !!finishSplit && !certEval.isDnf,
+        timestamp: finishSplit?.timestamp,
+      },
+      {
+        id: 'result',
+        label: 'Official Time',
+        detail: hasOfficialResult
+          ? `${result!.rank ? `Rank #${result!.rank} · ` : ''}${formatRaceTime(result!.finishTime)}`
+          : result?.finishTime
+            ? `Recorded · ${formatRaceTime(result.finishTime)}`
+            : 'Calculated from start and finish photos',
+        completed: hasOfficialResult || Boolean(result?.finishTime),
+        timestamp: finishSplit?.timestamp,
+      },
+    ];
+  }
 
   return [
     { id: 'registered', label: 'Registered', detail: 'Slot confirmed', completed: true, timestamp: runnerProfile.createdAt },
@@ -386,14 +433,37 @@ function useLivePassTelemetry(runnerProfile: RunnerProfile, race: Race | undefin
   }, [runnerProfile.raceId, runnerProfile.bibNumber]);
 
   const activeRace = race ?? fallbackRace ?? undefined;
-  const resultsArePublic = !!activeRace?.completedAt || Object.keys(activeRace?.waveStartTimes || {}).length > 0 || !!activeRace?.gunStartTime;
+  const raceIsVirtual = isVirtualRace(activeRace);
+  const [virtualProof, setVirtualProof] = useState<VirtualProofSubmission | null>(null);
+
+  // Virtual races time each runner from their own Start/Finish photos, so the
+  // pass reads the runner's proof directly instead of waiting for publication.
+  useEffect(() => {
+    if (!raceIsVirtual) {
+      setVirtualProof(null);
+      return;
+    }
+    const uid = auth.currentUser?.uid || runnerProfile.uid;
+    return onSnapshot(
+      doc(db, 'virtualProofs', virtualProofDocId(uid, runnerProfile.raceId)),
+      (snap) => setVirtualProof(snap.exists() ? ({ ...(snap.data() as VirtualProofSubmission), id: snap.id }) : null),
+      () => setVirtualProof(null),
+    );
+  }, [raceIsVirtual, runnerProfile.raceId, runnerProfile.uid]);
+
+  const resultsArePublic = !!activeRace?.completedAt || raceIsVirtual || Object.keys(activeRace?.waveStartTimes || {}).length > 0 || !!activeRace?.gunStartTime;
 
   const localResult = useMemo(() => {
     if (!activeRace) return null;
+    if (raceIsVirtual) {
+      return buildVirtualRaceResults(activeRace, [runnerProfile], virtualProof ? [virtualProof] : [], { chipReads }).find(
+        (r) => r.bibNumber === runnerProfile.bibNumber,
+      );
+    }
     return computeResults(activeRace.checkpoints, chipReads, [runnerProfile], activeRace.ageCategories || [], activeRace).find(
       (r) => r.bibNumber === runnerProfile.bibNumber,
     );
-  }, [activeRace, chipReads, runnerProfile]);
+  }, [activeRace, raceIsVirtual, virtualProof, chipReads, runnerProfile]);
 
   const result = useMemo(() => {
     if (!localResult || !officialEntry || !resultsArePublic) return localResult;
@@ -845,6 +915,9 @@ function ActiveRunMobileView({
 
         {activeRace && (
           <>
+            {isVirtualRace(activeRace) && (
+              <VirtualRunProofCard race={activeRace} runnerProfile={runnerProfile} />
+            )}
             <EventCourseRunnerPanel race={activeRace} preferredDistance={runnerProfile.distance} compact />
             <RaceFramesCard
               race={activeRace}
@@ -1094,6 +1167,9 @@ function RunnerPassInspector({
 
       {activeRace && (
         <>
+          {isVirtualRace(activeRace) && (
+            <VirtualRunProofCard race={activeRace} runnerProfile={runnerProfile} />
+          )}
           <EventCourseRunnerPanel race={activeRace} preferredDistance={runnerProfile.distance} />
           <RaceFramesCard
             race={activeRace}

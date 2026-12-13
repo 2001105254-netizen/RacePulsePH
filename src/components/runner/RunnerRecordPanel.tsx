@@ -10,7 +10,8 @@ import {
   readRunnerDevModeState,
 } from '../../lib/devMode';
 import { isTestRace } from '../../lib/raceModes';
-import type { Race, RunnerProfile } from '../../types';
+import type { Race, RunnerProfile, VirtualProofSubmission } from '../../types';
+import { applyVirtualRunnerClock, isVirtualRace, virtualProofDocId } from '../../lib/virtualRace';
 import { getRunnerDataStore } from '../../lib/runnerDataStore';
 import type { PluginListenerHandle } from '@capacitor/core';
 import {
@@ -831,6 +832,30 @@ export default function RunnerRecordPanel({
       }
     });
   }, [profile.uid, loadedCourse?.raceId, loadedCourse?.distanceLabel]);
+  // Virtual races: the runner's own timestamped Start photo acts as their gun
+  // start, so GPS fixes and checkpoint pings only count from that moment.
+  const [virtualStartIso, setVirtualStartIso] = useState<string | null>(null);
+  const courseRaceIsVirtual = courseRace?.raceId === loadedCourse?.raceId && isVirtualRace(courseRace?.race);
+  useEffect(() => {
+    setVirtualStartIso(null);
+    if (!loadedCourse?.raceId || !courseRaceIsVirtual) return;
+    return onSnapshot(
+      doc(db, 'virtualProofs', virtualProofDocId(profile.uid, loadedCourse.raceId)),
+      (snapshot) => {
+        const data = snapshot.exists() ? (snapshot.data() as VirtualProofSubmission) : null;
+        setVirtualStartIso(data?.startTimestamp || null);
+      },
+      () => setVirtualStartIso(null),
+    );
+  }, [profile.uid, loadedCourse?.raceId, courseRaceIsVirtual]);
+  useEffect(() => {
+    const current = raceTimingRef.current;
+    if (!current || !isVirtualRace(current)) return;
+    const clocked = applyVirtualRunnerClock(current, virtualStartIso ? { startTimestamp: virtualStartIso } : null);
+    if (clocked.gunStartTime === current.gunStartTime && !current.waveStartTimes) return;
+    raceTimingRef.current = clocked;
+    if (loadedCourse?.raceId) setCourseRace({ raceId: loadedCourse.raceId, race: clocked });
+  }, [virtualStartIso, courseRace, loadedCourse?.raceId]);
   useEffect(() => {
     if (!loadedCourse?.raceId) {
       raceRegistrationRef.current = null;
@@ -2233,7 +2258,9 @@ export default function RunnerRecordPanel({
       waitingForGunRef.current = false;
       setWaitingForGun(false);
       if (courseRef && officialCourse) {
-        gunArmedRef.current = await confirm({ title: 'Start official race?', message: 'Follow your registered course and record GPS checkpoints. If your wave has not started, tracking waits for the official gun start.', confirmLabel: 'Start race', cancelLabel: 'Record training run' });
+        gunArmedRef.current = await confirm(courseRaceIsVirtual
+          ? { title: 'Start your virtual race?', message: virtualStartIso ? 'GPS records your run on the course and pings each checkpoint you pass. Take your Finish photo on your race pass when you finish.' : 'Take your Start photo on your race pass first. GPS tracking counts from the moment of that photo and pings each checkpoint you pass.', confirmLabel: 'Start race tracking', cancelLabel: 'Record training run' }
+          : { title: 'Start official race?', message: 'Follow your registered course and record GPS checkpoints. If your wave has not started, tracking waits for the official gun start.', confirmLabel: 'Start race', cancelLabel: 'Record training run' });
         waitingForGunRef.current = gunArmedRef.current;
         setWaitingForGun(gunArmedRef.current);
         if (gunArmedRef.current) setRouteSnapEnabled(true);

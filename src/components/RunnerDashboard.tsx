@@ -920,6 +920,19 @@ export default function RunnerDashboard({
     return () => window.removeEventListener('racepulse:back', handleBack);
   }, [selectTab]);
 
+  // A race pass (for example a Virtual Run Proof card) can ask to open the
+  // Record tab with the runner's registered course already selected.
+  useEffect(() => {
+    const handleStartCourseRun = (event: Event) => {
+      const course = (event as CustomEvent<ExploreCourseRunTarget>).detail;
+      if (!course?.raceId || !course.distanceId || !allowedTabs.includes('record')) return;
+      setPreselectedCourse(course);
+      void selectTab('record');
+    };
+    window.addEventListener('racepulse:start-course-run', handleStartCourseRun);
+    return () => window.removeEventListener('racepulse:start-course-run', handleStartCourseRun);
+  }, [allowedTabs, selectTab]);
+
   useEffect(() => {
     if (!initialRaceId) return;
     setPendingDeepLinkRaceId(initialRaceId);

@@ -431,3 +431,72 @@ test('GPS checkpoint-pass rejects Start and Finish checkpoints (RFID scanner onl
   assert.equal(presence.originSource, 'watch-gps');
   assert.equal(presence.lat, 14.552);
 });
+
+test('virtual race: GPS checkpoint counts only between the runner\'s own Start and Finish photos', async () => {
+  const db = seedRaceDb();
+  // Turn the seeded race into a virtual race: no gun start, own-time runs.
+  const race = db._docs.get('races/race_1');
+  delete race.gunStartTime;
+  race.raceMode = 'virtual';
+  race.virtualWindowStart = '2026-12-01';
+  race.virtualWindowEnd = '2026-12-20';
+  db._docs.set('races/race_1', race);
+
+  let now = '2026-12-09T06:28:15.000Z';
+  const service = createCommunityService(db, null, { now: () => now });
+  const pass = (requestId, crossedAt) =>
+    service.execute('runner_1', '/runs/checkpoint-pass', {
+      requestId,
+      raceId: 'race_1',
+      publicationId: 'pub_21k',
+      checkpointId: 'cp_5k',
+      lat: 14.55005,
+      lon: 121.05102,
+      rawLat: 14.55005,
+      rawLon: 121.05102,
+      accuracyM: 8,
+      chainageM: 5002,
+      crossedAt,
+    });
+
+  // No Start photo yet: rejected with guidance instead of a gun-start error.
+  await assert.rejects(
+    () => pass('req-virtual-nostart-00001', '2026-12-09T06:28:10.000Z'),
+    (err) => err.status === 409 && /Start photo/.test(err.message),
+  );
+
+  db._docs.set('virtualProofs/runner_1_race_1', {
+    id: 'runner_1_race_1',
+    raceId: 'race_1',
+    uid: 'runner_1',
+    bibNumber: '21-042',
+    runnerName: 'Juan Dela Cruz',
+    distance: '21K',
+    startTimestamp: '2026-12-09T06:00:00.000Z',
+    status: 'draft',
+    createdAt: '2026-12-09T06:00:00.000Z',
+    updatedAt: '2026-12-09T06:00:00.000Z',
+  });
+
+  // A crossing before the runner's Start photo never counts.
+  await assert.rejects(
+    () => pass('req-virtual-early-0000001', '2026-12-09T05:59:00.000Z'),
+    (err) => err.status === 409,
+  );
+
+  // A crossing after the Start photo is recorded as a GPS checkpoint split.
+  const res = await pass('req-virtual-valid-0000001', '2026-12-09T06:28:10.000Z');
+  assert.equal(res.recorded, true);
+  assert.equal(res.chipRead.source, 'gps-checkpoint');
+
+  // Once the Finish photo exists, crossings well after it are rejected.
+  const proof = db._docs.get('virtualProofs/runner_1_race_1');
+  proof.finishTimestamp = '2026-12-09T08:00:00.000Z';
+  db._docs.set('virtualProofs/runner_1_race_1', proof);
+  db._docs.delete(`chipReads/${res.chipRead.id}`);
+  now = '2026-12-09T09:00:00.000Z';
+  await assert.rejects(
+    () => pass('req-virtual-late-00000001', '2026-12-09T08:30:00.000Z'),
+    (err) => err.status === 409,
+  );
+});

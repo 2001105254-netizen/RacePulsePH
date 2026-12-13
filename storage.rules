@@ -312,5 +312,32 @@ service firebase.storage {
         && request.resource.size < 8 * 1024 * 1024
         && canUploadChatMediaConversation(conversationId);
     }
+    match /virtual-proofs/{ownerUid}/{raceId}/{file} {
+      allow read: if request.auth != null && (
+        request.auth.uid == ownerUid
+        || isPlatformOwner()
+        || (firestore.exists(/databases/(default)/documents/races/$(raceId))
+          && (can('roster.view') || can('timing.view'))
+          && scope(raceId))
+      );
+      allow create, update: if request.auth != null
+        && request.auth.uid == ownerUid
+        && raceId.matches('^[a-zA-Z0-9_-]{1,64}$')
+        && file.matches('^(start|finish)-[a-zA-Z0-9._-]+\\.(jpg|jpeg|png|webp|JPG|JPEG|PNG|WEBP)$')
+        && request.resource.contentType != null
+        && request.resource.contentType.matches('image/(jpeg|jpg|png|webp)')
+        && request.resource.size < 8 * 1024 * 1024
+        && firestore.exists(/databases/(default)/documents/races/$(raceId))
+        && firestore.get(/databases/(default)/documents/races/$(raceId)).data.get('raceMode', 'onsite') == 'virtual'
+        && (firestore.exists(/databases/(default)/documents/runners/$(ownerUid + '_' + raceId))
+          || firestore.exists(/databases/(default)/documents/runnerClaims/$(ownerUid + '_' + raceId)));
+      allow delete: if request.auth != null && (
+        request.auth.uid == ownerUid
+        || isPlatformOwner()
+        || (firestore.exists(/databases/(default)/documents/users/$(request.auth.uid))
+          && profile().role == 'superadmin'
+          && access().status == 'active')
+      );
+    }
   }
 }

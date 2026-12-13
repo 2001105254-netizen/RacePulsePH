@@ -1,5 +1,6 @@
 import { Race } from '../types';
-import { Calendar, Flag, ArrowRight, CheckCircle2, Trophy, Tag } from 'lucide-react';
+import { Calendar, Flag, ArrowRight, CheckCircle2, Trophy, Tag, Camera } from 'lucide-react';
+import { isVirtualRace } from '../lib/virtualRace';
 import { Card, CardContent } from './ui/card';
 import { Badge } from './ui/badge';
 import { Button } from './ui/button';
@@ -99,7 +100,13 @@ export default function RaceList({
 
                   <CardContent className="p-4 space-y-3">
                     <div className="flex flex-wrap items-center gap-2">
-                      {isLive && (
+                      {isVirtualRace(race) && (
+                        <Badge variant="outline" className="gap-1.5 text-xs font-semibold border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400">
+                          <Camera className="w-3 h-3" aria-hidden="true" />
+                          Virtual Race
+                        </Badge>
+                      )}
+                      {isLive && !isVirtualRace(race) && (
                         <Badge variant="live" className="gap-2 text-xs">
                           <span className="w-1.5 h-1.5 rounded-full bg-red-600" aria-hidden="true" />
                           Live Timing

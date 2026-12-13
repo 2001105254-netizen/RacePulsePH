@@ -203,6 +203,12 @@ block('match /races/{raceId}',`function isValidWaveTimingSettings(settings) {
         && (!(data.get('registrationRedirectEnabled', false) == true) || isSafeHttpUrl(data.get('registrationRedirectUrl', '')));
     }
 
+    function hasValidVirtualRaceFields(data) {
+      return (!('raceMode' in data) || data.raceMode in ['onsite', 'virtual'])
+        && (!('virtualWindowStart' in data) || (data.virtualWindowStart is string && data.virtualWindowStart.size() <= 16))
+        && (!('virtualWindowEnd' in data) || (data.virtualWindowEnd is string && data.virtualWindowEnd.size() <= 16));
+    }
+
     function raceCreateAllowed(raceId) {
       let callerSnap = request.auth != null ? get(/databases/$(database)/documents/users/$(request.auth.uid)) : null;
       return callerSnap != null && raceCreateAllowedWithCaller(raceId, callerSnap.data);
@@ -220,6 +226,7 @@ block('match /races/{raceId}',`function isValidWaveTimingSettings(settings) {
         && racePerm('race.create', role, p, o)
         && data.createdBy == request.auth.uid && data.id == raceId
         && data.get('createdAt', '') is string
+        && hasValidVirtualRaceFields(data)
         && (!('livestreamUrl' in data) || data.livestreamUrl == '' || isSafeHttpUrl(data.livestreamUrl))
         && (!('routeMapUrl' in data) || data.routeMapUrl == '' || isSafeHttpUrl(data.routeMapUrl))
         && isValidRaceRedirect(data)
@@ -242,12 +249,13 @@ block('match /races/{raceId}',`function isValidWaveTimingSettings(settings) {
       allow read: if true;
       allow create: if raceCreateAllowed(raceId);
       allow update: if raceScope(raceId) && request.resource.data.createdBy == resource.data.createdBy && request.resource.data.createdAt == resource.data.createdAt
+        && hasValidVirtualRaceFields(request.resource.data)
         && (!changed(['livestreamUrl']) || request.resource.data.get('livestreamUrl', '') == '' || isSafeHttpUrl(request.resource.data.livestreamUrl))
         && (!changed(['routeMapUrl']) || request.resource.data.get('routeMapUrl', '') == '' || isSafeHttpUrl(request.resource.data.routeMapUrl))
         && (!changed(['registrationRedirectEnabled','registrationRedirectUrl']) || isValidRaceRedirect(request.resource.data))
         && (!changed(['routeGpxUrl']) || request.resource.data.get('routeGpxUrl', '') == '' || isSafeStorageOrHttpsUrl(request.resource.data.routeGpxUrl))
-        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name','date','inclusions','checkpoints','ageCategories','youngestRunnerAwardEnabled','oldestRunnerAwardEnabled','distances','entryCategories','registrationOpen','registrationCloseDate','registrationRedirectEnabled','registrationRedirectUrl','onlinePaymentEnabled','paymentFeeMode','manualPaymentEnabled','manualPaymentInstructions','manualPaymentQrImage','posterImage','inclusionImage','routeGpxUrl','routeGpxFileName','routeGpxUploadedAt','raceBibTemplateImage','raceBibCustomFont','raceBibLayout','raceBibTemplatesByDistance','raceBibTemplatesByEntryCategory','raceBibShowRaffleNumber','raceBibShowQrCode','organizerIds','gunStartTime','waveStartTimes','waveTimingSettings','completedAt','liveBroadcastEnabled','livestreamUrl','routeMapUrl','finishReviewWindowMs','disqualifiedBibs','podiumIneligibleBibs','gearPenalties','penaltyAffectsCutoff','isMysteryRace','isTestRace','testRunnerUid'])
-        && (!changed(['name','date','inclusions','isMysteryRace','isTestRace','testRunnerUid']) || permission('race.edit'))
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name','date','inclusions','raceMode','virtualWindowStart','virtualWindowEnd','checkpoints','ageCategories','youngestRunnerAwardEnabled','oldestRunnerAwardEnabled','distances','entryCategories','registrationOpen','registrationCloseDate','registrationRedirectEnabled','registrationRedirectUrl','onlinePaymentEnabled','paymentFeeMode','manualPaymentEnabled','manualPaymentInstructions','manualPaymentQrImage','posterImage','inclusionImage','routeGpxUrl','routeGpxFileName','routeGpxUploadedAt','raceBibTemplateImage','raceBibCustomFont','raceBibLayout','raceBibTemplatesByDistance','raceBibTemplatesByEntryCategory','raceBibShowRaffleNumber','raceBibShowQrCode','organizerIds','gunStartTime','waveStartTimes','waveTimingSettings','completedAt','liveBroadcastEnabled','livestreamUrl','routeMapUrl','finishReviewWindowMs','disqualifiedBibs','podiumIneligibleBibs','gearPenalties','penaltyAffectsCutoff','isMysteryRace','isTestRace','testRunnerUid'])
+        && (!changed(['name','date','inclusions','raceMode','virtualWindowStart','virtualWindowEnd','isMysteryRace','isTestRace','testRunnerUid']) || permission('race.edit'))
         && (!changed(['isMysteryRace']) || !('isMysteryRace' in request.resource.data) || request.resource.data.isMysteryRace is bool)
         && (!changed(['isTestRace','testRunnerUid']) || ((!('isTestRace' in request.resource.data) || request.resource.data.isTestRace is bool) && (!('testRunnerUid' in request.resource.data) || (request.resource.data.testRunnerUid is string && isValidId(request.resource.data.testRunnerUid) && request.resource.data.get('isTestRace', false) == true))))
         && (!changed(['finishReviewWindowMs']) || (permission('timing.correct') && request.resource.data.finishReviewWindowMs is number && request.resource.data.finishReviewWindowMs >= 0 && request.resource.data.finishReviewWindowMs <= 60000))

@@ -535,6 +535,12 @@ service cloud.firestore {
         && (!(data.get('registrationRedirectEnabled', false) == true) || isSafeHttpUrl(data.get('registrationRedirectUrl', '')));
     }
 
+    function hasValidVirtualRaceFields(data) {
+      return (!('raceMode' in data) || data.raceMode in ['onsite', 'virtual'])
+        && (!('virtualWindowStart' in data) || (data.virtualWindowStart is string && data.virtualWindowStart.size() <= 16))
+        && (!('virtualWindowEnd' in data) || (data.virtualWindowEnd is string && data.virtualWindowEnd.size() <= 16));
+    }
+
     function raceCreateAllowed(raceId) {
       let callerSnap = request.auth != null ? get(/databases/$(database)/documents/users/$(request.auth.uid)) : null;
       return callerSnap != null && raceCreateAllowedWithCaller(raceId, callerSnap.data);
@@ -552,6 +558,7 @@ service cloud.firestore {
         && racePerm('race.create', role, p, o)
         && data.createdBy == request.auth.uid && data.id == raceId
         && data.get('createdAt', '') is string
+        && hasValidVirtualRaceFields(data)
         && (!('livestreamUrl' in data) || data.livestreamUrl == '' || isSafeHttpUrl(data.livestreamUrl))
         && (!('routeMapUrl' in data) || data.routeMapUrl == '' || isSafeHttpUrl(data.routeMapUrl))
         && isValidRaceRedirect(data)
@@ -582,12 +589,13 @@ service cloud.firestore {
       let o = acc.get('overrides', {});
       let fields = request.resource.data.diff(resource.data).affectedKeys();
       return acc.status == 'active' && caller.get('accessRemoved', false) != true && (role != 'organizer' || approved) && raceScopeForCaller(raceId, caller, acc) && request.resource.data.createdBy == resource.data.createdBy && request.resource.data.createdAt == resource.data.createdAt
+        && hasValidVirtualRaceFields(request.resource.data)
         && (!fields.hasAny(['livestreamUrl']) || request.resource.data.get('livestreamUrl', '') == '' || isSafeHttpUrl(request.resource.data.livestreamUrl))
         && (!fields.hasAny(['routeMapUrl']) || request.resource.data.get('routeMapUrl', '') == '' || isSafeHttpUrl(request.resource.data.routeMapUrl))
         && (!fields.hasAny(['registrationRedirectEnabled','registrationRedirectUrl']) || isValidRaceRedirect(request.resource.data))
         && (!fields.hasAny(['routeGpxUrl']) || request.resource.data.get('routeGpxUrl', '') == '' || isSafeStorageOrHttpsUrl(request.resource.data.routeGpxUrl))
-        && fields.hasOnly(['name','date','inclusions','checkpoints','ageCategories','youngestRunnerAwardEnabled','oldestRunnerAwardEnabled','distances','entryCategories','registrationOpen','registrationCloseDate','registrationRedirectEnabled','registrationRedirectUrl','onlinePaymentEnabled','paymentFeeMode','manualPaymentEnabled','manualPaymentInstructions','manualPaymentQrImage','posterImage','inclusionImage','routeGpxUrl','routeGpxFileName','routeGpxUploadedAt','raceBibTemplateImage','raceBibCustomFont','raceBibLayout','raceBibTemplatesByDistance','raceBibTemplatesByEntryCategory','raceBibShowRaffleNumber','raceBibShowQrCode','organizerIds','gunStartTime','waveStartTimes','waveTimingSettings','completedAt','liveBroadcastEnabled','livestreamUrl','routeMapUrl','finishReviewWindowMs','disqualifiedBibs','podiumIneligibleBibs','gearPenalties','penaltyAffectsCutoff','isMysteryRace','isTestRace','testRunnerUid'])
-        && (!fields.hasAny(['name','date','inclusions','isMysteryRace','isTestRace','testRunnerUid']) || racePerm('race.edit', role, p, o))
+        && fields.hasOnly(['name','date','inclusions','raceMode','virtualWindowStart','virtualWindowEnd','checkpoints','ageCategories','youngestRunnerAwardEnabled','oldestRunnerAwardEnabled','distances','entryCategories','registrationOpen','registrationCloseDate','registrationRedirectEnabled','registrationRedirectUrl','onlinePaymentEnabled','paymentFeeMode','manualPaymentEnabled','manualPaymentInstructions','manualPaymentQrImage','posterImage','inclusionImage','routeGpxUrl','routeGpxFileName','routeGpxUploadedAt','raceBibTemplateImage','raceBibCustomFont','raceBibLayout','raceBibTemplatesByDistance','raceBibTemplatesByEntryCategory','raceBibShowRaffleNumber','raceBibShowQrCode','organizerIds','gunStartTime','waveStartTimes','waveTimingSettings','completedAt','liveBroadcastEnabled','livestreamUrl','routeMapUrl','finishReviewWindowMs','disqualifiedBibs','podiumIneligibleBibs','gearPenalties','penaltyAffectsCutoff','isMysteryRace','isTestRace','testRunnerUid'])
+        && (!fields.hasAny(['name','date','inclusions','raceMode','virtualWindowStart','virtualWindowEnd','isMysteryRace','isTestRace','testRunnerUid']) || racePerm('race.edit', role, p, o))
         && (!fields.hasAny(['isMysteryRace']) || !('isMysteryRace' in request.resource.data) || request.resource.data.isMysteryRace is bool)
         && (!fields.hasAny(['isTestRace','testRunnerUid']) || ((!('isTestRace' in request.resource.data) || request.resource.data.isTestRace is bool) && (!('testRunnerUid' in request.resource.data) || (request.resource.data.testRunnerUid is string && isValidId(request.resource.data.testRunnerUid) && request.resource.data.get('isTestRace', false) == true))))
         && (!fields.hasAny(['finishReviewWindowMs']) || (racePerm('timing.correct', role, p, o) && request.resource.data.finishReviewWindowMs is number && request.resource.data.finishReviewWindowMs >= 0 && request.resource.data.finishReviewWindowMs <= 60000))
@@ -1334,6 +1342,158 @@ service cloud.firestore {
       allow read: if true;
       allow create, update: if liveResultsWriteAllowed(raceId);
       allow delete: if (isSuperAdmin() && raceScope(raceId)) || canDeleteTestRace(raceId);
+    }
+
+    // ========== VIRTUAL RACE PROOF SUBMISSIONS ==========
+    //
+    // Assumed Data Model (virtualProofs/{proofId}):
+    //   Document ID: ${uid}_${raceId}
+    //   Fields:
+    //     - id: string (required, immutable, matches proofId)
+    //     - raceId: string (required, immutable, valid race ID)
+    //     - uid: string (required, immutable, runner auth UID)
+    //     - bibNumber: string (required, 1..20 chars, immutable on organizer review)
+    //     - runnerName: string (required, 1..500 chars, immutable on organizer review)
+    //     - distance: string (required, 1..50 chars, immutable on organizer review)
+    //     - entryCategory: 'solo' | 'duo' | 'trio' | 'group' (optional)
+    //     - startPhoto: map { url, capturedAt, captureSource, stampedText, latitude?, longitude? } (optional, immutable on organizer review)
+    //     - finishPhoto: map { url, capturedAt, captureSource, stampedText, latitude?, longitude? } (optional, immutable on organizer review)
+    //     - startTimestamp: string (optional, 1..64 chars, immutable on organizer review)
+    //     - finishTimestamp: string (optional, 1..64 chars, immutable on organizer review)
+    //     - officialSeconds: number (optional, > 0 && <= 604800)
+    //     - officialTime: string (optional, 1..32 chars)
+    //     - status: 'draft' | 'submitted' | 'verified' | 'rejected' (required; runner may only write 'draft'|'submitted')
+    //     - submittedAt: string (optional, 1..64 chars)
+    //     - reviewedAt: string (optional, 1..64 chars, organizer-only)
+    //     - reviewedBy: string (optional, 1..128 chars, organizer-only == request.auth.uid)
+    //     - reviewNote: string (optional, <= 400 chars, organizer-only)
+    //     - createdAt: string (required, immutable, 1..64 chars)
+    //     - updatedAt: string (required, 1..64 chars)
+
+    // A runner holds a bib either through their own registration or through a
+    // server-verified QR claim of an imported/Google Form bib. Both use the
+    // same ${uid}_${raceId} document ID as the virtual proof.
+    function holdsVirtualRaceBib(proofId) {
+      return exists(/databases/$(database)/documents/runners/$(proofId))
+        || exists(/databases/$(database)/documents/runnerClaims/$(proofId));
+    }
+
+    function isValidVirtualProofPhoto(photo) {
+      return photo is map
+        && photo.keys().hasAll(['url', 'capturedAt', 'captureSource', 'stampedText', 'latitude', 'longitude'])
+        && photo.keys().hasOnly(['url', 'capturedAt', 'captureSource', 'stampedText', 'latitude', 'longitude'])
+        && isSafeStorageOrHttpsUrl(photo.url)
+        && photo.capturedAt is string && photo.capturedAt.size() >= 1 && photo.capturedAt.size() <= 64
+        && photo.captureSource is string && photo.captureSource == 'camera'
+        && photo.stampedText is string && photo.stampedText.size() >= 1 && photo.stampedText.size() <= 160
+        && photo.latitude is number && photo.latitude >= -90 && photo.latitude <= 90
+        && photo.longitude is number && photo.longitude >= -180 && photo.longitude <= 180;
+    }
+
+    function isValidVirtualProof(data, proofId) {
+      return data.keys().hasAll(['id', 'raceId', 'uid', 'bibNumber', 'runnerName', 'distance', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'id', 'raceId', 'uid', 'bibNumber', 'runnerName', 'distance', 'entryCategory',
+          'startPhoto', 'finishPhoto', 'startTimestamp', 'finishTimestamp',
+          'officialSeconds', 'officialTime', 'status', 'submittedAt',
+          'reviewedAt', 'reviewedBy', 'reviewNote', 'createdAt', 'updatedAt'
+        ])
+        && data.id is string && data.id == proofId && data.id.size() >= 3 && data.id.size() <= 200
+        && data.raceId is string && isValidId(data.raceId)
+        && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128
+        && proofId == data.uid + '_' + data.raceId
+        && data.bibNumber is string && data.bibNumber.size() >= 1 && data.bibNumber.size() <= 20
+        && data.runnerName is string && data.runnerName.size() >= 1 && data.runnerName.size() <= 500
+        && data.distance is string && data.distance.size() >= 1 && data.distance.size() <= 50
+        && (!('entryCategory' in data) || (data.entryCategory is string && data.entryCategory in ['solo', 'duo', 'trio', 'group']))
+        && (!('startPhoto' in data) || isValidVirtualProofPhoto(data.startPhoto))
+        && (!('finishPhoto' in data) || isValidVirtualProofPhoto(data.finishPhoto))
+        && (!('startTimestamp' in data) || (data.startTimestamp is string && data.startTimestamp.size() >= 1 && data.startTimestamp.size() <= 64))
+        && (!('finishTimestamp' in data) || (data.finishTimestamp is string && data.finishTimestamp.size() >= 1 && data.finishTimestamp.size() <= 64))
+        && (!('officialSeconds' in data) || (data.officialSeconds is number && data.officialSeconds > 0 && data.officialSeconds <= 604800))
+        && (!('officialTime' in data) || (data.officialTime is string && data.officialTime.size() >= 1 && data.officialTime.size() <= 32))
+        && data.status is string && data.status in ['draft', 'submitted', 'verified', 'rejected']
+        && (!('submittedAt' in data) || (data.submittedAt is string && data.submittedAt.size() >= 1 && data.submittedAt.size() <= 64))
+        && (!('reviewedAt' in data) || (data.reviewedAt is string && data.reviewedAt.size() >= 1 && data.reviewedAt.size() <= 64))
+        && (!('reviewedBy' in data) || (data.reviewedBy is string && data.reviewedBy.size() >= 1 && data.reviewedBy.size() <= 128))
+        && (!('reviewNote' in data) || (data.reviewNote is string && data.reviewNote.size() <= 400))
+        && data.createdAt is string && data.createdAt.size() >= 1 && data.createdAt.size() <= 64
+        && data.updatedAt is string && data.updatedAt.size() >= 1 && data.updatedAt.size() <= 64;
+    }
+
+    function isActiveVirtualRace(raceId) {
+      let raceSnap = get(/databases/$(database)/documents/races/$(raceId));
+      return raceSnap != null
+        && raceSnap.data.get('raceMode', 'onsite') == 'virtual'
+        && !isRaceCompletedSnap(raceSnap);
+    }
+
+    function runnerDidNotForgeReviewFields(data, prev) {
+      return (!('reviewedAt' in data) || (('reviewedAt' in prev) && data.reviewedAt == prev.reviewedAt))
+        && (!('reviewedBy' in data) || (('reviewedBy' in prev) && data.reviewedBy == prev.reviewedBy))
+        && (!('reviewNote' in data) || (('reviewNote' in prev) && data.reviewNote == prev.reviewNote));
+    }
+
+    match /virtualProofs/{proofId} {
+      // Allow the signed-in runner to listen to their own proof document even
+      // before creation (resource == null) without leaking other users' docs.
+      allow get: if isSignedIn() && (
+        (resource == null
+          && proofId.size() > request.auth.uid.size() + 1
+          && proofId[0:request.auth.uid.size() + 1] == request.auth.uid + '_')
+        || (resource != null && (
+          resource.data.uid == request.auth.uid
+          || racePermission('roster.view', resource.data.raceId)
+          || racePermission('timing.view', resource.data.raceId)
+        ))
+      );
+      allow list: if isSignedIn() && (
+        resource.data.uid == request.auth.uid
+        || racePermission('roster.view', resource.data.raceId)
+        || racePermission('timing.view', resource.data.raceId)
+      );
+      allow create: if isSignedIn()
+        && isValidVirtualProof(request.resource.data, proofId)
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.status in ['draft', 'submitted']
+        && !request.resource.data.keys().hasAny(['reviewedAt', 'reviewedBy', 'reviewNote'])
+        && holdsVirtualRaceBib(proofId)
+        && isActiveVirtualRace(request.resource.data.raceId);
+      allow update: if isSignedIn()
+        && isValidVirtualProof(request.resource.data, proofId)
+        && (
+          (
+            request.auth.uid == resource.data.uid
+            && request.resource.data.uid == resource.data.uid
+            && request.resource.data.raceId == resource.data.raceId
+            && request.resource.data.id == resource.data.id
+            && request.resource.data.createdAt == resource.data.createdAt
+            && resource.data.status != 'verified'
+            && request.resource.data.status in ['draft', 'submitted']
+            && runnerDidNotForgeReviewFields(request.resource.data, resource.data)
+            && holdsVirtualRaceBib(proofId)
+            && isActiveVirtualRace(resource.data.raceId)
+          )
+          || (
+            (
+              racePermission('timing.scan', resource.data.raceId)
+              || racePermission('timing.correct', resource.data.raceId)
+              || racePermission('roster.edit', resource.data.raceId)
+            )
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'status', 'officialSeconds', 'officialTime',
+              'reviewedAt', 'reviewedBy', 'reviewNote', 'updatedAt'
+            ])
+            && !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+              'id', 'raceId', 'uid', 'bibNumber', 'runnerName', 'distance', 'entryCategory',
+              'startPhoto', 'finishPhoto', 'startTimestamp', 'finishTimestamp', 'createdAt'
+            ])
+            && request.resource.data.status in ['verified', 'rejected']
+            && request.resource.data.reviewedBy == request.auth.uid
+            && 'reviewedAt' in request.resource.data
+          )
+        );
+      allow delete: if isSuperAdmin() && raceScope(resource.data.raceId);
     }
 
     // ========== MEDAL ENGRAVING ORDERS ==========

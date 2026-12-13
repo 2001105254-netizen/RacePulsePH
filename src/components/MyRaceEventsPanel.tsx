@@ -6,6 +6,7 @@ import {
   BarChart3,
   Calendar,
   CalendarDays,
+  Camera,
   ChevronLeft,
   ChevronRight,
   Coins,
@@ -42,6 +43,7 @@ import {
   DataViewerCategory,
 } from '../lib/eventAnalytics';
 import { isRaceRegistrationOpen, philippineDate } from '../lib/raceRegistration';
+import { isVirtualRace } from '../lib/virtualRace';
 import { useWorkspaceHeader } from '../lib/workspaceHeader';
 import { ChipRead, Race, RunnerProfile } from '../types';
 import {
@@ -909,12 +911,16 @@ export default function MyRaceEventsPanel({
             onClick={() => handleLaunchTiming(race.id)}
             onMouseEnter={onPreloadTiming}
             onFocus={onPreloadTiming}
-            title={`Open Timing console for ${race.name}`}
-            aria-label={`Timing for ${race.name}`}
+            title={isVirtualRace(race) ? `Review virtual proof submissions for ${race.name}` : `Open Timing console for ${race.name}`}
+            aria-label={isVirtualRace(race) ? `Virtual proofs for ${race.name}` : `Timing for ${race.name}`}
             className={timingBtnClass}
           >
-            <Radio className={iconClass} aria-hidden="true" />
-            <span className={labelClass}>Timing</span>
+            {isVirtualRace(race) ? (
+              <Camera className={iconClass} aria-hidden="true" />
+            ) : (
+              <Radio className={iconClass} aria-hidden="true" />
+            )}
+            <span className={labelClass}>{isVirtualRace(race) ? 'Proofs' : 'Timing'}</span>
           </button>
         )}
         {canViewEngraving && onOpenEngraving && (
@@ -1913,8 +1919,12 @@ export default function MyRaceEventsPanel({
                       onFocus={onPreloadTiming}
                       className="min-h-11 px-3 rounded-xl bg-red-700 hover:bg-red-600 text-white text-xs font-semibold inline-flex items-center justify-center gap-2 transition-colors col-span-2"
                     >
-                      <Timer className="w-4 h-4 shrink-0" aria-hidden="true" />
-                      <span>Manage Timing</span>
+                      {isVirtualRace(selectedEvent.race) ? (
+                        <Camera className="w-4 h-4 shrink-0" aria-hidden="true" />
+                      ) : (
+                        <Timer className="w-4 h-4 shrink-0" aria-hidden="true" />
+                      )}
+                      <span>{isVirtualRace(selectedEvent.race) ? 'Review Virtual Proofs' : 'Manage Timing'}</span>
                       <ExternalLink className="w-3 h-3 shrink-0" aria-hidden="true" />
                     </button>
                   )}

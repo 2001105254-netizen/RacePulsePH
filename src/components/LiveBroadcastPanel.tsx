@@ -113,7 +113,8 @@ function runnerPublicName(profile?: RunnerProfile, bibNumber = ''): string {
   return profile?.fullName || `Bib ${bibNumber}`;
 }
 
-function timingMethodLabel(method?: 'chip' | 'gun' | 'transition'): string {
+function timingMethodLabel(method?: 'chip' | 'gun' | 'transition' | 'virtual'): string {
+  if (method === 'virtual') return 'Virtual';
   if (method === 'gun') return 'Gun';
   if (method === 'transition') return 'Transition';
   return 'Chip';

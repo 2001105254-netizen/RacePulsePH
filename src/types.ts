@@ -245,7 +245,48 @@ export interface RaceBibTemplate {
   layout?: RaceBibLayout;
 }
 
+export type RaceMode = 'onsite' | 'virtual';
+
+export type VirtualProofStatus = 'draft' | 'submitted' | 'verified' | 'rejected';
+
+export interface VirtualProofPhoto {
+  url: string;
+  capturedAt: string; // RFC3339 timestamp captured by the in-app camera or extracted from photo metadata
+  captureSource: 'camera' | 'upload';
+  stampedText: string; // Timestamp text burned into the proof image
+  latitude?: number;
+  longitude?: number;
+}
+
+export interface VirtualProofSubmission {
+  id: string; // `${uid}_${raceId}`
+  raceId: string;
+  uid: string;
+  bibNumber: string;
+  runnerName: string;
+  distance: string;
+  entryCategory?: RaceEntryCategory;
+  startPhoto?: VirtualProofPhoto;
+  finishPhoto?: VirtualProofPhoto;
+  startTimestamp?: string; // RFC3339 identified from startPhoto
+  finishTimestamp?: string; // RFC3339 identified from finishPhoto
+  officialSeconds?: number; // Computed finishTimestamp - startTimestamp in seconds
+  officialTime?: string; // Formatted HH:MM:SS.cc official elapsed time
+  status: VirtualProofStatus;
+  submittedAt?: string;
+  reviewedAt?: string;
+  reviewedBy?: string;
+  reviewNote?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface Race {
+  // 'onsite' (default) uses RFID/manual checkpoints and the Live Timing Console.
+  // 'virtual' disables the timing system and lets runners upload timestamped Start & Finish proof photos.
+  raceMode?: RaceMode;
+  virtualWindowStart?: string; // YYYY-MM-DD optional virtual run window start
+  virtualWindowEnd?: string; // YYYY-MM-DD optional virtual run window end
   finishReviewWindowMs?: number;
   disqualifiedBibs?: Record<string, string>;
   // Finishers who completed the course and appear in official results with their
@@ -367,7 +408,7 @@ export interface PublicLeaderboardEntry {
   specialAgeAwards?: string[];
   podiumIneligible?: boolean;
   podiumIneligibleReason?: string;
-  timingMethod?: 'chip' | 'gun' | 'transition';
+  timingMethod?: 'chip' | 'gun' | 'transition' | 'virtual';
   sequenceStartTime?: string;
   // Both elapsed views are published for transparent certificates. `finishTime`
   // remains the official result (including any time penalty).
@@ -756,7 +797,7 @@ export interface RunnerResult {
   podiumIneligibleReason?: string;
   // Roll Call gun time is the official basis for a normal wave. A transition
   // entry starts at the prior entry's validated finish; chip is legacy fallback.
-  timingMethod?: 'chip' | 'gun' | 'transition';
+  timingMethod?: 'chip' | 'gun' | 'transition' | 'virtual';
   sequenceStartTime?: string;
 }
 

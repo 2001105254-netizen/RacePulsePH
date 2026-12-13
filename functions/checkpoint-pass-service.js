@@ -10,6 +10,9 @@ const {
 
 const VALID_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 const MAX_GPS_ACCURACY_M = 65;
+// Virtual runners usually stop their GPS a moment after taking the Finish photo.
+const VIRTUAL_FINISH_GRACE_MS = 5 * 60 * 1000;
+const VALID_UID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
 const BASE_GEOFENCE_RADIUS_M = 35;
 const MAX_GEOFENCE_RADIUS_M = 120;
 
@@ -147,6 +150,42 @@ async function resolveCheckpointMarker(db, raceId, checkpointId, publicationId) 
 }
 
 function createCheckpointPassService(db) {
+  /**
+   * Resolves the window in which this runner's GPS fixes and checkpoint passes count.
+   * On-site races use the official wave gun time. Virtual races have no gun: each
+   * runner's clock starts at their own timestamped Start photo and stops shortly after
+   * their Finish photo, and fixes outside the organizer's submission window never count.
+   */
+  async function resolveRunnerTimingWindow(race, registration, raceId, runnerUid) {
+    if (race.raceMode !== 'virtual') {
+      return { startMs: raceGunTime(race, registration), endMs: Infinity, virtual: false };
+    }
+    if (!runnerUid || !VALID_UID_RE.test(String(runnerUid))) {
+      return { startMs: NaN, endMs: Infinity, virtual: true };
+    }
+    const proofSnap = await db.doc(`virtualProofs/${runnerUid}_${raceId}`).get();
+    const proof = proofSnap.exists ? proofSnap.data() : null;
+    const startMs = Date.parse(proof?.startTimestamp || '');
+    const finishMs = Date.parse(proof?.finishTimestamp || '');
+    // Virtual race is valid only on the single organizer-set race.date (PHT).
+    const dayStartStr = typeof race.date === 'string' && race.date ? race.date : race.virtualWindowStart;
+    const dayEndStr = typeof race.date === 'string' && race.date ? race.date : race.virtualWindowEnd;
+    const windowEndMs = typeof dayEndStr === 'string' && dayEndStr
+      ? Date.parse(`${dayEndStr}T23:59:59.999+08:00`)
+      : Infinity;
+    const windowStartMs = typeof dayStartStr === 'string' && dayStartStr
+      ? Date.parse(`${dayStartStr}T00:00:00.000+08:00`)
+      : -Infinity;
+    const endMs = Math.min(
+      Number.isFinite(finishMs) ? finishMs + VIRTUAL_FINISH_GRACE_MS : Infinity,
+      Number.isFinite(windowEndMs) ? windowEndMs : Infinity,
+    );
+    return {
+      startMs: Number.isFinite(startMs) && startMs >= windowStartMs ? startMs : NaN,
+      endMs,
+      virtual: true,
+    };
+  }
   async function recordGpsCheckpointPass({
     actorUid,
     userData,
@@ -206,8 +245,15 @@ function createCheckpointPassService(db) {
       fail('You must be registered with an assigned race bib for this event.', 403);
     }
 
-    const gunMs = raceGunTime(race, registration);
-    if (!Number.isFinite(gunMs) || crossedAtMs < gunMs) fail('The runner’s wave has not started.', 409);
+    const timingWindow = await resolveRunnerTimingWindow(race, registration, raceId, actorUid);
+    if (!Number.isFinite(timingWindow.startMs) || crossedAtMs < timingWindow.startMs) {
+      fail(timingWindow.virtual
+        ? 'Take your Start photo first. GPS checkpoints only count after your virtual start.'
+        : 'The runner’s wave has not started.', 409);
+    }
+    if (crossedAtMs > timingWindow.endMs) {
+      fail('This checkpoint pass is after your Finish photo or outside the race window.', 409);
+    }
 
     const checkpoints = Array.isArray(race.checkpoints) ? race.checkpoints : [];
     const markerKind = markerMatch?.marker.kind;
@@ -365,8 +411,9 @@ function createCheckpointPassService(db) {
     const race = raceSnap.data();
     const pub = pubSnap.data();
     if (pub.raceId !== raceId || pub.status !== 'published' || pub.distanceLabel !== registration.distance) fail('Wrong race course.', 403);
-    const gun = raceGunTime(race, registration);
-    if (race.completedAt || !Number.isFinite(gun) || fixMs < gun) fail('Race is not active.', 409);
+    const timingWindow = await resolveRunnerTimingWindow(race, registration, raceId, actorUid);
+    const gun = timingWindow.startMs;
+    if (race.completedAt || !Number.isFinite(gun) || fixMs < gun || fixMs > timingWindow.endMs) fail('Race is not active.', 409);
     if (input.history !== undefined && (!Array.isArray(input.history) || input.history.length > 120)) fail('Invalid live tracking history.');
     const history = (input.history || []).map((sample) => {
       const at = Date.parse(sample?.fixAt || '');
@@ -506,8 +553,9 @@ function createCheckpointPassService(db) {
         rejected += 1;
         continue;
       }
-      const gun = raceGunTime(race, registration);
-      if (race.completedAt || !Number.isFinite(gun) || beacon.fixAtMs < gun) {
+      const relayWindow = await resolveRunnerTimingWindow(race, registration, raceId, registration.uid);
+      const gun = relayWindow.startMs;
+      if (race.completedAt || !Number.isFinite(gun) || beacon.fixAtMs < gun || beacon.fixAtMs > relayWindow.endMs) {
         rejected += 1;
         continue;
       }

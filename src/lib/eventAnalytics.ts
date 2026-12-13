@@ -315,7 +315,7 @@ export interface TopFinisherPreview {
   finishTime: string;
   finishSeconds: number;
   paceLabel: string;
-  timingMethod: 'chip' | 'gun' | 'transition';
+  timingMethod: 'chip' | 'gun' | 'transition' | 'virtual';
   overallRank: number;
 }
 

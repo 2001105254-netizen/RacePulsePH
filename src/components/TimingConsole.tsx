@@ -4,7 +4,7 @@ import { useWorkspaceHeader } from '../lib/workspaceHeader';
 import { useAndroidBackHandler } from '../lib/capacitorAndroid';
 import React, { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { doc, setDoc, updateDoc, deleteDoc, writeBatch, deleteField, collection, getDocs, query, where } from 'firebase/firestore';
+import { doc, setDoc, updateDoc, deleteDoc, writeBatch, deleteField, collection, getDocs, query, where, onSnapshot } from 'firebase/firestore';
 import { db } from '../firebase';
 import { isTestRace } from '../lib/raceModes';
 import {
@@ -66,7 +66,9 @@ import { buildChipReadId } from '../lib/chipReadId';
 import { buildCorralGunStartReads } from '../lib/corralGunStart';
 import { computeBackoffMs, parseRetryAfterSeconds } from '../lib/resilientFetch';
 import { consumeAuthenticatedRfidStream } from '../lib/rfidStream';
-import { Checkpoint, Race, ChipRead, MandatoryGearPenalty, RunnerProfile, RunnerResult, WaveTimingSettings } from '../types';
+import { Checkpoint, Race, ChipRead, MandatoryGearPenalty, RunnerProfile, RunnerResult, VirtualProofSubmission, WaveTimingSettings } from '../types';
+import { buildVirtualRaceResults, isVirtualRace } from '../lib/virtualRace';
+import VirtualProofsReviewPanel from './virtual/VirtualProofsReviewPanel';
 import { entryCategoryLabels, isUnnamedFreeSlot, runnerDivisionLabel, runnerEntryCategory, runnerWaveLabel } from '../lib/raceEntry';
 import { AlertTriangle, ArrowLeft, ArrowLeftRight, BookOpen, CheckCircle2, ChevronDown, Clock, Cpu, Database, Flag, FlaskConical, Headphones, Keyboard, ListChecks, Navigation, QrCode, Radio, RefreshCw, ScanLine, Settings, Smartphone, Trophy, Undo2, Users2, Wifi, WifiOff, X } from 'lucide-react';
 import type { StationSpoolSummary } from './timing/SpoolImportModal';
@@ -928,9 +930,37 @@ export function TimingConsoleForRace({
     return () => unsubscribe();
   }, [race.id, fixtureRunners]);
 
+  const [virtualProofs, setVirtualProofs] = useState<VirtualProofSubmission[]>([]);
+  const virtualRace = isVirtualRace(effectiveRace);
+
+  useEffect(() => {
+    if (!virtualRace || fixtureRunners) {
+      setVirtualProofs([]);
+      return;
+    }
+    const q = query(collection(db, 'virtualProofs'), where('raceId', '==', race.id));
+    const unsubscribe = onSnapshot(
+      q,
+      (snapshot) => {
+        const list: VirtualProofSubmission[] = [];
+        snapshot.forEach((docSnap) =>
+          list.push({ ...(docSnap.data() as VirtualProofSubmission), id: docSnap.id }),
+        );
+        setVirtualProofs(list);
+      },
+      (error) => {
+        console.warn('Virtual proofs listener failed:', error.message);
+      },
+    );
+    return () => unsubscribe();
+  }, [race.id, virtualRace, fixtureRunners]);
+
   const results = useMemo(
-    () => computeResults(effectiveRace.checkpoints, chipReads, runnerProfiles, effectiveRace.ageCategories || [], effectiveRace),
-    [effectiveRace, chipReads, runnerProfiles]
+    () =>
+      virtualRace
+        ? buildVirtualRaceResults(effectiveRace, runnerProfiles, virtualProofs, { chipReads })
+        : computeResults(effectiveRace.checkpoints, chipReads, runnerProfiles, effectiveRace.ageCategories || [], effectiveRace),
+    [virtualRace, effectiveRace, chipReads, runnerProfiles, virtualProofs]
   );
 
   // O(1) lookup indexes so 100+ runner start bursts validate without linear scans.
@@ -4885,7 +4915,21 @@ export function TimingConsoleForRace({
         </div>
       )}
 
-      {mode === 'record' && (
+      {mode === 'record' && virtualRace && (
+        <div className="flex-1 min-h-0 overflow-y-auto p-3 lg:p-5">
+          <VirtualProofsReviewPanel
+            race={effectiveRace}
+            runners={runnerProfiles}
+            proofs={virtualProofs}
+            chipReads={chipReads}
+            canVerify={can('timing.scan') || can('timing.correct') || can('roster.edit')}
+            canPublish={can('results.publish')}
+            canFinishRace={can('timing.finish')}
+          />
+        </div>
+      )}
+
+      {mode === 'record' && !virtualRace && (
         <div className="flex flex-col lg:flex-1 lg:min-h-0 lg:grid lg:grid-cols-[minmax(0,64fr)_minmax(0,36fr)] lg:grid-rows-[minmax(0,1fr)] gap-3 px-0 py-0 lg:p-4 lg:overflow-hidden">
           {/* Left 64% Desktop / Flow Below Capture on Mobile: Course Progress + Alerts + Feeds / Exceptions */}
           <section className="order-2 lg:order-none lg:col-start-1 lg:row-start-1 flex flex-col gap-3 lg:min-h-0 lg:flex-1">
