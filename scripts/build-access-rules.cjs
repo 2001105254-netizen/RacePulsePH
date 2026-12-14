@@ -313,7 +313,9 @@ block('match /races/{raceId}/coupons/{couponId}',`function canReadRaceCoupons(ra
     }`);
 source=source.replace("return organizerConfirmsManualPaymentWithPerm(managesRace(resource.data.raceId));", "return organizerConfirmsManualPaymentWithPerm(racePermission('payment.confirm', resource.data.raceId));");
 block('match /runners/{regId}',`match /runners/{regId} {
-      allow read: if racePermission('roster.view', resource.data.raceId) || (isSignedIn() && resource.data.uid == request.auth.uid && (permission('personal.register') || permission('personal.results') || permission('personal.bibs') || permission('personal.certificates')));
+      allow get: if (resource == null && isSignedIn() && regId.size() > request.auth.uid.size() + 1 && regId[0:request.auth.uid.size() + 1] == request.auth.uid + '_' && (permission('personal.register') || permission('personal.results') || permission('personal.bibs') || permission('personal.certificates')))
+        || (resource != null && (racePermission('roster.view', resource.data.raceId) || (isSignedIn() && resource.data.uid == request.auth.uid && (permission('personal.register') || permission('personal.results') || permission('personal.bibs') || permission('personal.certificates')))));
+      allow list: if racePermission('roster.view', resource.data.raceId) || (isSignedIn() && resource.data.uid == request.auth.uid && (permission('personal.register') || permission('personal.results') || permission('personal.bibs') || permission('personal.certificates')));
       allow create: if isValidRunnerProfile(request.resource.data) && hasValidRegistrationId(regId, request.resource.data)
         && !('kitClaimedAt' in request.resource.data) && !('chipId' in request.resource.data) && !('startsAfterBib' in request.resource.data)
         && ((permission('personal.register') && request.resource.data.uid == request.auth.uid && !request.resource.data.get('isFreeSlot', false) && selfRegistrationAllowedWithRole(request.resource.data, role))

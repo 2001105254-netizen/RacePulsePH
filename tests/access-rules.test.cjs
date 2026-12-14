@@ -4374,6 +4374,111 @@ test('organizer with legacy sparse permissions map can save full multi-field rac
   }));
 });
 
+test('first-time runner can get own non-existent registration doc and complete full runTransaction registration (free and manual payment)', async () => {
+  await env.withSecurityRulesDisabled(async (ctx) => {
+    const root = ctx.firestore();
+    await setDoc(doc(root, 'races', 'race_first_reg_free'), {
+      id: 'race_first_reg_free',
+      createdBy: 'organizer',
+      createdAt: '2026-01-01',
+      name: 'First-Time Free Race',
+      date: '2026-12-20',
+      registrationOpen: true,
+      checkpoints: [],
+      distances: [{ id: '5K', label: '5K', km: 5, price: 0 }],
+    });
+    await setDoc(doc(root, 'races', 'race_first_reg_manual'), {
+      id: 'race_first_reg_manual',
+      createdBy: 'organizer',
+      createdAt: '2026-01-01',
+      name: 'First-Time Manual Payment Race',
+      date: '2026-12-21',
+      registrationOpen: true,
+      manualPaymentEnabled: true,
+      checkpoints: [],
+      distances: [{ id: '10K', label: '10K', km: 10, price: 850 }],
+    });
+  });
+
+  const runnerDb = db('runner');
+
+  // Own non-existent registration doc getDoc succeeds and reports exists() === false.
+  const missingOwnSnap = await assertSucceeds(getDoc(doc(runnerDb, 'runners', 'runner_race_first_reg_free')));
+  assert.equal(missingOwnSnap.exists(), false);
+
+  // Another user's non-existent registration doc, prefix collision, empty raceId, and unauthenticated getDoc all fail.
+  await assertFails(getDoc(doc(runnerDb, 'runners', 'other_race_first_reg_free')));
+  await assertFails(getDoc(doc(runnerDb, 'runners', 'runner2_race_first_reg_free')));
+  await assertFails(getDoc(doc(runnerDb, 'runners', 'runner_')));
+  await assertFails(getDoc(doc(env.unauthenticatedContext().firestore(), 'runners', 'runner_race_first_reg_free')));
+
+  // Full first-time registration transaction for a free race: tx.get(runnerRef), tx.get(counterRef), tx.set(counterRef), tx.set(runnerRef).
+  const freeRunnerRef = doc(runnerDb, 'runners', 'runner_race_first_reg_free');
+  const freeCounterRef = doc(runnerDb, 'bibCounters', 'race_first_reg_free_5K_solo');
+  await assertSucceeds(runTransaction(runnerDb, async (tx) => {
+    const [existingSnap, counterSnap] = await Promise.all([
+      tx.get(freeRunnerRef),
+      tx.get(freeCounterRef),
+    ]);
+    assert.equal(existingSnap.exists(), false);
+    const next = (counterSnap.exists() ? Number(counterSnap.data().count || 0) : 0) + 1;
+    tx.set(freeCounterRef, { count: next, raceId: 'race_first_reg_free' });
+    tx.set(freeRunnerRef, {
+      uid: 'runner',
+      raceId: 'race_first_reg_free',
+      fullName: 'RUNNER ONE',
+      firstName: 'RUNNER',
+      lastName: 'ONE',
+      bibNumber: '5-001',
+      distance: '5K',
+      entryCategory: 'solo',
+      gender: 'male',
+      age: 28,
+      emergencyContactName: 'JANE DOE',
+      emergencyContactPhone: '09171234567',
+      shirtSize: 'M',
+      createdAt: '2026-12-14T09:00:00Z',
+      termsAcceptedAt: '2026-12-14T09:00:00Z',
+      marketingOptIn: false,
+    });
+  }));
+
+  // Full first-time registration transaction for a manual-payment race.
+  const manualRunnerRef = doc(runnerDb, 'runners', 'runner_race_first_reg_manual');
+  const manualCounterRef = doc(runnerDb, 'bibCounters', 'race_first_reg_manual_10K_solo');
+  await assertSucceeds(runTransaction(runnerDb, async (tx) => {
+    const [existingSnap, counterSnap] = await Promise.all([
+      tx.get(manualRunnerRef),
+      tx.get(manualCounterRef),
+    ]);
+    assert.equal(existingSnap.exists(), false);
+    const next = (counterSnap.exists() ? Number(counterSnap.data().count || 0) : 0) + 1;
+    tx.set(manualCounterRef, { count: next, raceId: 'race_first_reg_manual' });
+    tx.set(manualRunnerRef, {
+      uid: 'runner',
+      raceId: 'race_first_reg_manual',
+      fullName: 'RUNNER ONE',
+      firstName: 'RUNNER',
+      lastName: 'ONE',
+      bibNumber: '10-001',
+      distance: '10K',
+      entryCategory: 'solo',
+      gender: 'male',
+      age: 28,
+      emergencyContactName: 'JANE DOE',
+      emergencyContactPhone: '09171234567',
+      shirtSize: 'M',
+      createdAt: '2026-12-14T09:05:00Z',
+      termsAcceptedAt: '2026-12-14T09:05:00Z',
+      marketingOptIn: false,
+      paymentStatus: 'pending',
+      paymentMethod: 'manual',
+      paymentAmount: 850,
+      paymentReference: 'GCASH-20261214',
+    });
+  }));
+});
+
 
 
 
