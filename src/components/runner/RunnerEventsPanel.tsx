@@ -3105,7 +3105,7 @@ export default function RunnerEventsPanel({
                           : selectedRace.onlinePaymentEnabled && finalEntryFee > 0
                             ? `Continue to checkout (PHP ${finalEntryFee.toFixed(2)})`
                             : !selectedRace.onlinePaymentEnabled && selectedRace.manualPaymentEnabled && finalEntryFee > 0
-                              ? `Reserve slot (PHP ${finalEntryFee.toFixed(2)})`
+                              ? `Register to this race (PHP ${finalEntryFee.toFixed(2)})`
                               : 'Save Race Registration'}
                     </span>
                   </button>
@@ -3300,7 +3300,7 @@ export default function RunnerEventsPanel({
                     : selectedRace.onlinePaymentEnabled && finalEntryFee > 0
                       ? `Checkout (PHP ${finalEntryFee.toFixed(2)})`
                       : !selectedRace.onlinePaymentEnabled && selectedRace.manualPaymentEnabled && finalEntryFee > 0
-                        ? `Reserve Slot (PHP ${finalEntryFee.toFixed(2)})`
+                        ? `Register to This Race (PHP ${finalEntryFee.toFixed(2)})`
                         : 'Save Registration'}
               </span>
             </button>

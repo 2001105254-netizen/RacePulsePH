@@ -188,7 +188,7 @@ export const ANDROID_GUIDE_STEPS: readonly AndroidGuideStep[] = [
         id: 'manual',
         title: 'Manual Transfer',
         badge: 'Paste Ref · Reserve',
-        summary: 'Scan the organizer QR or transfer via GCash or bank, enter your reference number, then tap Reserve Slot.',
+        summary: 'Scan the organizer QR or transfer via GCash or bank, enter your reference number, then tap Register to This Race.',
         icon: 'manual',
       },
       {
