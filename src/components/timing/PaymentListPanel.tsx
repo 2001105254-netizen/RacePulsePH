@@ -65,9 +65,10 @@ export function PaymentListPanel({ race, runnerProfiles }: PaymentListPanelProps
     const couponDetail = runner.couponCode
       ? `, coupon ${runner.couponCode} (-₱${Math.max(0, Number(runner.discountAmount || 0)).toFixed(2)})`
       : '';
+    const registeredAt = runner.createdAt ? `, registered ${formatDateTime(runner.createdAt)}` : '';
     const approved = await confirm({
       title: `Confirm payment for bib #${runner.bibNumber}?`,
-      message: `${runner.fullName}, ₱${amount.toFixed(2)}${couponDetail}, reference: ${reference}. Confirm only after verifying this transaction in your GCash, bank, or cash record.`,
+      message: `${runner.fullName}, ₱${amount.toFixed(2)}${couponDetail}, reference: ${reference}${registeredAt}. Confirm only after verifying this transaction in your GCash, bank, or cash record.`,
       confirmLabel: 'Confirm payment',
       cancelLabel: 'Cancel',
     });
@@ -204,7 +205,8 @@ export function PaymentListPanel({ race, runnerProfiles }: PaymentListPanelProps
                     </span>
                   )}
                   {runner.paymentReference && <span className="font-mono break-all">Ref: {runner.paymentReference}</span>}
-                  {runner.paymentPaidAt && <span>Confirmed {formatDateTime(runner.paymentPaidAt)}</span>}
+                  {runner.createdAt && <span className="tabular-nums">Reg: {formatDateTime(runner.createdAt)}</span>}
+                  {runner.paymentPaidAt && <span className="tabular-nums">Paid: {formatDateTime(runner.paymentPaidAt)}</span>}
                 </div>
               </div>
               <div className="flex shrink-0 items-center gap-3 sm:flex-col sm:items-end sm:gap-1">
