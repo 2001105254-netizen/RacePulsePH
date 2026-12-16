@@ -1,9 +1,10 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { deleteDoc, deleteField, doc, updateDoc, writeBatch } from 'firebase/firestore';
-import { QrCode, RefreshCw, Cpu, Keyboard, Search, Pencil } from 'lucide-react';
+import { QrCode, RefreshCw, Cpu, Keyboard, Search, Pencil, CheckCircle2 } from 'lucide-react';
 import { db } from '../../firebase';
 import { useAccess } from '../../lib/access';
 import type { RunnerEditPersistPayload } from '../../lib/runnerEdit';
+import { isVirtualRace } from '../../lib/virtualRace';
 import { ChipRead, Race, RunnerProfile } from '../../types';
 import QrScannerModal from '../QrScannerModal';
 import { useFeedback } from '../ui/FeedbackProvider';
@@ -45,6 +46,8 @@ export function ChipAssignmentPanel({
   const rightPanelRef = useRef<HTMLElement>(null);
 
   const canQuickEdit = can('roster.edit') || can('roster.bibs');
+  const virtualRace = isVirtualRace(race);
+  const canScanKitQr = virtualRace ? (can('roster.kits') || can('roster.view') || canQuickEdit) : can('roster.chips');
 
   const foundRunner = useMemo(
     () => runnerProfiles.find((r) => normalizeScanValue(r.bibNumber) === normalizeScanValue(bibInput)),
@@ -52,8 +55,8 @@ export function ChipAssignmentPanel({
   );
 
   useEffect(() => {
-    if (foundRunner && rightTab === 'assign' && !editingRunner) chipInputRef.current?.focus();
-  }, [foundRunner, rightTab, editingRunner]);
+    if (!virtualRace && foundRunner && rightTab === 'assign' && !editingRunner) chipInputRef.current?.focus();
+  }, [virtualRace, foundRunner, rightTab, editingRunner]);
 
   useEffect(() => {
     if (!foundRunner) setEditingRunner(false);
@@ -95,10 +98,11 @@ export function ChipAssignmentPanel({
     const sorted = [...runnerProfiles].sort((a, b) => a.bibNumber.localeCompare(b.bibNumber, undefined, { numeric: true }));
     return sorted.filter((r) => {
       const matchesSearch = !term || r.bibNumber.toUpperCase().includes(term) || r.fullName.toUpperCase().includes(term);
-      const matchesFilter = rosterFilter === 'all' || (rosterFilter === 'assigned' ? !!r.chipId : !r.chipId);
+      const isDone = virtualRace ? !!r.kitClaimedAt : !!r.chipId;
+      const matchesFilter = rosterFilter === 'all' || (rosterFilter === 'assigned' ? isDone : !isDone);
       return matchesSearch && matchesFilter;
     });
-  }, [runnerProfiles, rosterSearch, rosterFilter]);
+  }, [runnerProfiles, rosterSearch, rosterFilter, virtualRace]);
 
   const handleAssign = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -280,19 +284,23 @@ export function ChipAssignmentPanel({
     return true;
   };
 
-  const progressPct = runnerProfiles.length ? Math.round((assignedCount / runnerProfiles.length) * 100) : 0;
+  const progressPct = runnerProfiles.length
+    ? Math.round(((virtualRace ? kitClaimedCount : assignedCount) / runnerProfiles.length) * 100)
+    : 0;
 
   return (
     <div className="flex flex-col lg:flex-1 lg:min-h-0 lg:grid lg:grid-cols-[minmax(0,64fr)_minmax(0,36fr)] gap-3 lg:gap-4 lg:overflow-hidden">
-      {/* Left 64% Desktop / Bottom Mobile: Chip Assignment Roster */}
+      {/* Left 64% Desktop / Bottom Mobile: Chip Assignment / Kit Claim Roster */}
       <section className="order-2 lg:order-1 flex flex-col glass-panel p-4 gap-3 lg:min-h-0 lg:flex-1">
         <div className="flex flex-wrap items-center justify-between gap-2 shrink-0">
           <div>
             <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-primary)]">
-              Chip Assignment Roster
+              {virtualRace ? 'Race Kit Claim Roster' : 'Chip Assignment Roster'}
             </h3>
             <p className="text-xs text-[var(--text-secondary)] mt-1 tabular-nums">
-              {kitClaimedCount} kits claimed &bull; {assignedCount} / {runnerProfiles.length} chips assigned ({progressPct}%)
+              {virtualRace
+                ? `${kitClaimedCount} / ${runnerProfiles.length} kits claimed (${progressPct}%)`
+                : `${kitClaimedCount} kits claimed • ${assignedCount} / ${runnerProfiles.length} chips assigned (${progressPct}%)`}
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -307,7 +315,9 @@ export function ChipAssignmentPanel({
                     : 'glass-inset border-[var(--border-default)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
                 }`}
               >
-                {filter}
+                {virtualRace
+                  ? (filter === 'unassigned' ? 'Unclaimed' : filter === 'assigned' ? 'Claimed' : 'All')
+                  : filter}
               </button>
             ))}
           </div>
@@ -354,11 +364,11 @@ export function ChipAssignmentPanel({
                 <span className={`font-mono text-xs font-semibold shrink-0 max-w-[7.5rem] sm:max-w-[10rem] truncate ${
                   r.kitClaimedAt
                     ? 'text-emerald-700 dark:text-emerald-400'
-                    : r.chipId
+                    : !virtualRace && r.chipId
                       ? 'text-amber-800 dark:text-amber-300'
                       : 'text-[var(--text-secondary)]'
                 }`}>
-                  {r.kitClaimedAt ? 'KIT CLAIMED' : r.chipId || 'UNASSIGNED'}
+                  {r.kitClaimedAt ? 'KIT CLAIMED' : virtualRace ? 'UNCLAIMED' : r.chipId || 'UNASSIGNED'}
                 </span>
               </button>
               {canQuickEdit && (
@@ -392,7 +402,7 @@ export function ChipAssignmentPanel({
                   : 'glass-inset border-[var(--border-default)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
               }`}
             >
-              Assign Chip
+              {virtualRace ? 'Kit Claim' : 'Assign Chip'}
             </button>
             {can('roster.add') && (
               <button
@@ -473,12 +483,32 @@ export function ChipAssignmentPanel({
             <div className="space-y-6">
               <div>
                 <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-primary)] flex items-center gap-2">
-                  <Cpu className="w-4 h-4 text-red-700 dark:text-red-400" aria-hidden="true" /> Race Kit Assignment
+                  {virtualRace ? (
+                    <QrCode className="w-4 h-4 text-red-700 dark:text-red-400" aria-hidden="true" />
+                  ) : (
+                    <Cpu className="w-4 h-4 text-red-700 dark:text-red-400" aria-hidden="true" />
+                  )}
+                  {virtualRace ? 'Race Kit Claiming' : 'Race Kit Assignment'}
                 </h3>
-                <p className="text-xs text-[var(--text-secondary)] mt-2 leading-relaxed">Select a bib, scan one chip with the USB keyboard scanner, then verify before assigning.</p>
+                <p className="text-xs text-[var(--text-secondary)] mt-2 leading-relaxed">
+                  {virtualRace
+                    ? 'No timing chip needed for virtual races. Scan the runner QR code or type their bib number to release their race kit.'
+                    : 'Select a bib, scan one chip with the USB keyboard scanner, then verify before assigning.'}
+                </p>
               </div>
 
-              <form onSubmit={handleAssign} className="timing-kit-fields">
+              {virtualRace && canScanKitQr && (
+                <button
+                  type="button"
+                  onClick={() => setShowBibScanner(true)}
+                  className="w-full min-h-11 px-4 rounded-xl bg-red-700 hover:bg-red-600 text-white text-xs font-semibold uppercase tracking-wider inline-flex items-center justify-center gap-2 transition-colors"
+                >
+                  <QrCode className="w-4 h-4" aria-hidden="true" />
+                  <span>Scan Runner QR for Kit Claim</span>
+                </button>
+              )}
+
+              <form onSubmit={virtualRace ? (e) => e.preventDefault() : handleAssign} className="timing-kit-fields">
                 <div>
                   <label htmlFor="timing-kit-bib" className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] mb-2">Bib Number</label>
                   <div className="flex gap-2">
@@ -493,12 +523,12 @@ export function ChipAssignmentPanel({
                       className="min-w-0 flex-1 min-h-11 glass-inset px-4 py-2 text-sm font-semibold font-mono tracking-wider text-[var(--text-primary)] placeholder-[var(--text-secondary)] focus:outline-none focus:ring-2 focus:ring-red-600/50 disabled:opacity-50"
                     />
                     <button
-                      hidden={!can('roster.chips')}
+                      hidden={!canScanKitQr}
                       type="button"
                       onClick={() => setShowBibScanner(true)}
                       className="min-w-11 min-h-11 px-3 rounded-xl border border-[var(--border-strong)] bg-[var(--surface-inset)] hover:border-red-600 hover:text-red-700 dark:hover:text-red-400 text-[var(--text-primary)] flex items-center justify-center transition-colors"
-                      title="Scan race bib QR"
-                      aria-label="Scan race bib QR"
+                      title={virtualRace ? 'Scan runner Race Kit QR' : 'Scan race bib QR'}
+                      aria-label={virtualRace ? 'Scan runner Race Kit QR' : 'Scan race bib QR'}
                     >
                       <QrCode className="w-4 h-4" aria-hidden="true" />
                     </button>
@@ -526,9 +556,11 @@ export function ChipAssignmentPanel({
                         )}
                       </div>
                       <div className="flex flex-col items-start sm:items-end gap-1.5 shrink-0 max-w-full">
-                        <span className={`text-xs font-semibold uppercase tracking-wide px-3 py-1 rounded-full max-w-full truncate ${foundRunner.chipId ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border border-emerald-700/25' : 'bg-amber-500/10 text-amber-800 dark:text-amber-300 border border-amber-700/25'}`}>
-                          {foundRunner.chipId ? `Chip: ${foundRunner.chipId}` : 'No Chip Yet'}
-                        </span>
+                        {!virtualRace && (
+                          <span className={`text-xs font-semibold uppercase tracking-wide px-3 py-1 rounded-full max-w-full truncate ${foundRunner.chipId ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border border-emerald-700/25' : 'bg-amber-500/10 text-amber-800 dark:text-amber-300 border border-amber-700/25'}`}>
+                            {foundRunner.chipId ? `Chip: ${foundRunner.chipId}` : 'No Chip Yet'}
+                          </span>
+                        )}
                         <span className={`text-xs font-semibold uppercase tracking-wide ${foundRunner.kitClaimedAt ? 'text-emerald-700 dark:text-emerald-400' : 'text-[var(--text-secondary)]'}`}>
                           {foundRunner.kitClaimedAt ? 'Kit claimed' : 'Kit not claimed'}
                         </span>
@@ -549,51 +581,66 @@ export function ChipAssignmentPanel({
                   )
                 )}
 
-                <fieldset className="space-y-3" disabled={!can('roster.chips')}>
-                  <div>
-                    <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
-                      <label htmlFor="timing-kit-chip" className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">Chip ID</label>
-                      <span className="text-xs font-semibold flex items-center gap-1 text-emerald-700 dark:text-emerald-400"><Keyboard className="w-3.5 h-3.5" aria-hidden="true" /> Keyboard only</span>
+                {!virtualRace && (
+                  <fieldset className="space-y-3" disabled={!can('roster.chips')}>
+                    <div>
+                      <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                        <label htmlFor="timing-kit-chip" className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">Chip ID</label>
+                        <span className="text-xs font-semibold flex items-center gap-1 text-emerald-700 dark:text-emerald-400"><Keyboard className="w-3.5 h-3.5" aria-hidden="true" /> Keyboard only</span>
+                      </div>
+                      <input
+                        id="timing-kit-chip"
+                        ref={chipInputRef}
+                        type="text"
+                        placeholder="SCAN CHIP WITH KEYBOARD"
+                        value={chipInput}
+                        onChange={(e) => setChipInput(e.target.value.toUpperCase())}
+                        onKeyDown={(event) => {
+                          if (event.key !== 'Enter') return;
+                          event.preventDefault();
+                          if (chipInput.trim()) setFeedback({ type: 'success', text: 'Chip captured. Verify the runner and chip ID, then click Assign Chip.' });
+                        }}
+                        autoComplete="off"
+                        autoCapitalize="characters"
+                        disabled={!foundRunner}
+                        className="w-full min-h-11 glass-inset px-4 py-2 text-sm font-semibold font-mono tracking-wider text-[var(--text-primary)] placeholder-[var(--text-secondary)] focus:outline-none focus:ring-2 focus:ring-red-600/50 disabled:opacity-50"
+                      />
+                      <p className="text-xs text-[var(--text-secondary)] mt-3 leading-relaxed">VF-787P bridge reads are disabled here to prevent nearby chips from mixing.</p>
                     </div>
-                    <input
-                      id="timing-kit-chip"
-                      ref={chipInputRef}
-                      type="text"
-                      placeholder="SCAN CHIP WITH KEYBOARD"
-                      value={chipInput}
-                      onChange={(e) => setChipInput(e.target.value.toUpperCase())}
-                      onKeyDown={(event) => {
-                        if (event.key !== 'Enter') return;
-                        event.preventDefault();
-                        if (chipInput.trim()) setFeedback({ type: 'success', text: 'Chip captured. Verify the runner and chip ID, then click Assign Chip.' });
-                      }}
-                      autoComplete="off"
-                      autoCapitalize="characters"
-                      disabled={!foundRunner}
-                      className="w-full min-h-11 glass-inset px-4 py-2 text-sm font-semibold font-mono tracking-wider text-[var(--text-primary)] placeholder-[var(--text-secondary)] focus:outline-none focus:ring-2 focus:ring-red-600/50 disabled:opacity-50"
-                    />
-                    <p className="text-xs text-[var(--text-secondary)] mt-3 leading-relaxed">VF-787P bridge reads are disabled here to prevent nearby chips from mixing.</p>
-                  </div>
 
-                  <button
-                    type="submit"
-                    disabled={saving || !foundRunner}
-                    className="w-full min-h-11 text-xs font-semibold uppercase tracking-wider px-4 rounded-xl text-white bg-red-700 hover:bg-red-600 flex items-center justify-center gap-2 transition-colors disabled:opacity-60"
-                  >
-                    {saving ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Cpu className="w-4 h-4" />} Assign Chip
-                  </button>
-                </fieldset>
+                    <button
+                      type="submit"
+                      disabled={saving || !foundRunner}
+                      className="w-full min-h-11 text-xs font-semibold uppercase tracking-wider px-4 rounded-xl text-white bg-red-700 hover:bg-red-600 flex items-center justify-center gap-2 transition-colors disabled:opacity-60"
+                    >
+                      {saving ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Cpu className="w-4 h-4" />} Assign Chip
+                    </button>
+                  </fieldset>
+                )}
               </form>
 
               {foundRunner && (
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
-                  {foundRunner.chipId && (
+                  {!virtualRace && foundRunner.chipId && (
                     <button hidden={!can('roster.chips')} type="button" onClick={handleUnassign} disabled={saving} className="min-h-11 glass-inset px-3 py-2 text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] hover:text-red-700 dark:hover:text-red-400 disabled:opacity-50 transition-colors">
                       Remove assigned chip
                     </button>
                   )}
-                  <button hidden={!can('roster.kits')} type="button" onClick={handleKitClaim} disabled={saving} className={`min-h-11 glass-inset px-3 py-2 text-xs font-semibold uppercase tracking-wider disabled:opacity-50 transition-colors ${foundRunner.kitClaimedAt ? 'text-emerald-700 dark:text-emerald-400 hover:text-red-700' : 'text-[var(--text-secondary)] hover:text-emerald-700 dark:hover:text-emerald-400'}`}>
-                    {foundRunner.kitClaimedAt ? 'Undo kit claimed' : 'Mark kit claimed'}
+                  <button
+                    hidden={!can('roster.kits')}
+                    type="button"
+                    onClick={handleKitClaim}
+                    disabled={saving}
+                    className={`${virtualRace ? 'sm:col-span-2 rounded-xl inline-flex items-center justify-center gap-2 ' : ''}${
+                      virtualRace && !foundRunner.kitClaimedAt
+                        ? 'bg-emerald-700 hover:bg-emerald-600 text-white'
+                        : foundRunner.kitClaimedAt
+                          ? 'glass-inset text-emerald-700 dark:text-emerald-400 hover:text-red-700'
+                          : 'glass-inset text-[var(--text-secondary)] hover:text-emerald-700 dark:hover:text-emerald-400'
+                    } min-h-11 px-3 py-2 text-xs font-semibold uppercase tracking-wider disabled:opacity-50 transition-colors`}
+                  >
+                    {virtualRace && <CheckCircle2 className="w-4 h-4" aria-hidden="true" />}
+                    <span>{foundRunner.kitClaimedAt ? 'Undo kit claimed' : 'Mark kit claimed'}</span>
                   </button>
                   {foundRunner.paymentStatus === 'pending' && foundRunner.paymentMethod === 'manual' && (
                     <button hidden={!can('payment.confirm')} type="button" onClick={handleConfirmManualPayment} disabled={saving} className="min-h-11 glass-inset px-3 py-2 text-xs font-semibold uppercase tracking-wider text-amber-800 dark:text-amber-300 hover:text-emerald-700 dark:hover:text-emerald-400 disabled:opacity-50 transition-colors">
@@ -622,9 +669,13 @@ export function ChipAssignmentPanel({
           onScanSuccess={handleBibScan}
           successMessage=""
           errorMessage={feedback?.type === 'error' ? feedback.text : ''}
-          title="Select Runner by Bib"
-          subtitle="SCAN THE RUNNER'S RACE BIB QR"
-          instructions="Scan a RacePulsePH bib QR code to select its runner for kit assignment."
+          title={virtualRace ? 'Scan Runner QR for Kit Claim' : 'Select Runner by Bib'}
+          subtitle={virtualRace ? "SCAN THE RUNNER'S RACE KIT QR" : "SCAN THE RUNNER'S RACE BIB QR"}
+          instructions={
+            virtualRace
+              ? 'Scan the runner Race Pass QR code to verify their registration and mark their race kit claimed.'
+              : 'Scan a RacePulsePH bib QR code to select its runner for kit assignment.'
+          }
         />
       )}
     </div>

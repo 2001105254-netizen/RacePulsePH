@@ -4099,7 +4099,7 @@ export function TimingConsoleForRace({
   };
 
   const canPaymentsTab = can('payment.confirm') || can('revenue.view');
-  const preRaceSubTabs = getSubTabsForWorkspace('pre-race', { canPayments: canPaymentsTab });
+  const preRaceSubTabs = getSubTabsForWorkspace('pre-race', { canPayments: canPaymentsTab, isVirtual: virtualRace });
   const workspaceIcons: Record<TimingWorkspaceId, typeof Radio> = {
     'pre-race': Users2,
     'start-line': Flag,

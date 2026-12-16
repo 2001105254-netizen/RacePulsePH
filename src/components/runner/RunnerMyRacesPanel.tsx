@@ -37,6 +37,7 @@ import RaceFramesCard from '../frames/RaceFramesCard';
 import EventCourseRunnerPanel from '../routes/LazyEventCourseRunnerPanel';
 import VirtualRunProofCard from '../virtual/VirtualRunProofCard';
 import { TimingChipDot } from '../ui/KineticTelemetry';
+import DialogSurface from '../ui/DialogSurface';
 import RaceTimeText from '../ui/RaceTimeText';
 import {
   RunnerFilterRail,
@@ -108,6 +109,13 @@ function buildProgressSteps(
   if (isVirtualRace(race)) {
     return [
       { id: 'registered', label: 'Registered', detail: 'Race bib issued', completed: true, timestamp: runnerProfile.createdAt },
+      {
+        id: 'kit',
+        label: 'Kit claimed',
+        detail: runnerProfile.kitClaimedAt ? 'Kit released' : 'Show QR at kit desk',
+        completed: !!runnerProfile.kitClaimedAt,
+        timestamp: runnerProfile.kitClaimedAt,
+      },
       {
         id: 'start',
         label: 'Start Proof Photo',
@@ -597,6 +605,79 @@ function CheckpointSplitList({
   );
 }
 
+function QuickRaceQrModal({
+  runnerProfile,
+  race,
+  onClose,
+}: {
+  runnerProfile: RunnerProfile;
+  race: Race | undefined;
+  onClose: () => void;
+}) {
+  const virtualRace = isVirtualRace(race);
+  const qrValue = `RPCHIPv1|${runnerProfile.raceId}|${runnerProfile.bibNumber}`;
+  return (
+    <DialogSurface
+      variant="modal"
+      maxWidthCss="24rem"
+      titleId="runner-quick-qr-title"
+      descriptionId="runner-quick-qr-desc"
+      onRequestClose={onClose}
+      bodyClassName="p-5 sm:p-6 space-y-4 text-center"
+    >
+      <div className="space-y-1">
+        <p className="text-xs font-semibold uppercase tracking-wider text-red-700 dark:text-red-400">
+          {virtualRace ? 'Race Kit Claim QR' : 'Race Pass QR'}
+        </p>
+        <h2 id="runner-quick-qr-title" className="text-base font-display font-semibold text-[var(--text-primary)]">
+          {race?.name || 'Registered Race Event'}
+        </h2>
+        <p id="runner-quick-qr-desc" className="text-xs text-[var(--text-secondary)]">
+          {virtualRace
+            ? 'Show this QR code to the organizer at the race kit claiming desk.'
+            : 'Show this QR code to the organizer for kit claiming and check-in.'}
+        </p>
+      </div>
+
+      <div className="mx-auto inline-flex flex-col items-center rounded-2xl bg-white p-4 border border-[var(--border-default)] shadow-sm">
+        <QRCodeSVG value={qrValue} size={220} level="M" />
+      </div>
+
+      <div className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] p-3 space-y-1">
+        <p className="font-mono text-xl font-semibold tabular-nums text-red-700 dark:text-red-400">
+          #{runnerProfile.bibNumber}
+        </p>
+        <p className="text-sm font-semibold text-[var(--text-primary)] truncate">
+          {runnerProfile.fullName}
+        </p>
+        <div className="flex flex-wrap items-center justify-center gap-2 pt-1 text-xs">
+          <span className="font-mono font-semibold text-[var(--text-secondary)]">{runnerProfile.distance}</span>
+          {runnerProfile.shirtSize && (
+            <span className="font-mono text-[var(--text-secondary)]">· Shirt {runnerProfile.shirtSize}</span>
+          )}
+          <span
+            className={`px-2 py-0.5 rounded-full font-semibold ${
+              runnerProfile.kitClaimedAt
+                ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400'
+                : 'bg-amber-500/15 text-amber-800 dark:text-amber-300'
+            }`}
+          >
+            {runnerProfile.kitClaimedAt ? 'Kit claimed' : 'Kit ready to claim'}
+          </span>
+        </div>
+      </div>
+
+      <button
+        type="button"
+        onClick={onClose}
+        className="min-h-11 w-full rounded-xl bg-red-700 hover:bg-red-600 text-white text-xs font-semibold uppercase tracking-wider transition-colors cursor-pointer"
+      >
+        Close QR
+      </button>
+    </DialogSurface>
+  );
+}
+
 function ActiveRunMobileView({
   runnerProfile,
   race,
@@ -617,6 +698,8 @@ function ActiveRunMobileView({
   const qrSectionRef = useRef<HTMLDivElement | null>(null);
   const [downloadingCert, setDownloadingCert] = useState(false);
   const [certError, setCertError] = useState('');
+  const [showQuickQr, setShowQuickQr] = useState(false);
+  const raceIsVirtual = isVirtualRace(activeRace);
 
   const completedCount = steps.filter((s) => s.completed).length;
   const currentStep = [...steps].reverse().find((step) => step.completed) || steps[0];
@@ -745,29 +828,40 @@ function ActiveRunMobileView({
 
           <div className="flex items-center gap-2">
             {certEval?.eligible && activeRace && can('personal.certificates') ? (
-              <button
-                type="button"
-                disabled={downloadingCert}
-                onClick={handleDownloadCertificate}
-                className="min-h-11 flex-1 px-4 rounded-xl bg-red-700 hover:bg-red-600 text-white text-xs font-semibold inline-flex items-center justify-center gap-2 disabled:opacity-60 cursor-pointer"
-              >
-                {downloadingCert ? <RefreshCw className="w-4 h-4 motion-safe:animate-spin" aria-hidden="true" /> : <FileDown className="w-4 h-4" aria-hidden="true" />}
-                <span>
-                  {downloadingCert
-                    ? 'Preparing Certificate...'
-                    : certEval.isDnf
-                      ? 'Download DNF Certificate'
-                      : 'Download E-Certificate'}
-                </span>
-              </button>
+              <>
+                <button
+                  type="button"
+                  disabled={downloadingCert}
+                  onClick={handleDownloadCertificate}
+                  className="min-h-11 flex-1 px-4 rounded-xl bg-red-700 hover:bg-red-600 text-white text-xs font-semibold inline-flex items-center justify-center gap-2 disabled:opacity-60 cursor-pointer"
+                >
+                  {downloadingCert ? <RefreshCw className="w-4 h-4 motion-safe:animate-spin" aria-hidden="true" /> : <FileDown className="w-4 h-4" aria-hidden="true" />}
+                  <span>
+                    {downloadingCert
+                      ? 'Preparing Certificate...'
+                      : certEval.isDnf
+                        ? 'Download DNF Certificate'
+                        : 'Download E-Certificate'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowQuickQr(true)}
+                  aria-label="Show Race Kit QR code"
+                  className="min-h-11 min-w-11 px-3 rounded-xl border border-[var(--border-default)] bg-[var(--surface-inset)] text-xs font-semibold text-[var(--text-primary)] inline-flex items-center justify-center gap-1.5 shrink-0 cursor-pointer"
+                >
+                  <QrCode className="w-4 h-4 text-red-700 dark:text-red-400" aria-hidden="true" />
+                  <span className="hidden min-[360px]:inline">QR</span>
+                </button>
+              </>
             ) : (
               <button
                 type="button"
-                onClick={scrollToQr}
+                onClick={() => setShowQuickQr(true)}
                 className="min-h-11 flex-1 px-4 rounded-xl bg-red-700 hover:bg-red-600 text-white text-xs font-semibold inline-flex items-center justify-center gap-2 cursor-pointer"
               >
                 <QrCode className="w-4 h-4" aria-hidden="true" />
-                <span>Checkpoint QR &amp; Splits</span>
+                <span>{raceIsVirtual ? 'Show Race Kit QR' : 'Show Race Pass QR'}</span>
               </button>
             )}
             {can('personal.engraving') && onOpenEngraving && (
@@ -791,26 +885,42 @@ function ActiveRunMobileView({
           )}
         </section>
 
-        {/* Laminated Checkpoint Bib QR */}
+        {/* Laminated Checkpoint / Race Kit Bib QR */}
         <div ref={qrSectionRef} className="rp-bib-pass-shell p-3 space-y-2.5 scroll-mt-24">
           <div className="flex items-center justify-between gap-3">
             <div className="min-w-0">
               <div className="flex items-center gap-1.5">
                 <TimingChipDot />
                 <h3 className="text-xs font-semibold font-display uppercase tracking-wider text-[var(--text-secondary)]">
-                  Checkpoint Bib QR
+                  {raceIsVirtual ? 'Race Kit Claim QR' : 'Checkpoint Bib QR'}
                 </h3>
               </div>
               <p className="text-xs text-[var(--text-secondary)] mt-0.5">
-                Show at check-in, start, and finish gates.
+                {raceIsVirtual
+                  ? 'Show to the organizer to claim your race kit.'
+                  : 'Show at kit desk, check-in, start, and finish gates.'}
               </p>
-              <p className="mt-1 font-mono text-lg font-semibold tabular-nums text-red-700 dark:text-red-400">
-                #{runnerProfile.bibNumber}
-              </p>
+              <div className="mt-1.5 flex flex-wrap items-center gap-2">
+                <p className="font-mono text-lg font-semibold tabular-nums text-red-700 dark:text-red-400">
+                  #{runnerProfile.bibNumber}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setShowQuickQr(true)}
+                  className="min-h-8 px-2.5 rounded-lg border border-red-700/30 bg-red-500/10 text-xs font-semibold text-red-700 dark:text-red-400 hover:bg-red-700 hover:text-white transition-colors cursor-pointer"
+                >
+                  Enlarge QR
+                </button>
+              </div>
             </div>
-            <div className="bg-white p-2 rounded-xl border border-[var(--border-default)] shrink-0">
+            <button
+              type="button"
+              onClick={() => setShowQuickQr(true)}
+              aria-label="Enlarge race QR code"
+              className="bg-white p-2 rounded-xl border border-[var(--border-default)] shrink-0 cursor-pointer hover:border-red-600 transition-colors"
+            >
               <QRCodeSVG value={`RPCHIPv1|${runnerProfile.raceId}|${runnerProfile.bibNumber}`} size={96} level="M" />
-            </div>
+            </button>
           </div>
 
           <div className="relative h-px">
@@ -933,6 +1043,13 @@ function ActiveRunMobileView({
           </>
         )}
       </div>
+      {showQuickQr && (
+        <QuickRaceQrModal
+          runnerProfile={runnerProfile}
+          race={activeRace}
+          onClose={() => setShowQuickQr(false)}
+        />
+      )}
     </div>
   );
 }
@@ -948,6 +1065,8 @@ function RunnerPassInspector({
   const { activeRace, result, orderedCheckpoints, steps } = useLivePassTelemetry(runnerProfile, race);
   const [downloadingCert, setDownloadingCert] = useState(false);
   const [certError, setCertError] = useState('');
+  const [showQuickQr, setShowQuickQr] = useState(false);
+  const raceIsVirtual = isVirtualRace(activeRace);
   const certEval = useMemo(
     () => (activeRace ? evaluateCertificateEligibility(activeRace, runnerProfile, result) : null),
     [activeRace, result, runnerProfile],
@@ -1140,19 +1259,35 @@ function RunnerPassInspector({
               <div className="flex items-center gap-1.5">
                 <TimingChipDot />
                 <h3 className="text-xs font-semibold font-display uppercase tracking-wider text-[var(--text-secondary)]">
-                  Checkpoint Bib QR
+                  {raceIsVirtual ? 'Race Kit Claim QR' : 'Checkpoint Bib QR'}
                 </h3>
               </div>
               <p className="text-xs text-[var(--text-secondary)] mt-0.5">
-                Present at check-in, start, and finish gates.
+                {raceIsVirtual
+                  ? 'Present to the organizer at the kit claiming desk.'
+                  : 'Present at kit desk, check-in, start, and finish gates.'}
               </p>
-              <p className="mt-1.5 text-lg font-mono font-semibold tabular-nums text-red-700 dark:text-red-400">
-                #{runnerProfile.bibNumber}
-              </p>
+              <div className="mt-1.5 flex flex-wrap items-center gap-2">
+                <p className="text-lg font-mono font-semibold tabular-nums text-red-700 dark:text-red-400">
+                  #{runnerProfile.bibNumber}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setShowQuickQr(true)}
+                  className="min-h-8 px-2.5 rounded-lg border border-red-700/30 bg-red-500/10 text-xs font-semibold text-red-700 dark:text-red-400 hover:bg-red-700 hover:text-white transition-colors cursor-pointer"
+                >
+                  Show Large QR
+                </button>
+              </div>
             </div>
-            <div className="bg-white p-2 rounded-xl border border-[var(--border-default)] shrink-0">
+            <button
+              type="button"
+              onClick={() => setShowQuickQr(true)}
+              aria-label="Enlarge race QR code"
+              className="bg-white p-2 rounded-xl border border-[var(--border-default)] shrink-0 cursor-pointer hover:border-red-600 transition-colors"
+            >
               <QRCodeSVG value={`RPCHIPv1|${runnerProfile.raceId}|${runnerProfile.bibNumber}`} size={108} level="M" />
-            </div>
+            </button>
           </div>
 
           <div className="relative h-px">
@@ -1182,6 +1317,13 @@ function RunnerPassInspector({
           />
         </>
       )}
+      {showQuickQr && (
+        <QuickRaceQrModal
+          runnerProfile={runnerProfile}
+          race={activeRace}
+          onClose={() => setShowQuickQr(false)}
+        />
+      )}
     </div>
   );
 }
@@ -1209,6 +1351,7 @@ export default function RunnerMyRacesPanel({
   const { can } = useAccess();
   const [selectedRaceId, setSelectedRaceId] = useState('');
   const [mobileInspecting, setMobileInspecting] = useState(false);
+  const [quickQrProfile, setQuickQrProfile] = useState<RunnerProfile | null>(null);
   const mobileSearchRef = useRef<HTMLInputElement>(null);
 
   useAndroidBackHandler(isCompact && mobileInspecting, () => setMobileInspecting(false));
@@ -1450,22 +1593,35 @@ export default function RunnerMyRacesPanel({
                   const statusTone: QueueStatusTone = isCompleted ? 'done' : isRaceDay ? 'raceday' : 'upcoming';
 
                   return (
-                    <RunnerQueueRow
-                      key={p.raceId}
-                      selected={isSelected && isSplitPane}
-                      deferred={passIdx >= 4}
-                      idTag={`#${p.bibNumber}`}
-                      title={race?.name || 'Registered Race Event'}
-                      meta={`${race && isTestRace(race) ? 'Test Run · ' : ''}${race?.date || '--'} · ${p.distance} · ${kitLabel}`}
-                      metric={p.distance}
-                      metricAccent={isRaceDay ? 'red' : 'default'}
-                      statusLabel={isCompleted ? 'Completed' : isRaceDay ? 'Race day' : 'Upcoming'}
-                      statusTone={statusTone}
-                      onClick={() => {
-                        setSelectedRaceId(p.raceId);
-                        if (isCompact) setMobileInspecting(true);
-                      }}
-                    />
+                    <div key={p.raceId} className="flex items-stretch">
+                      <div className="min-w-0 flex-1">
+                        <RunnerQueueRow
+                          selected={isSelected && isSplitPane}
+                          deferred={passIdx >= 4}
+                          idTag={`#${p.bibNumber}`}
+                          title={race?.name || 'Registered Race Event'}
+                          meta={`${race && isTestRace(race) ? 'Test Run · ' : ''}${race?.date || '--'} · ${p.distance} · ${kitLabel}`}
+                          metric={p.distance}
+                          metricAccent={isRaceDay ? 'red' : 'default'}
+                          statusLabel={isCompleted ? 'Completed' : isRaceDay ? 'Race day' : 'Upcoming'}
+                          statusTone={statusTone}
+                          onClick={() => {
+                            setSelectedRaceId(p.raceId);
+                            if (isCompact) setMobileInspecting(true);
+                          }}
+                        />
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setQuickQrProfile(p)}
+                        aria-label={`Show QR code for ${race?.name || 'race'} bib #${p.bibNumber}`}
+                        title="Show Race Kit QR"
+                        className="shrink-0 min-w-12 px-2.5 border-l border-[var(--border-subtle)] bg-[var(--surface-card)] hover:bg-red-500/10 text-red-700 dark:text-red-400 flex flex-col items-center justify-center gap-0.5 text-[10px] font-semibold uppercase tracking-wider transition-colors cursor-pointer"
+                      >
+                        <QrCode className="w-4 h-4" aria-hidden="true" />
+                        <span>QR</span>
+                      </button>
+                    </div>
                   );
                 })}
               </div>
@@ -1572,6 +1728,13 @@ export default function RunnerMyRacesPanel({
           </aside>
         )}
       </div>
+      {quickQrProfile && (
+        <QuickRaceQrModal
+          runnerProfile={quickQrProfile}
+          race={raceById.get(quickQrProfile.raceId)}
+          onClose={() => setQuickQrProfile(null)}
+        />
+      )}
     </div>
   );
 }

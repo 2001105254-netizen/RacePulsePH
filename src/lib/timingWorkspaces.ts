@@ -51,16 +51,18 @@ export function getWorkspaceForMode(mode: TimingConsoleMode): TimingWorkspaceId 
 
 export function getSubTabsForWorkspace(
   workspace: TimingWorkspaceId,
-  options: { canPayments: boolean },
+  options: { canPayments: boolean; isVirtual?: boolean },
 ): TimingSubTabDefinition[] {
   if (workspace !== 'pre-race') {
     return [];
   }
   const tabs: TimingSubTabDefinition[] = [
     { key: 'roster', label: 'Roster', shortLabel: 'Roster' },
-    { key: 'assign', label: 'Assign Chips', shortLabel: 'Chips' },
+    options.isVirtual
+      ? { key: 'assign', label: 'Kit Claiming', shortLabel: 'Kit Claim' }
+      : { key: 'assign', label: 'Assign Chips', shortLabel: 'Chips' },
     { key: 'mobile-checkin', label: 'Check-In Tracker', shortLabel: 'Check-In' },
-    { key: 'zone-test', label: 'Test Chip & Audio', shortLabel: 'Test Chip' },
+    ...(!options.isVirtual ? [{ key: 'zone-test' as const, label: 'Test Chip & Audio', shortLabel: 'Test Chip' }] : []),
   ];
   if (options.canPayments) {
     tabs.splice(3, 0, { key: 'payments', label: 'Payments', shortLabel: 'Payments' });
