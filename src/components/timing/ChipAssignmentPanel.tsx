@@ -268,6 +268,42 @@ export function ChipAssignmentPanel({
     }
   };
 
+  const handleDeclineManualPayment = async () => {
+    if (!foundRunner || foundRunner.paymentStatus !== 'pending' || foundRunner.paymentMethod !== 'manual') return;
+    if (foundRunner.startsAfterBib || runnerProfiles.some((runner) => runner.startsAfterBib === foundRunner.bibNumber)) {
+      setFeedback({ type: 'error', text: 'Unlink consecutive entries in the roster before declining this registration.' });
+      return;
+    }
+    if (selectedHasReads) {
+      setFeedback({ type: 'error', text: 'This runner cannot be declined because timing reads already exist.' });
+      return;
+    }
+    const amount = Number(foundRunner.paymentAmount || 0);
+    const reference = foundRunner.paymentReference || 'No reference supplied';
+    const approved = await confirm({
+      title: `Decline manual payment for bib #${foundRunner.bibNumber}?`,
+      message: `${foundRunner.fullName} • ₱${amount.toFixed(2)} • Ref: ${reference}. Declining removes this unpaid registration (for missing or unverified payment reference) so the runner can register again.`,
+      confirmLabel: 'Decline & remove',
+      cancelLabel: 'Cancel',
+      destructive: true,
+    });
+    if (!approved) return;
+
+    setSaving(true);
+    setFeedback(null);
+    try {
+      await deleteDoc(doc(db, 'runners', `${foundRunner.uid}_${race.id}`));
+      setBibInput('');
+      setChipInput('');
+      setEditingRunner(false);
+      setFeedback({ type: 'success', text: `Payment declined and ${foundRunner.fullName} (bib #${foundRunner.bibNumber}) removed from the roster.` });
+    } catch (err: unknown) {
+      setFeedback({ type: 'error', text: err instanceof Error ? err.message : 'Could not decline manual payment.' });
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const handleBibScan = async (value: string): Promise<boolean> => {
     const parts = value.trim().split('|');
     if (parts[0] === 'RPCHIPv1') {
@@ -643,9 +679,14 @@ export function ChipAssignmentPanel({
                     <span>{foundRunner.kitClaimedAt ? 'Undo kit claimed' : 'Mark kit claimed'}</span>
                   </button>
                   {foundRunner.paymentStatus === 'pending' && foundRunner.paymentMethod === 'manual' && (
-                    <button hidden={!can('payment.confirm')} type="button" onClick={handleConfirmManualPayment} disabled={saving} className="min-h-11 glass-inset px-3 py-2 text-xs font-semibold uppercase tracking-wider text-amber-800 dark:text-amber-300 hover:text-emerald-700 dark:hover:text-emerald-400 disabled:opacity-50 transition-colors">
-                      Confirm manual payment
-                    </button>
+                    <>
+                      <button hidden={!can('payment.confirm')} type="button" onClick={handleConfirmManualPayment} disabled={saving} className="min-h-11 glass-inset px-3 py-2 text-xs font-semibold uppercase tracking-wider text-amber-800 dark:text-amber-300 hover:text-emerald-700 dark:hover:text-emerald-400 disabled:opacity-50 transition-colors">
+                        Confirm manual payment
+                      </button>
+                      <button hidden={!can('payment.confirm') || !can('roster.remove')} type="button" onClick={handleDeclineManualPayment} disabled={saving || selectedHasReads} className="min-h-11 glass-inset px-3 py-2 text-xs font-semibold uppercase tracking-wider text-red-700 dark:text-red-400 hover:bg-red-500/10 disabled:opacity-50 transition-colors">
+                        Decline payment
+                      </button>
+                    </>
                   )}
                   <button hidden={!can('roster.remove')} type="button" onClick={handleDeleteRunner} disabled={saving || selectedHasReads} className="sm:col-span-2 min-h-11 glass-inset px-3 py-2 text-xs font-semibold uppercase tracking-wider text-red-700 dark:text-red-400 hover:bg-red-500/10 disabled:opacity-50 transition-colors">
                     {selectedHasReads ? 'Runner locked after timing reads' : 'Delete runner from race'}

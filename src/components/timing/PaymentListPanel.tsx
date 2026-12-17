@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { doc, updateDoc } from 'firebase/firestore';
+import { deleteDoc, doc, updateDoc } from 'firebase/firestore';
 import { CheckCircle2, Search } from 'lucide-react';
 import { db } from '../../firebase';
 import { useAccess } from '../../lib/access';
@@ -86,6 +86,55 @@ export function PaymentListPanel({ race, runnerProfiles }: PaymentListPanelProps
       notify({ tone: 'success', title: 'Payment confirmed', message: `${runner.fullName} is marked paid.` });
     } catch (error: any) {
       notify({ tone: 'error', title: 'Payment not confirmed', message: error.message || 'Try again after checking your connection.' });
+    } finally {
+      setBusyRunnerUid(null);
+    }
+  };
+
+  const declineManualPayment = async (runner: RunnerProfile) => {
+    if (!can('payment.confirm') || !can('roster.remove') || runner.paymentStatus !== 'pending' || runner.paymentMethod !== 'manual') return;
+    if (runner.chipId || runner.kitClaimedAt) {
+      notify({
+        tone: 'error',
+        title: 'Cannot decline registration',
+        message: 'Clear assigned chip or kit claim before removing this runner.',
+      });
+      return;
+    }
+    if (runner.startsAfterBib || runnerProfiles.some((item) => item.startsAfterBib === runner.bibNumber)) {
+      notify({
+        tone: 'error',
+        title: 'Cannot decline registration',
+        message: 'Unlink consecutive entries in the roster before removing this runner.',
+      });
+      return;
+    }
+    const amount = Math.max(0, Number(runner.paymentAmount || 0));
+    const reference = runner.paymentReference || 'No reference supplied';
+    const registeredAt = runner.createdAt ? `, registered ${formatDateTime(runner.createdAt)}` : '';
+    const approved = await confirm({
+      title: `Decline payment for bib #${runner.bibNumber}?`,
+      message: `${runner.fullName}, ₱${amount.toFixed(2)}, reference: ${reference}${registeredAt}. Declining removes this unpaid registration (for missing or unverified payment reference) so the runner can register again with a valid reference.`,
+      confirmLabel: 'Decline & remove',
+      cancelLabel: 'Cancel',
+      destructive: true,
+    });
+    if (!approved) return;
+
+    setBusyRunnerUid(runner.uid);
+    try {
+      await deleteDoc(doc(db, 'runners', `${runner.uid}_${race.id}`));
+      notify({
+        tone: 'success',
+        title: 'Payment declined',
+        message: `${runner.fullName} (bib #${runner.bibNumber}) was declined and removed from the roster.`,
+      });
+    } catch (error: unknown) {
+      notify({
+        tone: 'error',
+        title: 'Could not decline payment',
+        message: error instanceof Error ? error.message : 'Try again after checking your connection.',
+      });
     } finally {
       setBusyRunnerUid(null);
     }
@@ -217,14 +266,26 @@ export function PaymentListPanel({ race, runnerProfiles }: PaymentListPanelProps
                   )}
                 </div>
                 {isPendingManual && can('payment.confirm') && (
-                  <button
-                    type="button"
-                    onClick={() => void confirmManualPayment(runner)}
-                    disabled={isBusy}
-                    className="min-h-11 rounded-xl border border-emerald-700/35 bg-emerald-500/10 px-3 text-xs font-semibold text-emerald-700 transition-colors hover:bg-emerald-700 hover:text-white dark:text-emerald-400 disabled:cursor-not-allowed disabled:opacity-60"
-                  >
-                    {isBusy ? 'Confirming...' : 'Confirm payment'}
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void confirmManualPayment(runner)}
+                      disabled={isBusy}
+                      className="min-h-11 rounded-xl border border-emerald-700/35 bg-emerald-500/10 px-3 text-xs font-semibold text-emerald-700 transition-colors hover:bg-emerald-700 hover:text-white dark:text-emerald-400 disabled:cursor-not-allowed disabled:opacity-60"
+                    >
+                      {isBusy ? 'Updating...' : 'Confirm payment'}
+                    </button>
+                    {can('roster.remove') && (
+                      <button
+                        type="button"
+                        onClick={() => void declineManualPayment(runner)}
+                        disabled={isBusy}
+                        className="min-h-11 rounded-xl border border-red-700/35 bg-red-500/10 px-3 text-xs font-semibold text-red-700 transition-colors hover:bg-red-700 hover:text-white dark:text-red-400 disabled:cursor-not-allowed disabled:opacity-60"
+                      >
+                        Decline
+                      </button>
+                    )}
+                  </div>
                 )}
               </div>
             </article>
