@@ -4,6 +4,8 @@ import type { RunnerProfile } from '../src/types.ts';
 import {
   parseRosterTimestampMs,
   formatRosterRegistrationDate,
+  formatRunnerRosterPdfName,
+  groupRunnersForReport,
   sortRosterRunners,
   groupRunnersByDistance,
 } from '../src/lib/runnerReport.ts';
@@ -125,4 +127,25 @@ test('groupRunnersByDistance orders distances naturally and applies sort options
   const dateDescGroups = groupRunnersByDistance(runners, { sortBy: 'date', sortDirection: 'desc' });
   assert.deepEqual(dateDescGroups[1].runners.map((r) => r.bibNumber), ['10-001', '10-002']);
   assert.deepEqual(dateDescGroups[2].runners.map((r) => r.bibNumber), ['21-001', '21-002']);
+});
+
+test('formatRunnerRosterPdfName and groupRunnersForReport sort solo runners by last name first', () => {
+  const runners: RunnerProfile[] = [
+    makeRunner({ uid: 'r1', bibNumber: '10-001', fullName: 'ZEDRIC CRUZ', firstName: 'ZEDRIC', lastName: 'CRUZ' }),
+    makeRunner({ uid: 'r2', bibNumber: '10-002', fullName: 'MARIVIC S. BLANQUERA', firstName: 'MARIVIC', middleInitial: 'S', lastName: 'BLANQUERA' }),
+    makeRunner({ uid: 'r3', bibNumber: '10-003', fullName: 'BOBBY KENT ADAYA JR.' }),
+    makeRunner({ uid: 'r4', bibNumber: '10-004', fullName: 'ANA SANTOS' }),
+  ];
+
+  assert.equal(formatRunnerRosterPdfName(runners[0]), 'CRUZ, ZEDRIC');
+  assert.equal(formatRunnerRosterPdfName(runners[1]), 'BLANQUERA, MARIVIC S.');
+  assert.equal(formatRunnerRosterPdfName(runners[2]), 'ADAYA, BOBBY KENT JR.');
+  assert.equal(formatRunnerRosterPdfName(runners[3]), 'SANTOS, ANA');
+
+  const groups = groupRunnersForReport(runners, []);
+  assert.equal(groups.length, 1);
+  assert.deepEqual(
+    groups[0].runners.map((r) => formatRunnerRosterPdfName(r)),
+    ['ADAYA, BOBBY KENT JR.', 'BLANQUERA, MARIVIC S.', 'CRUZ, ZEDRIC', 'SANTOS, ANA'],
+  );
 });

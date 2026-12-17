@@ -21,6 +21,53 @@ export interface RunnerReportGroup {
   runners: RunnerProfile[];
 }
 
+const NAME_SUFFIXES = new Set(['JR', 'JR.', 'SR', 'SR.', 'II', 'III', 'IV', 'V']);
+
+/**
+ * Formats a runner's name as "LASTNAME, FIRSTNAME M." for easy alphabetical
+ * lookup in printed/PDF race rosters. Team entries and single-word/free-slot
+ * names keep their original fullName.
+ */
+export function formatRunnerRosterPdfName(runner: Pick<RunnerProfile, 'fullName' | 'firstName' | 'middleInitial' | 'lastName' | 'entryCategory' | 'isFreeSlot'>): string {
+  const full = (runner.fullName || '').trim();
+  if (runner.isFreeSlot || runnerEntryCategory(runner) !== 'solo') {
+    return full;
+  }
+
+  const last = (runner.lastName || '').trim();
+  const first = (runner.firstName || '').trim();
+  const middle = (runner.middleInitial || '').trim();
+  if (last && first) {
+    const middlePart = middle ? ` ${middle.endsWith('.') ? middle : `${middle}.`}` : '';
+    return `${last}, ${first}${middlePart}`;
+  }
+
+  if (!full || full.includes(',')) {
+    return full;
+  }
+
+  const tokens = full.split(/\s+/);
+  if (tokens.length < 2) return full;
+
+  // Keep suffixes (Jr., Sr., III) attached to the given-name side so "JUAN CRUZ JR."
+  // sorts under "CRUZ" instead of "JR.".
+  let suffix = '';
+  if (tokens.length >= 3 && NAME_SUFFIXES.has(tokens[tokens.length - 1].toUpperCase())) {
+    suffix = ` ${tokens.pop()!}`;
+  }
+  const derivedLast = tokens.pop()!;
+  const derivedFirst = tokens.join(' ');
+  return `${derivedLast}, ${derivedFirst}${suffix}`;
+}
+
+function compareRunnersByLastName(a: RunnerProfile, b: RunnerProfile): number {
+  const aName = formatRunnerRosterPdfName(a);
+  const bName = formatRunnerRosterPdfName(b);
+  const cmp = aName.localeCompare(bName, undefined, { sensitivity: 'base' });
+  if (cmp !== 0) return cmp;
+  return a.bibNumber.localeCompare(b.bibNumber, undefined, { numeric: true, sensitivity: 'base' });
+}
+
 // Buckets runners by distance, then by age category within that distance -
 // exactly the shape the roster PDF renders section by section.
 export function groupRunnersForReport(runners: RunnerProfile[], ageCategories: AgeCategory[]): RunnerReportGroup[] {
@@ -44,7 +91,7 @@ export function groupRunnersForReport(runners: RunnerProfile[], ageCategories: A
       return {
         distance,
         categoryLabel,
-        runners: groupRunners.sort((a, b) => a.fullName.localeCompare(b.fullName)),
+        runners: groupRunners.sort(compareRunnersByLastName),
       };
     })
     .sort((a, b) => a.distance.localeCompare(b.distance, undefined, { numeric: true }) || a.categoryLabel.localeCompare(b.categoryLabel, undefined, { numeric: true }));
@@ -231,8 +278,15 @@ export async function generateRunnerRosterPdf(race: Race, runners: RunnerProfile
 
     autoTable(pdf, {
       startY: cursorY,
-      head: [['#', 'Bib', 'Runner Name', 'Gender', 'Age', 'Shirt']],
-      body: group.runners.map((r, idx) => [idx + 1, r.bibNumber, r.fullName, r.ageNotProvided ? '—' : r.gender.toUpperCase(), r.ageNotProvided ? '—' : r.age, r.shirtSize || 'Not selected']),
+      head: [['#', 'Bib', 'Runner Name (Last, First)', 'Gender', 'Age', 'Shirt']],
+      body: group.runners.map((r, idx) => [
+        idx + 1,
+        r.bibNumber,
+        formatRunnerRosterPdfName(r),
+        r.ageNotProvided ? '--' : r.gender.toUpperCase(),
+        r.ageNotProvided ? '--' : r.age,
+        r.shirtSize || 'Not selected',
+      ]),
       styles: { fontSize: 8, cellPadding: 2.5, textColor: [40, 40, 40] },
       headStyles: { fillColor: [30, 30, 35], textColor: [255, 255, 255], fontStyle: 'bold' },
       alternateRowStyles: { fillColor: [248, 248, 250] },
