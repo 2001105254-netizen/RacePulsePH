@@ -1,8 +1,8 @@
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server.browser';
 import { QRCodeSVG } from 'qrcode.react';
-import { Race, RunnerProfile } from '../types';
-import { raceBibNameLines, resolveRaceBibTemplate } from './raceBib';
+import { Race, RaceBibCustomField, RunnerProfile } from '../types';
+import { raceBibCustomFieldText, raceBibNameLines, resolveRaceBibTemplate } from './raceBib';
 import { isUnnamedFreeSlot } from './raceEntry';
 import { ensureRaceBibCustomFont, raceBibFontFamily } from './raceBibFont';
 
@@ -199,7 +199,12 @@ function printableRaceBibs(runners: RunnerProfile[]): PrintableRaceBib[] {
 // Generates two full-bleed personalized bibs per A4 sheet. Each bib fills one
 // exact half of a portrait A4, so an organizer can use borderless printing and
 // make one straight centre cut after printing.
-export async function generateRaceBibsPdf(race: Race, runners: RunnerProfile[], distanceLabel?: string): Promise<number> {
+export async function generateRaceBibsPdf(
+  race: Race,
+  runners: RunnerProfile[],
+  distanceLabel?: string,
+  options: { customFields?: RaceBibCustomField[] } = {},
+): Promise<number> {
   if (runners.length === 0) return 0;
 
   await ensureRaceBibCustomFont(race.raceBibCustomFont);
@@ -265,6 +270,24 @@ export async function generateRaceBibsPdf(race: Race, runners: RunnerProfile[], 
       ctx.fillStyle = '#FFFFFF';
       ctx.fillRect(qrX - qrSize / 2, qrY - qrSize / 2, qrSize, qrSize);
       ctx.drawImage(qr, qrX - qrSize / 2, qrY - qrSize / 2, qrSize, qrSize);
+    }
+    for (const field of options.customFields || []) {
+      const text = raceBibCustomFieldText(runner.raceBibCustomValues?.[field.id] || '');
+      if (!text) continue;
+      drawFittedText(
+        ctx,
+        text,
+        canvas.width,
+        canvas.height,
+        field.x,
+        field.y,
+        field.size,
+        field.color,
+        field.strokeColor,
+        field.strokeWidth,
+        raceBibFontFamily(field.font, race.raceBibCustomFont, true),
+        field.shadowEnabled,
+      );
     }
 
     const pageSlot = index % 2;

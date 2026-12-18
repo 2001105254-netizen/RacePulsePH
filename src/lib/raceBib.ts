@@ -1,4 +1,4 @@
-import { Race, RaceBibLayout, RaceBibTemplate, RaceEntryCategory, RunnerProfile } from '../types';
+import { Race, RaceBibCustomField, RaceBibLayout, RaceBibTemplate, RaceEntryCategory, RunnerProfile } from '../types';
 
 const defaultLayout: RaceBibLayout = {
   bibNumberX: 50,
@@ -43,4 +43,36 @@ export function raceBibNameLines(runner: Pick<RunnerProfile, 'fullName' | 'teamM
     .map((member) => member.trim())
     .filter((member, index, list) => Boolean(member) && list.indexOf(member) === index);
   return members.length > 1 ? members : [runner.fullName.trim()];
+}
+
+export function raceBibCustomFieldHasColumn(field: RaceBibCustomField, values: Record<string, string>): boolean {
+  const sourceColumn = field.sourceColumn.trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+  return Boolean(sourceColumn) && Object.keys(values).some(
+    (column) => column.trim().toLowerCase().replace(/[^a-z0-9]/g, '') === sourceColumn,
+  );
+}
+
+export function raceBibCustomFieldUsesRosterColumn(field: RaceBibCustomField, hasMatchingColumn = Boolean(field.sourceColumn.trim())): boolean {
+  if (field.valueSource === 'bib-number') return false;
+  if (field.valueSource === 'roster-column') return true;
+  return hasMatchingColumn;
+}
+
+export function raceBibCustomFieldValue(field: RaceBibCustomField, values: Record<string, string>, bibNumber = ''): string {
+  if (field.valueSource === 'bib-number' || (field.valueSource === undefined && !raceBibCustomFieldHasColumn(field, values))) {
+    return bibNumber.trim();
+  }
+  const sourceColumn = field.sourceColumn.trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+  const entry = Object.entries(values).find(
+    ([column]) => column.trim().toLowerCase().replace(/[^a-z0-9]/g, '') === sourceColumn,
+  );
+  return String(entry?.[1] ?? '').trim();
+}
+
+export function raceBibCustomFieldText(value: string): string {
+  return value.trim();
+}
+
+export function raceBibCustomFieldPreviewText(value: string): string {
+  return value.trim() || '[number]';
 }

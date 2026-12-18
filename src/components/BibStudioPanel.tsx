@@ -1,17 +1,18 @@
 import { ChangeEvent, useEffect, useMemo, useRef, useState } from 'react';
 import { FileDown, FileSpreadsheet, ImagePlus, Printer, RefreshCw, Upload, WandSparkles } from 'lucide-react';
-import { Race, RaceBibCustomFont, RaceBibFont, RaceBibLayout, RaceBibTemplate, RunnerProfile } from '../types';
+import { Race, RaceBibCustomField, RaceBibCustomFont, RaceBibFont, RaceBibLayout, RaceBibTemplate, RunnerProfile } from '../types';
 import { generateRaceBibsPdf } from '../lib/raceBibPdf';
 import { resizeImageToDataUrl } from '../lib/image';
 import { ensureRaceBibCustomFont, raceBibFontFamily } from '../lib/raceBibFont';
 import { MAX_ROSTER_ROWS, MAX_XLSX_BYTES, assertSafeImportFile } from '../lib/security';
 import { readSpreadsheetSheets, sheetRowsToObjects } from '../lib/spreadsheet';
+import { raceBibCustomFieldHasColumn, raceBibCustomFieldPreviewText, raceBibCustomFieldText, raceBibCustomFieldUsesRosterColumn, raceBibCustomFieldValue } from '../lib/raceBib';
 import { useFormDraft } from '../hooks/useFormDraft';
 import { AdminPageHeader, AdminPageShell } from './admin/AdminPageChrome';
 import DraftStatusBanner from './ui/DraftStatusBanner';
 import { useFeedback } from './ui/FeedbackProvider';
 
-type StudioRow = { id: string; fullName: string; bibNumber: string; distance: string };
+type StudioRow = { id: string; fullName: string; bibNumber: string; distance: string; extraValues: Record<string, string> };
 
 const defaultLayout: RaceBibLayout = {
   bibNumberX: 50,
@@ -48,6 +49,62 @@ function valueFromRow(row: Record<string, unknown>, choices: string[]): string {
   return cleanValue(entry?.[1]);
 }
 
+function CustomFieldControls({ field, index, customFont, hasRosterColumn, onChange, onRemove }: {
+  field: RaceBibCustomField;
+  index: number;
+  customFont?: RaceBibCustomFont;
+  hasRosterColumn: boolean;
+  onChange: (patch: Partial<RaceBibCustomField>) => void;
+  onRemove: () => void;
+}) {
+  const valueSource = field.valueSource ?? (hasRosterColumn ? 'roster-column' : 'bib-number');
+  return (
+    <fieldset className="space-y-3 rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] p-3">
+      <legend className="px-1 text-xs font-semibold text-[var(--text-primary)]">Custom field {index + 1}</legend>
+      <div className="grid grid-cols-1 gap-3">
+        <label className="block text-xs font-semibold text-[var(--text-secondary)]">
+          Field name (not printed)
+          <input value={field.label} maxLength={32} placeholder="Meal stub" onChange={(event) => onChange({ label: event.target.value })} className="mt-1 min-h-11 w-full glass-inset px-3 py-2 text-sm text-[var(--text-primary)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-red-700" />
+        </label>
+        <label className="block text-xs font-semibold text-[var(--text-secondary)]">
+          Value source
+          <select value={valueSource} onChange={(event) => onChange({ valueSource: event.target.value === 'roster-column' ? 'roster-column' : 'bib-number' })} className="mt-1 min-h-11 w-full glass-inset px-2 py-2 text-xs font-semibold text-[var(--text-primary)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-red-700">
+            <option value="bib-number">Race bib number</option>
+            <option value="roster-column">Roster column</option>
+          </select>
+        </label>
+        {valueSource === 'roster-column' && <label className="block text-xs font-semibold text-[var(--text-secondary)]">
+          Roster column
+          <input value={field.sourceColumn} list="bib-studio-roster-columns" maxLength={64} placeholder="Meal Stub" onChange={(event) => onChange({ sourceColumn: event.target.value })} className="mt-1 min-h-11 w-full glass-inset px-3 py-2 text-sm text-[var(--text-primary)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-red-700" />
+        </label>}
+      </div>
+      <Range label="X position" value={field.x} min={5} max={95} suffix="%" onChange={(value) => onChange({ x: value })} />
+      <Range label="Y position" value={field.y} min={5} max={95} suffix="%" onChange={(value) => onChange({ y: value })} />
+      <Range label="Size" value={field.size} min={3} max={16} step={0.5} onChange={(value) => onChange({ size: value })} />
+      <div className="grid grid-cols-2 gap-2">
+        <Color label="Text" value={field.color} onChange={(value) => onChange({ color: value })} />
+        <Color label="Border" value={field.strokeColor} onChange={(value) => onChange({ strokeColor: value })} />
+      </div>
+      <Range label="Border thickness" value={field.strokeWidth} min={0} max={2} step={0.1} onChange={(value) => onChange({ strokeWidth: value })} />
+      <label className="block text-xs font-semibold text-[var(--text-secondary)]">
+        Font
+        <select value={field.font} onChange={(event) => onChange({ font: event.target.value as RaceBibFont })} className="mt-1 min-h-11 w-full glass-inset px-2 py-2 text-xs font-semibold text-[var(--text-primary)]">
+          <option value="display">Racing Bold</option>
+          <option value="sans">Clean Sans</option>
+          <option value="mono">Timing Mono</option>
+          <option value="condensed">Condensed</option>
+          {customFont && <option value="custom">Custom upload</option>}
+        </select>
+      </label>
+      <label className="min-h-11 flex cursor-pointer items-center gap-2 text-xs font-semibold text-[var(--text-secondary)]">
+        <input type="checkbox" checked={field.shadowEnabled} onChange={(event) => onChange({ shadowEnabled: event.target.checked })} className="rp-checkbox shrink-0" />
+        Add text shadow
+      </label>
+      <button type="button" onClick={onRemove} className="min-h-11 w-full rounded-lg border border-red-700/30 px-3 py-2 text-xs font-semibold text-red-700 hover:bg-red-700/5 dark:text-red-400">Remove field</button>
+    </fieldset>
+  );
+}
+
 function parseRoster(rows: Record<string, unknown>[], namesAreOptional: boolean): { entries: StudioRow[]; rejected: number } {
   let rejected = 0;
   const usedBibs = new Set<string>();
@@ -61,7 +118,8 @@ function parseRoster(rows: Record<string, unknown>[], namesAreOptional: boolean)
       return [];
     }
     usedBibs.add(bibKey);
-    return [{ id: `${index}-${bibKey}`, fullName, bibNumber, distance }];
+    const extraValues = Object.fromEntries(Object.entries(row).map(([header, value]) => [header, cleanValue(value)]));
+    return [{ id: `${index}-${bibKey}`, fullName, bibNumber, distance, extraValues }];
   });
   return { entries, rejected };
 }
@@ -77,6 +135,7 @@ interface BibStudioDraftPayload {
   quickDigits: string;
   quickDistance: string;
   rows: StudioRow[];
+  customFields: RaceBibCustomField[];
 }
 
 export default function BibStudioPanel({ draftUid = 'bib-studio' }: { draftUid?: string }) {
@@ -86,6 +145,7 @@ export default function BibStudioPanel({ draftUid = 'bib-studio' }: { draftUid?:
   const [templateImage, setTemplateImage] = useState('');
   const [distanceTemplates, setDistanceTemplates] = useState<Record<string, RaceBibTemplate>>({});
   const [layout, setLayout] = useState<RaceBibLayout>(defaultLayout);
+  const [customFields, setCustomFields] = useState<RaceBibCustomField[]>([]);
   const [customFont, setCustomFont] = useState<RaceBibCustomFont>();
   const [customFontMessage, setCustomFontMessage] = useState('');
   const [hideRunnerNames, setHideRunnerNames] = useState(false);
@@ -114,6 +174,7 @@ export default function BibStudioPanel({ draftUid = 'bib-studio' }: { draftUid?:
       quickDigits,
       quickDistance,
       rows: rows.slice(0, 500),
+      customFields,
     }),
     [
       jobName,
@@ -125,6 +186,7 @@ export default function BibStudioPanel({ draftUid = 'bib-studio' }: { draftUid?:
       quickCount,
       quickDigits,
       quickDistance,
+      customFields,
       rows,
     ],
   );
@@ -138,6 +200,7 @@ export default function BibStudioPanel({ draftUid = 'bib-studio' }: { draftUid?:
       quickCount !== '10' ||
       quickDigits !== '3' ||
       quickDistance !== 'General' ||
+      customFields.length > 0 ||
       JSON.stringify(layout) !== JSON.stringify(defaultLayout),
   );
   const bibFormDraft = useFormDraft<BibStudioDraftPayload>({
@@ -157,12 +220,21 @@ export default function BibStudioPanel({ draftUid = 'bib-studio' }: { draftUid?:
       setQuickCount(restored.quickCount || '10');
       setQuickDigits(restored.quickDigits || '3');
       setQuickDistance(restored.quickDistance || 'General');
-      if (Array.isArray(restored.rows)) setRows(restored.rows);
+      const restoredRows = Array.isArray(restored.rows) ? restored.rows : [];
+      if (Array.isArray(restored.rows)) setRows(restoredRows);
+      if (Array.isArray(restored.customFields)) {
+        setCustomFields(restored.customFields.map((field) => {
+          if (field.valueSource === 'bib-number' || field.valueSource === 'roster-column') return field;
+          const hasRosterColumn = restoredRows.some((row) => raceBibCustomFieldHasColumn(field, row.extraValues || {}));
+          return { ...field, valueSource: hasRosterColumn ? 'roster-column' : 'bib-number' };
+        }));
+      }
     },
   });
 
   const distances = useMemo(() => [...new Set(rows.map((row) => row.distance).filter(Boolean))].sort((a, b) => a.localeCompare(b, undefined, { numeric: true })), [rows]);
-  const preview = rows[0] || { fullName: 'RUNNER NAME', bibNumber: 'BIB-001', distance: 'General' };
+  const preview = rows[0] || { fullName: 'RUNNER NAME', bibNumber: 'BIB-001', distance: 'General', extraValues: {} };
+  const rosterColumns = Object.keys(rows[0]?.extraValues || {});
 
   useEffect(() => () => {
     if (customFont?.url.startsWith('blob:')) URL.revokeObjectURL(customFont.url);
@@ -259,12 +331,34 @@ export default function BibStudioPanel({ draftUid = 'bib-studio' }: { draftUid?:
     });
   };
 
+  const addCustomField = () => {
+    setCustomFields((current) => [...current, {
+      id: `custom-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`,
+      label: '',
+      sourceColumn: '',
+      valueSource: 'bib-number',
+      x: 50,
+      y: 86,
+      size: 6,
+      color: '#FFFFFF',
+      strokeColor: '#000000',
+      strokeWidth: 0,
+      font: 'mono',
+      shadowEnabled: true,
+    }]);
+  };
+
+  const updateCustomField = (id: string, patch: Partial<RaceBibCustomField>) => {
+    setCustomFields((current) => current.map((field) => field.id === id ? { ...field, ...patch } : field));
+  };
+
   const removeCustomFont = () => {
     updateLayout({
       ...(layout.bibNumberFont === 'custom' ? { bibNumberFont: 'mono' } : {}),
       ...(layout.runnerNameFont === 'custom' ? { runnerNameFont: 'display' } : {}),
       ...(layout.raffleNumberFont === 'custom' ? { raffleNumberFont: 'mono' } : {}),
     });
+    setCustomFields((current) => current.map((field) => field.font === 'custom' ? { ...field, font: 'mono' } : field));
     setCustomFont(undefined);
     setCustomFontMessage('Custom font removed. Built-in font choices remain available.');
   };
@@ -294,6 +388,7 @@ export default function BibStudioPanel({ draftUid = 'bib-studio' }: { draftUid?:
       fullName: '',
       bibNumber: `${prefix}${String(firstNumber + index).padStart(digits, '0')}`,
       distance,
+      extraValues: {},
     }));
     setRows(entries);
     setHideRunnerNames(true);
@@ -304,7 +399,14 @@ export default function BibStudioPanel({ draftUid = 'bib-studio' }: { draftUid?:
     if (!jobName.trim()) return setMessage('Enter the client or event name first.');
     if (rows.length === 0) return setMessage('Import a roster before generating the PDF.');
     if (!templateImage && Object.keys(distanceTemplates).length === 0) return setMessage('Upload a default bib design or a design for every distance.');
+    if (customFields.some((field) => !field.label.trim() || (raceBibCustomFieldUsesRosterColumn(field, rows.some((row) => raceBibCustomFieldHasColumn(field, row.extraValues))) && !field.sourceColumn.trim()))) {
+      return setMessage('Add a field name and choose a roster column for fields using roster values, or remove any unfinished fields.');
+    }
     const selectedRows = distance ? rows.filter((row) => row.distance === distance) : rows;
+    const missingColumns = customFields.filter((field) => (
+      raceBibCustomFieldUsesRosterColumn(field, selectedRows.some((row) => raceBibCustomFieldHasColumn(field, row.extraValues)))
+      && !selectedRows.some((row) => raceBibCustomFieldHasColumn(field, row.extraValues))
+    ));
     const missingTemplate = selectedRows.find((row) => !distanceTemplates[row.distance]?.image && !templateImage);
     if (missingTemplate) return setMessage(`No design is available for ${missingTemplate.distance}. Upload its distance design or a default design.`);
 
@@ -334,13 +436,20 @@ export default function BibStudioPanel({ draftUid = 'bib-studio' }: { draftUid?:
         fullName: hideRunnerNames ? '' : row.fullName,
         bibNumber: row.bibNumber,
         distance: row.distance,
+        raceBibCustomValues: Object.fromEntries(customFields.map((field) => [
+          field.id,
+          raceBibCustomFieldValue(field, row.extraValues, row.bibNumber),
+        ])),
         gender: 'male',
         age: 0,
         createdAt: now,
         isFreeSlot: hideRunnerNames,
       }));
-      const count = await generateRaceBibsPdf(race, runners, distance);
-      setMessage(`${count} personalized race bib${count === 1 ? '' : 's'} downloaded as a print-ready PDF.`);
+      const count = await generateRaceBibsPdf(race, runners, distance, { customFields });
+      const missingValuesNotice = missingColumns.length
+        ? ` Custom values were left blank because no matching roster column was found for: ${missingColumns.map((field) => field.label).join(', ')}.`
+        : '';
+      setMessage(`${count} personalized race bib${count === 1 ? '' : 's'} downloaded as a print-ready PDF.${missingValuesNotice}`);
     } catch (error: any) {
       setMessage(error.message || 'Could not generate the PDF.');
     } finally {
@@ -355,6 +464,7 @@ export default function BibStudioPanel({ draftUid = 'bib-studio' }: { draftUid?:
     setTemplateImage('');
     setDistanceTemplates({});
     setLayout(defaultLayout);
+    setCustomFields([]);
     setCustomFont(undefined);
     setCustomFontMessage('');
     setHideRunnerNames(false);
@@ -441,8 +551,9 @@ export default function BibStudioPanel({ draftUid = 'bib-studio' }: { draftUid?:
                 customFont={customFont}
                 hideRunnerNames={hideRunnerNames}
                 showRaffleNumber={showRaffleNumber}
+                customFields={customFields}
               />
-              <p id="bib-studio-preview-help" className="rounded-xl border border-violet-500/25 bg-violet-500/[0.05] px-3 py-2 text-xs text-[var(--text-secondary)]">Live preview updates as you change position, size, border, color, or font.</p>
+              <p id="bib-studio-preview-help" className="rounded-xl border border-violet-500/25 bg-violet-500/[0.05] px-3 py-2 text-xs text-[var(--text-secondary)]">Choose the race bib number or a roster column as the value source. Only the value prints, not the field name.</p>
             </div>
             <div className="space-y-4">
               <div className="rounded-2xl border border-violet-500/25 bg-violet-500/[0.04] p-4">
@@ -462,6 +573,33 @@ export default function BibStudioPanel({ draftUid = 'bib-studio' }: { draftUid?:
                 <LayoutControls title="Bib number" layout={layout} customFont={customFont} onChange={updateLayout} prefix="bibNumber" />
                 <LayoutControls title="Runner name" layout={layout} customFont={customFont} onChange={updateLayout} prefix="runnerName" />
                 {showRaffleNumber && <LayoutControls title="Raffle number" layout={layout} customFont={customFont} onChange={updateLayout} prefix="raffleNumber" />}
+                <section className="glass-inset p-4 space-y-3" aria-labelledby="bib-studio-custom-fields-title">
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div>
+                      <h3 id="bib-studio-custom-fields-title" className="text-xs font-semibold uppercase tracking-widest text-[var(--text-primary)]">Extra print fields</h3>
+                      <p className="mt-1 text-xs text-[var(--text-secondary)]">Choose the race bib number or map a roster column. Only the selected value prints.</p>
+                    </div>
+                    <button type="button" onClick={addCustomField} className="min-h-11 shrink-0 rounded-lg border border-[var(--border-control)] bg-[var(--surface-card)] px-3 py-2 text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--surface-hover)]">Add field</button>
+                  </div>
+                  {customFields.length === 0 ? (
+                    <p className="rounded-lg border border-dashed border-[var(--border-default)] px-3 py-3 text-xs text-[var(--text-secondary)]">No extra fields. Add one for meal stubs, baggage tags, or another roster value.</p>
+                  ) : (
+                    <div className="space-y-3">
+                      <datalist id="bib-studio-roster-columns">{rosterColumns.map((column) => <option key={column} value={column} />)}</datalist>
+                      {customFields.map((field, index) => (
+                        <CustomFieldControls
+                          key={field.id}
+                          field={field}
+                          index={index}
+                          customFont={customFont}
+                          hasRosterColumn={rows.some((row) => raceBibCustomFieldHasColumn(field, row.extraValues))}
+                          onChange={(patch) => updateCustomField(field.id, patch)}
+                          onRemove={() => setCustomFields((current) => current.filter((entry) => entry.id !== field.id))}
+                        />
+                      ))}
+                    </div>
+                  )}
+                </section>
               </div>
             </div>
           </div>
@@ -469,7 +607,7 @@ export default function BibStudioPanel({ draftUid = 'bib-studio' }: { draftUid?:
             <button type="button" onClick={() => void generate()} disabled={busy || rows.length === 0} className="min-h-11 rounded-xl bg-red-700 px-4 py-3 text-xs font-semibold uppercase tracking-widest text-white hover:bg-red-800 disabled:opacity-60 flex items-center justify-center gap-2">{busy ? <RefreshCw className="w-4 h-4 motion-safe:animate-spin" aria-hidden="true" /> : <FileDown className="w-4 h-4" aria-hidden="true" />} Download all PDF</button>
             {distances.length > 1 && <div className="grid grid-cols-2 gap-2">{distances.map((distance) => <button key={distance} type="button" onClick={() => void generate(distance)} disabled={busy} className="min-h-11 rounded-xl border border-violet-500/30 bg-violet-500/10 px-3 py-3 text-xs font-semibold uppercase tracking-wide text-violet-700 dark:text-violet-400 hover:bg-violet-700 hover:text-white disabled:opacity-60">{distance} PDF</button>)}</div>}
           </div>
-          {message && <p role="status" className={`rounded-xl px-3 py-2 text-xs font-semibold ${message.includes('Could not') || message.includes('Enter ') || message.includes('Import ') || message.includes('No design') ? 'bg-red-500/10 text-red-700 dark:text-red-400' : 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'}`}>{message}</p>}
+          {message && <p role="status" className={`rounded-xl px-3 py-2 text-xs font-semibold ${message.includes('Custom values were left blank') ? 'bg-amber-500/10 text-amber-700 dark:text-amber-400' : message.includes('Could not') || message.includes('Enter ') || message.includes('Import ') || message.includes('No design') || message.includes('Add a field name') ? 'bg-red-500/10 text-red-700 dark:text-red-400' : 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'}`}>{message}</p>}
         </section>
       </div>
     </AdminPageShell>
@@ -481,14 +619,15 @@ function previewTextShadow(enabled: boolean, size: number): string | undefined {
   return `0 ${Math.max(0.2, size * 0.025)}cqw ${Math.max(0.3, size * 0.035)}cqw rgba(0, 0, 0, 0.75)`;
 }
 
-function BibPreview({ templateImage, previewImage, preview, layout, customFont, hideRunnerNames, showRaffleNumber }: {
+function BibPreview({ templateImage, previewImage, preview, layout, customFont, hideRunnerNames, showRaffleNumber, customFields }: {
   templateImage: string;
   previewImage?: string;
-  preview: Pick<StudioRow, 'fullName' | 'bibNumber' | 'distance'>;
+  preview: Pick<StudioRow, 'fullName' | 'bibNumber' | 'distance' | 'extraValues'>;
   layout: RaceBibLayout;
   customFont?: RaceBibCustomFont;
   hideRunnerNames: boolean;
   showRaffleNumber: boolean;
+  customFields: RaceBibCustomField[];
 }) {
   const imageSrc = previewImage || templateImage;
 
@@ -501,6 +640,11 @@ function BibPreview({ templateImage, previewImage, preview, layout, customFont, 
           {showRaffleNumber && <span style={{ left: `${layout.raffleNumberX ?? 50}%`, top: `${layout.raffleNumberY ?? 88}%`, fontSize: `${layout.raffleNumberSize ?? 7}cqw`, color: layout.raffleNumberColor ?? '#FFFFFF', fontFamily: raceBibFontFamily(layout.raffleNumberFont ?? 'mono', customFont), textShadow: previewTextShadow(layout.raffleNumberShadowEnabled !== false, layout.raffleNumberSize ?? 7), WebkitTextStroke: `${Math.max(0, layout.raffleNumberStrokeWidth || 0)}cqw ${layout.raffleNumberStrokeColor || '#000000'}`, paintOrder: 'stroke fill' }} className="absolute -translate-x-1/2 -translate-y-1/2 whitespace-nowrap font-black leading-none">{preview.bibNumber}</span>}
           {!hideRunnerNames && <span style={{ left: `${layout.runnerNameX}%`, top: `${layout.runnerNameY}%`, fontSize: `${layout.runnerNameSize || 6}cqw`, color: layout.runnerNameColor, fontFamily: raceBibFontFamily(layout.runnerNameFont, customFont), textShadow: previewTextShadow(layout.runnerNameShadowEnabled !== false, layout.runnerNameSize || 6), WebkitTextStroke: `${Math.max(0, layout.runnerNameStrokeWidth || 0)}cqw ${layout.runnerNameStrokeColor || '#000000'}`, paintOrder: 'stroke fill' }} className="absolute -translate-x-1/2 -translate-y-1/2 max-w-[90%] truncate whitespace-nowrap font-black leading-none">{preview.fullName}</span>}
         </>}
+        {customFields.map((field) => {
+          const value = raceBibCustomFieldValue(field, preview.extraValues, preview.bibNumber);
+          const text = raceBibCustomFieldPreviewText(value);
+          return <span key={field.id} style={{ left: `${field.x}%`, top: `${field.y}%`, fontSize: `${field.size}cqw`, color: field.color, fontFamily: raceBibFontFamily(field.font, customFont), textShadow: previewTextShadow(field.shadowEnabled, field.size), WebkitTextStroke: `${Math.max(0, field.strokeWidth)}cqw ${field.strokeColor}`, paintOrder: 'stroke fill' }} className="absolute -translate-x-1/2 -translate-y-1/2 max-w-[90%] truncate whitespace-nowrap font-black leading-none">{text}</span>;
+        })}
       </div>
       <figcaption className="border-t border-[var(--border-default)] bg-[var(--surface-inset)] px-3 py-2 text-xs font-semibold text-[var(--text-primary)]">Live race bib preview</figcaption>
     </figure>

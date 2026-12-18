@@ -197,6 +197,21 @@ export interface RaceBibCustomFont {
   name: string;
 }
 
+export interface RaceBibCustomField {
+  id: string;
+  label: string;
+  sourceColumn: string;
+  valueSource?: 'bib-number' | 'roster-column';
+  x: number;
+  y: number;
+  size: number;
+  color: string;
+  strokeColor: string;
+  strokeWidth: number;
+  font: RaceBibFont;
+  shadowEnabled: boolean;
+}
+
 export interface RaceBibLayout {
   bibNumberX: number;
   bibNumberY: number;
@@ -610,6 +625,8 @@ export interface RunnerProfile {
   middleInitial?: string;
   lastName?: string;
   bibNumber: string;
+  // Temporary print-job values used by Race Bib Studio custom text layers.
+  raceBibCustomValues?: Record<string, string>;
   chipId?: string; // RFID tag UID, once real hardware is assigned
   // Set by the race-kit desk only after the runner has physically received
   // their kit (bib/shirt/timing chip as applicable).
